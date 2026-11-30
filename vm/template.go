@@ -198,6 +198,10 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			b.Close()
 			return nil, fmt.Errorf("moelua: template setup left active call frames or debug hooks after GC")
 		}
+		if b.extraRootMarker != nil || b.extraThreadMarker != nil || b.extraThreadFree != nil || b.extraThreadCreate != nil || b.coroEntryHook != nil || b.warnHook != nil || len(b.closeHooks) > 0 {
+			b.Close()
+			return nil, fmt.Errorf("moelua: template setup initialized native extension runtime state that cannot be cloned; call cext.Enable/PreloadLib in template setup and load C modules in cloned states")
+		}
 	}
 
 	// Clear template GoRefs handles on std file Userdatas so each cloned State binds fresh
@@ -230,11 +234,21 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 	// (such as *gmatchState) and recording whether Clone() must clone per-State payloads.
 	hasMutableGoRefs := false
 	hasHostHook := false
+	hasExternalResource := false
 	tmplGoRefs := b.goRefs.CloneWith(func(v any) any {
 		switch x := v.(type) {
-		case HostHookFunc:
+		case HostHookFunc, hostHookSlot:
 			hasHostHook = true
 			return nil
+		case interface{ FreeUserdata() }:
+			hasExternalResource = true
+			return nil
+		case *NativeFunc:
+			if x != nil && x.ExtData != 0 {
+				hasExternalResource = true
+				return nil
+			}
+			return v
 		case *gmatchState:
 			hasMutableGoRefs = true
 			if x == nil {
@@ -261,6 +275,10 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 	if hasHostHook {
 		b.Close()
 		return nil, fmt.Errorf("moelua: template setup left active host debug hook on a coroutine")
+	}
+	if hasExternalResource {
+		b.Close()
+		return nil, fmt.Errorf("moelua: template setup left native C extension objects that cannot be cloned")
 	}
 
 	// Capture surviving boundProto descriptors (non-empty when setup defined Lua closures).

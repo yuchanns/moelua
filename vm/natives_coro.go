@@ -70,7 +70,11 @@ func (s *State) Resume(co *Thread, args ...Value) ([]Value, bool, error) {
 	}
 	if !ok {
 		if len(res) > 0 {
-			return nil, false, s.materializeLuaError(&LuaError{Val: res[0]})
+			return nil, false, s.materializeLuaError(&LuaError{
+				Val:      res[0],
+				isMemErr: co.errStatus == 4,
+				isErrErr: co.errStatus == 5,
+			})
 		}
 		return nil, false, fmt.Errorf("coroutine error")
 	}
@@ -103,6 +107,7 @@ func (s *State) CloseThread(co *Thread) error {
 		co.nframe = 0
 		co.nny++
 		hasInitErr := co.status == ThreadDead && !co.errObj.IsNil()
+		initErrStatus := co.errStatus
 		errVal := co.errObj
 		errVal, hasErr, _ := co.closeAllSync(s, 0, errVal, hasInitErr)
 		co.nny--
@@ -110,6 +115,7 @@ func (s *State) CloseThread(co *Thread) error {
 		co.status = ThreadDead
 		co.clearDeadRefs(s)
 		co.errObj = NilValue()
+		co.errStatus = 0
 		if uerr := s.abortErr; uerr != nil {
 			if s.nCcalls == 0 {
 				s.abortErr = nil
@@ -117,7 +123,11 @@ func (s *State) CloseThread(co *Thread) error {
 			return uerr
 		}
 		if hasErr {
-			return s.materializeLuaError(&LuaError{Val: errVal})
+			return s.materializeLuaError(&LuaError{
+				Val:      errVal,
+				isMemErr: initErrStatus == 4,
+				isErrErr: initErrStatus == 5,
+			})
 		}
 		return nil
 	default:
@@ -192,11 +202,23 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 
 	if co.status == ThreadOK && co.nframe == 0 {
 		stack := co.stackSlice(s.arena)
+		hasEntry := len(stack) > 0 && !stack[0].IsNil()
 		fn := NilValue()
-		if len(stack) > 0 {
+		if hasEntry {
 			fn = stack[0]
+		} else if s.coroEntryHook != nil {
+			if bfn, ok := s.coroEntryHook(co, true); ok {
+				fn = bfn
+				hasEntry = true
+				if len(stack) > 0 {
+					stack[0] = fn
+					if co.top < 1 {
+						co.top = 1
+					}
+				}
+			}
 		}
-		if fn.IsNil() {
+		if !hasEntry {
 			co.status = ThreadDead
 			co.clearDeadRefs(s)
 			return false, []Value{StringValue(s.intern.Intern("cannot resume dead coroutine"))}, nil
@@ -313,11 +335,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 					if tm.IsClosure() {
 						cl := s.asClosure(tm)
 						if err := co.pushLuaFrame(s, cl, 0, len(cargs), 4); err != nil {
-							co.status = ThreadDead
-							ev := s.runtimeErrorToValue(co, err)
-							co.clearUnusedRefs(s)
-							co.errObj = ev
-							return false, []Value{ev}, nil
+							return s.failCoroDead(co, err, true)
 						}
 						co.framesSlice(s.arena)[co.nframe-1].extraArgs = tmExtra
 						if herr := s.fireLuaCallHook(co, cl, len(cargs)); herr != nil {
@@ -329,11 +347,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 								co.clearDeadRefs(s)
 								return false, nil, herr
 							}
-							co.status = ThreadDead
-							ev := s.runtimeErrorToValue(co, herr)
-							co.clearUnusedRefs(s)
-							co.errObj = ev
-							return false, []Value{ev}, nil
+							return s.failCoroDead(co, herr, true)
 						}
 						goto runCoro
 					}
@@ -358,10 +372,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 							return false, nil, err
 						}
 						co.stackSlice(s.arena)[0] = NilValue()
-						ev := s.runtimeErrorToValue(co, err)
-						co.clearUnusedRefs(s)
-						co.errObj = ev
-						return false, []Value{ev}, nil
+						return s.failCoroDead(co, err, true)
 					}
 					out := []Value{NilValue(), NilValue(), NilValue(), NilValue()}
 					copy(out, res)
@@ -370,10 +381,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 				}
 			}
 			if err := s.ensureStackWithRoots(co, 1+len(args)+8, NilValue(), args); err != nil {
-				co.status = ThreadDead
-				ev := s.runtimeErrorToValue(co, err)
-				co.errObj = ev
-				return false, []Value{ev}, nil
+				return s.failCoroDead(co, err, false)
 			}
 			st := co.stackSlice(s.arena)
 			st[0] = fn
@@ -399,10 +407,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 					return false, nil, err
 				}
 				co.stackSlice(s.arena)[0] = NilValue()
-				ev := s.runtimeErrorToValue(co, err)
-				co.clearUnusedRefs(s)
-				co.errObj = ev
-				return false, []Value{ev}, nil
+				return s.failCoroDead(co, err, true)
 			}
 			if len(res) > 0 && slicesOverlapValues(res, co.stackSlice(s.arena)) {
 				cp := make([]Value, len(res))
@@ -413,26 +418,18 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 			return true, res, nil
 		}
 		if !fn.IsClosure() {
-			co.status = ThreadDead
-			co.clearDeadRefs(s)
-			return false, []Value{StringValue(s.intern.Intern("cannot resume non-function coroutine"))}, nil
+			return s.failCoroDead(co, fmt.Errorf("attempt to call a %s value", s.objTypeName(fn)), false)
 		}
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
 		if err := s.ensureStackWithRoots(co, 1+len(args)+int(bp.maxStack)+16, NilValue(), args); err != nil {
-			co.status = ThreadDead
-			ev := s.runtimeErrorToValue(co, err)
-			co.errObj = ev
-			return false, []Value{ev}, nil
+			return s.failCoroDead(co, err, false)
 		}
 		st := co.stackSlice(s.arena)
 		copy(st[1:1+len(args)], args)
 		co.top = 1 + len(args)
 		if err := co.pushLuaFrame(s, cl, 0, len(args), -1); err != nil {
-			co.status = ThreadDead
-			ev := s.runtimeErrorToValue(co, err)
-			co.errObj = ev
-			return false, []Value{ev}, nil
+			return s.failCoroDead(co, err, false)
 		}
 		if co.hookMask&HookMaskCall != 0 && !co.inHook && !co.suppressHook {
 			if herr := s.fireHook(co, HookCall, -1); herr != nil {
@@ -458,11 +455,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 						co.clearDeadRefs(s)
 						return false, nil, uerr
 					}
-					co.status = ThreadDead
-					ev := s.runtimeErrorToValue(co, herr)
-					co.clearUnusedRefs(s)
-					co.errObj = ev
-					return false, []Value{ev}, nil
+					return s.failCoroDead(co, herr, true)
 				}
 			}
 		}
@@ -554,11 +547,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 						co.clearDeadRefs(s)
 						return false, nil, uerr
 					}
-					co.status = ThreadDead
-					ev := s.runtimeErrorToValue(co, herr)
-					co.clearUnusedRefs(s)
-					co.errObj = ev
-					return false, []Value{ev}, nil
+					return s.failCoroDead(co, herr, true)
 				}
 				goto runCoro
 			}
@@ -577,11 +566,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 					co.clearDeadRefs(s)
 					return false, nil, uerr
 				}
-				co.status = ThreadDead
-				ev := s.runtimeErrorToValue(co, err)
-				co.clearUnusedRefs(s)
-				co.errObj = ev
-				return false, []Value{ev}, nil
+				return s.failCoroDead(co, err, true)
 			}
 			goto runCoro
 		}
@@ -598,11 +583,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 					co.clearDeadRefs(s)
 					return false, nil, uerr
 				}
-				co.status = ThreadDead
-				ev := s.runtimeErrorToValue(co, err)
-				co.clearUnusedRefs(s)
-				co.errObj = ev
-				return false, []Value{ev}, nil
+				return s.failCoroDead(co, err, true)
 			}
 			goto runCoro
 		}
@@ -636,11 +617,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 						co.clearDeadRefs(s)
 						return false, nil, uerr
 					}
-					co.status = ThreadDead
-					ev := s.runtimeErrorToValue(co, cerr)
-					co.clearUnusedRefs(s)
-					co.errObj = ev
-					return false, []Value{ev}, nil
+					return s.failCoroDead(co, cerr, true)
 				}
 				break
 			}
@@ -684,11 +661,7 @@ runCoro:
 			co.clearDeadRefs(s)
 			return false, nil, err
 		}
-		ev := s.runtimeErrorToValue(co, err)
-		co.status = ThreadDead
-		co.clearUnusedRefs(s)
-		co.errObj = ev
-		return false, []Value{ev}, nil
+		return s.failCoroDead(co, err, true)
 	}
 	co.closeAllSync(s, 0, NilValue(), false)
 	co.status = ThreadDead
@@ -701,6 +674,28 @@ runCoro:
 	copy(res, co.stackSlice(s.arena)[:nres])
 	co.clearDeadRefs(s)
 	return true, res, nil
+}
+
+func luaErrStatusOf(err error) uint8 {
+	if isMemError(err) {
+		return 4 // LUA_ERRMEM
+	}
+	var le *LuaError
+	if errors.As(err, &le) && le.isErrErr {
+		return 5 // LUA_ERRERR
+	}
+	return 2 // LUA_ERRRUN
+}
+
+func (s *State) failCoroDead(co *Thread, err error, clearUnused bool) (bool, []Value, error) {
+	ev := s.runtimeErrorToValue(co, err)
+	co.status = ThreadDead
+	if clearUnused {
+		co.clearUnusedRefs(s)
+	}
+	co.errObj = ev
+	co.errStatus = luaErrStatusOf(err)
+	return false, []Value{ev}, nil
 }
 
 func (s *State) finishCoroCloseSelf(co *Thread) (bool, []Value, error) {
@@ -718,9 +713,11 @@ func (s *State) finishCoroCloseSelf(co *Thread) (bool, []Value, error) {
 	co.clearDeadRefs(s)
 	if hasErr {
 		co.errObj = errVal
+		co.errStatus = 2
 		return false, []Value{errVal}, nil
 	}
 	co.errObj = NilValue()
+	co.errStatus = 0
 	return true, nil, nil
 }
 
@@ -839,6 +836,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 					co.status = ThreadDead
 					co.clearDeadRefs(s)
 					co.errObj = NilValue()
+					co.errStatus = 0
 				}
 				if errVal.IsString() {
 					if where := s.errorWhere(1); where != "" {
@@ -892,6 +890,7 @@ func nativeCoroClose(s *State, args []Value) ([]Value, error) {
 		co.status = ThreadDead
 		co.clearDeadRefs(s)
 		co.errObj = NilValue()
+		co.errStatus = 0
 		if s.abortErr != nil {
 			return nil, s.abortErr
 		}

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/yuchanns/moelua"
+	"github.com/yuchanns/moelua/contrib/cext"
 	"github.com/yuchanns/moelua/vm"
 )
 
@@ -188,20 +190,22 @@ func luaToStringErr(s *vm.State, err error) string {
 }
 
 type cliState struct {
+	st   *moelua.State
 	s    *vm.State
 	msgh vm.Value
 }
 
 func newCLIState(noEnv, jit bool) *cliState {
-	var s *vm.State
+	var opts []moelua.Option
 	if noEnv {
-		s = vm.NewStateNoEnv()
-	} else {
-		s = vm.NewState()
+		opts = append(opts, moelua.WithNoEnv())
 	}
 	if jit {
-		s.SetJITEnabled(true)
+		opts = append(opts, moelua.WithJIT())
 	}
+	st := moelua.New(opts...)
+	_ = cext.Enable(st)
+	s := st.Raw()
 	// Match luaL_newstate (lauxlib.c:1201): warnings start ON so LUA_INIT warnings are emitted;
 	// runArgs turns them off after handleLuaInit unless -W is passed.
 	s.SetWarnings(true)
@@ -241,7 +245,7 @@ func newCLIState(noEnv, jit bool) *cliState {
 	}
 	msgh := s.NativeValue(msghNF)
 	s.Ref(msgh)
-	return &cliState{s: s, msgh: msgh}
+	return &cliState{st: st, s: s, msgh: msgh}
 }
 
 func (c *cliState) doCall(progName string, fn vm.Value, args ...vm.Value) ([]vm.Value, bool) {
@@ -561,7 +565,7 @@ func main() {
 
 	if !flags.hasNoE {
 		if !c.handleLuaInit(progName) {
-			s.Close()
+			c.st.Close()
 			os.Exit(1)
 		}
 	}
@@ -571,14 +575,14 @@ func main() {
 		optEnd = len(argv)
 	}
 	if !c.runArgs(progName, argv, optEnd) {
-		s.Close()
+		c.st.Close()
 		os.Exit(1)
 	}
 
 	if flags.script > 0 {
 		literalFile := flags.script > 1 && argv[flags.script-1] == "--"
 		if !c.doChunkFile(progName, argv[flags.script], literalFile, true) {
-			s.Close()
+			c.st.Close()
 			os.Exit(1)
 		}
 	}
@@ -595,5 +599,5 @@ func main() {
 		}
 	}
 
-	s.Close()
+	c.st.Close()
 }

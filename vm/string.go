@@ -75,12 +75,13 @@ func (ls *LuaString) IsFixed() bool {
 // newTransientLongString wraps str in a standalone noscan byte buffer for non-mutating
 // read-only table lookups (State.LookupString) without touching State.arena.
 func newTransientLongString(str string) *LuaString {
-	buf := make([]byte, luaStringHeaderSize+len(str))
+	buf := make([]byte, luaStringHeaderSize+len(str)+1)
 	ls := (*LuaString)(unsafe.Pointer(unsafe.SliceData(buf)))
 	ls.hdr.Kind = gcKindLongStr
 	ls.hdr.Flags = strFlagFixed
 	ls.Len = uint32(len(str))
 	copy(buf[luaStringHeaderSize:], str)
+	buf[luaStringHeaderSize+len(str)] = 0
 	return ls
 }
 
@@ -512,6 +513,7 @@ type stringInterner struct {
 	bootAll       arena.ObjRef
 	buckets       []arena.ObjRef // noscan []uint32; power-of-2 length
 	nuse          int32          // count of live dynamic short strings in buckets
+	strFreeEpoch  uint64         // incremented whenever a dynamic short string is unlinked/freed
 
 	tms [tmCount]*LuaString
 }
@@ -592,6 +594,7 @@ func (si *stringInterner) FreezeBootstrap() (*arena.Arena, []arena.ObjRef, uint3
 }
 
 func (si *stringInterner) unlinkBucket(target arena.ObjRef, hash uint32) {
+	si.strFreeEpoch++
 	if len(si.buckets) == 0 || si.arena == nil {
 		return
 	}
@@ -803,7 +806,7 @@ func (si *stringInterner) Intern(s string) *LuaString {
 				ref = ls.HNext
 			}
 		}
-		total := luaStringHeaderSize + len(s)
+		total := luaStringHeaderSize + len(s) + 1
 		var (
 			ref arena.ObjRef
 			err error
@@ -827,9 +830,11 @@ func (si *stringInterner) Intern(s string) *LuaString {
 			ls.hdr.Next = si.bootAll
 			si.bootAll = ref
 		}
+		buf := a.Bytes(ref, total)
 		if len(s) > 0 {
-			copy(a.Bytes(ref, total)[luaStringHeaderSize:], s)
+			copy(buf[luaStringHeaderSize:], s)
 		}
+		buf[luaStringHeaderSize+len(s)] = 0
 		if len(si.buckets) == 0 {
 			si.buckets = make([]arena.ObjRef, minStrBuckets)
 		} else if int(si.nuse) >= len(si.buckets) {
@@ -841,7 +846,7 @@ func (si *stringInterner) Intern(s string) *LuaString {
 		si.nuse++
 		return ls
 	}
-	total := luaStringHeaderSize + len(s)
+	total := luaStringHeaderSize + len(s) + 1
 	a := si.activeArena()
 	var (
 		ref arena.ObjRef
@@ -863,8 +868,10 @@ func (si *stringInterner) Intern(s string) *LuaString {
 		ls.hdr.Next = si.bootAll
 		si.bootAll = ref
 	}
+	buf := a.Bytes(ref, total)
 	if len(s) > 0 {
-		copy(a.Bytes(ref, total)[luaStringHeaderSize:], s)
+		copy(buf[luaStringHeaderSize:], s)
 	}
+	buf[luaStringHeaderSize+len(s)] = 0
 	return ls
 }

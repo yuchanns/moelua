@@ -72,6 +72,7 @@ type NativeFunc struct {
 	Name        string
 	Fn          func(s *State, args []Value) ([]Value, error)
 	FastFn      func(s *State, args []Value) (Value, error) // optional zero-alloc single-return fast path
+	ExtData     uintptr                                     // opaque host/C extension tag (e.g. lua_CFunction address)
 	Intrinsic   uint8
 	NumUpvals   uint8   // logical C closure upvalue count (e.g. string.gmatch = 3)
 	Collectable bool    // true for dynamic C closures (coroutine.wrap, gmatch, io.lines, utf8.codes)
@@ -106,11 +107,20 @@ const (
 	_ = uint(unsafe.Sizeof(Upvalue{}) - 48)
 )
 
+// upvalTokenBit places synthetic debug.upvalueid / lua_upvalueid tokens in the non-user-space
+// high address range so they fit losslessly in uintptr/void* without colliding with real C
+// heap/stack pointers or small integer light-userdata sentinels.
+const upvalTokenBit = uint64(uintptr(1) << (unsafe.Sizeof(uintptr(0))*8 - 1))
+
 var globalUpvalTokenID atomic.Uint64
+
+func nextUpvalTokenID() uint64 {
+	return globalUpvalTokenID.Add(1) | upvalTokenBit
+}
 
 func (u *Upvalue) tokenID() uint64 {
 	if u.id == 0 {
-		u.id = globalUpvalTokenID.Add(1)
+		u.id = nextUpvalTokenID()
 	}
 	return u.id
 }
@@ -217,7 +227,7 @@ func (an *ArenaNative) upvalID(s *State, idx int) uint64 {
 	}
 	ids := arena.SliceFast[uint64](s.arena, an.upvalIDsRef, 0, total)
 	if ids[idx] == 0 {
-		ids[idx] = globalUpvalTokenID.Add(1)
+		ids[idx] = nextUpvalTokenID()
 	}
 	return ids[idx]
 }
@@ -324,11 +334,21 @@ type State struct {
 	// so callbacks registered inside a reusable Template resolve the active cloned State.
 	host any
 
+	// Optional extension root/thread/warning hooks & close hooks (used by contrib/cext; nil when unused).
+	extraRootMarker   func(mark func(Value))
+	extraThreadMarker func(th *Thread, mark func(Value))
+	extraThreadFree   func(th *Thread)
+	extraThreadCreate func(th *Thread)
+	coroEntryHook     func(th *Thread, consume bool) (Value, bool)
+	warnHook          func(msg string, tocont bool)
+	closeHooks        []func()
+
 	// Non-Arena Go-side memory accounting & per-State soft/hard memory limit (0 = unlimited).
-	extraMemBytes int64
-	tempBytes     int64
-	memLimit      int64
-	memExceeded   bool
+	extraMemBytes     int64
+	tempBytes         int64
+	memLimit          int64
+	memExceeded       bool
+	lastProtErrStatus uint8 // 0/2=LUA_ERRRUN, 4=LUA_ERRMEM, 5=LUA_ERRERR for active protected call
 
 	// Optional async interrupt flag, context cancellation, and VM instruction step budget;
 	// zero overhead in fast (*State).run when all are unset!
@@ -1390,7 +1410,7 @@ func protoTreeBytes(p *bytecode.Proto, withIC bool) int64 {
 				}
 				if _, ok := seen[c.Str]; !ok {
 					seen[c.Str] = struct{}{}
-					total += arenaAllocSize(int64(luaStringHeaderSize) + int64(len(c.Str)))
+					total += arenaAllocSize(int64(luaStringHeaderSize) + int64(len(c.Str)) + 1)
 				}
 			}
 		}
@@ -1505,6 +1525,15 @@ func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Val
 }
 
 func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value, topProtected bool, nativeFn Value) ([]Value, Value, bool, error) {
+	res, errVal, status, abortErr := s.callProtectedModeStatus(fn, msgh, isXP, args, topProtected, nativeFn)
+	return res, errVal, status == 0 && abortErr == nil, abortErr
+}
+
+func (s *State) callProtectedModeStatus(fn Value, msgh Value, isXP bool, args []Value, topProtected bool, nativeFn Value) ([]Value, Value, int, error) {
+	prevProtSt := s.lastProtErrStatus
+	s.lastProtErrStatus = 0
+	defer func() { s.lastProtErrStatus = prevProtSt }()
+
 	th := s.cur()
 	if s.nCcalls == 0 {
 		s.abortErr = nil
@@ -1514,24 +1543,24 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		if s.nCcalls == 0 {
 			s.abortErr = nil
 		}
-		return nil, NilValue(), false, err
+		return nil, NilValue(), 2, err
 	}
 	if s.ctx != nil {
 		if err := s.ctx.Err(); err != nil {
 			s.abortErr = err
-			return nil, NilValue(), false, err
+			return nil, NilValue(), 2, err
 		}
 	}
 	if s.insnLimit > 0 && s.insnCount > s.insnLimit {
 		s.abortErr = ErrInstructionLimit
-		return nil, NilValue(), false, ErrInstructionLimit
+		return nil, NilValue(), 2, ErrInstructionLimit
 	}
 	cLimit := maxCCalls
 	if th.inErrHandler {
 		cLimit = maxCCallsErrHandler
 	}
 	if s.nCcalls >= cLimit {
-		return nil, StringValue(s.intern.Intern("C stack overflow")), false, nil
+		return nil, StringValue(s.intern.Intern("C stack overflow")), 2, nil
 	}
 	s.nCcalls++
 	th.nny++
@@ -1561,7 +1590,11 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		rootArgs[1] = msgh
 		copy(rootArgs[2:], args)
 		if err := s.ensureStackWithRoots(th, base+3+len(args)+8, fn, rootArgs); err != nil {
-			return nil, errorToLuaValue(s, err), false, nil
+			st := 2
+			if isMemError(err) {
+				st = 4
+			}
+			return nil, errorToLuaValue(s, err), st, nil
 		}
 		stack := th.stackSlice(s.arena)
 		stack[base] = nativeFn
@@ -1575,7 +1608,11 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		rootArgs[0] = nativeFn
 		copy(rootArgs[1:], args)
 		if err := s.ensureStackWithRoots(th, base+2+len(args)+8, fn, rootArgs); err != nil {
-			return nil, errorToLuaValue(s, err), false, nil
+			st := 2
+			if isMemError(err) {
+				st = 4
+			}
+			return nil, errorToLuaValue(s, err), st, nil
 		}
 		stack := th.stackSlice(s.arena)
 		stack[base] = nativeFn
@@ -1623,16 +1660,20 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 	pushed, err := s.pushProtectedCallMode(th, base, nargs, -1, isXP, entryDepth, topProtected)
 	if err != nil {
 		if errors.Is(err, errCoroCloseSelf) {
-			return nil, NilValue(), false, err
+			return nil, NilValue(), 2, err
 		}
 		if isUncatchableErr(err) {
 			abortCleanup(err)
-			return nil, NilValue(), false, err
+			return nil, NilValue(), 2, err
+		}
+		st := 2
+		if isMemError(err) {
+			st = 4
 		}
 		th.discardTBCAtOrAbove(s, base)
 		th.closeUpvals(s, base)
 		clearTop()
-		return nil, errorToLuaValue(s, err), false, nil
+		return nil, errorToLuaValue(s, err), st, nil
 	}
 	if pushed {
 		runErr := s.runThread(th, entryDepth)
@@ -1645,16 +1686,22 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		}
 		if runErr != nil {
 			if errors.Is(runErr, errCoroCloseSelf) {
-				return nil, NilValue(), false, runErr
+				return nil, NilValue(), 2, runErr
 			}
 			if isUncatchableErr(runErr) {
 				abortCleanup(runErr)
-				return nil, NilValue(), false, runErr
+				return nil, NilValue(), 2, runErr
+			}
+			st := 2
+			if isMemError(runErr) {
+				st = 4
+			} else if le, ok := runErr.(*LuaError); ok && le.isErrErr {
+				st = 5
 			}
 			th.discardTBCAtOrAbove(s, base)
 			th.closeUpvals(s, base)
 			clearTop()
-			return nil, errorToLuaValue(s, runErr), false, nil
+			return nil, errorToLuaValue(s, runErr), st, nil
 		}
 	}
 	if s.gcNeedsCheck() {
@@ -1662,13 +1709,13 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		if s.abortErr != nil {
 			uerr := s.abortErr
 			abortCleanup(uerr)
-			return nil, NilValue(), false, uerr
+			return nil, NilValue(), 2, uerr
 		}
 	}
 	nres := th.top - base
 	if nres <= 0 {
 		clearTop()
-		return nil, NilValue(), true, nil
+		return nil, NilValue(), 0, nil
 	}
 	stack := th.stackSlice(s.arena)
 	if stack[base].IsFalsy() {
@@ -1676,8 +1723,12 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		if nres > 1 {
 			ev = stack[base+1]
 		}
+		st := int(s.lastProtErrStatus)
+		if st == 0 {
+			st = 2
+		}
 		clearTop()
-		return nil, ev, false, nil
+		return nil, ev, st, nil
 	}
 	var res []Value
 	if nres > 1 {
@@ -1685,7 +1736,7 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		copy(res, stack[base+1:th.top])
 	}
 	clearTop()
-	return res, NilValue(), true, nil
+	return res, NilValue(), 0, nil
 }
 
 func slicesOverlapValues(a, b []Value) bool {
@@ -1821,7 +1872,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 					copy(res[1:], pres)
 				}
 			}
-		} else if th.hookMask == 0 || th.inHook || th.suppressHook {
+		} else if nf.ExtData == 0 && (th.hookMask == 0 || th.inHook || th.suppressHook) {
 			prevCB := th.inCCallback
 			th.inCCallback = true
 			th.nativeArgsDepth++
@@ -2429,7 +2480,14 @@ func (s *State) TableGetInt(v Value, i int64) (Value, error) { return s.tableGet
 // GetGlobalMM retrieves a global from registry[LUA_RIDX_GLOBALS], honoring `__index`
 // metamethods (matching PUC-Rio `lua_getglobal`).
 func (s *State) GetGlobalMM(name string) (Value, error) {
-	return s.tableGetStrAny(s.globalEnvValue(), s.intern.Intern(name))
+	ls, err := s.TryIntern(name)
+	if err != nil {
+		return NilValue(), err
+	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(StringValue(ls))
+	return s.tableGetStrAny(s.globalEnvValue(), ls)
 }
 
 // TryIntern interns or wraps str as a *LuaString after checking newly allocated string
@@ -2439,7 +2497,7 @@ func (s *State) TryIntern(str string) (*LuaString, error) {
 		return ls, nil
 	}
 	if s.memLimit > 0 {
-		need := int64(len(str)) + int64(luaStringHeaderSize)
+		need := int64(len(str)) + int64(luaStringHeaderSize) + 1
 		if len(str) > 0 && s.MemoryUsage()+need > s.memLimit {
 			// Guard against str aliasing an unrooted Arena slot that emergency GC might sweep.
 			str = strings.Clone(str)
@@ -2501,7 +2559,15 @@ func (s *State) TryNewUserdata(data any, nUValues int) (Value, error) {
 // SetGlobalMM assigns a global in registry[LUA_RIDX_GLOBALS], honoring `__newindex`
 // metamethods (matching PUC-Rio `lua_setglobal`).
 func (s *State) SetGlobalMM(name string, val Value) error {
-	return s.tableSetStr(s.globalEnvValue(), s.intern.Intern(name), val)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(val)
+	ls, err := s.TryIntern(name)
+	if err != nil {
+		return err
+	}
+	s.PinTemp(StringValue(ls))
+	return s.tableSetStr(s.globalEnvValue(), ls, val)
 }
 
 // tableSetStr assigns keyStr = val on a Lua table honoring `__newindex` metamethods

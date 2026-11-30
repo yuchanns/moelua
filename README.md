@@ -1,6 +1,6 @@
 # MoeLua
 
-A high-performance Go implementation of Lua 5.5 featuring a Plan 9 direct-threaded interpreter, an optional native ARM64/AMD64 JIT, per-`State` noscan Arenas with a true Lua 5.5.1 GC, and a standalone CLI.
+A high-performance Go implementation of Lua 5.5 featuring a Plan 9 direct-threaded interpreter, an optional native ARM64/AMD64 JIT, per-`State` noscan Arenas with a true Lua 5.5.1 GC, Lua 5.5 C extension support, and a standalone CLI.
 
 ## Performance
 
@@ -26,7 +26,7 @@ Both charts above are automatically regenerated on every merge to `main` by GitH
 
 ## Why MoeLua
 
-- **Zero CGo, zero dependencies, opt-in native JIT**: builds with `CGO_ENABLED=0` and zero third-party dependencies, cross-compiles cleanly to Linux, macOS, and Windows, works with `pprof` and `-race`, and avoids CGo thread pinning. Runs a Plan 9 direct-threaded bytecode interpreter by default (`MoeLua 5.5 (noJIT)`); opt into the native ARM64/AMD64 baseline + typed-SSA/SIMD JIT (`MoeLua 5.5 (JIT)`) per `State` via `moelua.WithJIT()` or CLI `-jit`, with automatic graceful fallback to the interpreter on unsupported platforms or restricted `PROT_EXEC` environments. Build with `-tags moeluanojit` to exclude the JIT backend, or `-tags "purego moeluanojit"` for a 100% pure-Go build with zero assembly.
+- **Lua 5.5 C extension compatibility & opt-in native JIT**: zero third-party Go dependencies across the repository. Standard library mode (`github.com/yuchanns/moelua`) requires no CGo (`CGO_ENABLED=0`); C extension mode (`github.com/yuchanns/moelua/contrib/cext`, enabled by default in `cmd/moelua`) uses CGo to load standard Lua 5.5 C modules (e.g. LPeg, `lua-cjson`) via `package.loadlib` and `require`. Runs a Plan 9 direct-threaded bytecode interpreter by default (`MoeLua 5.5 (noJIT)`); opt into the native ARM64/AMD64 baseline + typed-SSA/SIMD JIT (`MoeLua 5.5 (JIT)`) per `State` via `moelua.WithJIT()` or CLI `-jit`, with automatic fallback to the interpreter on unsupported platforms or restricted `PROT_EXEC` environments. Build with `-tags moeluanojit` to exclude the JIT backend, `-tags purego` for zero assembly, or `-tags nocext` / `CGO_ENABLED=0` to omit C extension support.
 - **Noscan Arena, true Lua 5.5.1 GC, and shared JIT code cache**: all Lua values (16-byte tagged `Value`, `ptrdata == 0`), tables, shapes, inline caches, strings, closures, upvalues, threads, and frames live in per-`State` noscan `[]byte` slabs managed by a PUC-Rio Lua 5.5.1 incremental + generational GC (`__gc`, weak tables, ephemerons, resurrection). Shared Tier-1 native code regions are reference-counted across independent `State`s, so Go's GC performs zero pointer scanning inside Lua heaps and enabling JIT adds ~1 KiB/VM at 1,000 active VMs.
 - **Exact Lua 5.5.1 compatibility**: passes the official PUC-Rio Lua 5.5.1 conformance suite (`testes/`, `main.lua`, and byte-for-byte `luac 5.5.1` binary chunk identity), supporting `global`, `<const>`, `<close>`, named/hidden varargs, stackful yieldable coroutines (across metamethods, `pcall`/`xpcall`, iterators, and `<close>`), and the full standard library (`base`, `math`, `table`, `string`, `utf8`, `coroutine`, `debug`, `io`, `os`, `package`).
 - **Built for safe host embedding**: selective standard library loading and lazy preloading (`WithLibs(LibSafe | LibPackageSafe)`, `WithPreloadLibs`, `OpenLibs`, `RequireLib`), reusable zero-relocation `*moelua.Template` snapshots (`NewTemplate` / `(*Template).NewState`) for pre-populated multi-worker VMs, cooperative `context.Context` cancellation and deterministic instruction budgets (uncatchable by Lua `pcall`/`xpcall`, zero overhead on the hot loop when unset, enforced at native JIT poll safepoints), per-`State` memory limits, `io/fs.FS` / `embed.FS` module loading, zero-allocation `Call1` / `RegisterFunc1`, and immutable `*moelua.Chunk` sharing across independent goroutines.
@@ -41,7 +41,24 @@ moelua -e 'print(_VERSION, 6 * 7)'
 moelua -jit script.lua
 ```
 
-Supports `-jit`, `-e`, `-l`, `-i`, `-v`, `-W`, `-E`, `--`, `-`, `LUA_INIT_5_5`, `LUA_PATH_5_5`, interactive REPL, and `SIGINT` handling.
+Supports `-jit`, `-e`, `-l`, `-i`, `-v`, `-W`, `-E`, `--`, `-`, `LUA_INIT_5_5`, `LUA_PATH_5_5`, `LUA_CPATH_5_5`, interactive REPL, `SIGINT` handling, and Lua 5.5 C extensions via [`contrib/cext`](contrib/cext) (build with `CGO_ENABLED=0` or `-tags nocext` to omit C extension support).
+
+### Modes & C Extensions (`contrib/cext`)
+
+- **Standard mode (`github.com/yuchanns/moelua`)**: no CGo required (`CGO_ENABLED=0`).
+- **C extension mode (`github.com/yuchanns/moelua/contrib/cext`)**: requires CGo (`CGO_ENABLED=1`) and enables loading standard Lua 5.5 C modules (`.so` / `.dylib` / `.dll`, such as LPeg or `lua-cjson`):
+
+```sh
+go get github.com/yuchanns/moelua/contrib/cext
+```
+
+```go
+s := moelua.New()
+defer s.Close()
+if err := cext.Enable(s); err != nil {
+	panic(err)
+}
+```
 
 ### Go Library
 

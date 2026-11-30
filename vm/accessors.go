@@ -317,7 +317,7 @@ func (s *State) nativeUpvalID(fn Value, idx int) uint64 {
 		s.immUpvalTokens[sidx] = ids
 	}
 	if ids[idx] == 0 {
-		ids[idx] = globalUpvalTokenID.Add(1)
+		ids[idx] = nextUpvalTokenID()
 	}
 	return ids[idx]
 }

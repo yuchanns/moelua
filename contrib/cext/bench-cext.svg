@@ -1,0 +1,185 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="522" viewBox="0 0 960 522" role="img" aria-label="MoeLua 5.5 C extension bridge benchmark: 11 workloads across 5 real-world C extensions relative to C Lua 5.5.1 -O2">
+  <defs>
+    <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="6" height="6" fill="#e2e8f0"/>
+      <line x1="0" y1="0" x2="0" y2="6" stroke="#94a3b8" stroke-width="2"/>
+    </pattern>
+    <style>
+      .bg { fill: #ffffff; }
+      .border { fill: none; stroke: #e2e8f0; stroke-width: 1; }
+      .badge-bg { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1; }
+      .badge-txt { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #475569; text-anchor: middle; }
+      .title { font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #475569; }
+      .panel-title { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .panel-sub { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #64748b; }
+      .label { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #334155; text-anchor: end; }
+      .label-sans { font: 500 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #334155; text-anchor: end; }
+      .label-hi { font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #047857; text-anchor: end; }
+      .val { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #334155; }
+      .val-hi { font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #047857; }
+      .val-sub { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #64748b; }
+      .grid { stroke: #f1f5f9; stroke-width: 1; }
+      .axis { stroke: #cbd5e1; stroke-width: 1; }
+      .refline { stroke: #64748b; stroke-width: 1; stroke-dasharray: 3 3; }
+      .tick { font: 400 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #64748b; text-anchor: middle; }
+      .foot { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #64748b; }
+      .legend { font: 500 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #475569; }
+      .bar-moe-jit { fill: #059669; }
+      .bar-moe { fill: #10b981; }
+      .bar-ref { fill: url(#hatch); stroke: #94a3b8; stroke-width: 1; }
+      .card-bg { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1; }
+      .suite-name { font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .suite-desc { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #64748b; }
+      .pill-ok { fill: #ecfdf5; stroke: #a7f3d0; stroke-width: 1; }
+      .pill-txt { font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #047857; text-anchor: middle; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="521" rx="10" class="bg"/>
+  <rect x="0.5" y="0.5" width="959" height="521" rx="10" class="border"/>
+
+  <!-- Header -->
+  <text x="24" y="30" class="title">MoeLua 5.5 C Extension Bridge (contrib/cext) vs C Lua 5.5.1 -O2</text>
+  <text x="24" y="48" class="subtitle">Apple M1 Max (darwin/arm64) · Go 1.27.4 · GOMAXPROCS=1 · Median of 5 runs · Lower is better</text>
+  <rect x="706.8" y="14" width="229.2" height="22" rx="6" class="badge-bg"/>
+  <text x="821.4" y="29" class="badge-txt">5 Real C Extensions · 11/11 Exact</text>
+
+  <!-- Divider -->
+  <line x1="568.0" y1="68" x2="568.0" y2="462" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- LEFT PANEL -->
+  <text x="24" y="78" class="panel-title">Per-Workload Execution Time (5 Real-World C Extensions)</text>
+  <text x="24" y="94" class="panel-sub">Relative to C Lua 5.5.1 -O2 (1.00x dashed line) · Labels show JIT / noJIT</text>
+
+  <!-- Inline legend -->
+  <rect x="148" y="103" width="10" height="8" rx="2" class="bar-moe-jit"/>
+  <text x="163" y="110.5" class="legend">MoeLua 5.5 (JIT)</text>
+  <rect x="266" y="103" width="10" height="8" rx="2" class="bar-moe"/>
+  <text x="281" y="110.5" class="legend">MoeLua 5.5 (noJIT)</text>
+  <line x1="398" y1="102" x2="398" y2="112" class="refline"/>
+  <text x="404" y="110.5" class="legend">1.00x C Lua -O2</text>
+
+  <line x1="148.0" y1="122.0" x2="148.0" y2="447.0" class="axis"/>
+  <text x="148.0" y="461.0" class="tick">0x</text>
+  <line x1="206.4" y1="122.0" x2="206.4" y2="447.0" class="grid"/>
+  <text x="206.4" y="461.0" class="tick">0.5x</text>
+  <line x1="264.8" y1="122.0" x2="264.8" y2="447.0" class="refline"/>
+  <text x="264.8" y="461.0" class="tick">1x</text>
+  <line x1="323.2" y1="122.0" x2="323.2" y2="447.0" class="grid"/>
+  <text x="323.2" y="461.0" class="tick">1.5x</text>
+  <line x1="381.6" y1="122.0" x2="381.6" y2="447.0" class="grid"/>
+  <text x="381.6" y="461.0" class="tick">2x</text>
+  <line x1="440.0" y1="122.0" x2="440.0" y2="447.0" class="grid"/>
+  <text x="440.0" y="461.0" class="tick">2.5x</text>
+  <text x="140.0" y="140.5" class="label">sproto.encode</text>
+  <rect x="148.0" y="128.0" width="185.1" height="8.5" rx="2" class="bar-moe-jit"/>
+  <rect x="148.0" y="137.5" width="182.8" height="6.5" rx="2" class="bar-moe"/>
+  <text x="339.1" y="140.5" class="val-hi">1.58x <tspan class="val-sub">/ 1.57x</tspan></text>
+  <text x="140.0" y="169.5" class="label">sproto.decode</text>
+  <rect x="148.0" y="157.0" width="171.5" height="8.5" rx="2" class="bar-moe-jit"/>
+  <rect x="148.0" y="166.5" width="173.2" height="6.5" rx="2" class="bar-moe"/>
+  <text x="327.2" y="169.5" class="val-hi">1.47x <tspan class="val-sub">/ 1.48x</tspan></text>
+  <line x1="24" y1="181.0" x2="550.0" y2="181.0" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="140.0" y="198.5" class="label">protobuf.encode</text>
+  <rect x="148.0" y="186.0" width="146.9" height="8.5" rx="2" class="bar-moe-jit"/>
+  <rect x="148.0" y="195.5" width="145.8" height="6.5" rx="2" class="bar-moe"/>
+  <text x="300.9" y="198.5" class="val-hi">1.26x <tspan class="val-sub">/ 1.25x</tspan></text>
+  <text x="140.0" y="227.5" class="label">protobuf.decode</text>
+  <rect x="148.0" y="215.0" width="269.9" height="8.5" rx="2" class="bar-moe-jit"/>
+  <rect x="148.0" y="224.5" width="270.6" height="6.5" rx="2" class="bar-moe"/>
+  <text x="424.6" y="227.5" class="val-hi">2.31x <tspan class="val-sub">/ 2.32x</tspan></text>
+  <line x1="24" y1="239.0" x2="550.0" y2="239.0" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="140.0" y="256.5" class="label">cjson.encode</text>
+  <rect x="148.0" y="244.0" width="166.6" height="8.5" rx="2" class="bar-moe-jit"/>
+  <rect x="148.0" y="253.5" width="167.4" height="6.5" rx="2" class="bar-moe"/>
+  <text x="321.4" y="256.5" class="val-hi">1.43x <tspan class="val-sub">/ 1.43x</tspan></text>
+  <text x="140.0" y="285.5" class="label">cjson.decode</text>
+  <rect x="148.0" y="273.0" width="140.9" height="8.5" rx="2" class="bar-moe-jit"/>
+  <rect x="148.0" y="282.5" width="141.3" height="6.5" rx="2" class="bar-moe"/>
+  <text x="295.3" y="285.5" class="val-hi">1.21x <tspan class="val-sub">/ 1.21x</tspan></text>
+  <text x="140.0" y="314.5" class="label">cjson+Lua ETL</text>
+  <rect x="148.0" y="302.0" width="126.4" height="8.5" rx="2" class="bar-moe-jit"/>
+  <rect x="148.0" y="311.5" width="136.5" height="6.5" rx="2" class="bar-moe"/>
+  <text x="290.5" y="314.5" class="val-hi">1.08x <tspan class="val-sub">/ 1.17x</tspan></text>
+  <line x1="24" y1="326.0" x2="550.0" y2="326.0" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="140.0" y="343.5" class="label">cmsgpack.pack</text>
+  <rect x="148.0" y="331.0" width="221.3" height="8.5" rx="2" class="bar-moe-jit"/>
+  <rect x="148.0" y="340.5" width="240.3" height="6.5" rx="2" class="bar-moe"/>
+  <text x="394.3" y="343.5" class="val-hi">1.89x <tspan class="val-sub">/ 2.06x</tspan></text>
+  <text x="140.0" y="372.5" class="label">cmsgpack.unpack</text>
+  <rect x="148.0" y="360.0" width="173.8" height="8.5" rx="2" class="bar-moe-jit"/>
+  <rect x="148.0" y="369.5" width="176.9" height="6.5" rx="2" class="bar-moe"/>
+  <text x="330.9" y="372.5" class="val-hi">1.49x <tspan class="val-sub">/ 1.51x</tspan></text>
+  <line x1="24" y1="384.0" x2="550.0" y2="384.0" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="140.0" y="401.5" class="label">lpeg.parse_logs</text>
+  <rect x="148.0" y="389.0" width="137.8" height="8.5" rx="2" class="bar-moe-jit"/>
+  <rect x="148.0" y="398.5" width="137.1" height="6.5" rx="2" class="bar-moe"/>
+  <text x="291.8" y="401.5" class="val-hi">1.18x <tspan class="val-sub">/ 1.17x</tspan></text>
+  <text x="140.0" y="430.5" class="label">lpeg.scan_errors</text>
+  <rect x="148.0" y="418.0" width="131.4" height="8.5" rx="2" class="bar-moe-jit"/>
+  <rect x="148.0" y="427.5" width="132.1" height="6.5" rx="2" class="bar-moe"/>
+  <text x="286.1" y="430.5" class="val-hi">1.12x <tspan class="val-sub">/ 1.13x</tspan></text>
+
+  <!-- RIGHT TOP PANEL: Overall Geomean -->
+  <text x="590.0" y="78" class="panel-title">Overall Geomean (11 Workloads)</text>
+  <text x="590.0" y="94" class="panel-sub">Geometric mean relative to C Lua 5.5.1 -O2 (1.00x)</text>
+
+  <line x1="724.0" y1="116.0" x2="724.0" y2="224.0" class="axis"/>
+  <text x="724.0" y="238.0" class="tick">0x</text>
+  <line x1="764.0" y1="116.0" x2="764.0" y2="224.0" class="grid"/>
+  <text x="764.0" y="238.0" class="tick">0.5x</text>
+  <line x1="804.0" y1="116.0" x2="804.0" y2="224.0" class="refline"/>
+  <text x="804.0" y="238.0" class="tick">1x</text>
+  <line x1="844.0" y1="116.0" x2="844.0" y2="224.0" class="grid"/>
+  <text x="844.0" y="238.0" class="tick">1.5x</text>
+  <line x1="884.0" y1="116.0" x2="884.0" y2="224.0" class="grid"/>
+  <text x="884.0" y="238.0" class="tick">2x</text>
+  <text x="716.0" y="139.0" class="label-sans">C Lua 5.5.1 -O2 (ref)</text>
+  <rect x="724.0" y="126.0" width="80.0" height="18" rx="3" class="bar-ref"/>
+  <text x="810.0" y="139.0" class="val">1.00x</text>
+  <text x="716.0" y="171.0" class="label-hi">MoeLua 5.5 (JIT)</text>
+  <rect x="724.0" y="158.0" width="113.5" height="18" rx="3" class="bar-moe-jit"/>
+  <text x="843.5" y="171.0" class="val-hi">1.42x</text>
+  <text x="716.0" y="203.0" class="label-hi">MoeLua 5.5 (noJIT)</text>
+  <rect x="724.0" y="190.0" width="115.4" height="18" rx="3" class="bar-moe"/>
+  <text x="845.4" y="203.0" class="val-hi">1.44x</text>
+
+  <!-- RIGHT BOTTOM PANEL: Verified Upstream Suites -->
+  <text x="590.0" y="258.0" class="panel-title">Verified Upstream C Extension Suites</text>
+  <rect x="590.0" y="268.0" width="346.0" height="198.0" rx="8" class="card-bg"/>
+
+  <text x="602.0" y="291.0" class="suite-name">cloudwu/sproto</text>
+  <text x="602.0" y="302.5" class="suite-desc">Skynet game RPC · 4 test suites</text>
+  <rect x="838.0" y="280.5" width="86.0" height="18" rx="4" class="pill-ok"/>
+  <text x="881.0" y="292.5" class="pill-txt">100% PASS</text>
+  <line x1="602.0" y1="305.5" x2="924.0" y2="305.5" stroke="#e2e8f0" stroke-width="0.75"/>
+  <text x="602.0" y="321.0" class="suite-name">starwing/lua-protobuf</text>
+  <text x="602.0" y="332.5" class="suite-desc">Unity/xLua Proto3 · test.lua</text>
+  <rect x="838.0" y="310.5" width="86.0" height="18" rx="4" class="pill-ok"/>
+  <text x="881.0" y="322.5" class="pill-txt">24/24 PASS</text>
+  <line x1="602.0" y1="335.5" x2="924.0" y2="335.5" stroke="#e2e8f0" stroke-width="0.75"/>
+  <text x="602.0" y="351.0" class="suite-name">openresty/lua-cjson</text>
+  <text x="602.0" y="362.5" class="suite-desc">JSON codec · C Lua 5.5 parity</text>
+  <rect x="838.0" y="340.5" width="86.0" height="18" rx="4" class="pill-ok"/>
+  <text x="881.0" y="352.5" class="pill-txt">146/148 OK</text>
+  <line x1="602.0" y1="365.5" x2="924.0" y2="365.5" stroke="#e2e8f0" stroke-width="0.75"/>
+  <text x="602.0" y="381.0" class="suite-name">antirez/lua-cmsgpack</text>
+  <text x="602.0" y="392.5" class="suite-desc">Binary MessagePack · test.lua</text>
+  <rect x="838.0" y="370.5" width="86.0" height="18" rx="4" class="pill-ok"/>
+  <text x="881.0" y="382.5" class="pill-txt">238/238 PASS</text>
+  <line x1="602.0" y1="395.5" x2="924.0" y2="395.5" stroke="#e2e8f0" stroke-width="0.75"/>
+  <text x="602.0" y="411.0" class="suite-name">LPeg 1.1.0</text>
+  <text x="602.0" y="422.5" class="suite-desc">PUC-Rio PEG grammar · test.lua</text>
+  <rect x="838.0" y="400.5" width="86.0" height="18" rx="4" class="pill-ok"/>
+  <text x="881.0" y="412.5" class="pill-txt">PASS (OK)</text>
+  <line x1="602.0" y1="425.5" x2="924.0" y2="425.5" stroke="#e2e8f0" stroke-width="0.75"/>
+  <text x="602.0" y="441.0" class="suite-name">Lua 5.5.1 C API ABI</text>
+  <text x="602.0" y="452.5" class="suite-desc">98 LUA_API · 47 LUALIB_API</text>
+  <rect x="838.0" y="430.5" width="86.0" height="18" rx="4" class="pill-ok"/>
+  <text x="881.0" y="442.5" class="pill-txt">100% EXPORT</text>
+
+  <!-- Footer -->
+  <text x="24" y="490" class="foot">Zero-CGo shared-stack &amp; Arena fast paths accelerate stack ops, NUL-terminated strings, table get/set, and lua_next directly in C.</text>
+  <text x="24" y="506" class="foot">All 11 benchmarks verified byte-exact checksums vs C Lua 5.5.1 -O2 across JIT &amp; noJIT; pure-Go root module remains CGO_ENABLED=0.</text>
+</svg>

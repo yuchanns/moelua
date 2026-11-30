@@ -220,6 +220,9 @@ func (s *State) gcMarkRoots(c *arena.Collector) {
 			c.MarkObject(ref)
 		}
 	}
+	if s.extraRootMarker != nil {
+		s.extraRootMarker(func(v Value) { s.markValue(c, v) })
+	}
 }
 
 // isWeakCollectable reports whether v can be cleared from a weak table.
@@ -640,6 +643,9 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 
 	if th.callerRef != arena.NullRef {
 		c.MarkObject(th.callerRef)
+	}
+	if s.extraThreadMarker != nil {
+		s.extraThreadMarker(th, func(v Value) { s.markValue(c, v) })
 	}
 	frames := th.framesSlice(a)
 	maxFrameEnd := th.top
@@ -1091,6 +1097,8 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 				} else if lf.w != nil {
 					s.subExtraMem(int64(lf.w.Size()))
 				}
+			} else if ud, ok := s.goRefs.GetAs[interface{ FreeUserdata() }](u.dataRef); ok && ud != nil {
+				ud.FreeUserdata()
 			}
 			s.goRefs.Free(u.dataRef)
 		}
@@ -1121,6 +1129,9 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		if th.hostHookRef != arena.NullGoHandle && s.goRefs != nil {
 			s.goRefs.Free(th.hostHookRef)
 			th.hostHookRef = arena.NullGoHandle
+		}
+		if s.extraThreadFree != nil {
+			s.extraThreadFree(th)
 		}
 		if len(s.deferredStackFrees) > 0 {
 			keep := s.deferredStackFrees[:0]
@@ -1399,6 +1410,19 @@ func (s *State) Close() {
 	s.collector.FreeAll()
 	s.closeOpenFiles()
 	if !wasInFin {
+		hooks := s.closeHooks
+		s.closeHooks = nil
+		s.extraRootMarker = nil
+		s.extraThreadMarker = nil
+		s.extraThreadFree = nil
+		s.extraThreadCreate = nil
+		s.coroEntryHook = nil
+		s.warnHook = nil
+		for i := len(hooks) - 1; i >= 0; i-- {
+			if hooks[i] != nil {
+				hooks[i]()
+			}
+		}
 		s.closeJIT()
 		s.pinnedRefs = nil
 		s.tempRoots = nil

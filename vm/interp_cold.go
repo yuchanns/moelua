@@ -154,9 +154,9 @@ func (s *State) finishPCallReturn(th *Thread, entryDepth int) (bool, error) {
 // Returns true if caught by pcall/xpcall (caller should goto reloadFrame).
 //
 //go:noinline
-func (s *State) callXPCallHandler(th *Thread, xpFrameIdx int, msgh Value, errVal Value) (Value, error) {
+func (s *State) callXPCallHandler(th *Thread, xpFrameIdx int, msgh Value, errVal Value) (Value, bool, error) {
 	if s.nCcalls >= maxCCallsErrHandler {
-		return StringValue(s.intern.Intern("error in error handling")), nil
+		return StringValue(s.intern.Intern("error in error handling")), true, nil
 	}
 	if xpFrameIdx >= 0 && xpFrameIdx < th.framesLen() {
 		th.framesSlice(s.arena)[xpFrameIdx].errHandling = true
@@ -196,30 +196,30 @@ func (s *State) callXPCallHandler(th *Thread, xpFrameIdx int, msgh Value, errVal
 			hres, herr := invokeMsgh(overflowMsg)
 			if herr != nil {
 				if errors.Is(herr, errCoroCloseSelf) || isUncatchableErr(herr) {
-					return NilValue(), herr
+					return NilValue(), false, herr
 				}
-				return StringValue(s.intern.Intern("error in error handling")), nil
+				return StringValue(s.intern.Intern("error in error handling")), true, nil
 			}
 			if len(hres) == 0 || hres[0].IsNil() {
-				return StringValue(s.intern.Intern("<no error object>")), nil
+				return StringValue(s.intern.Intern("<no error object>")), false, nil
 			}
-			return hres[0], nil
+			return hres[0], false, nil
 		}
 		hres, herr := invokeMsgh(errVal)
 		if herr != nil {
 			if errors.Is(herr, errCoroCloseSelf) || isUncatchableErr(herr) {
-				return NilValue(), herr
+				return NilValue(), false, herr
 			}
 			// Per Lua 5.5 ldo.c:luaG_errormsg, an error inside msgh re-invokes msgh with the new error (errors.lua:635)!
 			errVal = s.rawRuntimeErrorToValue(th, herr)
 			continue
 		}
 		if len(hres) == 0 || hres[0].IsNil() {
-			return StringValue(s.intern.Intern("<no error object>")), nil
+			return StringValue(s.intern.Intern("<no error object>")), false, nil
 		}
-		return hres[0], nil
+		return hres[0], false, nil
 	}
-	return StringValue(s.intern.Intern("error in error handling")), nil
+	return StringValue(s.intern.Intern("error in error handling")), true, nil
 }
 
 func (s *State) normalizeErrVal(v Value) Value {
@@ -298,13 +298,16 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		return false
 	}
 	var alreadyXPHandled bool
+	var alreadyErrErr bool
 	isMem := isMemError(err)
-	if le, ok := err.(*LuaError); ok && le.xpHandled {
-		alreadyXPHandled = true
+	if le, ok := err.(*LuaError); ok {
+		alreadyXPHandled = le.xpHandled
+		alreadyErrErr = le.isErrErr
 	} else {
 		var le2 *LuaError
-		if errors.As(err, &le2) && le2.xpHandled {
-			alreadyXPHandled = true
+		if errors.As(err, &le2) {
+			alreadyXPHandled = le2.xpHandled
+			alreadyErrErr = le2.isErrErr
 		}
 	}
 	rawErrVal := s.rawRuntimeErrorToValue(th, err)
@@ -334,12 +337,12 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 				}
 			}
 			if outerCatch >= 0 && frames[outerCatch].kind == frameXPCall && !frames[outerCatch].errHandling {
-				errVal, uerr := s.callXPCallHandler(th, outerCatch, frames[outerCatch].errFunc, rawErrVal)
+				errVal, failed, uerr := s.callXPCallHandler(th, outerCatch, frames[outerCatch].errFunc, rawErrVal)
 				if uerr != nil {
 					s.abortErr = uerr
 					return false
 				}
-				th.setUncaughtErr(s, &LuaError{Val: errVal, xpHandled: true})
+				th.setUncaughtErr(s, &LuaError{Val: errVal, xpHandled: true, isErrErr: failed})
 			}
 		}
 		// Uncaught error: leave TBC open on dead coroutine (for coroutine.close) or let top Call clean up.
@@ -348,15 +351,20 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 	isXP := frames[catchIdx].kind == frameXPCall
 	var msgh Value
 	var errVal Value
+	errErr := alreadyErrErr
 	if isXP && !alreadyXPHandled && !isMem {
 		msgh = frames[catchIdx].errFunc
 		// Call xpcall message handler BEFORE unwinding so debug.traceback/getinfo see full stack,
 		// passing raw error value (including nil) per ldebug.c:luaG_errormsg.
+		var failed bool
 		var uerr error
-		errVal, uerr = s.callXPCallHandler(th, catchIdx, msgh, rawErrVal)
+		errVal, failed, uerr = s.callXPCallHandler(th, catchIdx, msgh, rawErrVal)
 		if uerr != nil {
 			s.abortErr = uerr
 			return false
+		}
+		if failed {
+			errErr = true
 		}
 	} else {
 		errVal = s.normalizeErrVal(rawErrVal)
@@ -398,15 +406,24 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 			return false
 		}
 		if raised && isXP {
+			var failed bool
 			var uerr error
-			errVal, uerr = s.callXPCallHandler(th, catchIdx, th.framesSlice(s.arena)[catchIdx].errFunc, newErr)
+			errVal, failed, uerr = s.callXPCallHandler(th, catchIdx, th.framesSlice(s.arena)[catchIdx].errFunc, newErr)
 			if uerr != nil {
 				s.abortErr = uerr
 				return false
 			}
+			errErr = failed
 		} else {
 			errVal = newErr
 		}
+	}
+	if errErr {
+		s.lastProtErrStatus = 5 // LUA_ERRERR
+	} else if isMem {
+		s.lastProtErrStatus = 4 // LUA_ERRMEM
+	} else {
+		s.lastProtErrStatus = 2 // LUA_ERRRUN
 	}
 	if th.hookMask&HookMaskRet != 0 && !th.inHook && !th.suppressHook {
 		if herr := s.fireHook(th, HookReturn, -1); herr != nil {

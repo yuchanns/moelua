@@ -170,6 +170,8 @@ type Arena struct {
 	liveObjects      int64 // exact count of live allocations
 	activePages      int   // number of non-nil slab pages
 	activeLarge      int   // number of non-nil large spans
+	tableEpoch       uint64 // bumped whenever pages/pagePtrs/largeSpans pointers change
+	freeEpoch        uint64 // bumped whenever any object is freed
 }
 
 // New creates an empty noscan Arena with no memory limit (limit <= 0).
@@ -312,6 +314,7 @@ func (a *Arena) allocLarge(alignedSize int) (ObjRef, error) {
 	a.allocBytes += int64(alignedSize)
 	a.liveObjects++
 	a.activeLarge++
+	a.tableEpoch++
 	return makeLargeRef(idx), nil
 }
 
@@ -398,6 +401,7 @@ func (a *Arena) allocPage(cls uint8) (uint32, error) {
 	}
 	a.activePages++
 	a.backingSlabBytes += int64(len(buf))
+	a.tableEpoch++
 	a.linkAvail(pid)
 	return pid, nil
 }
@@ -459,6 +463,8 @@ func (a *Arena) Free(ref ObjRef) {
 		a.allocBytes -= int64(len(buf))
 		a.liveObjects--
 		a.activeLarge--
+		a.tableEpoch++
+		a.freeEpoch++
 		return
 	}
 	pid, wordOff := splitPageRef(ref)
@@ -482,6 +488,7 @@ func (a *Arena) Free(ref ObjRef) {
 	meta.liveCount--
 	a.allocBytes -= int64(classSizes[cls])
 	a.liveObjects--
+	a.freeEpoch++
 
 	if meta.liveCount == 0 {
 		a.unlinkAvail(pid)
@@ -492,6 +499,7 @@ func (a *Arena) Free(ref ObjRef) {
 		*meta = pageMeta{}
 		a.freePageIDs = append(a.freePageIDs, pid)
 		a.activePages--
+		a.tableEpoch++
 		if shared {
 			a.sharedSlabPages--
 			if a.sharedSlabPages == 0 {
@@ -760,6 +768,49 @@ func (a *Arena) Close() {
 	a.liveObjects = 0
 	a.activePages = 0
 	a.activeLarge = 0
+	a.tableEpoch++
+	a.freeEpoch++
+}
+
+// Epochs returns monotonic counters tracking backing page-table mutations (tableEpoch)
+// and individual object frees (freeEpoch).
+func (a *Arena) Epochs() (tableEpoch, freeEpoch uint64) {
+	if a == nil {
+		return 0, 0
+	}
+	return a.tableEpoch, a.freeEpoch
+}
+
+// SnapshotRawPtrs copies current slab page base addresses and large span base addresses
+// into dstPages/dstLarge (reusing backing capacity) and returns the updated slices along
+// with (tableEpoch, freeEpoch). Used by read-only native C API bridges (contrib/cext).
+func (a *Arena) SnapshotRawPtrs(dstPages, dstLarge []uintptr) ([]uintptr, []uintptr, uint64, uint64) {
+	if a == nil {
+		return dstPages[:0], dstLarge[:0], 0, 0
+	}
+	np := len(a.pagePtrs)
+	if cap(dstPages) < np {
+		dstPages = make([]uintptr, np)
+	} else {
+		dstPages = dstPages[:np]
+	}
+	for i := 0; i < np; i++ {
+		dstPages[i] = uintptr(a.pagePtrs[i])
+	}
+	nl := len(a.largeSpans)
+	if cap(dstLarge) < nl {
+		dstLarge = make([]uintptr, nl)
+	} else {
+		dstLarge = dstLarge[:nl]
+	}
+	for i := 0; i < nl; i++ {
+		if buf := a.largeSpans[i]; len(buf) > 0 {
+			dstLarge[i] = uintptr(unsafe.Pointer(unsafe.SliceData(buf)))
+		} else {
+			dstLarge[i] = 0
+		}
+	}
+	return dstPages, dstLarge, a.tableEpoch, a.freeEpoch
 }
 
 // CompactSnapshot shrinks every active slab page to its exact bumped prefix (meta.bumpOff
@@ -844,6 +895,7 @@ func (a *Arena) CompactSnapshot() {
 		a.sharedSlabBytes = 0
 		a.sharedSlabPages = 0
 	}
+	a.tableEpoch++
 }
 
 // CloneSnapshot produces a completely independent deep copy of this Arena by copying

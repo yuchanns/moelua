@@ -273,6 +273,36 @@ jobs:
               }
             }
 
+            // Keep nested module go.mod versions aligned with the release tag so
+            // synchronized root + submodule tags resolve cleanly without replace directives.
+            const nestedMods = [
+              'contrib/cext/go.mod',
+              'cmd/moelua/go.mod',
+              'go.work',
+            ];
+            for (const modPath of nestedMods) {
+              if (!fs.existsSync(modPath)) continue;
+              const orig = fs.readFileSync(modPath, 'utf8');
+              const updated = orig
+                .replace(/(github\.com\/yuchanns\/moelua)\s+v[^\s]+/g, `$1 ${tag}`)
+                .replace(/(github\.com\/yuchanns\/moelua\/contrib\/cext)\s+v[^\s]+/g, `$1 ${tag}`);
+              if (updated !== orig) {
+                fs.writeFileSync(modPath, updated, 'utf8');
+              }
+            }
+            for (const sumPath of ['contrib/cext/go.sum', 'cmd/moelua/go.sum']) {
+              if (!fs.existsSync(sumPath)) continue;
+              const orig = fs.readFileSync(sumPath, 'utf8');
+              const filtered = orig
+                .split('\n')
+                .filter((line) => !line.startsWith('github.com/yuchanns/moelua '))
+                .filter((line) => !line.startsWith('github.com/yuchanns/moelua/contrib/cext '))
+                .join('\n');
+              if (filtered !== orig) {
+                fs.writeFileSync(sumPath, filtered, 'utf8');
+              }
+            }
+
             const changed = (await exec.getExecOutput('git', ['diff', '--name-only', '-z'], { silent: true }))
               .stdout.split('\0').filter(Boolean);
             const untracked = (await exec.getExecOutput('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', 'CHANGELOG.md'], { silent: true }))
@@ -369,19 +399,23 @@ jobs:
           source_date_epoch="$(git show -s --format=%ct HEAD)"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
-            test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = tag
-            test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$RELEASE_COMMIT"
-          else
-            GIT_COMMITTER_DATE="@$source_date_epoch +0000" git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG"
-          fi
-          git push origin "refs/tags/$RELEASE_TAG"
+          for subtag in "${RELEASE_TAG}" "contrib/cext/${RELEASE_TAG}" "cmd/moelua/${RELEASE_TAG}"; do
+            if git rev-parse --verify --quiet "refs/tags/$subtag" >/dev/null; then
+              test "$(git cat-file -t "refs/tags/$subtag")" = tag
+              test "$(git rev-parse "refs/tags/$subtag^{commit}")" = "$RELEASE_COMMIT"
+            else
+              GIT_COMMITTER_DATE="@$source_date_epoch +0000" git tag -a "$subtag" -m "Release $subtag"
+            fi
+            git push origin "refs/tags/$subtag"
+          done
           {
             echo "### Tagged ${RELEASE_TAG}"
             echo ""
-            echo "- **Tag**: \`${RELEASE_TAG}\`"
+            echo "- **Tags**: \`${RELEASE_TAG}\`, \`contrib/cext/${RELEASE_TAG}\`, \`cmd/moelua/${RELEASE_TAG}\`"
             echo "- **Commit**: \`${RELEASE_COMMIT}\`"
-            echo "- **Go install**: \`go get github.com/${GITHUB_REPOSITORY}@${RELEASE_TAG}\`"
+            echo "- **Go library**: \`go get github.com/${GITHUB_REPOSITORY}@${RELEASE_TAG}\`"
+            echo "- **C extension bridge**: \`go get github.com/${GITHUB_REPOSITORY}/contrib/cext@${RELEASE_TAG}\`"
+            echo "- **CLI**: \`go install github.com/${GITHUB_REPOSITORY}/cmd/moelua@${RELEASE_TAG}\`"
             echo ""
             cat build/release/notes.md
           } >> "$GITHUB_STEP_SUMMARY"

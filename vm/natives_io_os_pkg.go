@@ -181,6 +181,10 @@ func (lf *luaFile) closeFile() error {
 }
 
 func (s *State) emitWarning(msg string) {
+	if s.warnHook != nil {
+		s.warnHook(msg, false)
+		return
+	}
 	if !s.warnOn || s.errOut == nil {
 		return
 	}
@@ -188,6 +192,12 @@ func (s *State) emitWarning(msg string) {
 }
 
 func (s *State) emitWarningParts(parts ...string) error {
+	if s.warnHook != nil {
+		for i, p := range parts {
+			s.warnHook(p, i < len(parts)-1)
+		}
+		return nil
+	}
 	if !s.warnOn || s.errOut == nil {
 		return nil
 	}
@@ -215,6 +225,18 @@ func nativeWarn(s *State, args []Value) ([]Value, error) {
 		if !args[i].IsString() && !args[i].IsNumber() {
 			return nil, fmt.Errorf("bad argument #%d to 'warn' (string expected, got %s)", i+1, s.objTypeName(args[i]))
 		}
+	}
+	if s.warnHook != nil {
+		for i, a := range args {
+			var str string
+			if a.IsString() {
+				str = s.asString(a).Str()
+			} else {
+				str = s.FormatValue(a)
+			}
+			s.warnHook(str, i < len(args)-1)
+		}
+		return nil, nil
 	}
 	if len(args) == 1 && args[0].IsString() {
 		first := s.asString(args[0]).Str()

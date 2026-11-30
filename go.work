@@ -1,0 +1,13 @@
+go 1.27.1
+
+use (
+	.
+	./bench/compare
+	./cmd/moelua
+	./contrib/cext
+)
+
+replace (
+	github.com/yuchanns/moelua v0.1.4 => .
+	github.com/yuchanns/moelua/contrib/cext v0.0.0 => ./contrib/cext
+)

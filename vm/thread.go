@@ -72,6 +72,13 @@ func (e HookEvent) String() string {
 // events and -1 for other events.
 type HostHookFunc func(s *State, th *Thread, event HookEvent, line int) error
 
+// hostHookSlot wraps a HostHookFunc and an optional opaque tag (e.g. a C lua_Hook
+// pointer) inside State.goRefs so vm.Thread stays compact (256B slab class).
+type hostHookSlot struct {
+	fn  HostHookFunc
+	tag uintptr
+}
+
 // frameKind identifies the kind of entry on Thread.frames.
 type frameKind uint8
 
@@ -185,13 +192,14 @@ type Thread struct {
 	lastErrNative Value // native function that raised an uncaught error on this thread
 	yieldNativeFn Value // yielded native callee (for HookMaskRet frameNative on resume)
 	hook          Value          // active Lua debug hook function
-	hostHookRef   arena.GoHandle // GoRefs handle for Go-level HostHookFunc (NullGoHandle if none)
+	hostHookRef   arena.GoHandle // GoRefs handle for hostHookSlot (NullGoHandle if none)
 
 	// Number of non-yieldable C/Go calls active on this thread (matching Lua 5.5 L->nny).
 	// mainThread starts with nny=1; new coroutines start with nny=0.
 	nny                uint16
 	nativeArgsDepth    uint16 // >0 while Go native args slice borrows th.stackRef
 	status             ThreadStatus
+	errStatus          uint8    // Lua 5.5 error status (2=LUA_ERRRUN, 4=LUA_ERRMEM, 5=LUA_ERRERR) when dead with error
 	hookMask           HookMask // bit 0=call, 1=ret, 2=line, 3=count
 	yieldedNative      bool     // true if suspended inside a native call (for HookMaskRet on resume)
 	hookYielded        bool     // true while suspended via CIST_HOOKYIELD (cleared on resumed instruction)
@@ -275,6 +283,12 @@ func (s *State) newThread(stackCap, frameCap int) (*Thread, error) {
 	s.collector.AddDebt(int64(s.arena.SlotSize(fref)))
 	th.framesRef = fref
 	th.framesCap = frameCap
+	if cur := s.cur(); cur != nil && cur.hostHookRef != arena.NullGoHandle && cur.hookMask != 0 {
+		s.CopyThreadHook(th, cur)
+	}
+	if s.extraThreadCreate != nil && s.mainThreadRef != arena.NullRef {
+		s.extraThreadCreate(th)
+	}
 	return th, nil
 }
 
@@ -1044,6 +1058,11 @@ func (th *Thread) StatusString(s *State) string {
 			stack := th.stackSlice(s.arena)
 			if len(stack) > 0 && !stack[0].IsNil() {
 				return "suspended"
+			}
+			if s.coroEntryHook != nil {
+				if _, ok := s.coroEntryHook(th, false); ok {
+					return "suspended"
+				}
 			}
 			return "dead"
 		}

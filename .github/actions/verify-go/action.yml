@@ -1,5 +1,5 @@
 name: Verify MoeLua Go Build and Test Suite
-description: Run pure-Go build, vet, full build-tag test matrix, race detector, bench/compare checks, and optional GC stress.
+description: Run pure-Go build, vet, full build-tag test matrix, race detector, contrib/cext and cmd/moelua checks, bench/compare checks, and optional GC stress.
 
 inputs:
   run-race:
@@ -22,15 +22,34 @@ runs:
       shell: bash
       env:
         CGO_ENABLED: "0"
-      run: go build ./...
+      run: |
+        go build ./...
+        go build ./contrib/cext/... ./cmd/moelua/...
+
+    - name: CGo build (contrib/cext & cmd/moelua)
+      shell: bash
+      env:
+        CGO_ENABLED: "1"
+      run: |
+        go build ./contrib/cext/... ./cmd/moelua/...
+        go build -tags nocext ./contrib/cext/... ./cmd/moelua/...
 
     - name: Vet
       shell: bash
-      run: go vet ./...
+      env:
+        CGO_ENABLED: "1"
+      run: |
+        go vet ./...
+        go vet ./contrib/cext/... ./cmd/moelua/...
+        go vet -tags nocext ./contrib/cext/... ./cmd/moelua/...
 
     - name: Test (default opt + intnil)
       shell: bash
-      run: go test -count=1 ./...
+      env:
+        CGO_ENABLED: "1"
+      run: |
+        go test -count=1 ./...
+        go test -count=1 ./contrib/cext/... ./cmd/moelua/...
 
     - name: Test (-tags moeluaregcheck)
       shell: bash
@@ -46,16 +65,26 @@ runs:
 
     - name: Test (-tags moeluanojit)
       shell: bash
-      run: go test -tags moeluanojit -count=1 . ./vm ./internal/jit/... ./cmd/moelua
+      run: go test -tags moeluanojit -count=1 . ./vm ./internal/jit/... ./contrib/cext/... ./cmd/moelua/...
 
     - name: Test (-tags purego)
       shell: bash
-      run: go test -tags purego -count=1 . ./vm ./internal/jit/... ./cmd/moelua
+      run: go test -tags purego -count=1 . ./vm ./internal/jit/... ./contrib/cext/... ./cmd/moelua/...
+
+    - name: Test (-tags nocext & CGO_ENABLED=0 fallback)
+      shell: bash
+      run: |
+        go test -tags nocext -count=1 ./contrib/cext/... ./cmd/moelua/...
+        CGO_ENABLED=0 go test -count=1 ./contrib/cext/... ./cmd/moelua/...
 
     - name: Test (-race)
       if: inputs.run-race == 'true' && runner.os != 'Windows'
       shell: bash
-      run: go test -race -count=1 ./...
+      env:
+        CGO_ENABLED: "1"
+      run: |
+        go test -race -count=1 ./...
+        go test -race -count=1 ./contrib/cext/... ./cmd/moelua/...
 
     - name: Cross-engine benchmark harness compile check (Windows)
       if: inputs.run-compare == 'true' && runner.os == 'Windows'
@@ -78,16 +107,18 @@ runs:
         go build -o /dev/null memcmp.go
         go build -o /dev/null genchart.go
 
-    - name: GC & pointer stress (GOGC=1 gccheckmark/clobberfree + checkptr=2)
+    - name: GC & pointer stress (GOGC=1 gccheckmark/clobberfree + cgocheck2 + checkptr=2)
       if: inputs.run-gc-stress == 'true' && runner.os == 'Linux'
       shell: bash
       env:
+        CGO_ENABLED: "1"
         GOGC: "1"
         GODEBUG: "gccheckmark=1,clobberfree=1"
+        GOEXPERIMENT: "cgocheck2"
       run: |
         set -euo pipefail
         if [ -d vm ]; then
-          go test -timeout 5m -gcflags=all=-d=checkptr=2 -count=1 ./vm .
+          go test -timeout 5m -gcflags=all=-d=checkptr=2 -count=1 ./vm . ./contrib/cext/...
         else
           go test -timeout 5m -gcflags=all=-d=checkptr=2 -count=1 ./...
         fi

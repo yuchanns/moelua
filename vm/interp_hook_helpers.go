@@ -80,7 +80,7 @@ func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error
 			fs[ev.ci].atCurrentPC = false
 		}
 	}()
-	if th.hookMask&HookMaskCount != 0 {
+	if th.hookMask&HookMaskCount != 0 && th.baseHookCount > 0 {
 		th.hookCount--
 		if th.hookCount <= 0 {
 			th.hookCount = th.baseHookCount
@@ -151,10 +151,11 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		return nil
 	}
 	if th.hostHookRef != arena.NullGoHandle {
-		hfn, ok := s.goRefs.GetAs[HostHookFunc](th.hostHookRef)
-		if !ok || hfn == nil {
+		slot, ok := s.goRefs.GetAs[hostHookSlot](th.hostHookRef)
+		if !ok || slot.fn == nil {
 			return nil
 		}
+		hfn := slot.fn
 		if s.nCcalls >= maxCCalls {
 			return &LuaError{Val: StringValue(s.intern.Intern("C stack overflow"))}
 		}

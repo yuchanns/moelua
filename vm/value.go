@@ -229,6 +229,7 @@ type LuaError struct {
 	hasMsg    bool
 	xpHandled bool // true once an enclosing xpcall message handler has already run for this error
 	isMemErr  bool // true for LUA_ERRMEM allocation failures (bypass xpcall message handlers per Lua 5.5 §2.3)
+	isErrErr  bool // true for LUA_ERRERR failures in xpcall message handlers
 }
 
 func (e *LuaError) Error() string {
@@ -339,8 +340,10 @@ func LightUDValue(p unsafe.Pointer) Value {
 
 // LightUDTokenValue constructs a non-owning light userdata identified by an opaque uint64 token
 // without pinning any Go heap pointer (used by debug.upvalueid).
+// Uses tagLightUD so debug.upvalueid(f, n) compares equal to lua_pushlightuserdata(L, lua_upvalueid(L, idx, n))
+// across RawEqual, OP_EQ (interpreter + JIT), table hashing, and lua_rawgetp/lua_rawsetp.
 func LightUDTokenValue(id uint64) Value {
-	return Value{bits: id, tag: tagTokenLightUD}
+	return Value{bits: id, tag: tagLightUD}
 }
 
 func (v Value) IsNil() bool   { return v.tag == tagNil }

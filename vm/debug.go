@@ -1431,7 +1431,7 @@ func (s *State) SetHostHook(th *Thread, fn HostHookFunc, mask HookMask, count in
 		th.hookCount = 0
 		return nil
 	}
-	th.hostHookRef = s.goRefs.Alloc(fn)
+	th.hostHookRef = s.goRefs.Alloc(hostHookSlot{fn: fn})
 	th.hookMask = mask
 	th.baseHookCount = count
 	th.hookCount = count
