@@ -1,0 +1,120 @@
+"""Exercise the built CLI through a real POSIX pseudo-terminal."""
+
+import fcntl
+import os
+import pty
+import re
+import select
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+
+ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+class Session:
+    def __init__(self, binary, args):
+        self.master, self.slave = pty.openpty()
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        self.original = termios.tcgetattr(self.slave)
+        self.buffer = b""
+        self.transcript = b""
+
+        def terminal_session():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        self.process = subprocess.Popen(
+            [binary, "-E", *args],
+            stdin=self.slave,
+            stdout=self.slave,
+            stderr=self.slave,
+            preexec_fn=terminal_session,
+            env={**os.environ, "TERM": "xterm-256color"},
+        )
+
+    def send(self, text):
+        os.write(self.master, text.encode())
+
+    def expect(self, pattern):
+        deadline = time.monotonic() + 10
+        while True:
+            plain = ANSI.sub(b"", self.buffer)
+            if re.search(pattern, plain, re.S):
+                self.buffer = b""
+                return
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"missing {pattern!r}\n{self.transcript!r}")
+            ready, _, _ = select.select([self.master], [], [], 0.1)
+            if ready:
+                data = os.read(self.master, 65536)
+                self.buffer += data
+                self.transcript += data
+
+    def result(self, text):
+        self.expect(rb"[\r\n]" + re.escape(text.encode()) + rb"\r?\n.*> ")
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(timeout=5)
+        os.close(self.master)
+        os.close(self.slave)
+
+
+def check(binary, args):
+    session = Session(binary, args)
+    try:
+        session.expect(rb"> ")
+        # Left/right, delete and insertion change the expression that is executed.
+        session.send("10+3\x1b[D\x1b[D\x1b[C\x1b[3~2\r")
+        session.result("12")
+        # Down returns to the in-progress line after browsing history with Up.
+        session.send("6*8\x1b[A\x1b[B\r")
+        session.result("48")
+        session.send("\x1b[A\r")
+        session.result("48")
+        # Edit a full-width character in a UTF-8 string.
+        session.send('print("中又")\x1b[D\x1b[D\x1b[D\x1b[3~文\x05\r')
+        session.result("中文")
+        session.send("function double(x)\r")
+        session.expect(rb">> ")
+        session.send("return x * 2\r")
+        session.expect(rb">> ")
+        session.send("end\r")
+        session.expect(rb"> ")
+        session.send("double(21)\r")
+        session.result("42")
+        # One write includes input for both the editor and Lua's shared io.stdin.
+        session.send('print("READ", io.read())\rshared-input\n')
+        session.result("READ\tshared-input")
+        # Cancel an incomplete block without executing its accumulated source.
+        session.send("function unfinished()\r")
+        session.expect(rb">> ")
+        session.send("\x03")
+        session.expect(rb"> ")
+        session.send("unfinished == nil\r")
+        session.result("true")
+        # During Lua execution, normal terminal SIGINT interrupts the running chunk.
+        session.send("while true do end\r")
+        time.sleep(0.1)
+        session.send("\x03")
+        session.expect(rb"interrupted.*> ")
+        session.send("21 * 2\r")
+        session.result("42")
+        session.send("\x04")
+        assert session.process.wait(timeout=5) == 0
+        restored = termios.tcgetattr(session.slave)
+        assert restored == session.original, "terminal attributes were not restored"
+        print("PASS real PTY:", " ".join(args) or "interpreter", flush=True)
+    finally:
+        session.close()
+
+
+if __name__ == "__main__":
+    binary = os.path.abspath(sys.argv[1])
+    check(binary, [])
+    check(binary, ["-jit"])
