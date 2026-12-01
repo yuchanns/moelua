@@ -5,6 +5,7 @@ import os
 import pty
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -27,14 +28,19 @@ class Session:
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
+        self.status_read, status_write = os.pipe()
+        # Keep a separate session leader alive until the restoration assertion.
+        # macOS revokes a controlling PTY when its session leader exits.
         self.process = subprocess.Popen(
-            [binary, "-E", *args],
+            [sys.executable, __file__, "--session-worker", str(status_write), binary, "-E", *args],
             stdin=self.slave,
             stdout=self.slave,
             stderr=self.slave,
             preexec_fn=terminal_session,
+            pass_fds=(status_write,),
             env={**os.environ, "TERM": "xterm-256color"},
         )
+        os.close(status_write)
 
     def send(self, text):
         os.write(self.master, text.encode())
@@ -61,19 +67,21 @@ class Session:
         # Keep draining the terminal while the child restores it and exits.
         # In particular, macOS can wait for pending PTY output to be consumed.
         deadline = time.monotonic() + 5
-        while self.process.poll() is None:
+        while True:
             if time.monotonic() >= deadline:
                 raise AssertionError(f"CLI did not exit\n{self.transcript!r}")
-            ready, _, _ = select.select([self.master], [], [], 0.05)
-            if ready:
+            ready, _, _ = select.select([self.master, self.status_read], [], [], 0.05)
+            if self.master in ready:
                 self.transcript += os.read(self.master, 65536)
-        return self.process.returncode
+            if self.status_read in ready:
+                return int(os.read(self.status_read, 32))
 
     def close(self):
         if self.process.poll() is None:
-            self.process.kill()
+            os.killpg(self.process.pid, signal.SIGKILL)
         os.close(self.master)
         os.close(self.slave)
+        os.close(self.status_read)
         self.process.wait(timeout=5)
 
 
@@ -126,7 +134,21 @@ def check(binary, args):
         session.close()
 
 
+def session_worker(status_fd, command):
+    child = os.fork()
+    if child == 0:
+        os.execv(command[0], command)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    _, status = os.waitpid(child, 0)
+    os.write(status_fd, str(os.waitstatus_to_exitcode(status)).encode())
+    os.close(status_fd)
+    signal.pause()
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "--session-worker":
+        session_worker(int(sys.argv[2]), sys.argv[3:])
+        sys.exit(0)
     binary = os.path.abspath(sys.argv[1])
     check(binary, [])
     check(binary, ["-jit"])
