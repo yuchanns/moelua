@@ -2,6 +2,8 @@
 
 package vm
 
+import "github.com/yuchanns/moelua/internal/profiling"
+
 const asmDispatchEnabled = false
 
 // runFast dispatches to the optional native JIT when enabled, otherwise falls back
@@ -10,6 +12,9 @@ const asmDispatchEnabled = false
 func (s *State) runFast(th *Thread, entryDepth int) error {
 	if s.jit != nil && s.jit.enabled {
 		return s.runJIT(th, entryDepth)
+	}
+	if profiling.CurrentCPU.Load() != nil {
+		return s.runPortableProfile(th, entryDepth)
 	}
 	return s.run(th, entryDepth)
 }

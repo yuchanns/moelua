@@ -10,6 +10,7 @@ import (
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/internal/arena"
 	"github.com/yuchanns/moelua/internal/jit/call"
+	"github.com/yuchanns/moelua/internal/profiling"
 )
 
 // protoHasLoop reports whether p contains any numeric/generic loop or backward branch.
@@ -114,6 +115,9 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 // falling back to single-instruction stepAsmCold for cold opcodes, IC misses, metamethods,
 // allocations, GC barriers, hooks, and cold functions.
 func (s *State) runJIT(th *Thread, entryDepth int) error {
+	if profiling.CurrentCPU.Load() != nil && s.profile == nil && th.nframe > entryDepth {
+		return s.runProfile(th, entryDepth, s.runJIT)
+	}
 	trampEntry, trampEpilogue, ok := getJITTrampoline()
 	if !ok {
 		if s.hasInterruptControl() {
@@ -265,6 +269,9 @@ reloadFrame:
 			return nil
 		}
 		if exitCode == jitExitPoll {
+			if s.profilePoll(th, int(ctx.ci), int(ctx.pc)) {
+				return s.runProfile(th, entryDepth, s.runJIT)
+			}
 			// Sync active frame if native Lua-to-Lua call/return changed it before polling.
 			if ci := int(ctx.ci); ci != ev.ci || int(ctx.base) != ev.base || ctx.curBP != uintptr(unsafe.Pointer(ev.bp)) {
 				ev.ci = ci
@@ -335,6 +342,10 @@ reloadFrame:
 		}
 		if exitCode == jitExitReload {
 			goto reloadFrame
+		}
+
+		if s.profilePoll(th, int(ctx.ci), int(ctx.pc)) {
+			return s.runProfile(th, entryDepth, s.runJIT)
 		}
 
 		// jitExitCold: sync frameEnv if native OP_CALL/OP_TAILCALL/OP_RETURN changed active frame.

@@ -7,6 +7,7 @@ import (
 	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
+	"github.com/yuchanns/moelua/internal/profiling"
 )
 
 // runFast executes Lua frames using the optional native JIT when enabled, otherwise the
@@ -20,6 +21,9 @@ func (s *State) runFast(th *Thread, entryDepth int) error {
 }
 
 func (s *State) runAsm(th *Thread, entryDepth int) error {
+	if profiling.CurrentCPU.Load() != nil && s.profile == nil && th.nframe > entryDepth {
+		return s.runProfile(th, entryDepth, s.runAsm)
+	}
 	var ev frameEnv
 	ev.entryDepth = entryDepth
 	var ctx asmExecCtx
@@ -111,6 +115,9 @@ reloadFrame:
 			return nil
 		}
 		if exitCode == asmExitPoll {
+			if s.profilePoll(th, int(ctx.ci), int(ctx.pc)) {
+				return s.runProfile(th, entryDepth, s.runAsm)
+			}
 			if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
 				if ci := int(ctx.ci); ci != ev.ci || int(ctx.base) != ev.base || ctx.curBP != uintptr(unsafe.Pointer(ev.bp)) {
 					ev.ci = ci
@@ -157,6 +164,9 @@ reloadFrame:
 			regs = windowIn(ev.stack, ev.base)
 		} else if cf := &ev.frames[ev.ci]; cf.clRef != ev.cl.self {
 			ev.cl = s.frameClosure(cf)
+		}
+		if s.profilePoll(th, int(ctx.ci), int(ctx.pc)) {
+			return s.runProfile(th, entryDepth, s.runAsm)
 		}
 		ipc := int(ctx.pc)
 		w := ev.insns.at(ipc)

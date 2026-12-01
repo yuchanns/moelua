@@ -87,6 +87,7 @@ func generateHooked(src string, withRegcheck bool) string {
 	}
 	fn := src[idx:end]
 	fn = strings.Replace(fn, "func (s *State) run(", "func (s *State) runHooked(", 1)
+	fn = strings.ReplaceAll(fn, " || profiling.CurrentCPU.Load() != nil", "")
 	// Remove self-switches into runHooked (already executing in runHooked).
 	for _, block := range []string{
 		"\t\tif (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {\n\t\t\tth.framesSlice(s.arena)[ev.ci].pc = pc\n\t\t\treturn s.runHooked(th, entryDepth)\n\t\t}\n",
@@ -100,6 +101,11 @@ func generateHooked(src string, withRegcheck bool) string {
 		"\tfor {\n\t\tregs = nonNilWindow(regs)\n\t\tif (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {\n\t\t\tev.frames[ev.ci].pc = pc\n\t\t\treload, err := s.checkInstructionHook(th, &ev, pc, entryDepth)\n\t\t\tif err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tif reload {\n\t\t\t\tgoto reloadFrame\n\t\t\t}\n\t\t\tev.frames = th.framesSlice(s.arena)\n\t\t\tev.stack = th.stackSlice(s.arena)\n\t\t\tregs = windowIn(ev.stack, ev.base)\n\t\t}\n",
 		1,
 	)
+	// Sample only at call and loop safepoints in the instrumented interpreter.
+	for _, op := range []string{"OP_JMP", "OP_CALL", "OP_FORLOOP", "OP_TFORLOOP"} {
+		point := "\t\tcase bytecode." + op + ":\n"
+		fn = strings.Replace(fn, point, point+"\t\t\tif s.profilePoll(th, ev.ci, pc-1) {\n\t\t\t\treturn s.runProfile(th, entryDepth, s.runHooked)\n\t\t\t}\n", 1)
+	}
 	// Disable native intrinsic fast-inlining when call/return hooks are active so native hooks fire (db.lua:554)!
 	fn = strings.Replace(fn,
 		"\t\t\t} else if OptimizeEnabled && fn.IsNative() {\n",

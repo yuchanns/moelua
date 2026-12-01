@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/yuchanns/moelua/bytecode"
+	"github.com/yuchanns/moelua/internal/profiling"
 )
 
 // frameEnv holds frame metadata in stack memory so Go's register allocator does
@@ -49,7 +50,7 @@ reloadFrame:
 		if done {
 			return nil
 		}
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() || profiling.CurrentCPU.Load() != nil {
 			return s.runHooked(th, entryDepth)
 		}
 		ev.frames = th.framesSlice(s.arena)
@@ -992,7 +993,7 @@ reloadFrame:
 		}
 
 	slowContinue:
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() || profiling.CurrentCPU.Load() != nil {
 			th.framesSlice(s.arena)[ev.ci].pc = pc
 			return s.runHooked(th, entryDepth)
 		}
@@ -1002,7 +1003,7 @@ reloadFrame:
 		continue
 
 	slowReload:
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() || profiling.CurrentCPU.Load() != nil {
 			return s.runHooked(th, entryDepth)
 		}
 		goto reloadFrame
