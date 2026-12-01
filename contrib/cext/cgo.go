@@ -64,12 +64,12 @@ type cGlobalHdr struct {
 
 // cStackHdr mirrors struct moelua_stack_hdr in moelua_capi.h (lives in C-allocated memory).
 type cStackHdr struct {
-	stack    unsafe.Pointer // C-allocated *vm.Value array
-	stackCap int32
-	base     int32
-	top      int32
-	tbcCount int32
-	pad      int32
+	stack         unsafe.Pointer // C-allocated *vm.Value array
+	stackCap      int32
+	base          int32
+	top           int32
+	tbcCount      int32
+	nonYieldDepth int32
 }
 
 var anchoredSymbols uintptr
@@ -216,6 +216,12 @@ func cFreeHandle(handle uintptr) {
 func cInvoke(handle uintptr, fnPtr uintptr) (status int32, nres int32) {
 	var outNRes C.int
 	st := C.moelua_capi_invoke(C.uintptr_t(handle), C.uintptr_t(fnPtr), &outNRes)
+	return int32(st), int32(outNRes)
+}
+
+func cInvokeK(handle uintptr, kPtr uintptr, kStatus int, kCtx int64) (status int32, nres int32) {
+	var outNRes C.int
+	st := C.moelua_capi_invoke_k(C.uintptr_t(handle), C.uintptr_t(kPtr), C.int(kStatus), C.intptr_t(kCtx), &outNRes)
 	return int32(st), int32(outNRes)
 }
 

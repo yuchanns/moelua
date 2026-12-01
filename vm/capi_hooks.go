@@ -176,6 +176,16 @@ func (s *State) ResetThread(co *Thread) (bool, error) {
 	if co == nil || !s.ownsThread(co) {
 		return false, s.CloseThread(co)
 	}
+	if s.isMainThread(co) && s.nCcalls == 0 && (co.status == ThreadDead || co.status == ThreadSuspended || (co.status == ThreadOK && co.nframe == 0)) {
+		err := s.closeSuspendedOrDeadThread(co)
+		if co.status == ThreadDead && !isUncatchableErr(err) {
+			co.status = ThreadOK
+			co.errObj = NilValue()
+			co.errStatus = 0
+			co.hookYielded = false
+		}
+		return true, err
+	}
 	switch co.StatusString(s) {
 	case "dead", "suspended":
 		err := s.CloseThread(co)
@@ -1112,7 +1122,7 @@ func (s *State) SetHostHookWithTag(th *Thread, fn HostHookFunc, tag uintptr, mas
 	if !th.hookYielded {
 		idx := th.nframe - 1
 		frames := th.framesSlice(s.arena)
-		for th == s.cur() && idx >= 0 && frames[idx].kind == frameNative {
+		for th == s.cur() && idx >= 0 && (frames[idx].kind == frameNative || frames[idx].kind == frameNativeCont) {
 			idx--
 		}
 		if idx >= 0 {

@@ -155,7 +155,7 @@ func (s *State) topFrameIsNative(th *Thread, fn *NativeFunc) bool {
 		return false
 	}
 	top := &th.framesSlice(s.arena)[th.nframe-1]
-	return top.kind == frameNative && top.nativeFn.IsNative() && s.asNative(top.nativeFn) == fn
+	return (top.kind == frameNative || top.kind == frameNativeCont) && top.nativeFn.IsNative() && s.asNative(top.nativeFn) == fn
 }
 
 func optThreadArg(s *State, args []Value) (*Thread, []Value) {
@@ -243,7 +243,7 @@ func (s *State) formatTracebackWithCancel(th *Thread, msg string, hasMsg bool, l
 				cname = "pcall"
 			} else if cf.kind == frameXPCall {
 				cname = "xpcall"
-			} else if cf.kind == frameNative && cf.nativeFn.IsNative() {
+			} else if (cf.kind == frameNative || cf.kind == frameNativeCont) && cf.nativeFn.IsNative() {
 				cname = s.asNative(cf.nativeFn).Name
 			}
 			if cname != "" {
@@ -1438,7 +1438,7 @@ func (s *State) SetHostHook(th *Thread, fn HostHookFunc, mask HookMask, count in
 	if !th.hookYielded {
 		idx := th.nframe - 1
 		frames := th.framesSlice(s.arena)
-		for th == s.cur() && idx >= 0 && frames[idx].kind == frameNative {
+		for th == s.cur() && idx >= 0 && (frames[idx].kind == frameNative || frames[idx].kind == frameNativeCont) {
 			idx--
 		}
 		if idx >= 0 {

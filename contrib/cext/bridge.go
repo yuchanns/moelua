@@ -25,6 +25,9 @@ const (
 	luaErrMem    = 4
 	luaErrErr    = 5
 
+	// Distinct C longjmp unwind code for stackless C yield (MOELUA_UNWIND_YIELD in moelua_capi.h).
+	cUnwindYield = 99
+
 	luaTNone          = -1
 	luaTNil           = 0
 	luaTBoolean       = 1
@@ -143,16 +146,22 @@ type threadCtx struct {
 }
 
 type cFrame struct {
-	tc         *threadCtx
-	prevBase   int32
-	prevTop    int32
-	prevTBC    int32
-	vmFrameIdx int     // 0-based VM callFrame index for active C invocations, or -1 for base/hook frames
-	strArena   uintptr // per-frame C bump arena head (moelua_str_chunk*); freed on frame pop
-	tbc        []int   // strictly ascending 0-based stack indices relative to active frame base
-	closure    vm.Value
-	pendingErr error
-	hasBase    bool // true for persistent base frame on a non-active coroutine (lua_xmove / lua_resume)
+	tc          *threadCtx
+	prevBase    int32
+	prevTop     int32
+	prevTBC     int32
+	frameBase   int32   // tc.hdr.base owned by this invocation frame (preserved across C yields)
+	savedTop    int32   // tc.hdr.top owned by this frame when suspended
+	vmFrameIdx  int     // 0-based VM callFrame index for active C invocations, or -1 for base/hook frames
+	strArena    uintptr // per-frame C bump arena head (moelua_str_chunk*); freed on frame pop/suspend
+	tbc         []int   // strictly ascending 0-based stack indices relative to active frame base
+	closure     vm.Value
+	pendingErr  error
+	hasBase     bool         // true for persistent base frame on a non-active coroutine (lua_xmove / lua_resume)
+	suspended   bool         // true while this C frame is yielded via lua_yieldk / lua_callk / lua_pcallk
+	isHook      bool         // true while executing a C debug hook installed via lua_sethook
+	hookYielded bool         // true if a line/count C debug hook requested lua_yield(L, 0)
+	hookEvent   vm.HookEvent // active hook event when isHook is true
 }
 
 func getBridge(s *vm.State) *bridge {
@@ -168,15 +177,15 @@ func getOrCreateBridge(s *vm.State) *bridge {
 	}
 	cg, ghdr := cNewGlobal()
 	b := &bridge{
-		s:              s,
-		cGlobal:        cg,
-		gHdr:           ghdr,
+		s:                s,
+		cGlobal:          cg,
+		gHdr:             ghdr,
 		lastTableEpoch:   ^uint64(0),
 		lastFreeEpoch:    ^uint64(0),
 		lastStrFreeEpoch: ^uint64(0),
-		threads:        make(map[*vm.Thread]*threadCtx),
-		lightCFuncs:    make(map[uintptr]vm.Value),
-		libs:           make(map[string]*loadedLib),
+		threads:          make(map[*vm.Thread]*threadCtx),
+		lightCFuncs:      make(map[uintptr]vm.Value),
+		libs:             make(map[string]*loadedLib),
 	}
 	if ghdr != nil {
 		ghdr.registryVal = vm.TableValue(s.Registry())
@@ -244,6 +253,15 @@ func (tc *threadCtx) isIdleBase() bool {
 	return len(tc.frames) == 0 || (len(tc.frames) == 1 && tc.frames[0].hasBase)
 }
 
+func (tc *threadCtx) hasActiveFrame() bool {
+	for _, f := range tc.frames {
+		if !f.hasBase && !f.suspended {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *bridge) markFrameMeta(f *cFrame, mark func(vm.Value)) {
 	mark(f.closure)
 	if f.pendingErr != nil {
@@ -261,20 +279,32 @@ func (b *bridge) markRoots(mark func(vm.Value)) {
 	for _, fn := range b.lightCFuncs {
 		mark(fn)
 	}
-	// Root only active C invocation frames (and their owning threads) globally; persistent
-	// base frames on coroutines are traced through markThread solely when reachable.
+	// Root only active (non-base, non-suspended) C invocation frames globally; persistent
+	// base frames and suspended C continuation frames are traced through markThread solely
+	// while their owning coroutine Thread remains reachable.
 	for _, tc := range b.threads {
 		hasActive := false
+		maxSaved := 0
 		for _, f := range tc.frames {
-			if !f.hasBase {
+			if !f.hasBase && !f.suspended {
 				hasActive = true
 				b.markFrameMeta(f, mark)
+			} else if f.suspended && int(f.savedTop) > maxSaved {
+				maxSaved = int(f.savedTop)
 			}
 		}
 		if hasActive {
-			if tc.hdr != nil && tc.hdr.top > 0 {
+			for _, f := range tc.frames {
+				if f.suspended {
+					b.markFrameMeta(f, mark)
+				}
+			}
+			if tc.hdr != nil {
 				st := tc.rawStack()
-				top := min(int(tc.hdr.top), len(st))
+				top := max(int(tc.hdr.top), maxSaved)
+				if top > len(st) {
+					top = len(st)
+				}
 				for i := 0; i < top; i++ {
 					mark(st[i])
 				}
@@ -292,14 +322,22 @@ func (b *bridge) markThread(th *vm.Thread, mark func(vm.Value)) {
 	if tc == nil {
 		return
 	}
+	hasActive := tc.hasActiveFrame()
+	maxSaved := 0
 	for _, f := range tc.frames {
-		if f.hasBase {
+		if f.hasBase || (!hasActive && f.suspended) {
 			b.markFrameMeta(f, mark)
 		}
+		if f.suspended && int(f.savedTop) > maxSaved {
+			maxSaved = int(f.savedTop)
+		}
 	}
-	if tc.isIdleBase() && tc.hdr != nil && tc.hdr.top > 0 {
+	if !hasActive && tc.hdr != nil {
 		st := tc.rawStack()
-		top := min(int(tc.hdr.top), len(st))
+		top := max(int(tc.hdr.top), maxSaved)
+		if top > len(st) {
+			top = len(st)
+		}
 		for i := 0; i < top; i++ {
 			mark(st[i])
 		}
@@ -332,7 +370,7 @@ func (b *bridge) freeThread(th *vm.Thread) {
 	}
 	delete(b.extraSpaces, th)
 	tc := b.threads[th]
-	if tc == nil || !tc.isIdleBase() {
+	if tc == nil || tc.hasActiveFrame() {
 		return
 	}
 	for _, f := range tc.frames {
@@ -470,19 +508,60 @@ func (tc *threadCtx) allocFrame() *cFrame {
 }
 
 func (tc *threadCtx) recycleFrame(f *cFrame) {
+	f.frameBase = 0
+	f.savedTop = 0
 	f.vmFrameIdx = -1
 	f.closure = vm.NilValue()
 	f.pendingErr = nil
 	f.tbc = f.tbc[:0]
 	f.strArena = 0
 	f.hasBase = false
+	f.suspended = false
+	f.isHook = false
+	f.hookYielded = false
+	f.hookEvent = 0
 	if len(tc.freeFrames) < 16 {
 		tc.freeFrames = append(tc.freeFrames, f)
 	}
 }
 
-// frameStackBounds returns the [base, top) indices in tc.rawStack() for the active
-// bridge C invocation frame matching VM call-frame index vmIdx, if any.
+// popFrame removes frame from tc.frames, restores tc.hdr stack bounds, and recycles frame.
+// When removing the top frame exposes a suspended parent frame, tc.hdr.base/top are positioned
+// at the parent's savedTop high-water mark so subsequent calls or external inspections cannot
+// overwrite the suspended parent's preserved stack slots.
+func (tc *threadCtx) popFrame(frame *cFrame) {
+	h := tc.hdr
+	idx := -1
+	for i := len(tc.frames) - 1; i >= 0; i-- {
+		if tc.frames[i] == frame {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		if idx == len(tc.frames)-1 {
+			tc.frames = tc.frames[:idx]
+			if h != nil {
+				h.base = frame.prevBase
+				h.top = frame.prevTop
+				h.tbcCount = frame.prevTBC
+				if len(tc.frames) > 0 && tc.frames[len(tc.frames)-1].suspended {
+					prev := tc.frames[len(tc.frames)-1]
+					h.base = prev.savedTop
+					h.top = prev.savedTop
+					h.tbcCount = 0
+				}
+			}
+		} else {
+			copy(tc.frames[idx:], tc.frames[idx+1:])
+			tc.frames = tc.frames[:len(tc.frames)-1]
+		}
+	}
+	tc.recycleFrame(frame)
+}
+
+// frameStackBounds returns the [base, top) indices in tc.rawStack() for the active or
+// suspended bridge C invocation frame matching VM call-frame index vmIdx, if any.
 func (tc *threadCtx) frameStackBounds(vmIdx int) (base, top int, ok bool) {
 	if vmIdx < 0 || tc.hdr == nil {
 		return 0, 0, false
@@ -490,6 +569,9 @@ func (tc *threadCtx) frameStackBounds(vmIdx int) (base, top int, ok bool) {
 	for i := len(tc.frames) - 1; i >= 0; i-- {
 		cf := tc.frames[i]
 		if !cf.hasBase && cf.vmFrameIdx == vmIdx {
+			if cf.suspended {
+				return int(cf.frameBase), int(cf.savedTop), true
+			}
 			if i == len(tc.frames)-1 {
 				return int(tc.hdr.base), int(tc.hdr.top), true
 			}
@@ -742,6 +824,10 @@ func (b *bridge) invokeCFunc(raw *vm.State, fnPtr uintptr, closureVal vm.Value, 
 	frame.tbc = frame.tbc[:0]
 	frame.strArena = 0
 	frame.hasBase = false
+	frame.suspended = false
+	frame.isHook = false
+	frame.hookYielded = false
+	frame.hookEvent = 0
 
 	need := int(h.top) + len(args) + 32
 	if need > int(h.stackCap) {
@@ -753,6 +839,8 @@ func (b *bridge) invokeCFunc(raw *vm.State, fnPtr uintptr, closureVal vm.Value, 
 	h.base = h.top
 	h.top = h.base + int32(len(args))
 	h.tbcCount = 0
+	frame.frameBase = h.base
+	frame.savedTop = h.top
 	if len(args) > 0 {
 		copy(tc.rawStack()[h.base:h.top], args)
 	}
@@ -762,6 +850,26 @@ func (b *bridge) invokeCFunc(raw *vm.State, fnPtr uintptr, closureVal vm.Value, 
 	runtime.LockOSThread()
 	status, nres := cInvoke(tc.cHandle, fnPtr)
 	runtime.UnlockOSThread()
+
+	return b.finishCInvoke(raw, tc, frame, status, nres)
+}
+
+func (b *bridge) finishCInvoke(raw *vm.State, tc *threadCtx, frame *cFrame, status int32, nres int32) ([]vm.Value, error) {
+	h := tc.hdr
+	if status == cUnwindYield {
+		// Stackless C yield (lua_yieldk / yielded lua_callk / yielded lua_pcallk):
+		// preserve frame on tc.frames with its saved stack window [frameBase..savedTop)
+		// and position h.base at the high-water mark so external callers / nested C calls
+		// cannot clobber suspended locals.
+		frame.releaseStrings()
+		frame.suspended = true
+		if h.top < frame.savedTop {
+			h.top = frame.savedTop
+		}
+		h.base = h.top
+		h.tbcCount = 0
+		return nil, vm.ErrNativeYield
+	}
 
 	if status == 0 {
 		var results []vm.Value
@@ -781,11 +889,7 @@ func (b *bridge) invokeCFunc(raw *vm.State, fnPtr uintptr, closureVal vm.Value, 
 			tbcErr = frame.closeTBCFrom(raw, 0, vm.NilValue(), false)
 		}
 		frame.releaseStrings()
-		h.base = frame.prevBase
-		h.top = frame.prevTop
-		h.tbcCount = frame.prevTBC
-		tc.frames = tc.frames[:len(tc.frames)-1]
-		tc.recycleFrame(frame)
+		tc.popFrame(frame)
 		if tbcErr != nil {
 			return nil, tbcErr
 		}
@@ -811,12 +915,120 @@ func (b *bridge) invokeCFunc(raw *vm.State, fnPtr uintptr, closureVal vm.Value, 
 		}
 	}
 	frame.releaseStrings()
-	h.base = frame.prevBase
-	h.top = frame.prevTop
-	h.tbcCount = frame.prevTBC
-	tc.frames = tc.frames[:len(tc.frames)-1]
-	tc.recycleFrame(frame)
+	tc.popFrame(frame)
 	return nil, callErr
+}
+
+// cCont implements vm.NativeContinuation for a suspended C frame armed via
+// lua_yieldk, lua_callk, or lua_pcallk.
+type cCont struct {
+	b           *bridge
+	tc          *threadCtx
+	frame       *cFrame
+	kPtr        uintptr
+	kCtx        int64
+	subNRes     int
+	directYield bool
+}
+
+func (c *cCont) Resume(s *vm.State, _ *vm.Thread, status int, vals []vm.Value) ([]vm.Value, error) {
+	frame := c.frame
+	if frame == nil {
+		return nil, nil
+	}
+	c.frame = nil
+	tc := c.tc
+	b := c.b
+	h := tc.hdr
+
+	frame.suspended = false
+	frame.pendingErr = nil
+	h.base = frame.frameBase
+	h.top = frame.savedTop
+	h.tbcCount = int32(len(frame.tbc))
+
+	if c.directYield && c.kPtr == 0 {
+		// Plain lua_yield(L, n) with k == NULL: return resume arguments directly to caller
+		// after closing frame-scoped lua_toclose resources.
+		var tbcErr error
+		if len(frame.tbc) > 0 {
+			mark := s.PinTempMark()
+			for _, v := range vals {
+				s.PinTemp(v)
+			}
+			tbcErr = frame.closeTBCFrom(s, 0, vm.NilValue(), false)
+			s.UnpinTemp(mark)
+		}
+		frame.releaseStrings()
+		tc.popFrame(frame)
+		if tbcErr != nil {
+			return nil, tbcErr
+		}
+		return vals, nil
+	}
+
+	extra := len(vals) + 32
+	if !c.directYield && status == luaYield && c.subNRes > len(vals) {
+		extra = c.subNRes + 32
+	}
+	if int(h.top)+extra > int(h.stackCap) {
+		if !cStackGrow(tc.cHandle, extra) {
+			if len(frame.tbc) > 0 {
+				_ = frame.closeTBCFrom(s, 0, s.MemErrorValue(), true)
+			}
+			frame.releaseStrings()
+			tc.popFrame(frame)
+			return nil, s.MemError()
+		}
+	}
+
+	if c.directYield {
+		for _, v := range vals {
+			frame.push(v)
+		}
+	} else if status != luaYield {
+		// Caught error returning to lua_pcallk continuation k(L, errStatus, ctx).
+		if len(vals) > 0 {
+			frame.push(vals[0])
+		} else {
+			frame.push(vm.NilValue())
+		}
+	} else {
+		// Normal return from yielded callee back to lua_callk / lua_pcallk k(L, LUA_YIELD, ctx).
+		pushCallResults(frame, vals, c.subNRes)
+	}
+
+	b.syncArenaView()
+	runtime.LockOSThread()
+	cStatus, nres := cInvokeK(tc.cHandle, c.kPtr, status, c.kCtx)
+	runtime.UnlockOSThread()
+
+	return b.finishCInvoke(s, tc, frame, cStatus, nres)
+}
+
+func (c *cCont) Abort(s *vm.State, _ *vm.Thread, errVal vm.Value, hasErr bool, runTBC bool) error {
+	frame := c.frame
+	if frame == nil {
+		return nil
+	}
+	c.frame = nil
+	tc := c.tc
+	if tc == nil || tc.b == nil || tc.b.closed || tc.hdr == nil {
+		frame.releaseStrings()
+		return nil
+	}
+	h := tc.hdr
+	var tbcErr error
+	if runTBC && len(frame.tbc) > 0 {
+		frame.suspended = false
+		h.base = frame.frameBase
+		h.top = frame.savedTop
+		h.tbcCount = int32(len(frame.tbc))
+		tbcErr = frame.closeTBCFrom(s, 0, errVal, hasErr)
+	}
+	frame.releaseStrings()
+	tc.popFrame(frame)
+	return tbcErr
 }
 
 func luaTypeOf(v vm.Value) int {

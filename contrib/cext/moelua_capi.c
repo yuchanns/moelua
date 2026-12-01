@@ -532,6 +532,35 @@ int moelua_capi_invoke(uintptr_t L_raw, uintptr_t fn_ptr, int *out_nres) {
     return status;
 }
 
+int moelua_capi_invoke_k(uintptr_t L_raw, uintptr_t k_ptr, int k_status, intptr_t k_ctx, int *out_nres) {
+    lua_State *L = (lua_State *)L_raw;
+    lua_KFunction kf = (lua_KFunction)k_ptr;
+    moelua_jmpbuf jb;
+    jb.prev = L->jmp;
+    jb.str_arena = 0;
+    L->jmp = &jb;
+    int status = MOELUA_SETJMP(jb.buf);
+    if (status == 0) {
+        int nres = kf(L, k_status, (lua_KContext)k_ctx);
+        L->jmp = jb.prev;
+        if (jb.str_arena != 0) {
+            moelua_capi_arena_release(L, jb.str_arena);
+        }
+        if (out_nres != NULL) {
+            *out_nres = nres;
+        }
+        return 0;
+    }
+    L->jmp = jb.prev;
+    if (jb.str_arena != 0) {
+        moelua_capi_arena_release(L, jb.str_arena);
+    }
+    if (out_nres != NULL) {
+        *out_nres = 0;
+    }
+    return status;
+}
+
 void moelua_capi_invoke_hook(uintptr_t L_raw, uintptr_t hook_ptr, int event, int line, int frame_idx) {
     lua_State *L = (lua_State *)L_raw;
     lua_Hook hook = (lua_Hook)hook_ptr;
@@ -2414,24 +2443,23 @@ LUA_API int (lua_setiuservalue)(lua_State *L, int idx, int n) {
 /* --- Load and call --- */
 
 LUA_API void (lua_callk)(lua_State *L, int nargs, int nresults, lua_KContext ctx, lua_KFunction k) {
-    (void)ctx;
-    (void)k;
     moelua_req req;
     memset(&req, 0, sizeof(req));
     req.a0 = (uint64_t)(int64_t)nargs;
     req.a1 = (uint64_t)(int64_t)nresults;
+    req.a2 = (uint64_t)(int64_t)ctx;
+    req.a3 = (uint64_t)(uintptr_t)k;
     moelua_call_go(L, MOELUA_OP_CALLK, &req, NULL, NULL);
 }
 
 LUA_API int (lua_pcallk)(lua_State *L, int nargs, int nresults, int errfunc, lua_KContext ctx, lua_KFunction k) {
-    (void)ctx;
-    (void)k;
     moelua_req req;
     memset(&req, 0, sizeof(req));
     req.a0 = (uint64_t)(int64_t)nargs;
     req.a1 = (uint64_t)(int64_t)nresults;
     req.a2 = (uint64_t)(int64_t)errfunc;
-    moelua_call_go(L, MOELUA_OP_PCALLK, &req, NULL, NULL);
+    req.a3 = (uint64_t)(int64_t)ctx;
+    moelua_call_go(L, MOELUA_OP_PCALLK, &req, (void *)(uintptr_t)k, NULL);
     return (int)(int64_t)req.r0;
 }
 
@@ -2445,8 +2473,10 @@ LUA_API int (lua_load)(lua_State *L, lua_Reader reader, void *dt, const char *ch
         jb.prev = L->jmp;
         jb.str_arena = 0;
         L->jmp = &jb;
+        L->hdr.non_yield_depth++;
         int rstatus = MOELUA_SETJMP(jb.buf);
         if (rstatus != 0) {
+            L->hdr.non_yield_depth--;
             L->jmp = jb.prev;
             if (jb.str_arena != 0) {
                 moelua_capi_arena_free(jb.str_arena);
@@ -2468,6 +2498,7 @@ LUA_API int (lua_load)(lua_State *L, lua_Reader reader, void *dt, const char *ch
                 break;
             }
             if (sz > SIZE_MAX - len) {
+                L->hdr.non_yield_depth--;
                 L->jmp = jb.prev;
                 if (jb.str_arena != 0) {
                     moelua_capi_arena_free(jb.str_arena);
@@ -2488,6 +2519,7 @@ LUA_API int (lua_load)(lua_State *L, lua_Reader reader, void *dt, const char *ch
                 }
                 char *nbuf = (char *)realloc(buf, new_cap);
                 if (nbuf == NULL) {
+                    L->hdr.non_yield_depth--;
                     L->jmp = jb.prev;
                     if (jb.str_arena != 0) {
                         moelua_capi_arena_free(jb.str_arena);
@@ -2504,6 +2536,7 @@ LUA_API int (lua_load)(lua_State *L, lua_Reader reader, void *dt, const char *ch
             len += sz;
         }
         lua_settop(L, saved_top);
+        L->hdr.non_yield_depth--;
         L->jmp = jb.prev;
         if (jb.str_arena != 0) {
             moelua_capi_arena_free(jb.str_arena);
@@ -2544,8 +2577,10 @@ LUA_API int (lua_dump)(lua_State *L, lua_Writer writer, void *data, int strip) {
         jb.prev = L->jmp;
         jb.str_arena = 0;
         L->jmp = &jb;
+        L->hdr.non_yield_depth++;
         int wstatus = MOELUA_SETJMP(jb.buf);
         if (wstatus != 0) {
+            L->hdr.non_yield_depth--;
             L->jmp = jb.prev;
             if (jb.str_arena != 0) {
                 moelua_capi_arena_free(jb.str_arena);
@@ -2557,6 +2592,7 @@ LUA_API int (lua_dump)(lua_State *L, lua_Writer writer, void *data, int strip) {
         if (status == 0) {
             status = writer(L, NULL, 0, data);
         }
+        L->hdr.non_yield_depth--;
         L->jmp = jb.prev;
         if (jb.str_arena != 0) {
             moelua_capi_arena_free(jb.str_arena);
@@ -2569,11 +2605,11 @@ LUA_API int (lua_dump)(lua_State *L, lua_Writer writer, void *data, int strip) {
 /* --- Coroutines --- */
 
 LUA_API int (lua_yieldk)(lua_State *L, int nresults, lua_KContext ctx, lua_KFunction k) {
-    (void)ctx;
-    (void)k;
     moelua_req req;
     memset(&req, 0, sizeof(req));
     req.a0 = (uint64_t)(int64_t)nresults;
+    req.a1 = (uint64_t)(int64_t)ctx;
+    req.a2 = (uint64_t)(uintptr_t)k;
     moelua_call_go(L, MOELUA_OP_YIELDK, &req, NULL, NULL);
     return 0;
 }

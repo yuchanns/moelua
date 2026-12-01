@@ -98,8 +98,11 @@ typedef struct moelua_stack_hdr {
     int32_t     base;
     int32_t     top;
     int32_t     tbc_count;
-    int32_t     _pad;
+    int32_t     non_yield_depth; /* >0 inside C reader/writer callbacks (lua_load/lua_dump) */
 } moelua_stack_hdr;
+
+/* Distinct setjmp/longjmp unwind code for C-side coroutine yields (lua_yieldk/lua_callk/lua_pcallk). */
+#define MOELUA_UNWIND_YIELD 99
 
 extern uintptr_t moeluaCapiDispatch(
     uintptr_t   state_id,
@@ -121,6 +124,7 @@ uint64_t  moelua_capi_get_extraspace(uintptr_t L);
 void      moelua_capi_set_extraspace(uintptr_t L, uint64_t val);
 void      moelua_capi_free_handle(uintptr_t L);
 int       moelua_capi_invoke(uintptr_t L, uintptr_t fn_ptr, int *out_nres);
+int       moelua_capi_invoke_k(uintptr_t L, uintptr_t k_ptr, int status, intptr_t ctx, int *out_nres);
 void      moelua_capi_invoke_hook(uintptr_t L, uintptr_t hook_ptr, int event, int line, int frame_idx);
 void      moelua_capi_invoke_warn(uintptr_t fn_ptr, uintptr_t ud, const char *msg, int tocont);
 uintptr_t moelua_capi_calloc(size_t sz);

@@ -657,6 +657,8 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 			if end := cf.base + int(s.boundProtoOf(cl).maxStack); end > maxFrameEnd {
 				maxFrameEnd = end
 			}
+		} else if cf.kind == frameNativeCont && cf.base > maxFrameEnd {
+			maxFrameEnd = cf.base
 		}
 		s.markValue(c, cf.errFunc)
 		s.markValue(c, cf.closeErr)
@@ -1108,6 +1110,7 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		if th.stackRef != arena.NullRef {
 			a.Free(th.stackRef)
 		}
+		th.freeNativeContHandles(s)
 		if th.framesRef != arena.NullRef {
 			a.Free(th.framesRef)
 		}
@@ -1401,8 +1404,9 @@ func (s *State) Close() {
 	wasInFin := s.collector.InFinalizer()
 	if !s.collector.IsClosing() {
 		if mt := s.mainThread(); mt != nil {
-			mt.nframe = 0
 			mt.nny++
+			_, _, _ = mt.abortNativeConts(s, 0, NilValue(), false, true)
+			mt.nframe = 0
 			_, _, _ = mt.closeAllSync(s, 0, NilValue(), false)
 			mt.nny--
 		}

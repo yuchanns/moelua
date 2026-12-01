@@ -87,6 +87,14 @@ const (
 	framePCall
 	frameXPCall
 	frameNative
+	frameNativeCont
+)
+
+const (
+	contFlagProtected   uint8 = 1 << 0 // lua_pcallk catch boundary
+	contFlagHasErrFunc  uint8 = 1 << 1 // lua_pcallk with non-zero errfunc
+	contFlagDirectYield uint8 = 1 << 2 // suspended directly via lua_yieldk
+	contFlagSyncCatch   uint8 = 1 << 3 // synchronous CallYieldableOnThread active on Go stack
 )
 
 // finishKind records how an interrupted opcode in a caller Lua frame should
@@ -95,16 +103,16 @@ const (
 type finishKind uint8
 
 const (
-	finishNone     finishKind = iota
-	finishSetReg              // store 1st return value into caller R[finishReg]
-	finishCondJump            // evaluate truthiness of 1st return value vs finishFlag (for __eq/__lt/__le)
-	finishCondNot             // negate truthiness of 1st return value vs finishFlag (for __le via not __lt)
-	finishSetDrop             // ignore return value (for __newindex)
-	finishConcat              // resume multi-operand OP_CONCAT loop
-	finishTForCall            // resume OP_TFORCALL -> OP_TFORLOOP
-	finishClose               // resume closing remaining TBC vars after __close returns
-	finishPairs               // normalize __pairs return arity to exactly 4 values
-	finishTailReturn          // finish OP_TAILCALL native yield when next insn is not matching OP_RETURN
+	finishNone       finishKind = iota
+	finishSetReg                // store 1st return value into caller R[finishReg]
+	finishCondJump              // evaluate truthiness of 1st return value vs finishFlag (for __eq/__lt/__le)
+	finishCondNot               // negate truthiness of 1st return value vs finishFlag (for __le via not __lt)
+	finishSetDrop               // ignore return value (for __newindex)
+	finishConcat                // resume multi-operand OP_CONCAT loop
+	finishTForCall              // resume OP_TFORCALL -> OP_TFORLOOP
+	finishClose                 // resume closing remaining TBC vars after __close returns
+	finishPairs                 // normalize __pairs return arity to exactly 4 values
+	finishTailReturn            // finish OP_TAILCALL native yield when next insn is not matching OP_RETURN
 )
 
 // callFrame is a zero-pointer (noscan, ptrdata == 0) entry on a Thread's flat Arena call stack.
@@ -135,6 +143,8 @@ type callFrame struct {
 	closeErr    Value
 	closeHasErr bool
 	closeResume uint8 // 0=continue pc, 1=resume OP_RETURN, 2=resume error unwind, 3=coroutine.close
+	contStatus  uint8 // frameNativeCont: pending Lua status (1=LUA_YIELD, 2=ERRRUN, 4=ERRMEM, 5=ERRERR)
+	contFlags   uint8 // frameNativeCont: contFlag* bitmask (fits in existing padding; sizeof(callFrame) stays 200)
 	closeRetSrc int
 	closeRetN   int
 	closeEntry  int
@@ -188,9 +198,9 @@ type Thread struct {
 	hookCount     int
 	stackGen      uint32 // window generation counter for -tags moeluaregcheck verification
 
-	errObj        Value // last error object when dead due to error
-	lastErrNative Value // native function that raised an uncaught error on this thread
-	yieldNativeFn Value // yielded native callee (for HookMaskRet frameNative on resume)
+	errObj        Value          // last error object when dead due to error
+	lastErrNative Value          // native function that raised an uncaught error on this thread
+	yieldNativeFn Value          // yielded native callee (for HookMaskRet frameNative on resume)
 	hook          Value          // active Lua debug hook function
 	hostHookRef   arena.GoHandle // GoRefs handle for hostHookSlot (NullGoHandle if none)
 
@@ -938,9 +948,31 @@ func (th *Thread) IsYieldable() bool {
 	return th.nny == 0
 }
 
+// InHook reports whether th is currently executing a debug hook callback.
+func (th *Thread) InHook() bool {
+	return th != nil && th.inHook
+}
+
+func (cf *callFrame) contHandle() arena.GoHandle {
+	return arena.GoHandle(cf.concatStart)
+}
+
+func (cf *callFrame) setContHandle(h arena.GoHandle) {
+	cf.concatStart = int(h)
+}
+
+func (cf *callFrame) contOrigBase() int {
+	return cf.concatIdx
+}
+
+func (cf *callFrame) setContOrigBase(b int) {
+	cf.concatIdx = b
+}
+
 // clearDeadRefs clears all stack slots, frame entries, and transient references on a
 // completed or closed coroutine while preserving th.hook (faithful to Lua 5.5.1).
 func (th *Thread) clearDeadRefs(s *State) {
+	th.freeNativeContHandles(s)
 	a := s.arena
 	if stack := th.stackSlice(a); len(stack) > 0 {
 		fillNil(stack)

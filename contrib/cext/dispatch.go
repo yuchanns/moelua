@@ -144,6 +144,7 @@ func opNeedsThreadSwitch(op uintptr) bool {
 	case opSetTop, opArith, opCompare,
 		opGetGlobal, opGetTable, opGetField, opGetI,
 		opSetGlobal, opSetTable, opSetField, opSetI,
+		opCallK, opPCallK, opYieldK,
 		opConcat, opLen, opCloseSlot, opConsumeErr:
 		return true
 	default:
@@ -223,6 +224,9 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 	case opCloseThread:
 		callerTh := s.CurrentThread()
 		reset, err := s.ResetThread(tc.th)
+		// ResetThread may abort and pop suspended cFrames via NativeContinuation.Abort;
+		// always re-fetch the current top frame before mutating stack/TBC metadata.
+		f = tc.topFrame()
 		if reset {
 			// Close bridge-owned to-be-closed slots registered via lua_toclose(co, idx)
 			// before clearing the coroutine's C stack and metadata.
@@ -318,9 +322,11 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 				return
 			}
 		} else if newTop < curLen {
-			if err := f.closeTBCFrom(s, newTop, vm.NilValue(), false); err != nil {
-				failFrame(f, req, err)
-				return
+			if !f.suspended && len(f.tbc) > 0 {
+				if err := f.closeTBCFrom(s, newTop, vm.NilValue(), false); err != nil {
+					failFrame(f, req, err)
+					return
+				}
 			}
 			f.setStackLen(newTop)
 		}
@@ -991,6 +997,8 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 	case opCallK:
 		nargs := int(int64(req.a0))
 		nres := int(int64(req.a1))
+		kCtx := int64(req.a2)
+		kPtr := uintptr(req.a3)
 		st := f.stackSlice()
 		if nargs < 0 || nargs+1 > len(st) {
 			failFrame(f, req, fmt.Errorf("not enough elements in stack for lua_call"))
@@ -1002,6 +1010,32 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 		if nargs > 0 {
 			args = make([]vm.Value, nargs)
 			copy(args, st[funcPos+1:])
+		}
+		if kPtr != 0 && tc.th.IsYieldable() && !tc.th.InHook() &&
+			(tc.hdr == nil || tc.hdr.nonYieldDepth == 0) &&
+			!f.hasBase && !f.suspended && !f.isHook && f.vmFrameIdx >= 0 {
+			f.popN(nargs + 1)
+			f.savedTop = tc.hdr.top
+			cont := &cCont{
+				b:       b,
+				tc:      tc,
+				frame:   f,
+				kPtr:    kPtr,
+				kCtx:    kCtx,
+				subNRes: nres,
+			}
+			results, _, _, err := s.CallYieldableOnThread(tc.th, f.vmFrameIdx, fn, args, false, false, vm.NilValue(), cont)
+			if vm.IsYieldError(err) {
+				req.err = cUnwindYield
+				return
+			}
+			cont.frame = nil
+			if err != nil {
+				failFrame(f, req, err)
+				return
+			}
+			pushCallResults(f, results, nres)
+			return
 		}
 		results, err := s.CallOnThread(tc.th, fn, args...)
 		f.popN(nargs + 1)
@@ -1015,6 +1049,8 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 		nargs := int(int64(req.a0))
 		nres := int(int64(req.a1))
 		errFuncIdx := int(int64(req.a2))
+		kCtx := int64(req.a3)
+		kPtr := uintptr(p0)
 		msgh := vm.NilValue()
 		if errFuncIdx != 0 {
 			v, ok := f.getValue(s, errFuncIdx)
@@ -1036,6 +1072,38 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 		if nargs > 0 {
 			args = make([]vm.Value, nargs)
 			copy(args, st[funcPos+1:])
+		}
+		if kPtr != 0 && tc.th.IsYieldable() && !tc.th.InHook() &&
+			(tc.hdr == nil || tc.hdr.nonYieldDepth == 0) &&
+			!f.hasBase && !f.suspended && !f.isHook && f.vmFrameIdx >= 0 {
+			f.popN(nargs + 1)
+			f.savedTop = tc.hdr.top
+			cont := &cCont{
+				b:       b,
+				tc:      tc,
+				frame:   f,
+				kPtr:    kPtr,
+				kCtx:    kCtx,
+				subNRes: nres,
+			}
+			results, status, errObj, abortErr := s.CallYieldableOnThread(tc.th, f.vmFrameIdx, fn, args, true, errFuncIdx != 0, msgh, cont)
+			if vm.IsYieldError(abortErr) {
+				req.err = cUnwindYield
+				return
+			}
+			cont.frame = nil
+			if abortErr != nil {
+				failFrame(f, req, abortErr)
+				return
+			}
+			if status != luaOK {
+				f.push(errObj)
+				req.r0 = uint64(status)
+				return
+			}
+			pushCallResults(f, results, nres)
+			req.r0 = luaOK
+			return
 		}
 		results, errObj, status, abortErr := s.CallProtectedStatusOnThread(tc.th, fn, msgh, errFuncIdx != 0, args...)
 		f.popN(nargs + 1)
@@ -1107,7 +1175,70 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 	/* --- Coroutines --- */
 
 	case opYieldK:
-		failFrame(f, req, fmt.Errorf("attempt to yield across a C-call boundary"))
+		nresults := int(int64(req.a0))
+		kCtx := int64(req.a1)
+		kPtr := uintptr(req.a2)
+		if f.isHook {
+			if !tc.th.IsYieldable() || (tc.hdr != nil && tc.hdr.nonYieldDepth > 0) {
+				if tc.th == s.MainThread() && (tc.hdr == nil || tc.hdr.nonYieldDepth == 0) {
+					failFrame(f, req, &vm.LuaError{Val: vm.StringValue(s.Intern("attempt to yield from outside a coroutine"))})
+				} else {
+					failFrame(f, req, &vm.LuaError{Val: vm.StringValue(s.Intern("attempt to yield across a C-call boundary"))})
+				}
+				return
+			}
+			if f.hookEvent != vm.HookLine && f.hookEvent != vm.HookCount {
+				failFrame(f, req, &vm.LuaError{Val: vm.StringValue(s.Intern("attempt to yield across a C-call boundary"))})
+				return
+			}
+			if nresults != 0 {
+				failFrame(f, req, &vm.LuaError{Val: vm.StringValue(s.Intern("hooks cannot yield values"))})
+				return
+			}
+			if kPtr != 0 {
+				failFrame(f, req, &vm.LuaError{Val: vm.StringValue(s.Intern("hooks cannot continue after yielding"))})
+				return
+			}
+			f.hookYielded = true
+			return
+		}
+		if nresults < 0 || nresults > f.stackLen() {
+			failFrame(f, req, fmt.Errorf("not enough elements in stack for lua_yield"))
+			return
+		}
+		if !tc.th.IsYieldable() || tc.th.InHook() ||
+			(tc.hdr != nil && tc.hdr.nonYieldDepth > 0) ||
+			f.hasBase || f.suspended || f.vmFrameIdx < 0 {
+			if tc.th == s.MainThread() && !tc.th.IsYieldable() && (tc.hdr == nil || tc.hdr.nonYieldDepth == 0) {
+				failFrame(f, req, &vm.LuaError{Val: vm.StringValue(s.Intern("attempt to yield from outside a coroutine"))})
+			} else {
+				failFrame(f, req, &vm.LuaError{Val: vm.StringValue(s.Intern("attempt to yield across a C-call boundary"))})
+			}
+			return
+		}
+		var yieldVals []vm.Value
+		if nresults > 0 {
+			st := f.stackSlice()
+			yieldVals = make([]vm.Value, nresults)
+			copy(yieldVals, st[len(st)-nresults:])
+		}
+		cont := &cCont{
+			b:           b,
+			tc:          tc,
+			frame:       f,
+			kPtr:        kPtr,
+			kCtx:        kCtx,
+			directYield: true,
+		}
+		err := s.YieldNativeCont(tc.th, f.vmFrameIdx, yieldVals, cont)
+		if !vm.IsYieldError(err) {
+			cont.frame = nil
+			failFrame(f, req, err)
+			return
+		}
+		f.popN(nresults)
+		f.savedTop = tc.hdr.top
+		req.err = cUnwindYield
 
 	case opResume:
 		narg := int(int64(req.a1))
@@ -1125,7 +1256,7 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 			f.popN(narg)
 		}
 		fn := vm.NilValue()
-		isFresh := tc.th.Status() == vm.ThreadOK && f.stackLen() > 0
+		isFresh := tc.th.Status() == vm.ThreadOK && tc.isIdleBase() && f.stackLen() > 0
 		if isFresh {
 			fn = f.pop()
 		}
@@ -1140,6 +1271,9 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 		} else {
 			results, yielded, err = s.Resume(tc.th, args...)
 		}
+		// Resuming tc.th may push/pop/recycle suspended cFrames on tc.frames;
+		// always re-fetch the current top frame before pushing results or errors.
+		f = tc.topFrame()
 		if err != nil {
 			if vm.IsUncatchableError(err) {
 				// Propagate uncatchable cancellation / instruction limit through the caller's
@@ -1200,7 +1334,7 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 		}
 
 	case opIsYieldable:
-		if tc.th != nil && tc.th.IsYieldable() {
+		if tc.th != nil && tc.th.IsYieldable() && (tc.hdr == nil || tc.hdr.nonYieldDepth == 0) {
 			req.r0 = 1
 		}
 
@@ -1334,6 +1468,10 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 		}
 
 	case opToClose:
+		if f.suspended {
+			failFrame(f, req, fmt.Errorf("invalid to-be-closed slot"))
+			return
+		}
 		kind, pos := f.resolveIndex(int(int64(req.a0)))
 		if kind != 0 {
 			failFrame(f, req, fmt.Errorf("invalid to-be-closed slot"))
@@ -1371,6 +1509,9 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 		}
 
 	case opCloseSlot:
+		if f.suspended {
+			return
+		}
 		kind, pos := f.resolveIndex(int(int64(req.a0)))
 		if kind != 0 {
 			return
@@ -1635,11 +1776,16 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 			hFrame.prevBase = h.base
 			hFrame.prevTop = h.top
 			hFrame.prevTBC = h.tbcCount
+			hFrame.vmFrameIdx = -1
 			hFrame.closure = vm.NilValue()
 			hFrame.pendingErr = nil
 			hFrame.tbc = hFrame.tbc[:0]
 			hFrame.strArena = 0
 			hFrame.hasBase = false
+			hFrame.suspended = false
+			hFrame.isHook = true
+			hFrame.hookYielded = false
+			hFrame.hookEvent = event
 			if int(h.top)+32 > int(h.stackCap) {
 				if !cStackGrow(hookTC.cHandle, 32) {
 					hookTC.recycleFrame(hFrame)
@@ -1649,12 +1795,15 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 			h.base = h.top
 			h.top = h.base
 			h.tbcCount = 0
+			hFrame.frameBase = h.base
+			hFrame.savedTop = h.top
 			hookTC.frames = append(hookTC.frames, hFrame)
 			frameIdx := int32(s.FrameIndexAtLevel(th, 0))
 			runtime.LockOSThread()
 			cInvokeHook(hookTC.cHandle, hookPtr, int32(event), int32(line), frameIdx)
 			runtime.UnlockOSThread()
 			err = hFrame.pendingErr
+			hookYielded := hFrame.hookYielded
 			if err == nil && len(hFrame.tbc) > 0 {
 				err = hFrame.closeTBCFrom(s, 0, vm.NilValue(), false)
 			} else if err != nil && !vm.IsUncatchableError(err) && len(hFrame.tbc) > 0 {
@@ -1672,11 +1821,10 @@ func dispatchOp(tc *threadCtx, b *bridge, s *vm.State, f *cFrame, op uintptr, re
 				}
 			}
 			hFrame.releaseStrings()
-			h.base = hFrame.prevBase
-			h.top = hFrame.prevTop
-			h.tbcCount = hFrame.prevTBC
-			hookTC.frames = hookTC.frames[:len(hookTC.frames)-1]
-			hookTC.recycleFrame(hFrame)
+			hookTC.popFrame(hFrame)
+			if err == nil && hookYielded {
+				return vm.ErrHookYield
+			}
 			return err
 		}, hookPtr, mask, count)
 

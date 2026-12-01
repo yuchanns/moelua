@@ -66,11 +66,10 @@ All 5 extensions below were compiled directly from unmodified upstream C sources
 
 ## Compatibility Boundaries
 
-The bridge implements the standard Lua 5.5.1 C API and `lauxlib` ABI, with three intentional architectural boundaries:
+The bridge implements the standard Lua 5.5.1 C API and `lauxlib` ABI (including stackless C continuations `lua_yieldk` / `lua_callk` / `lua_pcallk`, line/count C hook yields, and idle main-thread `lua_resume`), with two intentional Go-runtime architectural boundaries:
 
-1. **Yielding across C call boundaries (`lua_yieldk` / `lua_callk` / `lua_pcallk`)**: C continuation functions (`lua_KFunction`) are not supported; attempting to yield from inside a C call frame raises `"attempt to yield across a C-call boundary"`.
-2. **Lua `io.open` handles vs C `FILE*` (`LUA_FILEHANDLE`)**: MoeLua's standard `io` library is pure Go (`*os.File`) so the root module stays `CGO_ENABLED=0` and supports Go `WithOutput`/`WithErrorOutput` redirection. C extensions that cast a Lua `io.open` handle to `luaL_Stream*` / `FILE*` (for example `lfs.lock`, `lfs.unlock`, or `lfs.setmode` in `luafilesystem`) fail `luaL_checkudata(..., LUA_FILEHANDLE)`. Path-based APIs and C extensions that manage files directly in C (such as `pb.loadfile`, `lfs.dir`, `lfs.attributes`) are unaffected.
-3. **Custom allocators (`lua_setallocf`)**: intercepts C-side and `lauxlib` allocations (such as `luaL_Buffer` growth boxes), not Go Arena VM object allocations.
+1. **Lua `io.open` handles vs C `FILE*` (`LUA_FILEHANDLE`)**: MoeLua's standard `io` library is pure Go (`*os.File`) so the root module stays `CGO_ENABLED=0` and supports Go `WithOutput`/`WithErrorOutput` redirection. C extensions that cast a Lua `io.open` handle to `luaL_Stream*` / `FILE*` (for example `lfs.lock`, `lfs.unlock`, or `lfs.setmode` in `luafilesystem`) fail `luaL_checkudata(..., LUA_FILEHANDLE)`. Path-based APIs and C extensions that manage files directly in C (such as `pb.loadfile`, `lfs.dir`, `lfs.attributes`) are unaffected.
+2. **Custom allocators (`lua_setallocf`)**: intercepts C-side and `lauxlib` allocations (such as `luaL_Buffer` growth boxes), not Go Arena VM object allocations.
 
 ## Platform Notes
 
