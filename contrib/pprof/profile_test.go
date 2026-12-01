@@ -124,7 +124,7 @@ local n=outer();return n
 				}
 			}
 			if cpuNS <= 0 || !hot || !deep {
-				t.Fatalf("cpu=%d hot=%v nested stack=%v: %+v", cpuNS, hot, deep, p.Function)
+				t.Fatalf("cpu=%d hot=%v nested stack=%v\nraw profile:\n%s\nenriched profile:\n%s", cpuNS, hot, deep, raw, p)
 			}
 			t.Logf("%s: %d distinct stacks, %.2f ms native CPU", name, len(p.Sample), float64(cpuNS)/1e6)
 		})
