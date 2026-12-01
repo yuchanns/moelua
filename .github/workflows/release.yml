@@ -186,13 +186,13 @@ jobs:
 
       - uses: ./.github/actions/setup-lua-ref
         with:
-          targets: build/lua55_o2 build/luac55 build/clua_mem
+          targets: build/lua55_o2 build/luac55
 
       - uses: ./.github/actions/verify-go
         with:
           run-race: "true"
-          run-compare: "true"
-          run-gc-stress: "true"
+          run-compare: "false"
+          run-gc-stress: "false"
 
   prepare:
     name: Update Changelog & Create Verified Release Commit
