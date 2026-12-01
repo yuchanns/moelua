@@ -24,6 +24,14 @@ runs:
         CGO_ENABLED: "0"
       run: go build ./... ./cmd/moelua/...
 
+    - name: Real terminal REPL (interpreter and JIT)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        go build -o "$RUNNER_TEMP/moelua-pty" ./cmd/moelua
+        python3 cmd/moelua/repl_pty_test.py "$RUNNER_TEMP/moelua-pty"
+
+
     - name: Vet
       shell: bash
       run: go vet ./... ./cmd/moelua/...
@@ -57,12 +65,6 @@ runs:
       shell: bash
       run: go test -race -count=1 ./... ./cmd/moelua/...
 
-    - name: Real terminal REPL (interpreter and JIT)
-      if: runner.os != 'Windows'
-      shell: bash
-      run: |
-        go build -o "$RUNNER_TEMP/moelua-pty" ./cmd/moelua
-        python3 cmd/moelua/repl_pty_test.py "$RUNNER_TEMP/moelua-pty"
 
     - name: Verify standalone CLI module
       shell: bash

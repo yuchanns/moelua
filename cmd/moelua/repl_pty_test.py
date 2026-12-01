@@ -128,7 +128,7 @@ def check(binary, args):
         session.send("\x04")
         assert session.wait_exit() == 0
         restored = termios.tcgetattr(session.slave)
-        assert restored == session.original, "terminal attributes were not restored"
+        assert restored == session.original, f"terminal attributes differ: before={session.original!r}; after={restored!r}"
         print("PASS real PTY:", " ".join(args) or "interpreter", flush=True)
     finally:
         session.close()
