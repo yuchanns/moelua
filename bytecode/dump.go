@@ -406,7 +406,7 @@ func (d *dumper) writeDebug(p *Proto) error {
 			return d.err
 		}
 		lv := p.LocVars[i]
-		if lv.Name == "" {
+		if lv.Name == "" && !lv.EmptyName {
 			d.writeNullString()
 		} else if err := d.writeString(lv.Name); err != nil {
 			return err
@@ -430,7 +430,7 @@ func (d *dumper) writeDebug(p *Proto) error {
 		if d.err != nil {
 			return d.err
 		}
-		if p.Upvalues[i].Name == "" {
+		if p.Upvalues[i].Name == "" && !p.Upvalues[i].EmptyName {
 			d.writeNullString()
 		} else if err := d.writeString(p.Upvalues[i].Name); err != nil {
 			return err

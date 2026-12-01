@@ -158,6 +158,7 @@ func (s *State) takeYieldVals(co *Thread) []Value {
 }
 
 func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
+	s.lastResumeErrIsMem = false
 	if co == s.cur() || co.closing {
 		return false, []Value{StringValue(s.intern.Intern("cannot resume non-suspended coroutine"))}, nil
 	}
@@ -685,6 +686,7 @@ runCoro:
 			return false, nil, err
 		}
 		ev := s.runtimeErrorToValue(co, err)
+		s.lastResumeErrIsMem = isMemError(err)
 		co.status = ThreadDead
 		co.clearUnusedRefs(s)
 		co.errObj = ev
@@ -776,7 +778,7 @@ func nativeCoroRunning(s *State, _ []Value) ([]Value, error) {
 
 func nativeCoroIsYieldable(s *State, args []Value) ([]Value, error) {
 	th := s.cur()
-	if len(args) >= 1 && !args[0].IsNil() {
+	if len(args) >= 1 {
 		if !args[0].IsThread() {
 			return nil, fmt.Errorf("bad argument #1 to 'isyieldable' (thread expected, got %s)", s.objTypeName(args[0]))
 		}
@@ -824,6 +826,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				return nil, uerr
 			}
 			if !ok {
+				errIsMem := s.lastResumeErrIsMem
 				var errVal Value
 				if len(res) > 0 {
 					errVal = res[0]
@@ -834,11 +837,17 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 					co.closing = true
 					co.hookYielded = false
 					co.nframe = 0
-					errVal, _, _ = co.closeAllSync(s, 0, errVal, true)
+					errVal, _, _, errIsMem = co.closeAllSyncWithKind(s, 0, errVal, true, errIsMem)
 					co.closing = false
 					co.status = ThreadDead
 					co.clearDeadRefs(s)
 					co.errObj = NilValue()
+					if s.abortErr != nil {
+						return nil, s.abortErr
+					}
+				}
+				if errIsMem {
+					return nil, &LuaError{Val: errVal, isMemErr: true}
 				}
 				if errVal.IsString() {
 					if where := s.errorWhere(1); where != "" {
@@ -864,7 +873,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 
 func nativeCoroClose(s *State, args []Value) ([]Value, error) {
 	co := s.cur()
-	if len(args) >= 1 && !args[0].IsNil() {
+	if len(args) >= 1 {
 		if !args[0].IsThread() {
 			return nil, fmt.Errorf("bad argument #1 to 'close' (thread expected, got %s)", s.objTypeName(args[0]))
 		}

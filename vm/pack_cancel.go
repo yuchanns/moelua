@@ -528,7 +528,7 @@ func vmPackPosRelatI(pos int64, l int) int {
 	if pos == 0 {
 		return 1
 	}
-	if -pos > int64(l) {
+	if pos < -int64(l) {
 		return 1
 	}
 	return l + int(pos) + 1

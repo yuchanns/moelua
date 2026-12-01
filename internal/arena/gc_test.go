@@ -840,7 +840,9 @@ func TestGCAtomicHooksAndAuxBytesAccounting(t *testing.T) {
 	order = order[:0]
 	deadObj = allocAux(512)
 	finObj = arena.NullRef
-	c.StepBytes(1)
+	if finished := c.StepBytes(0); finished {
+		t.Fatalf("generational minor StepBytes(0) should return false (state stays GCSPropagate, matching Lua 5.5.1)")
+	}
 	if !preSweepSaw.deadWhite || !preSweepSaw.deadStillLive || preSweepSaw.rootWhite {
 		t.Fatalf("generational PreSweep invariant violated: %+v", preSweepSaw)
 	}
@@ -1172,8 +1174,11 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 
 		// Resume minor GC cleanly -> youngLive survives (BarrierBack grayAgain preserved!), deadYoung is collected!
 		cancelTrv = false
-		if finished := c.StepBytes(0); !finished {
-			t.Fatalf("resumed generational minor StepBytes reported finished=false")
+		if finished := c.StepBytes(0); finished {
+			t.Fatalf("resumed generational minor StepBytes(0) reported finished=true (expected false in GCSPropagate)")
+		}
+		if err := c.CancelErr(); err != nil {
+			t.Fatalf("unexpected cancel error on resumed minor StepBytes(0): %v", err)
 		}
 		if !a.IsLive(root) || !a.IsLive(child) || !a.IsLive(youngLive) {
 			t.Fatalf("resumed minor GC lost reachable object: root=%v child=%v youngLive=%v",
@@ -1232,7 +1237,12 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 
 		// Step into GCSPropagate and cancel parent's Traverse before it marks child.
 		cancelTrv = true
-		c.StepBytes(128)
+		for range 10 {
+			c.StepBytes(0)
+			if c.HasCancelErr() {
+				break
+			}
+		}
 		if !errors.Is(c.CancelErr(), errCanceled) {
 			t.Fatalf("expected cancel error from interrupted incremental Traverse")
 		}
@@ -1241,7 +1251,7 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 		cancelTrv = false
 		finished := false
 		for range 100 {
-			if c.StepBytes(128) {
+			if c.StepBytes(0) {
 				finished = true
 				break
 			}
@@ -1324,7 +1334,7 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 				// Cancel inside the late atomic callback via incremental StepBytes.
 				cancelNow = true
 				for range 50 {
-					c.StepBytes(128)
+					c.StepBytes(0)
 					if c.HasCancelErr() {
 						break
 					}
@@ -1403,7 +1413,7 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 		// Drive into atomic where weakValRoot is discovered by MarkAtomicRoots and AfterGrayAgain cancels.
 		cancelAfter = true
 		for range 50 {
-			c.StepBytes(128)
+			c.StepBytes(0)
 			if c.HasCancelErr() {
 				break
 			}
@@ -1423,7 +1433,7 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 		cancelAfter = false
 		finished := false
 		for range 100 {
-			if c.StepBytes(128) {
+			if c.StepBytes(0) {
 				finished = true
 				break
 			}
@@ -1484,8 +1494,11 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 
 		// Clear cancellation and resume -> remaining finalizers [2, 1] must still run in LIFO order.
 		cancelOnFirst = false
-		if finished := c.StepBytes(0); !finished {
-			t.Fatalf("expected resumed generational StepBytes to finish")
+		if finished := c.StepBytes(0); finished {
+			t.Fatalf("expected resumed generational minor StepBytes(0) to return false in GCSPropagate")
+		}
+		if err := c.CancelErr(); err != nil {
+			t.Fatalf("unexpected cancel error on resumed generational StepBytes(0): %v", err)
 		}
 		if !slices.Equal(finOrder, []uint32{3, 2, 1}) {
 			t.Fatalf("expected all 3 finalizers in LIFO order [3 2 1], got %v", finOrder)

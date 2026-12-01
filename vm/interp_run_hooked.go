@@ -877,7 +877,7 @@ reloadFrame:
 		case bytecode.OP_TFORCALL:
 			fn := regs[a]
 			c := int(uint8(w >> bytecode.PosC))
-			if OptimizeEnabled && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() && th.hookMask&(HookMaskCall|HookMaskRet) == 0 {
+			if OptimizeEnabled && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() && th.hookMask == 0 && s.insnLimit <= 0 {
 				t := s.asTable(regs[a+1])
 				if !t.hasMeta() && regs[a+3].IsInt() {
 					ni := regs[a+3].Int() + 1

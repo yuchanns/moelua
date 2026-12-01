@@ -1047,6 +1047,8 @@ func (c *a64Baseline) emitEQ(ipc int, w bytecode.Instruction) {
 	c.emitFusedCond(ipc, w, arm64.EQ)
 
 	c.a.Bind(lNotEqBits)
+	c.a.CMPImm(arm64.X1, uint32(tagFrozenString))
+	c.a.BCond(arm64.EQ, c.cold(ipc))
 	c.a.CMPImm(arm64.X1, uint32(tagString))
 	c.a.BCond(arm64.EQ, c.cold(ipc))
 	c.a.CMPImm(arm64.X1, uint32(tagTable))

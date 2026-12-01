@@ -558,7 +558,8 @@ func RawEqual(a, b Value) bool {
 }
 
 // RawEqual implements Lua 5.5 rawequal(a, b) for Values owned by this State
-// (exact int/float cross-equality, NaN != NaN, and content equality for long strings).
+// (exact int/float cross-equality, NaN != NaN, and content equality for long strings,
+// including frozen template long strings vs dynamic long strings).
 func (s *State) RawEqual(a, b Value) bool {
 	if a.tag == b.tag {
 		if a.IsFloat() {
@@ -567,7 +568,7 @@ func (s *State) RawEqual(a, b Value) bool {
 		if a.bits == b.bits {
 			return true
 		}
-		if a.tag == tagString {
+		if a.IsString() {
 			sa, sb := s.asString(a), s.asString(b)
 			if sa.IsShort() || sb.IsShort() {
 				return false
@@ -575,6 +576,13 @@ func (s *State) RawEqual(a, b Value) bool {
 			return sa.Len == sb.Len && sa.Str() == sb.Str()
 		}
 		return false
+	}
+	if a.IsString() && b.IsString() {
+		sa, sb := s.asString(a), s.asString(b)
+		if sa.IsShort() || sb.IsShort() {
+			return false
+		}
+		return sa.Len == sb.Len && sa.Str() == sb.Str()
 	}
 	if a.IsInt() && b.IsFloat() {
 		return eqIntFloat(a.Int(), b.Float())

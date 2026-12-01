@@ -310,10 +310,10 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			if pc+1 >= n || p.Code[pc+1].Op() != OP_EXTRAARG {
 				return fmt.Errorf("verify: pc %d NEWTABLE missing EXTRAARG", pc)
 			}
-			if inst.VB() > 24 {
+			if inst.VB() > 31 {
 				return fmt.Errorf("verify: pc %d NEWTABLE vB=%d too large", pc, inst.VB())
 			}
-			if inst.K() && p.Code[pc+1].Ax() > (1<<18) {
+			if inst.K() && p.Code[pc+1].Ax() > (1<<20)-1 {
 				return fmt.Errorf("verify: pc %d NEWTABLE Ax=%d too large", pc, p.Code[pc+1].Ax())
 			}
 			isExtraArg[pc+1] = true
@@ -472,6 +472,9 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			if pc+1 >= n || p.Code[pc+1].Op() != OP_TFORLOOP {
 				return fmt.Errorf("verify: pc %d TFORCALL not followed by TFORLOOP", pc)
 			}
+			if p.Code[pc+1].A() != inst.A() {
+				return fmt.Errorf("verify: pc %d TFORCALL A=%d != TFORLOOP A=%d", pc, inst.A(), p.Code[pc+1].A())
+			}
 		case OP_TFORLOOP:
 			if inst.A()+3 >= maxStack {
 				return fmt.Errorf("verify: pc %d TFORLOOP A=%d out of maxstack %d", pc, inst.A(), maxStack)
@@ -590,9 +593,13 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 	}
 
 	// Second pass (M1): verify NO control-flow target or skip-1 fallthrough lands on EXTRAARG or unpaired MMBIN*.
+	hasVarargPrep := n > 0 && p.Code[0].Op() == OP_VARARGPREP
 	checkTarget := func(pc int, op OpCode, target int) error {
 		if target < 0 || target >= n {
 			return fmt.Errorf("verify: pc %d %s target %d out of [0,%d)", pc, OpNames[op], target, n)
+		}
+		if hasVarargPrep && target == 0 {
+			return fmt.Errorf("verify: pc %d %s jumps to VARARGPREP at pc 0", pc, OpNames[op])
 		}
 		if isExtraArg[target] {
 			return fmt.Errorf("verify: pc %d %s lands on EXTRAARG at %d", pc, OpNames[op], target)

@@ -134,14 +134,21 @@ func (s *State) fireCallHook(th *Thread, ci, nargs, nparams, entryDepth int) (bo
 }
 
 // fireLuaCallHook triggers a Lua "call" hook for the newly pushed Lua frame at th.frames[th.nframe-1].
+// For vararg functions starting with OP_VARARGPREP, the hook is deferred until OP_VARARGPREP
+// completes (matching Lua 5.5.1 lvm.c:1961-1968 so debug.getlocal(2, -1) and ...t are visible).
 func (s *State) fireLuaCallHook(th *Thread, cl *Closure, nargs int) error {
 	if th.hookMask&HookMaskCall == 0 || th.inHook || th.suppressHook {
 		return nil
 	}
-	nt := min(nargs, int(s.boundProtoOf(cl).numParams))
+	bp := s.boundProtoOf(cl)
+	nt := min(nargs, int(bp.numParams))
 	cf := &th.framesSlice(s.arena)[th.nframe-1]
+	cf.dirty = true
 	cf.ftransfer = 1
 	cf.ntransfer = uint16(nt)
+	if bp.isVararg && len(bp.proto.Code) > 0 && bp.proto.Code[0].Op() == bytecode.OP_VARARGPREP {
+		return nil
+	}
 	return s.fireHook(th, HookCall, -1)
 }
 
@@ -196,6 +203,12 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 	if th.hook.IsNil() {
 		return nil
 	}
+	// Match PUC-Rio ldblib.c:hookf: read the current Lua hook function from registry._HOOKKEY[th]
+	// on every event, and only invoke it when it is a function.
+	hookFn := s.lookupLuaHook(th)
+	if !hookFn.IsFunction() {
+		return nil
+	}
 	eventName := event.String()
 	lineVal := NilValue()
 	if event == HookLine && line >= 0 {
@@ -207,8 +220,8 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		th.nny--
 		th.inHook = false
 	}()
-	if th.hook.IsClosure() {
-		cl := s.asClosure(th.hook)
+	if hookFn.IsClosure() {
+		cl := s.asClosure(hookFn)
 		bp := s.boundProtoOf(cl)
 		savedTop := th.top
 		base := th.top
@@ -223,12 +236,12 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 			}
 		}
 		funcIdx := base
-		if err := s.ensureStackWithRoots(th, funcIdx+3+int(bp.maxStack)+8, lineVal, nil); err != nil {
+		if err := s.ensureStackWithRoots(th, funcIdx+3+int(bp.maxStack)+8, hookFn, []Value{lineVal}); err != nil {
 			th.top = savedTop
 			return err
 		}
 		stack := th.stackSlice(s.arena)
-		stack[funcIdx] = th.hook
+		stack[funcIdx] = hookFn
 		stack[funcIdx+1] = StringValue(s.intern.Intern(eventName))
 		stack[funcIdx+2] = lineVal
 		th.top = funcIdx + 3
@@ -277,6 +290,6 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		th.top = savedTop
 		return nil
 	}
-	_, err := s.callOnThread(th, th.hook, []Value{StringValue(s.intern.Intern(eventName)), lineVal})
+	_, err := s.callOnThread(th, hookFn, []Value{StringValue(s.intern.Intern(eventName)), lineVal})
 	return err
 }

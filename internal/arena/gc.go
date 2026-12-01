@@ -1599,8 +1599,12 @@ func (c *Collector) Step() {
 	}
 }
 
-// StepBytes performs an explicit GC step sized by stepBytes (matching collectgarbage("step", n)).
-// Returns true if the step finished a collection cycle.
+// StepBytes performs an explicit GC step (matching Lua 5.5.1 lapi.c:LUA_GCSTEP):
+//   - stepBytes <= 0 forces one basic step immediately;
+//   - stepBytes > 0 advances GC debt by stepBytes and runs one basic step only when debt
+//     reaches the threshold, using the configured ParamStepSize (never passing small n
+//     directly into incStep where n/8 == 0 would trigger a full collection);
+//   - returns true iff work was performed and the collector ended in GCSPause.
 func (c *Collector) StepBytes(stepBytes int64) bool {
 	if c.inGC || c.inFinalizer || c.closing {
 		return false
@@ -1608,7 +1612,25 @@ func (c *Collector) StepBytes(stepBytes int64) bool {
 	c.inGC = true
 	c.cancelErr = nil
 	defer func() { c.inGC = false }()
-	if c.mode == ModeGenMinor {
+	if stepBytes <= 0 {
+		if c.debt < c.debtThresh {
+			c.debt = c.debtThresh
+		}
+	} else {
+		if c.debt <= math.MaxInt64-stepBytes {
+			c.debt += stepBytes
+		} else {
+			c.debt = math.MaxInt64
+		}
+	}
+	if c.debt < c.debtThresh {
+		return false
+	}
+	switch c.mode {
+	case ModeIncremental, ModeGenMajor:
+		stepSize := ApplyGCParam(c.params[ParamStepSize], 100)
+		c.incStep(stepSize)
+	case ModeGenMinor:
 		c.youngCollection()
 		if c.cancelErr != nil {
 			return false
@@ -1616,12 +1638,11 @@ func (c *Collector) StepBytes(stepBytes int64) bool {
 		if c.mode == ModeGenMinor {
 			c.setMinorDebt()
 		}
-		return true
 	}
-	if stepBytes <= 0 {
-		stepBytes = ApplyGCParam(c.params[ParamStepSize], 100)
+	if c.cancelErr != nil {
+		return false
 	}
-	return c.incStep(stepBytes)
+	return c.state == GCSPause
 }
 
 // Full executes a complete garbage collection cycle (matching luaC_fullgc).

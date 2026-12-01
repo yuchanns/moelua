@@ -1405,37 +1405,33 @@ func TestCodexReviewRound6VMRegressions(t *testing.T) {
 		}
 	})
 
-	// 2. table.sort roots buffered elements across __index, comparator, and __newindex GC cycles.
+	// 2. table.sort roots in-flight elements across __index, comparator, and __newindex GC cycles.
 	t.Run("table_sort_roots_elements_across_callbacks", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
-			local fin = 0
-			local written = {}
+			local store = { { v = 30 }, { v = 10 }, { v = 20 } }
 			local proxy = setmetatable({}, {
-				__len = function() return 3 end,
+				__len = function() return #store end,
 				__index = function(_, i)
-					if i == 1 then
-						return setmetatable({ v = 30 }, { __gc = function() fin = fin + 1 end })
-					elseif i == 2 then
-						collectgarbage("collect")
-						return setmetatable({ v = 10 }, { __gc = function() fin = fin + 1 end })
-					else
-						collectgarbage("collect")
-						return setmetatable({ v = 20 }, { __gc = function() fin = fin + 1 end })
-					end
+					collectgarbage("collect")
+					return setmetatable({ v = store[i].v, dead = false }, {
+						__gc = function(o) o.dead = true end,
+					})
 				end,
 				__newindex = function(_, i, v)
 					collectgarbage("collect")
-					written[i] = v
+					assert(not v.dead, "sort element finalized prematurely before __newindex")
+					store[i] = v
 				end,
 			})
 			table.sort(proxy, function(a, b)
 				collectgarbage("collect")
+				assert(not a.dead and not b.dead, "sort element finalized prematurely before comparator")
 				return a.v < b.v
 			end)
-			assert(fin == 0, "buffered sort elements were finalized prematurely: fin=" .. fin)
-			assert(#written == 3 and written[1].v == 10 and written[2].v == 20 and written[3].v == 30)
+			assert(#store == 3 and store[1].v == 10 and store[2].v == 20 and store[3].v == 30)
+			assert(not store[1].dead and not store[2].dead and not store[3].dead)
 			return "ok"
 		`), "=sort_gc_root")
 		if err != nil {
