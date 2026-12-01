@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.5 - 2026-12-01
+
+## What's Changed
+* fix(vm,arena,bytecode,compiler): harden JIT GC deps, thread shrinking, GC step, and Lua 5.5.1 parity by @yuchanns in https://github.com/yuchanns/moelua/pull/46
+* ci(release): skip bench/compare and GC stress during release verification by @yuchanns in https://github.com/yuchanns/moelua/pull/47
+
+
+**Full Changelog**: https://github.com/yuchanns/moelua/compare/v0.1.4...v0.1.5
+
 ## 0.1.4 - 2026-11-28
 
 ## What's Changed
