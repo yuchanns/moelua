@@ -57,12 +57,24 @@ class Session:
     def result(self, text):
         self.expect(rb"[\r\n]" + re.escape(text.encode()) + rb"\r?\n.*> ")
 
+    def wait_exit(self):
+        # Keep draining the terminal while the child restores it and exits.
+        # In particular, macOS can wait for pending PTY output to be consumed.
+        deadline = time.monotonic() + 5
+        while self.process.poll() is None:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"CLI did not exit\n{self.transcript!r}")
+            ready, _, _ = select.select([self.master], [], [], 0.05)
+            if ready:
+                self.transcript += os.read(self.master, 65536)
+        return self.process.returncode
+
     def close(self):
         if self.process.poll() is None:
             self.process.kill()
-        self.process.wait(timeout=5)
         os.close(self.master)
         os.close(self.slave)
+        self.process.wait(timeout=5)
 
 
 def check(binary, args):
@@ -106,7 +118,7 @@ def check(binary, args):
         session.send("21 * 2\r")
         session.result("42")
         session.send("\x04")
-        assert session.process.wait(timeout=5) == 0
+        assert session.wait_exit() == 0
         restored = termios.tcgetattr(session.slave)
         assert restored == session.original, "terminal attributes were not restored"
         print("PASS real PTY:", " ".join(args) or "interpreter", flush=True)
