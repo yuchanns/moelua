@@ -50,11 +50,14 @@ own goroutine at VM safepoints, targeting a 1 ms refresh. The corresponding Lua
 frames are added at the innermost VM boundary. They are **the latest snapshot,
 not an asynchronous unwind at the exact CPU interrupt**. Short calls can be
 missed; inlined JIT work belongs to its containing Lua function. Where Go records
-JIT execution as `runtime._ExternalCode`, that native frame is retained. Unrelated
+JIT execution as `runtime._ExternalCode`, that native frame is retained. Go can
+also record JIT code below its executable as an unmapped, unsymbolized address
+followed by `runtime._System` (observed on Windows); both locations are retained
+and receive the same snapshot annotation. Unrelated
 Go work, GC and profiler overhead remain visible. Independent child goroutines
 with inherited labels receive no Lua frames unless their native stack contains
-a VM boundary (or Go's opaque external-code marker).
-Go does not distinguish JIT code from other opaque external code in that marker;
+a VM boundary (or one of Go's opaque external-code forms above).
+Go does not distinguish JIT code from other opaque external code in those forms;
 an independently spawned host goroutine that inherits a Lua label and executes
 other foreign code can therefore be attributed to the inherited Lua snapshot.
 

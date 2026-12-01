@@ -164,6 +164,17 @@ func (p *nativeCPU) stop() (*wire.Profile, error) {
 // Newly spawned host goroutines inherit Go labels. Their independent work must
 // not be attributed to Lua merely because they inherited our snapshot ID.
 func luaBoundary(s *wire.Sample) int {
+	// sigprof keeps a raw PC instead of _ExternalCode when the unknown code is
+	// below the Go executable's etext, as with Windows JIT allocations. Its
+	// fallback stack is exactly [unknown PC, runtime._System]. Keep both native
+	// locations and insert the snapshot at the same boundary as _ExternalCode.
+	if len(s.Location) == 2 && unmappedNativePC(s.Location[0]) {
+		for _, line := range s.Location[1].Line {
+			if line.Function != nil && line.Function.Name == "runtime._System" {
+				return 0
+			}
+		}
+	}
 	for i, loc := range s.Location {
 		for _, line := range loc.Line {
 			if line.Function == nil {
@@ -176,4 +187,16 @@ func luaBoundary(s *wire.Sample) int {
 		}
 	}
 	return -1
+}
+
+func unmappedNativePC(loc *wire.Location) bool {
+	if loc.Address == 0 || loc.Mapping != nil {
+		return false
+	}
+	for _, line := range loc.Line {
+		if line.Function != nil && (line.Function.Name != "" || line.Function.Filename != "") {
+			return false
+		}
+	}
+	return true
 }
