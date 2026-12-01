@@ -22,27 +22,35 @@ runs:
       shell: bash
       env:
         CGO_ENABLED: "0"
-      run: go build ./...
+      run: go build ./... ./cmd/moelua/...
+
+    - name: Real terminal REPL (interpreter and JIT)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        go build -o "$RUNNER_TEMP/moelua-pty" ./cmd/moelua
+        python3 cmd/moelua/repl_pty_test.py "$RUNNER_TEMP/moelua-pty"
+
 
     - name: Vet
       shell: bash
-      run: go vet ./...
+      run: go vet ./... ./cmd/moelua/...
 
     - name: Test (default opt + intnil)
       shell: bash
-      run: go test -count=1 ./...
+      run: go test -count=1 ./... ./cmd/moelua/...
 
     - name: Test (-tags moeluaregcheck)
       shell: bash
-      run: go test -tags moeluaregcheck -count=1 ./...
+      run: go test -tags moeluaregcheck -count=1 ./... ./cmd/moelua/...
 
     - name: Test (-tags moeluafloatnil)
       shell: bash
-      run: go test -tags moeluafloatnil -count=1 ./...
+      run: go test -tags moeluafloatnil -count=1 ./... ./cmd/moelua/...
 
     - name: Test (-tags moeluafaithful)
       shell: bash
-      run: go test -tags moeluafaithful -count=1 ./...
+      run: go test -tags moeluafaithful -count=1 ./... ./cmd/moelua/...
 
     - name: Test (-tags moeluanojit)
       shell: bash
@@ -55,7 +63,16 @@ runs:
     - name: Test (-race)
       if: inputs.run-race == 'true' && runner.os != 'Windows'
       shell: bash
-      run: go test -race -count=1 ./...
+      run: go test -race -count=1 ./... ./cmd/moelua/...
+
+
+    - name: Verify standalone CLI module
+      shell: bash
+      working-directory: cmd/moelua
+      env:
+        GOWORK: "off"
+        CGO_ENABLED: "0"
+      run: go build ./...
 
     - name: Cross-engine benchmark harness compile check (Windows)
       if: inputs.run-compare == 'true' && runner.os == 'Windows'

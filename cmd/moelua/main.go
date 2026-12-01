@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/chzyer/readline"
 	"github.com/yuchanns/moelua/vm"
 )
 
@@ -468,15 +469,26 @@ func hasLeadingLocalKeyword(line string) bool {
 
 func (c *cliState) doREPL(noEnv bool) {
 	s := c.s
+	input, err := newREPLInput(s)
+	if err != nil {
+		lMessage("", err.Error())
+		return
+	}
+	if input.editor != nil {
+		defer input.editor.Close()
+	}
 	if !noEnv {
 		if rl, ok := os.LookupEnv("LUA_READLINELIB"); ok && rl != "" {
 			// Match lua.c:531-533: emitted via lua_warning (visible only when warnings are on).
 			s.EmitWarning(fmt.Sprintf("unable to load readline library '%s'", rl))
 		}
 	}
+repl:
 	for {
-		fmt.Fprint(os.Stdout, getPrompt(s, true))
-		line, err := s.ReadStdinLine()
+		line, err := input.readLine(getPrompt(s, true))
+		if errors.Is(err, readline.ErrInterrupt) {
+			continue
+		}
 		if err != nil && line == "" {
 			fmt.Fprintln(os.Stdout)
 			return
@@ -496,8 +508,10 @@ func (c *cliState) doREPL(noEnv bool) {
 				if lerr == nil || !isIncompleteError(lerr) {
 					break
 				}
-				fmt.Fprint(os.Stdout, getPrompt(s, false))
-				more, rerr := s.ReadStdinLine()
+				more, rerr := input.readLine(getPrompt(s, false))
+				if errors.Is(rerr, readline.ErrInterrupt) {
+					continue repl
+				}
 				if rerr != nil && more == "" {
 					break
 				}

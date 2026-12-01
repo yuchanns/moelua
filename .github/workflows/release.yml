@@ -3,6 +3,12 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
+      module:
+        description: Module to release independently
+        required: true
+        type: choice
+        options: [core, cmd/moelua]
+        default: core
       version:
         description: Go SemVer version without leading v (e.g. 0.1.0 or 0.1.0-rc.1)
         required: true
@@ -25,6 +31,7 @@ jobs:
     name: Plan Release
     runs-on: ubuntu-latest
     outputs:
+      changelog: ${{ steps.validate.outputs.changelog }}
       version: ${{ steps.plan.outputs.version }}
       base_version: ${{ steps.plan.outputs.base_version }}
       tag: ${{ steps.plan.outputs.tag }}
@@ -38,6 +45,7 @@ jobs:
         id: validate
         env:
           RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_MODULE: ${{ inputs.module }}
           TARGET_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
@@ -59,7 +67,15 @@ jobs:
           base_version="${RELEASE_VERSION%%-*}"
           echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
           echo "base_version=$base_version" >> "$GITHUB_OUTPUT"
-          echo "tag=v$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          if [ "$RELEASE_MODULE" = "core" ]; then
+            echo "tag=v$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+            echo "tag_prefix=" >> "$GITHUB_OUTPUT"
+            echo "changelog=CHANGELOG.md" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=cmd/moelua/v$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+            echo "tag_prefix=cmd/moelua/" >> "$GITHUB_OUTPUT"
+            echo "changelog=cmd/moelua/CHANGELOG.md" >> "$GITHUB_OUTPUT"
+          fi
           echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release branch
@@ -76,6 +92,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.validate.outputs.version }}
           BASE_VERSION: ${{ steps.validate.outputs.base_version }}
           RELEASE_TAG: ${{ steps.validate.outputs.tag }}
+          TAG_PREFIX: ${{ steps.validate.outputs.tag_prefix }}
           IS_PRERELEASE: ${{ steps.validate.outputs.is_prerelease }}
         run: |
           set -euo pipefail
@@ -142,14 +159,15 @@ jobs:
           source_commit = os.environ["SOURCE_COMMIT"]
           base_ver = tuple(int(x) for x in os.environ["BASE_VERSION"].split("."))
           release_tag = os.environ["RELEASE_TAG"]
+          prefix = os.environ["TAG_PREFIX"]
           tags = subprocess.check_output(
-              ["git", "tag", "--merged", source_commit, "-l", "v*", "--sort=-v:refname"],
+              ["git", "tag", "--merged", source_commit, "-l", prefix + "v*", "--sort=-v:refname"],
               text=True,
           ).splitlines()
           for t in tags:
               if t == release_tag:
                   continue
-              m = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", t)
+              m = re.fullmatch(re.escape(prefix) + r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", t)
               if m and tuple(int(x) for x in m.groups()) < base_ver:
                   print(t)
                   break
@@ -189,10 +207,32 @@ jobs:
           targets: build/lua55_o2 build/luac55
 
       - uses: ./.github/actions/verify-go
+        if: inputs.module == 'core'
         with:
           run-race: "true"
           run-compare: "false"
           run-gc-stress: "false"
+
+      - name: Verify published-core CLI build and tests
+        if: inputs.module == 'cmd/moelua'
+        working-directory: cmd/moelua
+        env:
+          GOWORK: "off"
+          CGO_ENABLED: "0"
+        run: |
+          go build ./...
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Verify released CLI terminal behavior
+        if: inputs.module == 'cmd/moelua' && runner.os != 'Windows'
+        working-directory: cmd/moelua
+        env:
+          GOWORK: "off"
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$RUNNER_TEMP/moelua-pty" .
+          python3 repl_pty_test.py "$RUNNER_TEMP/moelua-pty"
 
   prepare:
     name: Update Changelog & Create Verified Release Commit
@@ -219,6 +259,7 @@ jobs:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
           IS_PRERELEASE: ${{ needs.plan.outputs.is_prerelease }}
           RELEASE_BRANCH: ${{ github.ref_name }}
+          CHANGELOG_PATH: ${{ needs.plan.outputs.changelog }}
           SOURCE_COMMIT: ${{ needs.plan.outputs.source_commit }}
           PREVIOUS_TAG: ${{ needs.plan.outputs.previous_tag }}
           MODE: ${{ needs.plan.outputs.mode }}
@@ -234,6 +275,7 @@ jobs:
             const sourceCommit = process.env.SOURCE_COMMIT;
             const previousTag = process.env.PREVIOUS_TAG;
             const mode = process.env.MODE;
+            const changelogPath = process.env.CHANGELOG_PATH;
 
             const generated = await github.rest.repos.generateReleaseNotes({
               ...context.repo,
@@ -259,8 +301,8 @@ jobs:
                 'and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).',
                 '',
               ].join('\n');
-              const changelog = fs.existsSync('CHANGELOG.md')
-                ? fs.readFileSync('CHANGELOG.md', 'utf8')
+              const changelog = fs.existsSync(changelogPath)
+                ? fs.readFileSync(changelogPath, 'utf8')
                 : defaultHeader;
               if (!changelog.includes('## ' + version + ' - ')) {
                 const heading = '## ' + version + ' - ' + new Date().toISOString().slice(0, 10);
@@ -269,13 +311,13 @@ jobs:
                 const updated = index >= 0
                   ? changelog.slice(0, index + 1) + entry + '\n' + changelog.slice(index + 1)
                   : changelog.trimEnd() + '\n\n' + entry;
-                fs.writeFileSync('CHANGELOG.md', updated, 'utf8');
+                fs.writeFileSync(changelogPath, updated, 'utf8');
               }
             }
 
             const changed = (await exec.getExecOutput('git', ['diff', '--name-only', '-z'], { silent: true }))
               .stdout.split('\0').filter(Boolean);
-            const untracked = (await exec.getExecOutput('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', 'CHANGELOG.md'], { silent: true }))
+            const untracked = (await exec.getExecOutput('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', changelogPath], { silent: true }))
               .stdout.split('\0').filter(Boolean);
             const filesToCommit = [...new Set([...changed, ...untracked])];
             if (filesToCommit.length === 0) {
@@ -364,6 +406,8 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
           RELEASE_COMMIT: ${{ needs.prepare.outputs.release_commit }}
+          RELEASE_MODULE: ${{ inputs.module }}
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           source_date_epoch="$(git show -s --format=%ct HEAD)"
@@ -381,7 +425,11 @@ jobs:
             echo ""
             echo "- **Tag**: \`${RELEASE_TAG}\`"
             echo "- **Commit**: \`${RELEASE_COMMIT}\`"
-            echo "- **Go install**: \`go get github.com/${GITHUB_REPOSITORY}@${RELEASE_TAG}\`"
+            if [ "$RELEASE_MODULE" = "core" ]; then
+              echo "- **Go library**: \`go get github.com/${GITHUB_REPOSITORY}@v${RELEASE_VERSION}\`"
+            else
+              echo "- **CLI**: \`go install github.com/${GITHUB_REPOSITORY}/cmd/moelua@v${RELEASE_VERSION}\`"
+            fi
             echo ""
             cat build/release/notes.md
           } >> "$GITHUB_STEP_SUMMARY"

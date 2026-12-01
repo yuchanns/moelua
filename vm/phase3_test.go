@@ -4585,7 +4585,7 @@ func TestCodexReviewRound20VMRegressions(t *testing.T) {
 			s.SetInstructionLimit(0)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
 			defer cancel()
-			time.Sleep(time.Millisecond)
+			<-ctx.Done()
 			s.SetContext(ctx)
 			_, err = s.Call(cl)
 			if !errors.Is(err, context.DeadlineExceeded) {
