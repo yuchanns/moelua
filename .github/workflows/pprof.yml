@@ -1,0 +1,53 @@
+name: Pprof adapter
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pprof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-go
+      - name: Use the core from this checkout
+        shell: bash
+        run: |
+          if [ -f go.work ]; then
+            go work use ./contrib/pprof
+          else
+            go work init . ./contrib/pprof
+          fi
+      - name: Build, vet and test the adapter
+        shell: bash
+        working-directory: contrib/pprof
+        run: |
+          go build ./...
+          go vet ./...
+          go test -count=1 ./...
+          for tag in moeluaregcheck moeluafloatnil moeluafaithful moeluanojit purego; do
+            go test -tags "$tag" -count=1 ./...
+          done
+      - name: Race detector
+        if: runner.os != 'Windows'
+        shell: bash
+        working-directory: contrib/pprof
+        run: go test -race -count=1 ./...
+      - name: Standalone module dependency
+        shell: bash
+        working-directory: contrib/pprof
+        env:
+          GOWORK: "off"
+        run: go test -count=1 ./...
