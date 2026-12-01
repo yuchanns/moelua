@@ -762,6 +762,13 @@ func (th *Thread) discardTBCAtOrAbove(s *State, level int) {
 
 // closeAllSync closes upvalues and all <close> variables >= level synchronously (used on unwind/close).
 func (th *Thread) closeAllSync(s *State, level int, errVal Value, hasErr bool) (Value, bool, bool) {
+	ev, he, raised, _ := th.closeAllSyncWithKind(s, level, errVal, hasErr, false)
+	return ev, he, raised
+}
+
+// closeAllSyncWithKind closes upvalues and all <close> variables >= level synchronously,
+// also tracking whether the resulting error is a memory error (matching ldo.c:luaD_closeprotected).
+func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr bool, errIsMem bool) (Value, bool, bool, bool) {
 	th.closeUpvals(s, level)
 	raised := false
 	prevCurRef := s.curRef
@@ -802,6 +809,7 @@ func (th *Thread) closeAllSync(s *State, level int, errVal Value, hasErr bool) (
 			th.setSyncCloseErr(s, errSlot, errVal)
 			hasErr = true
 			raised = true
+			errIsMem = false
 			continue
 		}
 		var args []Value
@@ -812,7 +820,7 @@ func (th *Thread) closeAllSync(s *State, level int, errVal Value, hasErr bool) (
 		}
 		if _, err := s.callOnThread(th, tm, args); err != nil {
 			if errors.Is(err, errYieldSentinel) {
-				return errVal, hasErr, raised
+				return errVal, hasErr, raised, errIsMem
 			}
 			if errors.Is(err, errCoroCloseSelf) {
 				if th.closing {
@@ -822,16 +830,17 @@ func (th *Thread) closeAllSync(s *State, level int, errVal Value, hasErr bool) (
 					continue
 				}
 				s.abortErr = err
-				return errVal, hasErr, raised
+				return errVal, hasErr, raised, errIsMem
 			}
 			if isUncatchableErr(err) {
 				s.abortErr = err
 				th.discardTBCAtOrAbove(s, level)
-				return errVal, hasErr, raised
+				return errVal, hasErr, raised, errIsMem
 			}
 			errVal = errorToLuaValue(s, err)
 			th.setSyncCloseErr(s, errSlot, errVal)
 			hasErr = true
+			errIsMem = isMemError(err)
 			if le, ok := err.(*LuaError); ok && le.xpHandled {
 				raised = false
 			} else {
@@ -839,7 +848,7 @@ func (th *Thread) closeAllSync(s *State, level int, errVal Value, hasErr bool) (
 			}
 		}
 	}
-	return errVal, hasErr, raised
+	return errVal, hasErr, raised, errIsMem
 }
 
 // pushLuaFrame pushes a Lua closure frame onto th's flat call stack (zero Go recursion!).

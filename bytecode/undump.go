@@ -797,7 +797,7 @@ func (l *loader) readFunction(depth int) (*Proto, error) {
 		p.LocVars = make([]LocVar, 0, min(nloc, 256))
 	}
 	for i := range nloc {
-		name, _, err := l.readString()
+		name, hasStr, err := l.readString()
 		if err != nil {
 			return nil, err
 		}
@@ -809,7 +809,7 @@ func (l *loader) readFunction(depth int) (*Proto, error) {
 		if err != nil {
 			return nil, err
 		}
-		lv := LocVar{Name: name, StartPC: startPC, EndPC: endPC}
+		lv := LocVar{Name: name, EmptyName: hasStr && name == "", StartPC: startPC, EndPC: endPC}
 		if l.br == nil {
 			p.LocVars[i] = lv
 		} else {
@@ -827,11 +827,12 @@ func (l *loader) readFunction(depth int) (*Proto, error) {
 		// Match PUC-Rio lundump.c:loadDebug: any non-zero count means len(p.Upvalues) names follow.
 		nupNames = len(p.Upvalues)
 		for i := range nupNames {
-			name, _, err := l.readString()
+			name, hasStr, err := l.readString()
 			if err != nil {
 				return nil, err
 			}
 			p.Upvalues[i].Name = name
+			p.Upvalues[i].EmptyName = hasStr && name == ""
 		}
 	}
 	return p, nil

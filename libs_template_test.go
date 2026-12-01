@@ -799,7 +799,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 			{"LibString", LibString, `assert(string.upper("ok") == "OK" and ("hi"):len() == 2)`},
 			{"LibUTF8", LibUTF8, `assert(utf8.len("你好") == 2)`},
 			{"LibCoroutine", LibCoroutine, `assert(type(coroutine.create) == "function")`},
-			{"LibDebug", LibDebug, `assert(type(debug.getinfo) == "function" and type(debug.getregistry()._HOOKKEY) == "table")`},
+			{"LibDebug", LibDebug, `assert(type(debug.getinfo) == "function" and type(debug.sethook) == "function" and debug.getregistry()._HOOKKEY == nil); debug.sethook(function() end, "c"); assert(type(debug.getregistry()._HOOKKEY) == "table"); debug.sethook()`},
 			{"LibIO", LibIO, `assert(type(io.type) == "function" and io.stdin ~= nil)`},
 			{"LibOS", LibOS, `assert(type(os.clock) == "function")`},
 			{"LibPackageSafe", LibPackageSafe, `assert(type(require) == "function" and type(package.preload) == "table")`},

@@ -209,17 +209,19 @@ type Constant struct {
 
 // UpvalDesc describes an upvalue capture for a Proto.
 type UpvalDesc struct {
-	Name    string
-	InStack uint8
-	Idx     uint8
-	Kind    uint8
+	Name      string
+	EmptyName bool // true when binary chunk encoded explicit empty string "" (vs NULL)
+	InStack   uint8
+	Idx       uint8
+	Kind      uint8
 }
 
 // LocVar holds debug metadata for a local variable.
 type LocVar struct {
-	Name    string
-	StartPC int
-	EndPC   int
+	Name      string
+	EmptyName bool // true when binary chunk encoded explicit empty string "" (vs NULL)
+	StartPC   int
+	EndPC     int
 }
 
 // AbsLineInfo holds an absolute line checkpoint.

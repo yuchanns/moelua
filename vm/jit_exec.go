@@ -4,6 +4,7 @@ package vm
 
 import (
 	"runtime"
+	"slices"
 	"unsafe"
 
 	"github.com/yuchanns/moelua/bytecode"
@@ -77,6 +78,31 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 		return old
 	}
 	f2.tier = 2
+	if len(fb.FieldICs) > 0 {
+		deps := make([]arena.ObjRef, 0, len(fb.FieldICs))
+		for _, ff := range fb.FieldICs {
+			shRef := arena.ObjRef(ff.ShapeRef)
+			if shRef != arena.NullRef && !slices.Contains(deps, shRef) {
+				deps = append(deps, shRef)
+			}
+		}
+		f2.depShapes = deps
+	}
+	if len(fb.InlineCalls) > 0 {
+		deps := make([]uint32, 0, len(fb.InlineCalls))
+		for _, it := range fb.InlineCalls {
+			if it != nil && it.ProtoIdx != 0 && !slices.Contains(deps, it.ProtoIdx) {
+				deps = append(deps, it.ProtoIdx)
+			}
+		}
+		f2.depCallees = deps
+	}
+	if old.hasDeps() && j.tier2DepCount > 0 {
+		j.tier2DepCount--
+	}
+	if f2.hasDeps() {
+		j.tier2DepCount++
+	}
 	j.funcs[idx] = f2
 	j.entries[idx] = f2.pcEntries[0]
 	j.pcTables[idx] = uintptr(unsafe.Pointer(&f2.pcEntries[0]))

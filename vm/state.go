@@ -278,6 +278,8 @@ type State struct {
 	deferredStackFrees []deferredStackFree
 	hasDeadHashKeys    bool
 	preserveFramesInGC bool
+	lastResumeErrIsMem bool
+	gcSavedTop         int
 
 	// Host-pinned references (analog of luaL_ref) & transient GC roots.
 	pinnedRefs     map[int]Value
@@ -1735,10 +1737,17 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 
 	var extraDepth uint8
 	if !fn.IsClosure() && !fn.IsNative() {
-		for depth := 1; depth <= 15; depth++ {
+		for depth := 1; depth <= 16; depth++ {
 			tm := s.getTMByObj(fn, TMCall)
 			if tm.IsNil() {
 				le := &LuaError{Val: StringValue(s.intern.Intern(fmt.Sprintf("attempt to call a %s value", fn.TypeName())))}
+				if s.nCcalls == 1 {
+					_ = s.materializeLuaError(le)
+				}
+				return nil, le
+			}
+			if depth > 15 {
+				le := &LuaError{Val: StringValue(s.intern.Intern("'__call' chain too long"))}
 				if s.nCcalls == 1 {
 					_ = s.materializeLuaError(le)
 				}
@@ -1753,13 +1762,6 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 			if fn.IsClosure() || fn.IsNative() {
 				break
 			}
-		}
-		if !fn.IsClosure() && !fn.IsNative() {
-			le := &LuaError{Val: StringValue(s.intern.Intern("'__call' chain too long"))}
-			if s.nCcalls == 1 {
-				_ = s.materializeLuaError(le)
-			}
-			return nil, le
 		}
 	}
 	if fn.IsNative() {

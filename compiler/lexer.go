@@ -163,6 +163,10 @@ func newLexState(name string, src string, cfg config) *lexState {
 				ls.pos++
 			}
 			// Leave the '\n' for the lexer so line 2 stays line 2 (matching luaL_loadfilex).
+			// If EOF occurred before '\n', still advance linenumber to match lauxlib.c:838-839.
+			if ls.pos >= len(ls.src) {
+				ls.linenumber++
+			}
 		}
 	}
 
@@ -208,6 +212,9 @@ func newLexStateReader(name string, r io.Reader, cfg config) *lexState {
 				ls.nextChar()
 				for ls.current != eoz && ls.current != '\n' {
 					ls.nextChar()
+				}
+				if ls.current == eoz {
+					ls.linenumber++
 				}
 				return ls
 			}

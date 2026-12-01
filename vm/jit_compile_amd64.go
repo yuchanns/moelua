@@ -1068,6 +1068,8 @@ func (c *x64Baseline) emitEQ(ipc int, w bytecode.Instruction) {
 	c.emitFusedBool(ipc, w, true)
 
 	c.a.Bind(lNotEqBits)
+	c.a.CMPQImm(amd64.R8, int32(tagFrozenString))
+	c.a.JCC(amd64.E, c.cold(ipc))
 	c.a.CMPQImm(amd64.R8, int32(tagString))
 	c.a.JCC(amd64.E, c.cold(ipc))
 	c.a.CMPQImm(amd64.R8, int32(tagTable))

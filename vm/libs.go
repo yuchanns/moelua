@@ -3,6 +3,7 @@ package vm
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 
 	"github.com/yuchanns/moelua/internal/luastdlib"
 )
@@ -758,7 +759,7 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 		pkg.RawSetStr(s, s.intern.Intern("path"), StringValue(s.intern.Intern(defaultLuaPath)))
 	}
 	if !s.memExceeded {
-		pkg.RawSetStr(s, s.intern.Intern("config"), StringValue(s.intern.Intern("/\n;\n?\n!\n-\n")))
+		pkg.RawSetStr(s, s.intern.Intern("config"), StringValue(s.intern.Intern(string(filepath.Separator)+"\n;\n?\n!\n-\n")))
 	}
 	if s.memExceeded {
 		return nil
@@ -792,6 +793,7 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 			osStartIdx = searchers.Len(s) + 1
 			searchers.RawSetInt(s, osStartIdx, s.allocStaticNative(&NativeFunc{Name: "searcher_lua", Fn: nativeSearcherLua}))
 			searchers.RawSetInt(s, osStartIdx+1, s.allocStaticNative(&NativeFunc{Name: "searcher_c", Fn: nativeSearcherC}))
+			searchers.RawSetInt(s, osStartIdx+2, s.allocStaticNative(&NativeFunc{Name: "searcher_croot", Fn: nativeSearcherCroot}))
 			addedOS = true
 		}
 		s.registerFunc(pkg, "searchpath", intrNone, nativePackageSearchPath)
@@ -800,6 +802,7 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 			if addedOS {
 				searchers.RawSetInt(s, osStartIdx, NilValue())
 				searchers.RawSetInt(s, osStartIdx+1, NilValue())
+				searchers.RawSetInt(s, osStartIdx+2, NilValue())
 			}
 			return nil
 		}

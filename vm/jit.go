@@ -2,10 +2,12 @@ package vm
 
 import (
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 
 	"github.com/yuchanns/moelua/bytecode"
+	"github.com/yuchanns/moelua/internal/arena"
 	"github.com/yuchanns/moelua/internal/jit/execmem"
 )
 
@@ -102,9 +104,15 @@ func (c *jitCode) release() {
 type jitFunc struct {
 	proto        *bytecode.Proto
 	code         *jitCode
-	pcEntries    []uintptr // len == len(proto.Code); direct immutable view of code.pcEntries
-	tier         uint8     // 1 = baseline + static SSA loops (shareable); 2 = State-specific feedback
-	hasFeedbackQ bool      // true when proto contains loops with GETFIELD/SETFIELD/CALL that benefit from Tier-2 feedback
+	pcEntries    []uintptr      // len == len(proto.Code); direct immutable view of code.pcEntries
+	depShapes    []arena.ObjRef // Shape ObjRefs embedded in Tier-2 OpGuardShape guards
+	depCallees   []uint32       // protoIdx values embedded in Tier-2 OpGuardCalleePro inlined callees
+	tier         uint8          // 1 = baseline + static SSA loops (shareable); 2 = State-specific feedback
+	hasFeedbackQ bool           // true when proto contains loops with GETFIELD/SETFIELD/CALL that benefit from Tier-2 feedback
+}
+
+func (f *jitFunc) hasDeps() bool {
+	return len(f.depShapes) > 0 || len(f.depCallees) > 0
 }
 
 func (f *jitFunc) free() {
@@ -116,6 +124,8 @@ func (f *jitFunc) free() {
 		f.code = nil
 	}
 	f.pcEntries = nil
+	f.depShapes = nil
+	f.depCallees = nil
 	f.proto = nil
 }
 
@@ -123,12 +133,13 @@ func (f *jitFunc) free() {
 // It stays nil unless a caller opts in via SetJITEnabled(true) / moelua.WithJIT(),
 // keeping idle and noJIT States at zero extra memory and zero dispatch overhead.
 type jitState struct {
-	enabled     bool
-	disableSIMD bool       // optional toggle for scalar-vs-SIMD A/B benchmarking
-	entries     []uintptr  // indexed by protoIdx: 0=cold, 1=skip, >=4096=pcEntries[0]
-	pcTables    []uintptr  // indexed by protoIdx: &funcs[i].pcEntries[0] (0 if uncompiled)
-	hotness     []uint16   // indexed by protoIdx: call count for loop-free functions & Tier-2 feedback trigger
-	funcs       []*jitFunc // indexed by protoIdx
+	enabled       bool
+	disableSIMD   bool       // optional toggle for scalar-vs-SIMD A/B benchmarking
+	tier2DepCount int        // number of live Tier-2 jitFuncs with Shape/Callee GC dependencies
+	entries       []uintptr  // indexed by protoIdx: 0=cold, 1=skip, >=4096=pcEntries[0]
+	pcTables      []uintptr  // indexed by protoIdx: &funcs[i].pcEntries[0] (0 if uncompiled)
+	hotness       []uint16   // indexed by protoIdx: call count for loop-free functions & Tier-2 feedback trigger
+	funcs         []*jitFunc // indexed by protoIdx
 }
 
 func (j *jitState) ensureIdx(idx uint32) {
@@ -160,12 +171,68 @@ func (j *jitState) invalidateProto(idx uint32) {
 		return
 	}
 	if f := j.funcs[idx]; f != nil {
+		if f.hasDeps() && j.tier2DepCount > 0 {
+			j.tier2DepCount--
+		}
 		f.free()
 		j.funcs[idx] = nil
 	}
 	j.entries[idx] = jitEntryCold
 	j.pcTables[idx] = 0
 	j.hotness[idx] = 0
+}
+
+// invalidateTier2Deps invalidates any Tier-2 JIT function that embedded a Shape ObjRef or
+// inlined callee protoIdx about to be reclaimed by GC. Called in gcPreSweep before any white
+// object is freed so reused ObjRefs/protoIdxs can never match stale native guards.
+func (j *jitState) invalidateTier2Deps(s *State, c *arena.Collector) {
+	if j == nil || j.tier2DepCount <= 0 {
+		return
+	}
+	for idx, f := range j.funcs {
+		if f == nil || !f.hasDeps() {
+			continue
+		}
+		stale := false
+		for _, shRef := range f.depShapes {
+			if c.IsWhite(shRef) {
+				stale = true
+				break
+			}
+		}
+		if !stale {
+			for _, calleeIdx := range f.depCallees {
+				if int(calleeIdx) >= len(s.protos) || s.protos[calleeIdx] == nil || c.IsWhite(s.protos[calleeIdx].arenaRef) {
+					stale = true
+					break
+				}
+			}
+		}
+		if stale {
+			j.invalidateProto(uint32(idx))
+			if j.tier2DepCount <= 0 {
+				return
+			}
+		}
+	}
+}
+
+// invalidateCallersOf invalidates any Tier-2 JIT function that inlined calleeIdx.
+func (j *jitState) invalidateCallersOf(calleeIdx uint32) {
+	if j == nil || j.tier2DepCount <= 0 {
+		return
+	}
+	for idx, f := range j.funcs {
+		if f == nil || len(f.depCallees) == 0 {
+			continue
+		}
+		if slices.Contains(f.depCallees, calleeIdx) {
+			j.invalidateProto(uint32(idx))
+			if j.tier2DepCount <= 0 {
+				return
+			}
+		}
+	}
 }
 
 func (j *jitState) close() {
@@ -178,6 +245,7 @@ func (j *jitState) close() {
 			j.funcs[i] = nil
 		}
 	}
+	j.tier2DepCount = 0
 	j.entries = nil
 	j.pcTables = nil
 	j.hotness = nil

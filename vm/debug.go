@@ -116,38 +116,61 @@ func (s *State) initDebugLib() *Table {
 	if s.memExceeded {
 		return nil
 	}
-
-	// Registry _HOOKKEY weak-key table matching Lua 5.5 ldblib.c (db.lua:328).
-	if s.memLimit > 0 {
-		if err := s.checkMem(256); err != nil {
-			s.memExceeded = true
-			return nil
-		}
-	}
-	hookKey := s.NewDictTable(4)
-	pinHK := s.pinRuntime(TableValue(hookKey))
-	defer s.unpinRuntime(pinHK)
-	hkMeta := s.newLibTable(0, 1)
-	if hkMeta == nil {
-		return nil
-	}
-	pinHKM := s.pinRuntime(TableValue(hkMeta))
-	defer s.unpinRuntime(pinHKM)
-	hkMeta.RawSetStr(s, s.intern.tms[TMMode], StringValue(s.intern.Intern("k")))
-	if s.memExceeded {
-		return nil
-	}
-	s.SetMetatable(hookKey, hkMeta)
-	s.registry().RawSetStr(s, s.intern.Intern("_HOOKKEY"), TableValue(hookKey))
-	if s.memExceeded {
-		return nil
-	}
 	s.builtinDebugGetInfo = getInfo
 	s.builtinDebugTraceback = traceback
 	s.builtinDebugGetLocal = getLocal
 	s.builtinDebugSetLocal = setLocal
 	s.builtinDebugSetHook = setHook
 	return dbg
+}
+
+// getOrCreateHookTable returns registry._HOOKKEY, lazily creating a weak-key table with itself
+// as its own metatable (matching PUC-Rio ldblib.c:checkstack/makemask/db_sethook).
+func (s *State) getOrCreateHookTable() (*Table, error) {
+	reg := s.registry()
+	key := s.intern.Intern("_HOOKKEY")
+	if v := reg.RawGetStr(s, key); v.IsTable() {
+		return s.asTable(v), nil
+	}
+	if s.memLimit > 0 {
+		if err := s.checkMem(256); err != nil {
+			return nil, err
+		}
+	}
+	ht := s.NewDictTable(4)
+	pinHT := s.pinRuntime(TableValue(ht))
+	defer s.unpinRuntime(pinHT)
+	ht.RawSetStr(s, s.intern.tms[TMMode], StringValue(s.intern.Intern("k")))
+	if err := s.ConsumeMemErr(); err != nil {
+		return nil, err
+	}
+	s.SetMetatable(ht, ht)
+	reg.RawSetStr(s, key, TableValue(ht))
+	if err := s.ConsumeMemErr(); err != nil {
+		return nil, err
+	}
+	return ht, nil
+}
+
+func (s *State) syncHookKey(th *Thread, hookVal Value) error {
+	if th == nil {
+		return nil
+	}
+	ht, err := s.getOrCreateHookTable()
+	if err != nil {
+		return err
+	}
+	return ht.RawSet(s, ThreadValue(th), hookVal)
+}
+
+func (s *State) lookupLuaHook(th *Thread) Value {
+	if th == nil {
+		return NilValue()
+	}
+	if v := s.registry().RawGetStr(s, s.intern.Intern("_HOOKKEY")); v.IsTable() {
+		return s.asTable(v).RawGet(s, ThreadValue(th))
+	}
+	return NilValue()
 }
 
 func (s *State) topFrameIsNative(th *Thread, fn *NativeFunc) bool {
@@ -450,7 +473,7 @@ func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, 
 		info.RawSetStr(s, s.intern.Intern("currentline"), IntValue(-1))
 	}
 	if flags&infoFlagN != 0 {
-		if cname != "" {
+		if cname != "" || namewhat != "" {
 			info.RawSetStr(s, s.intern.Intern("name"), StringValue(s.intern.Intern(cname)))
 		}
 		info.RawSetStr(s, s.intern.Intern("namewhat"), StringValue(s.intern.Intern(namewhat)))
@@ -484,11 +507,11 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 	}
 	flags := defaultGetInfoFlags
 	if len(rest) >= 2 && !rest[1].IsNil() {
-		if !rest[1].IsString() {
-			return nil, fmt.Errorf("bad argument #2 to 'getinfo' (string expected)")
+		if !rest[1].IsString() && !rest[1].IsNumber() {
+			return nil, fmt.Errorf("bad argument #2 to 'getinfo' (string expected, got %s)", s.objTypeName(rest[1]))
 		}
 		var err error
-		flags, err = parseGetInfoWhat(s.asString(rest[1]).Str(), s.nativeCancelFunc())
+		flags, err = parseGetInfoWhat(s.FormatValue(rest[1]), s.nativeCancelFunc())
 		if err != nil {
 			return nil, err
 		}
@@ -560,7 +583,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 				if !cf.topProtected && cfIdx > 0 && frames[cfIdx-1].kind == frameLua {
 					cname, namewhat = s.funcNameFromCall(th, cfIdx)
 				}
-				if cname == "" && !cf.topProtected {
+				if namewhat == "" && cname == "" && !cf.topProtected {
 					if cf.kind == framePCall {
 						cname = "pcall"
 						namewhat = "global"
@@ -643,7 +666,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			if cf != nil && cfIdx >= 0 {
 				name, namewhat = s.funcNameFromCall(th, cfIdx)
 			}
-			if name != "" {
+			if name != "" || namewhat != "" {
 				info.RawSetStr(s, s.intern.Intern("name"), StringValue(s.intern.Intern(name)))
 			}
 			info.RawSetStr(s, s.intern.Intern("namewhat"), StringValue(s.intern.Intern(namewhat)))
@@ -706,9 +729,16 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			info.RawSetStr(s, s.intern.Intern("nparams"), IntValue(0))
 			info.RawSetStr(s, s.intern.Intern("isvararg"), TrueValue())
 		}
+		if flags&infoFlagN != 0 {
+			info.RawSetStr(s, s.intern.Intern("namewhat"), StringValue(s.intern.Intern("")))
+		}
 		if flags&infoFlagT != 0 {
 			info.RawSetStr(s, s.intern.Intern("istailcall"), FalseValue())
 			info.RawSetStr(s, s.intern.Intern("extraargs"), IntValue(0))
+		}
+		if flags&infoFlagR != 0 {
+			info.RawSetStr(s, s.intern.Intern("ftransfer"), IntValue(0))
+			info.RawSetStr(s, s.intern.Intern("ntransfer"), IntValue(0))
 		}
 		if flags&infoFlagF != 0 {
 			info.RawSetStr(s, s.intern.Intern("func"), fn)
@@ -720,12 +750,23 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 	return []Value{TableValue(info)}, nil
 }
 
+// upvalDiagName matches PUC-Rio ldebug.c:upvalname (returns "?" for NULL, preserving explicit "").
+func upvalDiagName(ud bytecode.UpvalDesc) string {
+	if ud.Name != "" || ud.EmptyName {
+		return ud.Name
+	}
+	return "?"
+}
+
 func findLocalName(p *bytecode.Proto, localIdx, pc int) (string, bool) {
 	n := localIdx
 	for _, lv := range p.LocVars {
 		if lv.StartPC <= pc && pc < lv.EndPC {
 			n--
 			if n == 0 {
+				if lv.Name == "" && !lv.EmptyName {
+					return "", false
+				}
 				return lv.Name, true
 			}
 		}
@@ -855,8 +896,8 @@ func findObjectName(p *bytecode.Proto, reg, lastpc int) (string, string) {
 		}
 	case bytecode.OP_GETUPVAL:
 		uvIdx := int(w.B())
-		if uvIdx < len(p.Upvalues) && p.Upvalues[uvIdx].Name != "" {
-			return p.Upvalues[uvIdx].Name, "upvalue"
+		if uvIdx < len(p.Upvalues) {
+			return upvalDiagName(p.Upvalues[uvIdx]), "upvalue"
 		}
 	case bytecode.OP_GETVARG:
 		kReg := int(w.C())
@@ -1177,12 +1218,12 @@ func nativeDebugGetUpvalue(s *State, args []Value) ([]Value, error) {
 		return nil, nil
 	}
 	p := s.boundProtoOf(cl).proto
-	name := ""
+	name := "(no name)"
 	if int(idx)-1 < len(p.Upvalues) {
-		name = p.Upvalues[idx-1].Name
-	}
-	if name == "" {
-		name = "(no name)"
+		ud := p.Upvalues[idx-1]
+		if ud.Name != "" || ud.EmptyName {
+			name = ud.Name
+		}
 	}
 	uv := s.closureUpval(cl, int(idx)-1)
 	return []Value{StringValue(s.intern.Intern(name)), uv.Get(s)}, nil
@@ -1218,12 +1259,12 @@ func nativeDebugSetUpvalue(s *State, args []Value) ([]Value, error) {
 	uv.Set(s, args[2])
 	s.protoEpoch++
 	p := s.boundProtoOf(cl).proto
-	name := ""
+	name := "(no name)"
 	if int(idx)-1 < len(p.Upvalues) {
-		name = p.Upvalues[idx-1].Name
-	}
-	if name == "" {
-		name = "(no name)"
+		ud := p.Upvalues[idx-1]
+		if ud.Name != "" || ud.EmptyName {
+			name = ud.Name
+		}
 	}
 	return []Value{StringValue(s.intern.Intern(name))}, nil
 }
@@ -1247,7 +1288,7 @@ func nativeDebugUpvalueID(s *State, args []Value) ([]Value, error) {
 		return []Value{LightUDTokenValue(s.nativeUpvalID(args[0], int(idx)-1))}, nil
 	}
 	if !args[0].IsClosure() {
-		return []Value{NilValue()}, nil
+		return nil, fmt.Errorf("bad argument #1 to 'upvalueid' (function expected, got %s)", s.objTypeName(args[0]))
 	}
 	cl := s.asClosure(args[0])
 	if idx < 1 || int(idx) > s.closureUpvalCount(cl) {
@@ -1379,10 +1420,17 @@ func nativeDebugSetUserValue(s *State, args []Value) ([]Value, error) {
 	u := s.asUserdata(args[0])
 	n := int64(1)
 	if len(args) >= 3 && !args[2].IsNil() {
+		var ok, nonInt bool
 		var err error
-		n, _, err = s.coerceInt(args[2])
+		n, ok, nonInt, err = s.coerceIntKind(args[2])
 		if err != nil {
 			return nil, err
+		}
+		if !ok {
+			if nonInt {
+				return nil, fmt.Errorf("bad argument #3 to 'setuservalue' (number has no integer representation)")
+			}
+			return nil, fmt.Errorf("bad argument #3 to 'setuservalue' (number expected, got %s)", s.objTypeName(args[2]))
 		}
 	}
 	if n < 1 || int(n) > s.userdataUValCount(u) {
@@ -1455,6 +1503,9 @@ func (s *State) SetHostHook(th *Thread, fn HostHookFunc, mask HookMask, count in
 func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 	th, rest := optThreadArg(s, args)
 	if len(rest) == 0 || rest[0].IsNil() {
+		if err := s.syncHookKey(th, NilValue()); err != nil {
+			return nil, err
+		}
 		th.hook = NilValue()
 		s.clearHostHook(th)
 		th.hookMask = 0
@@ -1508,16 +1559,22 @@ func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 			mask |= HookMaskCount
 		}
 	}
+	// Match PUC-Rio ldblib.c:382-393: always update registry._HOOKKEY[th] before
+	// calling lua_sethook, even when mask == 0 (which disables the active hook while
+	// preserving the table entry).
+	if err := s.syncHookKey(th, rest[0]); err != nil {
+		return nil, err
+	}
+	s.clearHostHook(th)
 	if mask == 0 {
 		th.hook = NilValue()
-		s.clearHostHook(th)
 		th.hookMask = 0
 		th.baseHookCount = 0
 		th.hookCount = 0
 		return nil, nil
 	}
-	s.clearHostHook(th)
-	th.hook = rest[0]
+	// Mark Lua hookf active; registry._HOOKKEY[th] is the sole source of truth for the callback.
+	th.hook = TrueValue()
 	th.hookMask = mask
 	th.baseHookCount = count
 	th.hookCount = count
@@ -1539,7 +1596,7 @@ func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 
 func nativeDebugGetHook(s *State, args []Value) ([]Value, error) {
 	th, _ := optThreadArg(s, args)
-	if !th.hasHook() && th.hookMask == 0 {
+	if !th.hasHook() {
 		return []Value{NilValue()}, nil
 	}
 	var sb strings.Builder
@@ -1552,9 +1609,11 @@ func nativeDebugGetHook(s *State, args []Value) ([]Value, error) {
 	if th.hookMask&HookMaskLine != 0 {
 		sb.WriteByte('l')
 	}
-	hookVal := th.hook
+	var hookVal Value
 	if th.hostHookRef != arena.NullGoHandle {
 		hookVal = StringValue(s.intern.Intern("external hook"))
+	} else {
+		hookVal = s.lookupLuaHook(th)
 	}
 	return []Value{hookVal, StringValue(s.intern.Intern(sb.String())), IntValue(int64(th.baseHookCount))}, nil
 }
@@ -1571,7 +1630,7 @@ func nativeDebugDebug(s *State, _ []Value) ([]Value, error) {
 		if line == "cont" {
 			return nil, nil
 		}
-		fn, err := s.LoadChunk([]byte(line), "=(debug command)")
+		fn, err := s.LoadTextChunk([]byte(line), "=(debug command)")
 		if err != nil {
 			_, _ = fmt.Fprintf(s.errOut, "%s\n", s.FormatError(err))
 			continue

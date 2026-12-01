@@ -703,15 +703,18 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 		if lim < len(stack) {
 			fillNil(stack[lim:])
 		}
-		// Shrink oversized stacks on non-running coroutines (matching lgc.c:traversethread).
-		if th.self != s.curRef && th.self != s.mainThreadRef && !c.IsEmergency() {
-			if th.status == ThreadDead && th.nframe == 0 && th.top == 0 && th.openUpvalsLen == 0 && th.tbcLen == 0 {
+		// Shrink oversized stacks and call-frame arrays on threads (matching lgc.c:traversethread,
+		// ldo.c:luaD_shrinkstack, and lstate.c:luaE_shrinkCI).
+		if !c.IsEmergency() {
+			if th.self != s.curRef && th.self != s.mainThreadRef &&
+				th.status == ThreadDead && th.nframe == 0 && th.top == 0 && th.openUpvalsLen == 0 && th.tbcLen == 0 {
 				if th.stackLen > 8 && th.stackRef != arena.NullRef {
 					if sref, err := a.Alloc(16); err == nil {
 						arena.SliceFast[Value](a, sref, 0, 1)[0] = NilValue()
 						a.Free(th.stackRef)
 						th.stackRef = sref
 						th.stackLen = 1
+						th.highStack = 1
 						th.stackGen++
 					}
 				}
@@ -719,6 +722,7 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 					a.Free(th.framesRef)
 					th.framesRef = arena.NullRef
 					th.framesCap = 0
+					th.highFrames = 0
 				}
 				if th.openUpvalsRef != arena.NullRef {
 					a.Free(th.openUpvalsRef)
@@ -740,13 +744,16 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 					th.syncCloseRef = arena.NullRef
 					th.syncCloseCap = 0
 				}
-			} else if th.status == ThreadSuspended {
+			} else if !th.inErrHandler {
 				if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 && th.yieldValsCap > 16 {
 					a.Free(th.yieldValsRef)
 					th.yieldValsRef = arena.NullRef
 					th.yieldValsCap = 0
 				}
-				keepEnd := max(lim, maxFrameEnd)
+				keepEnd := max(lim, maxFrameEnd, th.top)
+				if th.self == s.curRef && s.gcSavedTop > keepEnd {
+					keepEnd = s.gcSavedTop
+				}
 				if maxOpenUpvalIdx+1 > keepEnd {
 					keepEnd = maxOpenUpvalIdx + 1
 				}
@@ -754,16 +761,48 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 					keepEnd = int(tbc[len(tbc)-1]) + 1
 				}
 				needed := max(keepEnd+stackSlack, 128)
-				if th.stackLen > needed*4 && th.stackLen > 2048 {
-					if sref, err := a.Alloc(needed * int(unsafe.Sizeof(Value{}))); err == nil {
-						shrunk := arena.SliceFast[Value](a, sref, 0, needed)
-						copyLen := min(keepEnd, len(stack))
-						copy(shrunk, stack[:copyLen])
-						fillNil(shrunk[copyLen:])
-						a.Free(th.stackRef)
-						th.stackRef = sref
-						th.stackLen = needed
-						th.stackGen++
+				if th.stackLen > needed*3 && th.stackLen > 512 {
+					newLen := max(keepEnd*2+stackSlack, 128)
+					if newLen < needed {
+						newLen = needed
+					}
+					if newLen < th.stackLen {
+						if sref, err := a.Alloc(newLen * int(unsafe.Sizeof(Value{}))); err == nil {
+							shrunk := arena.SliceFast[Value](a, sref, 0, newLen)
+							copyLen := min(keepEnd, len(stack))
+							copy(shrunk, stack[:copyLen])
+							fillNil(shrunk[copyLen:])
+							oldRef, oldLen := th.stackRef, th.stackLen
+							th.stackRef = sref
+							th.stackLen = newLen
+							if th.highStack > newLen {
+								th.highStack = newLen
+							}
+							th.stackGen++
+							if th.nativeArgsDepth == 0 {
+								a.Free(oldRef)
+							} else {
+								s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
+							}
+						}
+					}
+				}
+				minFrames := max(defaultFrameCap, 16)
+				inuseFrames := max(th.nframe, 1)
+				if th.framesRef != arena.NullRef && th.framesCap > max(inuseFrames*3, minFrames*2) {
+					newCap := max(inuseFrames*2, minFrames)
+					if newCap < th.framesCap {
+						if fref, err := a.AllocZeroed(newCap * int(unsafe.Sizeof(callFrame{}))); err == nil {
+							shrunk := arena.SliceFast[callFrame](a, fref, 0, newCap)
+							copy(shrunk, frames[:th.nframe])
+							oldFRef := th.framesRef
+							th.framesRef = fref
+							th.framesCap = newCap
+							if th.highFrames > newCap {
+								th.highFrames = newCap
+							}
+							a.Free(oldFRef)
+						}
 					}
 				}
 			}
@@ -843,6 +882,11 @@ func (s *State) gcPreSweep(c *arena.Collector) {
 
 	// 3. Sweep inline caches on all surviving ArenaProtos so no IC entry outlives a White shape/table/val.
 	s.gcSweepInlineCaches(c)
+
+	// 3b. Invalidate Tier-2 JIT code whose embedded Shape ObjRef or inlined callee proto is white.
+	if s.jit != nil {
+		s.jit.invalidateTier2Deps(s, c)
+	}
 
 	// 4. Sweep dead collectable tombstoned hash keys (replacing dead keys with deadKeyValue)
 	// and compact dead tables out of s.hashedTables.
@@ -1157,6 +1201,7 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 				s.protos[ap.protoIdx] = nil
 				if s.jit != nil {
 					s.jit.invalidateProto(ap.protoIdx)
+					s.jit.invalidateCallersOf(ap.protoIdx)
 				}
 				s.freeProtoIDs = append(s.freeProtoIDs, ap.protoIdx)
 			}
@@ -1261,8 +1306,13 @@ func (s *State) gcCheckStep(liveTop int) {
 	th := s.cur()
 	if th != nil && liveTop > 0 {
 		savedTop := th.top
+		prevSavedTop := s.gcSavedTop
+		if savedTop > s.gcSavedTop {
+			s.gcSavedTop = savedTop
+		}
 		th.top = liveTop
 		s.collector.Step()
+		s.gcSavedTop = prevSavedTop
 		if savedTop > th.top {
 			th.top = savedTop
 		}
