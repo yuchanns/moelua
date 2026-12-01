@@ -128,7 +128,13 @@ def check(binary, args):
         session.send("\x04")
         assert session.wait_exit() == 0
         restored = termios.tcgetattr(session.slave)
-        assert restored == session.original, f"terminal attributes differ: before={session.original!r}; after={restored!r}"
+        expected = session.original.copy()
+        if sys.platform == "darwin":
+            # XNU sets PENDIN when TIOCSETA restores ICANON. It is pending-input
+            # state, not a changed terminal setting (bsd/kern/tty.c).
+            restored[3] &= ~termios.PENDIN
+            expected[3] &= ~termios.PENDIN
+        assert restored == expected, f"terminal attributes differ: before={expected!r}; after={restored!r}"
         print("PASS real PTY:", " ".join(args) or "interpreter", flush=True)
     finally:
         session.close()
