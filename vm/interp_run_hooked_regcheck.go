@@ -578,6 +578,9 @@ reloadFrame:
 			goto cold
 
 		case bytecode.OP_JMP:
+			if s.profilePoll(th, ev.ci, pc-1) {
+				return s.runProfile(th, entryDepth, s.runHooked)
+			}
 			pc += w.SJ()
 			continue
 
@@ -763,6 +766,9 @@ reloadFrame:
 			continue
 
 		case bytecode.OP_CALL:
+			if s.profilePoll(th, ev.ci, pc-1) {
+				return s.runProfile(th, entryDepth, s.runHooked)
+			}
 			fn := regs[a]
 			b := int(uint8(w >> bytecode.PosB))
 			c := int(uint8(w >> bytecode.PosC))
@@ -845,6 +851,9 @@ reloadFrame:
 			goto slowFinish
 
 		case bytecode.OP_FORLOOP:
+			if s.profilePoll(th, ev.ci, pc-1) {
+				return s.runProfile(th, entryDepth, s.runHooked)
+			}
 			if regs[a+1].IsInt() {
 				if regs[a].IsInt() && regs[a+2].IsInt() {
 					cnt := uint64(regs[a].Int())
@@ -913,6 +922,9 @@ reloadFrame:
 			goto slowFinish
 
 		case bytecode.OP_TFORLOOP:
+			if s.profilePoll(th, ev.ci, pc-1) {
+				return s.runProfile(th, entryDepth, s.runHooked)
+			}
 			if !regs[a+3].IsNil() {
 				pc -= w.Bx()
 			}

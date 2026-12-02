@@ -14,6 +14,7 @@ import (
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/internal/arena"
+	"github.com/yuchanns/moelua/internal/profiling"
 )
 
 // ErrInstructionLimit is returned when a State exceeds its configured VM instruction budget.
@@ -349,6 +350,8 @@ type State struct {
 
 	// Optional native JIT state (nil unless opted in via SetJITEnabled / WithJIT).
 	jit *jitState
+
+	profile *executionProfile
 }
 
 func defaultCompileFunc(name, src string) (*bytecode.Proto, error) {
@@ -599,6 +602,8 @@ func newBootstrapStateWithLibs(mask LibMask) *State {
 		compilerFn:       defaultCompileFunc,
 		compilerReaderFn: defaultCompileReaderFunc,
 	}
+	s.arena.SetProfileSource(s)
+	s.intern.bootArena.SetProfileSource(s)
 	s.initCollector()
 	s.seedRNG(makeRandomSeed(s), 0)
 	s.shapes.init(s)
@@ -2340,6 +2345,9 @@ func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
 // require runHooked (async SIGINT / context cancellation is polled natively by JIT/asm).
 func (s *State) runThread(th *Thread, entryDepth int) error {
 	if s.needsHookedRun(th) {
+		if profiling.CurrentCPU.Load() != nil && s.profile == nil && th.nframe > entryDepth {
+			return s.runProfile(th, entryDepth, s.runHooked)
+		}
 		return s.runHooked(th, entryDepth)
 	}
 	return s.runFast(th, entryDepth)

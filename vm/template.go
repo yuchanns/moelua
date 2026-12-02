@@ -289,6 +289,8 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			tms[i] = arena.AsFast[LuaString](strArena, b.intern.tms[i].self)
 		}
 	}
+	b.arena.SetProfileSource(nil)
+	strArena.SetProfileSource(nil)
 	b.arena.CompactSnapshot()
 	b.closeJIT()
 	b.SetHost(nil)
@@ -470,6 +472,8 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 	}
 	s.goRefs = goRefs
 
+	s.arena.SetProfileSource(s)
+	s.arena.ProfileClone()
 	s.initCollector()
 	s.collector.RestoreSnapshot(tmpl.gcSnap)
 	s.seedRNG(makeRandomSeed(s), 0)

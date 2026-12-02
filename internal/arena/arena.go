@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math"
 	"unsafe"
+
+	"github.com/yuchanns/moelua/internal/profiling"
 )
 
 // ErrOutOfMemory is returned when an allocation would exceed the Arena's configured
@@ -170,6 +172,8 @@ type Arena struct {
 	liveObjects      int64 // exact count of live allocations
 	activePages      int   // number of non-nil slab pages
 	activeLarge      int   // number of non-nil large spans
+
+	profile profiling.Memory
 }
 
 // New creates an empty noscan Arena with no memory limit (limit <= 0).
@@ -312,7 +316,11 @@ func (a *Arena) allocLarge(alignedSize int) (ObjRef, error) {
 	a.allocBytes += int64(alignedSize)
 	a.liveObjects++
 	a.activeLarge++
-	return makeLargeRef(idx), nil
+	ref := makeLargeRef(idx)
+	if profiling.CurrentMemory.Load() != nil {
+		a.profile.Alloc(uint32(ref), int64(alignedSize), nil)
+	}
+	return ref, nil
 }
 
 func (a *Arena) allocSmall(cls uint8, need int) (ObjRef, error) {
@@ -343,6 +351,9 @@ func (a *Arena) allocSmall(cls uint8, need int) (ObjRef, error) {
 	meta.liveCount++
 	a.allocBytes += int64(need)
 	a.liveObjects++
+	if profiling.CurrentMemory.Load() != nil {
+		a.profile.Alloc(uint32(ref), int64(need), nil)
+	}
 
 	// Unlink from classAvail once the page has neither free slots nor bump room left.
 	if meta.freeHead == NullRef && uint32(meta.bumpOff)+uint32(classWords[cls]) > uint32(meta.capWords) {
@@ -456,6 +467,9 @@ func (a *Arena) Free(ref ObjRef) {
 		}
 		a.largeSpans[idx] = nil
 		a.freeLargeIDs = append(a.freeLargeIDs, idx)
+		if a.profile.Active() {
+			a.profile.Free(uint32(ref))
+		}
 		a.allocBytes -= int64(len(buf))
 		a.liveObjects--
 		a.activeLarge--
@@ -480,6 +494,9 @@ func (a *Arena) Free(ref ObjRef) {
 	}
 	meta.liveBits[slotIdx>>6] &^= bitMask
 	meta.liveCount--
+	if a.profile.Active() {
+		a.profile.Free(uint32(ref))
+	}
 	a.allocBytes -= int64(classSizes[cls])
 	a.liveObjects--
 
@@ -740,6 +757,7 @@ func (a *Arena) TrimIdle() {
 // Close releases all backing slab pages, large spans, and metadata immediately back to Go.
 // After Close, the Arena is empty and ready for reuse or garbage collection.
 func (a *Arena) Close() {
+	a.profile.Close()
 	clear(a.pages)
 	clear(a.pagePtrs)
 	clear(a.pageMeta)

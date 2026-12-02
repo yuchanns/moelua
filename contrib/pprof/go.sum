@@ -1,0 +1,4 @@
+github.com/google/pprof v0.0.0-20261118010117-084b33a85f63 h1:dTH7+vX2yD0Xq3wXeU6R1s5uUuJC8o9sDW8g2k4bAg4=
+github.com/google/pprof v0.0.0-20261118010117-084b33a85f63/go.mod h1:yUo1AMMpsPIDFGuwDK8nLcf8+vvAd5l2O6JDZ6hpwrM=
+github.com/yuchanns/moelua v0.1.7-0.20261201194309-6c15391519fc h1:x8v/GVjaHZu1gmGdJgvpL4BU9uphRWkelLcfuddSgBU=
+github.com/yuchanns/moelua v0.1.7-0.20261201194309-6c15391519fc/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
