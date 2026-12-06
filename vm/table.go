@@ -559,7 +559,7 @@ func (t *Table) initHash(s *State, n int) bool {
 }
 
 func (t *Table) checkHashMem(s *State, key, val Value) error {
-	if s == nil || s.memLimit <= 0 {
+	if !s.hasMemControl() {
 		return nil
 	}
 	if t.hashRef == arena.NullRef {
@@ -624,6 +624,37 @@ func (t *Table) growHash(s *State) bool {
 	return true
 }
 
+func (t *Table) hashRehash(s *State, newSz int) bool {
+	if t.hashRef == arena.NullRef {
+		return true
+	}
+	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	oldRef := h.nodesRef
+	oldLen := int(h.mask) + 1
+	if oldRef == arena.NullRef || newSz < 4 {
+		return true
+	}
+	newRef, err := s.arena.AllocZeroed(newSz * int(unsafe.Sizeof(hashNode{})))
+	if err != nil {
+		return false
+	}
+	s.collector.AddDebt(int64(s.arena.SlotSize(newRef)))
+	h.nodesRef = newRef
+	h.mask = uint32(newSz - 1)
+	h.count = 0
+	h.live = 0
+	h.dictGen++
+	old := arena.SliceFast[hashNode](s.arena, oldRef, 0, oldLen)
+	for i := range old {
+		nd := &old[i]
+		if nd.state == nodeLive && !nd.val.IsNil() {
+			t.hashPutNoGrow(s, nd.key, nd.val)
+		}
+	}
+	s.arena.Free(oldRef)
+	return true
+}
+
 func hashValue(s *State, v Value) uint32 {
 	switch {
 	case v.IsInt():
@@ -633,7 +664,7 @@ func hashValue(s *State, v Value) uint32 {
 		x ^= x >> 33
 		return uint32(x)
 	case v.IsString():
-		return s.asString(v).hash()
+		return s.strHash(s.asString(v))
 	case v.IsFloat():
 		f := v.rawFloat()
 		if f == 0 {
@@ -689,7 +720,7 @@ func (t *Table) hashFindStrSlot(s *State, k *LuaString) (int, bool) {
 	}
 	nodes := h.nodesSlice(s.arena)
 	mask := h.mask
-	idx := k.hash() & mask
+	idx := s.strHash(k) & mask
 	isShort := k.IsShort()
 	hasRef := k.self != arena.NullRef
 	var kv Value
@@ -808,7 +839,7 @@ func (t *Table) demoteToDict(s *State, key, val Value) bool {
 	if n < 4 {
 		n = 4
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		hashBytes := arenaAllocSize(int64(unsafe.Sizeof(tableHash{}))) +
 			arenaAllocSize(hashCapFor(int64(n))*int64(unsafe.Sizeof(hashNode{})))
 		var oldSlotBytes int64
@@ -930,7 +961,7 @@ func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
 				return
 			}
 			if next != nil {
-				if s.memLimit > 0 && t.slotsLen == t.slotsCap {
+				if s.hasMemControl() && t.slotsLen == t.slotsCap {
 					if delta := t.slotsGrowthDelta(s); delta > 0 {
 						prevPinned := s.pinnedShapeRef
 						s.pinnedShapeRef = next.self
@@ -1007,7 +1038,7 @@ func (t *Table) RawGetInt(s *State, i int64) Value {
 }
 
 func (t *Table) promoteArrToGeneric(s *State, val Value) bool {
-	if s.memLimit > 0 && t.arrKind != arrEmpty {
+	if s.hasMemControl() && t.arrKind != arrEmpty {
 		capN := max(int(t.arrCap), int(t.arrLen))
 		if delta := t.arrGrowthDelta(s, capN, 16); delta > 0 {
 			if err := s.checkMemWithRoots(delta, TableValue(t), val, NilValue()); err != nil {
@@ -1060,7 +1091,7 @@ func (t *Table) promoteArrToGeneric(s *State, val Value) bool {
 }
 
 func (t *Table) checkGenericArrGrowth(s *State, idx int64, val Value) bool {
-	if s.memLimit > 0 && int(idx)+1 > int(t.arrCap) {
+	if s.hasMemControl() && int(idx)+1 > int(t.arrCap) {
 		nc := nextCap(int(t.arrCap), int(idx)+1)
 		if delta := t.arrGrowthDelta(s, nc, 16); delta > 0 {
 			if err := s.checkMemWithRoots(delta, TableValue(t), val, NilValue()); err != nil {
@@ -1145,7 +1176,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					c := max(int(t.arrHint), 8)
 					hintCredit := int64(t.arrHint) * 8
 					if val.IsInt() {
-						if s.memLimit > 0 {
+						if s.hasMemControl() {
 							if need := arenaAllocSize(int64(c)*8) - hintCredit; need > 0 {
 								if err := s.checkMemWithRoots(need, TableValue(t), val, NilValue()); err != nil {
 									s.memExceeded = true
@@ -1168,7 +1199,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						return
 					}
 					if val.IsFloat() {
-						if s.memLimit > 0 {
+						if s.hasMemControl() {
 							if need := arenaAllocSize(int64(c)*8) - hintCredit; need > 0 {
 								if err := s.checkMemWithRoots(need, TableValue(t), val, NilValue()); err != nil {
 									s.memExceeded = true
@@ -1191,7 +1222,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						return
 					}
 					if val.IsBool() {
-						if s.memLimit > 0 {
+						if s.hasMemControl() {
 							if need := arenaAllocSize(int64(c)) - hintCredit; need > 0 {
 								if err := s.checkMemWithRoots(need, TableValue(t), val, NilValue()); err != nil {
 									s.memExceeded = true
@@ -1213,7 +1244,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.hashDeleteInt(s, 1)
 						return
 					}
-					if s.memLimit > 0 {
+					if s.hasMemControl() {
 						if need := arenaAllocSize(int64(c)*16) - hintCredit; need > 0 {
 							if err := s.checkMemWithRoots(need, TableValue(t), val, NilValue()); err != nil {
 								s.memExceeded = true
@@ -1241,7 +1272,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					c := max(int(t.arrHint), int(idx)+1)
 					nc := nextCap(c/2, c)
 					hintCredit := int64(t.arrHint) * 8
-					if s.memLimit > 0 {
+					if s.hasMemControl() {
 						if need := arenaAllocSize(int64(nc)*16) - hintCredit; need > 0 {
 							if err := s.checkMemWithRoots(need, TableValue(t), val, NilValue()); err != nil {
 								s.memExceeded = true
@@ -1283,7 +1314,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				if idx == n && val.IsInt() {
 					if uint32(n) == t.arrCap {
 						nc := nextCap(int(t.arrCap), int(n)+1)
-						if s.memLimit > 0 {
+						if s.hasMemControl() {
 							if delta := t.arrGrowthDelta(s, nc, 8); delta > 0 {
 								if err := s.checkMemWithRoots(delta, TableValue(t), val, NilValue()); err != nil {
 									s.memExceeded = true
@@ -1336,7 +1367,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				if idx == n && val.IsFloat() {
 					if uint32(n) == t.arrCap {
 						nc := nextCap(int(t.arrCap), int(n)+1)
-						if s.memLimit > 0 {
+						if s.hasMemControl() {
 							if delta := t.arrGrowthDelta(s, nc, 8); delta > 0 {
 								if err := s.checkMemWithRoots(delta, TableValue(t), val, NilValue()); err != nil {
 									s.memExceeded = true
@@ -1389,7 +1420,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				if idx == n && val.IsBool() {
 					if uint32(n) == t.arrCap {
 						nc := nextCap(int(t.arrCap), int(n)+1)
-						if s.memLimit > 0 {
+						if s.hasMemControl() {
 							if delta := t.arrGrowthDelta(s, nc, 1); delta > 0 {
 								if err := s.checkMemWithRoots(delta, TableValue(t), val, NilValue()); err != nil {
 									s.memExceeded = true
@@ -1531,7 +1562,7 @@ func (t *Table) RawGet(s *State, key Value) Value {
 			return arena.AsSmall[tableHash](s.arena, t.hashRef).nodesSlice(s.arena)[slot].val
 		}
 		return NilValue()
-	case key.IsNil():
+	case key.IsNil() || key.IsNone():
 		return NilValue()
 	default:
 		if slot, ok := t.hashFindSlot(s, key); ok {
@@ -1543,6 +1574,9 @@ func (t *Table) RawGet(s *State, key Value) Value {
 
 // RawSet sets any Lua Value key -> val (returns error on nil/NaN key or memory limit exceeded).
 func (t *Table) RawSet(s *State, key, val Value) error {
+	if val.IsNone() {
+		val = NilValue()
+	}
 	switch {
 	case key.IsInt():
 		t.RawSetInt(s, key.rawInt(), val)
@@ -1582,7 +1616,7 @@ func (t *Table) RawSet(s *State, key, val Value) error {
 			return err
 		}
 		return nil
-	case key.IsNil():
+	case key.IsNil() || key.IsNone():
 		return fmt.Errorf("table index is nil")
 	default:
 		if t.isProto() {

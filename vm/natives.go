@@ -1518,7 +1518,7 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		}
 		iterCount++
 		if k > i && sep != "" {
-			if s.memLimit > 0 {
+			if s.hasMemControl() {
 				if err := s.checkMem(int64(sb.Len()) + int64(len(sep)) + 48); err != nil {
 					return nil, err
 				}
@@ -1541,7 +1541,7 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("invalid value (%s) at index %d in table for 'concat'", v.TypeName(), k)
 		}
 		piece := s.FormatValue(v)
-		if s.memLimit > 0 {
+		if s.hasMemControl() {
 			if err := s.checkMem(int64(sb.Len()) + int64(len(piece)) + 48); err != nil {
 				return nil, err
 			}
@@ -1778,7 +1778,7 @@ func nativeTableUnpack(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("too many results to unpack")
 	}
 	n := int(un) + 1
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		if err := s.checkMem(int64(n) * 16); err != nil {
 			return nil, err
 		}
@@ -2393,7 +2393,7 @@ func nativeStringByte(s *State, args []Value) ([]Value, error) {
 	if count > 1_000_000 {
 		return nil, fmt.Errorf("string slice too long")
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		if err := s.checkMem(count * 16); err != nil {
 			return nil, err
 		}
@@ -2439,7 +2439,7 @@ func nativeStringChar(s *State, args []Value) ([]Value, error) {
 	}
 	cancelFn := s.nativeCancelFunc()
 	if cancelFn != nil {
-		if s.memLimit > 0 {
+		if s.hasMemControl() {
 			if err := s.checkMem(int64(len(args)) + 48); err != nil {
 				return nil, err
 			}
@@ -2463,7 +2463,7 @@ func nativeStringChar(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(ls)}, nil
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		if err := s.checkMem(int64(len(args)) + 48); err != nil {
 			return nil, err
 		}
@@ -2570,7 +2570,7 @@ func nativeStringSub(s *State, args []Value) ([]Value, error) {
 		return []Value{args[0]}, nil
 	}
 	if len(sub) > maxShortStringLen && len(sub) < len(str) {
-		if s.memLimit > 0 {
+		if s.hasMemControl() {
 			if err := s.checkMem(int64(len(sub)) + 48); err != nil {
 				return nil, err
 			}
@@ -2643,7 +2643,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 		}
 		totalBytes := n*l + (n-1)*ls
 		if cancelFn != nil {
-			if s.memLimit > 0 {
+			if s.hasMemControl() {
 				if err := s.checkMem(totalBytes + 48); err != nil {
 					return nil, err
 				}
@@ -2734,7 +2734,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 			}
 			return []Value{StringValue(interned)}, nil
 		}
-		if s.memLimit > 0 {
+		if s.hasMemControl() {
 			if err := s.checkMem(totalBytes + 48); err != nil {
 				return nil, err
 			}
@@ -2767,7 +2767,7 @@ func nativeStringReverse(s *State, args []Value) ([]Value, error) {
 	}
 	str := s.FormatValue(args[0])
 	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
-		if s.memLimit > 0 {
+		if s.hasMemControl() {
 			if err := s.checkMem(int64(len(str)) + 48); err != nil {
 				return nil, err
 			}
@@ -2787,7 +2787,7 @@ func nativeStringReverse(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(ls)}, nil
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		if err := s.checkMem(int64(len(str)) + 48); err != nil {
 			return nil, err
 		}
@@ -2810,7 +2810,7 @@ func nativeStringLower(s *State, args []Value) ([]Value, error) {
 	// ASCII-only tolower matching C locale (Lua 5.5 default locale)
 	str := s.FormatValue(args[0])
 	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
-		if s.memLimit > 0 {
+		if s.hasMemControl() {
 			if err := s.checkMem(int64(len(str)) + 48); err != nil {
 				return nil, err
 			}
@@ -2834,7 +2834,7 @@ func nativeStringLower(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(ls)}, nil
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		if err := s.checkMem(int64(len(str)) + 48); err != nil {
 			return nil, err
 		}
@@ -2858,7 +2858,7 @@ func nativeStringUpper(s *State, args []Value) ([]Value, error) {
 	}
 	str := s.FormatValue(args[0])
 	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
-		if s.memLimit > 0 {
+		if s.hasMemControl() {
 			if err := s.checkMem(int64(len(str)) + 48); err != nil {
 				return nil, err
 			}
@@ -2882,7 +2882,7 @@ func nativeStringUpper(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(ls)}, nil
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		if err := s.checkMem(int64(len(str)) + 48); err != nil {
 			return nil, err
 		}

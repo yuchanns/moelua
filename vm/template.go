@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/internal/arena"
@@ -37,6 +38,12 @@ type tmplProtoDesc struct {
 	arenaRef arena.ObjRef
 	protoIdx uint32
 	goBytes  int64
+}
+
+type tmplExtStrDesc struct {
+	ref     arena.ObjRef
+	data    string
+	charged int64
 }
 
 // Template is an immutable, compacted Arena snapshot of a configured Lua 5.5.1 environment.
@@ -76,6 +83,7 @@ type Template struct {
 
 	protos       []*tmplProtoDesc
 	freeProtoIDs []uint32
+	extStrs      []tmplExtStrDesc
 
 	nextShapeID     uint64
 	shapesRootRef   arena.ObjRef
@@ -182,6 +190,8 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		b.SetContext(nil)
 		b.SetInstructionLimit(0)
 		b.SetMemoryLimit(0)
+		b.SetAllocHook(nil)
+		b.SetWarnHook(nil)
 		b.closeJIT()
 		b.collector.SetMode(arena.ModeIncremental)
 		b.CollectFull()
@@ -279,6 +289,34 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		}
 	}
 
+	// Snapshot any surviving external long strings created during template setup so
+	// cloned States each register an independent read-only copy without sharing or
+	// double-releasing the bootstrap caller's release callback.
+	var extStrs []tmplExtStrDesc
+	if len(b.extStrRefs) > 0 {
+		for _, ref := range b.extStrRefs {
+			if !b.arena.IsLive(ref) || b.arena.Header(ref).Kind != gcKindLongStr {
+				continue
+			}
+			ls := arena.AsSmall[LuaString](b.arena, ref)
+			if ls.hdr.Flags&strFlagExternal == 0 || ls.ID == 0 {
+				continue
+			}
+			copied := strings.Clone(ls.Str())
+			charged, release := freeExternalString(ls.ID)
+			ls.ID = 0
+			if release != nil {
+				release()
+			}
+			extStrs = append(extStrs, tmplExtStrDesc{
+				ref:     ref,
+				data:    copied,
+				charged: charged,
+			})
+		}
+		b.extStrRefs = nil
+	}
+
 	// Freeze all bootstrap strings into the template's read-only string arena and compact
 	// both snapshot arenas so Clone() copies one flat slab with zero pointer relocation.
 	strArena, frozenBuckets, frozenMask := b.intern.FreezeBootstrap()
@@ -321,6 +359,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		extraMemBytes:         b.extraMemBytes,
 		protos:                protos,
 		freeProtoIDs:          slices.Clone(b.freeProtoIDs),
+		extStrs:               extStrs,
 		nextShapeID:           b.shapes.nextID,
 		shapesRootRef:         b.shapes.rootRef,
 		metaRoots:             maps.Clone(b.shapes.metaRoots),
@@ -473,6 +512,13 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 	s.initCollector()
 	s.collector.RestoreSnapshot(tmpl.gcSnap)
 	s.seedRNG(makeRandomSeed(s), 0)
+
+	// Re-register any external long strings snapshotted during template setup with
+	// independent per-State IDs (release == nil; zero cross-State double-release).
+	for _, es := range tmpl.extStrs {
+		ls := arena.AsSmall[LuaString](a, es.ref)
+		ls.ID = registerExternalString(unsafe.StringData(es.data), es.data, nil, es.charged)
+	}
 
 	// Bind fresh GoRefs handles for stdin, stdout, stderr when LibIO is present in tmpl,
 	// and preserve whichever default input/output streams setup configured (e.g. io.output(io.stderr)).
