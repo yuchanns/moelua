@@ -599,7 +599,9 @@ func moeLuaRun(opts ...moelua.Option) func(b *testing.B, src string, n int) (str
 	return func(b *testing.B, src string, n int) (string, error) {
 		s := moelua.New(opts...)
 		defer s.Close()
-		s.SetGlobal("N", moelua.Int(int64(n)))
+		if err := s.SetGlobal("N", moelua.Int(int64(n))); err != nil {
+			return "", err
+		}
 		if b != nil {
 			b.ResetTimer()
 		}

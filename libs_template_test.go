@@ -12,6 +12,15 @@ import (
 	"testing/fstest"
 )
 
+func mustGlobal(t testing.TB, s *State, name string) Value {
+	t.Helper()
+	v, err := s.GetGlobal(name)
+	if err != nil {
+		t.Fatalf("GetGlobal(%q) failed: %v", name, err)
+	}
+	return v
+}
+
 func mustStr(t testing.TB, s *State, v Value) string {
 	t.Helper()
 	str, ok := s.ToString(v)
@@ -30,8 +39,8 @@ func TestWithLibsSubsets(t *testing.T) {
 			"_G", "_VERSION", "print", "load", "loadfile", "dofile",
 			"math", "table", "string", "utf8", "coroutine", "io", "os", "debug", "package", "require",
 		} {
-			if !s.GetGlobal(name).IsNil() {
-				t.Fatalf("LibNone: global %q = %v, want nil", name, s.GetGlobal(name))
+			if v := mustGlobal(t, s, name); !v.IsNil() {
+				t.Fatalf("LibNone: global %q = %v, want nil", name, v)
 			}
 		}
 		res, err := s.DoString("local a, b = 20, 22; return a + b")
@@ -48,12 +57,12 @@ func TestWithLibsSubsets(t *testing.T) {
 		defer s.Close()
 
 		for _, present := range []string{"_G", "_VERSION", "print", "pcall", "load", "math", "table", "string", "utf8", "coroutine"} {
-			if s.GetGlobal(present).IsNil() {
+			if mustGlobal(t, s, present).IsNil() {
 				t.Fatalf("LibSafe: expected global %q to be present", present)
 			}
 		}
 		for _, absent := range []string{"loadfile", "dofile", "io", "os", "debug", "package", "require"} {
-			if !s.GetGlobal(absent).IsNil() {
+			if !mustGlobal(t, s, absent).IsNil() {
 				t.Fatalf("LibSafe: expected global %q to be nil", absent)
 			}
 		}
@@ -76,13 +85,13 @@ func TestWithLibsSubsets(t *testing.T) {
 	t.Run("LibBaseAndLibBaseFile", func(t *testing.T) {
 		s := New(WithLibs(LibBase))
 		defer s.Close()
-		if s.GetGlobal("load").IsNil() || !s.GetGlobal("loadfile").IsNil() || !s.GetGlobal("dofile").IsNil() {
+		if mustGlobal(t, s, "load").IsNil() || !mustGlobal(t, s, "loadfile").IsNil() || !mustGlobal(t, s, "dofile").IsNil() {
 			t.Fatalf("LibBase should expose load without loadfile/dofile")
 		}
 		if err := s.OpenLibs(LibBaseFile); err != nil {
 			t.Fatalf("OpenLibs(LibBaseFile) failed: %v", err)
 		}
-		if s.GetGlobal("loadfile").IsNil() || s.GetGlobal("dofile").IsNil() {
+		if mustGlobal(t, s, "loadfile").IsNil() || mustGlobal(t, s, "dofile").IsNil() {
 			t.Fatalf("OpenLibs(LibBaseFile) did not install loadfile/dofile")
 		}
 	})
@@ -104,7 +113,7 @@ func TestWithLibsSubsets(t *testing.T) {
 		}
 		for _, tc := range cases {
 			s := New(WithLibs(tc.mask))
-			if s.GetGlobal(tc.global).IsNil() {
+			if mustGlobal(t, s, tc.global).IsNil() {
 				s.Close()
 				t.Fatalf("mask %#x missing global %q", tc.mask, tc.global)
 			}
@@ -287,7 +296,7 @@ func TestRequireLib(t *testing.T) {
 	if err != nil || !flagVal.IsTrue() {
 		t.Fatalf("RequireLib nil-return = (%v, %v), want (true, nil)", flagVal, err)
 	}
-	if !s.GetGlobal("flagmod").IsNil() {
+	if !mustGlobal(t, s, "flagmod").IsNil() {
 		t.Fatalf("global=false leaked flagmod into _G")
 	}
 
@@ -338,7 +347,7 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		if _, err := s.RequireLib("host", func(st *State, args []Value) ([]Value, error) {
 			mod := st.NewTable(0, 4)
 			_ = mod.SetString("worker_id", st.NewFunc1("host.worker_id", func(cur *State, _ []Value) (Value, error) {
-				return cur.GetGlobal("worker_id"), nil
+				return cur.GetGlobal("worker_id")
 			}))
 			_ = mod.SetString("tag", st.String(longConst))
 			return []Value{mod.Value()}, nil
@@ -347,14 +356,24 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		}
 
 		// Register both multi-return and zero-alloc single-return Go globals in the template.
-		s.RegisterFunc("echo_worker", func(cur *State, args []Value) ([]Value, error) {
-			id, _ := cur.ToString(cur.GetGlobal("worker_id"))
+		_ = s.RegisterFunc("echo_worker", func(cur *State, args []Value) ([]Value, error) {
+			widVal, err := cur.GetGlobal("worker_id")
+			if err != nil {
+				return nil, err
+			}
+			id, _ := cur.ToString(widVal)
 			n, _ := args[0].ToInt()
 			return []Value{cur.String(id), Int(n * 10)}, nil
 		})
-		s.RegisterFunc1("bump", func(cur *State, args []Value) (Value, error) {
-			curCount := cur.GetGlobal("counter").Int() + 1
-			cur.SetGlobal("counter", Int(curCount))
+		_ = s.RegisterFunc1("bump", func(cur *State, args []Value) (Value, error) {
+			cntVal, err := cur.GetGlobal("counter")
+			if err != nil {
+				return Nil(), err
+			}
+			curCount := cntVal.Int() + 1
+			if err := cur.SetGlobal("counter", Int(curCount)); err != nil {
+				return Nil(), err
+			}
 			return Int(curCount), nil
 		})
 
@@ -365,16 +384,18 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		}
 		_ = mt.SetString("__gc", s.NewFunc1("worker_guard.__gc", func(cur *State, args []Value) (Value, error) {
 			// Verify cur is the cloned State with its own worker_id intact during Close().
-			if cur.GetGlobal("worker_id").IsString() {
+			if v, _ := cur.GetGlobal("worker_id"); v.IsString() {
 				finalized.Add(1)
 			}
 			return Nil(), nil
 		}))
-		guardUD, err := s.NewUserdataWithMeta("guard-payload", mt)
+		guardUD, err := s.TryNewUserdataWithMeta("guard-payload", mt)
 		if err != nil {
 			return err
 		}
-		s.SetGlobal("_guard", guardUD)
+		if err := s.SetGlobal("_guard", guardUD); err != nil {
+			return err
+		}
 
 		// Define Lua helper closures, allocate temporary garbage, and switch GC mode to verify
 		// BuildTemplate cleanly reclaims temp chunks and normalizes GC snapshot state.
@@ -394,7 +415,11 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		WithFS(vfs),
 		WithPreload("lazy_service", func(cur *State, args []Value) ([]Value, error) {
 			tbl := cur.NewTable(0, 2)
-			_ = tbl.SetString("who", cur.GetGlobal("worker_id"))
+			widVal, err := cur.GetGlobal("worker_id")
+			if err != nil {
+				return nil, err
+			}
+			_ = tbl.SetString("who", widVal)
 			return []Value{tbl.Value()}, nil
 		}),
 	)
@@ -607,7 +632,7 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	if err := g.SetString("magic", Int(123)); err != nil {
 		t.Fatalf("Globals().SetString failed: %v", err)
 	}
-	if got := s.GetGlobal("magic").Int(); got != 123 {
+	if got := mustGlobal(t, s, "magic").Int(); got != 123 {
 		t.Fatalf("GetGlobal(magic) = %d, want 123", got)
 	}
 
@@ -684,9 +709,9 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewThread: %v", err)
 	}
-	_, yielded, err := th.Resume()
-	if err != nil || !yielded {
-		t.Fatalf("Resume = (yielded=%v, err=%v)", yielded, err)
+	_, st, err := th.Resume()
+	if err != nil || st != ThreadSuspended {
+		t.Fatalf("Resume = (status=%v, err=%v)", st, err)
 	}
 	coTB := s.Traceback(th, "coro-paused", 0)
 	if !strings.Contains(coTB, "coro-paused\nstack traceback:") || !strings.Contains(coTB, "leaf") || !strings.Contains(coTB, "branch") {
@@ -848,7 +873,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 		}
 		s := tmpl.NewState()
 		defer s.Close()
-		if !s.GetGlobal("setup_done").IsTrue() {
+		if !mustGlobal(t, s, "setup_done").IsTrue() {
 			t.Fatalf("setup_done global missing in cloned State")
 		}
 	})
@@ -937,7 +962,7 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			return s.TrySetGlobal("big", tbl.Value())
+			return s.SetGlobal("big", tbl.Value())
 		}, WithLibs(LibSafe))
 		if err != nil {
 			t.Fatalf("NewTemplate with pre-sized table failed: %v", err)
@@ -961,7 +986,7 @@ func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 		s := New(WithLibs(LibBase | LibMath))
 		defer s.Close()
 
-		origMath := s.GetGlobal("math")
+		origMath := mustGlobal(t, s, "math")
 		if !origMath.IsTable() {
 			t.Fatalf("expected math table")
 		}
@@ -1040,11 +1065,11 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 			}
 			// Allocate several host userdatas so at least one reuses the collected std-file slot.
 			for i := range 4 {
-				ud, err := s.NewUserdataWithMeta(want, mt)
+				ud, err := s.TryNewUserdataWithMeta(want, mt)
 				if err != nil {
 					return err
 				}
-				if err := s.TrySetGlobal("res_"+string(rune('0'+i)), ud); err != nil {
+				if err := s.SetGlobal("res_"+string(rune('0'+i)), ud); err != nil {
 					return err
 				}
 			}
@@ -1058,9 +1083,9 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 		defer s.Close()
 		for i := range 4 {
 			name := "res_" + string(rune('0'+i))
-			hp, ok := s.CheckUserdata[*hostPayload](s.GetGlobal(name), "host_res")
+			hp, ok := s.TestUserdata[*hostPayload](mustGlobal(t, s, name), "host_res")
 			if !ok {
-				t.Fatalf("CheckUserdata(%s) failed", name)
+				t.Fatalf("TestUserdata(%s) failed", name)
 			}
 			if hp != want {
 				t.Fatalf("cloned %s payload corrupted: got %v, want %v", name, hp, want)
@@ -1158,7 +1183,7 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 			s.SetMemoryLimit(0)
 
 			if err != nil {
-				cur := s.GetGlobal("math")
+				cur := mustGlobal(t, s, "math")
 				if !s.Raw().IsLive(cur) {
 					s.Close()
 					t.Fatalf("prevGlobal became dead after OpenLibs rollback (headroom=%d)", headroom)
@@ -1191,7 +1216,7 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 		}
 		s := tmpl.NewState()
 		defer s.Close()
-		if got := s.GetGlobal("env_val").Int(); got != 123 {
+		if got := mustGlobal(t, s, "env_val").Int(); got != 123 {
 			t.Fatalf("env_val = %d, want 123", got)
 		}
 
@@ -1208,7 +1233,7 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 		}
 		sd := tmplDyn.NewState()
 		defer sd.Close()
-		if got := sd.GetGlobal("env_val").Int(); got != 123 {
+		if got := mustGlobal(t, sd, "env_val").Int(); got != 123 {
 			t.Fatalf("dynamic env_val = %d, want 123", got)
 		}
 

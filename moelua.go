@@ -14,12 +14,23 @@ import (
 	"github.com/yuchanns/moelua/vm"
 )
 
+// Lua 5.5.1 version identification constants (lua.h: LUA_VERSION_*).
+const (
+	VersionMajor      = "5"
+	VersionMinor      = "5"
+	VersionRelease    = "1"
+	VersionNum        = 505
+	VersionReleaseNum = 50501
+	Version           = "Lua 5.5"
+	Release           = "Lua 5.5.1"
+)
+
 // ErrInstructionLimit is returned when Lua execution exceeds the configured
 // instruction step budget (WithInstructionLimit / SetInstructionLimit).
 // It cannot be caught by Lua pcall/xpcall or coroutine.resume.
 var ErrInstructionLimit = vm.ErrInstructionLimit
 
-// ErrStateClosed is returned when operations are attempted on a nil or closed State/Table.
+// ErrStateClosed is returned when operations are attempted on a nil or closed State/Table/Thread.
 var ErrStateClosed = errors.New("moelua: state is closed")
 
 // ErrHookYield may be returned from a HostHookFunc during a HookLine or HookCount
@@ -55,15 +66,62 @@ const (
 // yieldable coroutine suspends the coroutine with zero yielded values.
 type HostHookFunc func(s *State, event HookEvent, line int) error
 
-// State is a single-goroutine Lua 5.5.1 execution environment.
-// Call Close when finished to flush open files and run remaining __gc finalizers in LIFO order.
-type State struct {
-	vm     *vm.State
-	closed bool
+// AllocHook intercepts VM memory allocations (matching lua_Alloc / memcontrol).
+// Returning false rejects the allocation, triggers an emergency GC retry, and raises ErrMem if still denied.
+type AllocHook = vm.AllocHook
+
+// PanicFunc is invoked when an unprotected Lua error occurs on a State (matching lua_atpanic).
+type PanicFunc func(s *State, err error)
+
+// LoadMode restricts whether LoadReader / LoadBytes / LoadFile / LoadStringNamed accept
+// text chunks, binary chunks, or both (matching lua_load's mode argument).
+type LoadMode string
+
+const (
+	LoadModeAny    LoadMode = "bt"
+	LoadModeBinary LoadMode = "b"
+	LoadModeText   LoadMode = "t"
+)
+
+func resolveLoadMode(mode []LoadMode) string {
+	if len(mode) == 0 {
+		return string(LoadModeAny)
+	}
+	return string(mode[0])
 }
+
+// MakeSeed generates a fresh random hash seed for string hashing (matching luaL_makeseed).
+func MakeSeed() uint32 { return vm.MakeSeed() }
+
+// State is a single-goroutine Lua 5.5.1 execution environment implementing io.Closer.
+// Call Close when finished to close pending <close> variables, run remaining __gc finalizers
+// in LIFO order, flush/close open files, and release Arena memory.
+type State struct {
+	vm      *vm.State
+	atPanic PanicFunc
+	closed  bool
+}
+
+var _ io.Closer = (*State)(nil)
 
 func (s *State) ready() bool {
 	return s != nil && !s.closed && s.vm != nil
+}
+
+// Version returns the Lua numeric version number (505 for Lua 5.5), matching lua_version.
+func (s *State) Version() float64 {
+	return float64(VersionNum)
+}
+
+// CheckVersion verifies that s is open and matches Lua 5.5 (VersionNum == 505), matching luaL_checkversion.
+func (s *State) CheckVersion() error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	if s.Version() != float64(VersionNum) {
+		return fmt.Errorf("moelua: version mismatch (got %v, want %d)", s.Version(), VersionNum)
+	}
+	return nil
 }
 
 // LibMask selects which Lua 5.5.1 standard libraries are opened in a State or Template,
@@ -71,43 +129,21 @@ func (s *State) ready() bool {
 type LibMask = vm.LibMask
 
 const (
-	// LibNone opens no standard libraries (an empty global environment).
-	LibNone = vm.LibNone
-	// LibBase opens core globals (_G, _VERSION, print, assert, error, pcall, xpcall, type,
-	// tostring, tonumber, select, raw*, set/getmetatable, collectgarbage, next, pairs,
-	// ipairs, warn, load) without filesystem loaders.
-	LibBase = vm.LibBase
-	// LibBaseFile opens filesystem script loaders in base (loadfile, dofile).
-	LibBaseFile = vm.LibBaseFile
-	// LibPackage opens the full package library and require() (including OS filesystem searchers).
-	LibPackage = vm.LibPackage
-	// LibPackageSafe opens a sandboxed package library and require() using ONLY in-memory
-	// package.preload plus host-registered WithFS / AddSearcher searchers (no OS disk access,
-	// no package.loadlib, no package.searchpath, ignores LUA_PATH/LUA_CPATH).
+	LibNone        = vm.LibNone
+	LibBase        = vm.LibBase
+	LibBaseFile    = vm.LibBaseFile
+	LibPackage     = vm.LibPackage
 	LibPackageSafe = vm.LibPackageSafe
-	// LibCoroutine opens the coroutine library.
-	LibCoroutine = vm.LibCoroutine
-	// LibString opens the string library and string type metatable.
-	LibString = vm.LibString
-	// LibUTF8 opens the utf8 library.
-	LibUTF8 = vm.LibUTF8
-	// LibTable opens the table library.
-	LibTable = vm.LibTable
-	// LibMath opens the math library.
-	LibMath = vm.LibMath
-	// LibIO opens the io library and binds stdin/stdout/stderr handles.
-	LibIO = vm.LibIO
-	// LibOS opens the os library.
-	LibOS = vm.LibOS
-	// LibDebug opens the debug library.
-	LibDebug = vm.LibDebug
-
-	// LibAll opens the complete Lua 5.5.1 standard library (default for New).
-	LibAll = vm.LibAll
-	// LibSafe opens the compute-safe sandbox subset (base without loadfile/dofile,
-	// coroutine, string, utf8, table, math). Combine with LibPackageSafe to also enable
-	// sandboxed require() over Preload and WithFS.
-	LibSafe = vm.LibSafe
+	LibCoroutine   = vm.LibCoroutine
+	LibString      = vm.LibString
+	LibUTF8        = vm.LibUTF8
+	LibTable       = vm.LibTable
+	LibMath        = vm.LibMath
+	LibIO          = vm.LibIO
+	LibOS          = vm.LibOS
+	LibDebug       = vm.LibDebug
+	LibAll         = vm.LibAll
+	LibSafe        = vm.LibSafe
 )
 
 type preloadSpec struct {
@@ -122,6 +158,11 @@ type stateConfig struct {
 	out         io.Writer
 	errOut      io.Writer
 	memLimit    int64
+	allocHook   AllocHook
+	warnFunc    WarnFunc
+	hasWarn     bool
+	seed        uint32
+	hasSeed     bool
 	ctx         context.Context
 	insnLimit   int64
 	fsList      []fs.FS
@@ -144,31 +185,36 @@ func WithErrorOutput(w io.Writer) Option {
 }
 
 // WithMemoryLimit sets a per-State VM-accounted memory cap in bytes (<= 0 disables the cap).
-// It tracks Lua tables, strings, closures, threads, and stack growth, triggering an emergency
-// GC recount (without running __gc finalizers mid-allocation) before raising a recoverable
-// Lua "not enough memory" error. It is a soft VM-level resource guard rather than an OS RSS cgroup.
 func WithMemoryLimit(bytes int64) Option {
 	return func(c *stateConfig) { c.memLimit = bytes }
 }
 
+// WithAllocHook installs an allocation interceptor on the created State.
+func WithAllocHook(fn AllocHook) Option {
+	return func(c *stateConfig) { c.allocHook = fn }
+}
+
+// WithSeed configures a per-State string hash seed (matching lua_newstate + luaL_makeseed).
+// Frozen bootstrap stdlib strings retain their process-wide seed while dynamic strings and
+// table hashes on this State use seed.
+func WithSeed(seed uint32) Option {
+	return func(c *stateConfig) {
+		c.seed = seed
+		c.hasSeed = true
+	}
+}
+
 // WithContext attaches a context.Context for cooperative cancellation and deadlines.
-// Cancellation propagates out of Lua pcall/xpcall and coroutine.resume with the context's error
-// (context.Canceled or context.DeadlineExceeded). Leaving ctx nil imposes zero overhead on the
-// hot VM dispatch loop.
 func WithContext(ctx context.Context) Option {
 	return func(c *stateConfig) { c.ctx = ctx }
 }
 
 // WithInstructionLimit sets a deterministic VM instruction step budget (<= 0 disables the cap).
-// Exceeding the budget aborts execution with ErrInstructionLimit, which cannot be caught by Lua
-// pcall/xpcall or coroutine.resume. Leaving the limit unset imposes zero overhead on the hot VM loop.
 func WithInstructionLimit(limit int64) Option {
 	return func(c *stateConfig) { c.insnLimit = limit }
 }
 
-// WithFS registers an io/fs.FS (such as embed.FS or os.DirFS) as a Lua require() module searcher
-// right after package.preload and before OS filesystem searchers. Multiple WithFS options are
-// searched in registration order. Requires LibPackage or LibPackageSafe to be enabled.
+// WithFS registers an io/fs.FS (such as embed.FS or os.DirFS) as a Lua require() module searcher.
 func WithFS(fsys fs.FS) Option {
 	return func(c *stateConfig) {
 		if fsys != nil {
@@ -182,9 +228,7 @@ func WithNoEnv() Option {
 	return func(c *stateConfig) { c.noEnv = true }
 }
 
-// WithLibs selects which Lua 5.5.1 standard libraries are opened in the State or Template
-// (defaults to LibAll when omitted). Combine library flags with bitwise OR, e.g.
-// WithLibs(LibSafe | LibPackageSafe) for a sandbox with require() over Preload/WithFS.
+// WithLibs selects which Lua 5.5.1 standard libraries are opened in the State or Template.
 func WithLibs(mask LibMask) Option {
 	return func(c *stateConfig) {
 		c.hasLibs = true
@@ -193,28 +237,21 @@ func WithLibs(mask LibMask) Option {
 }
 
 // WithPreloadLibs registers lazy loaders for the selected Lua 5.5.1 standard libraries into
-// package.preload without populating globals, mirroring the preload bitmask of PUC-Rio Lua 5.5's
-// luaL_openselectedlibs(L, load, preload). Libraries already opened via WithLibs are skipped,
-// and explicit WithPreload entries override WithPreloadLibs for the same module name.
+// package.preload without populating globals.
 func WithPreloadLibs(mask LibMask) Option {
 	return func(c *stateConfig) {
 		c.preloadLibs |= mask
 	}
 }
 
-// WithPreload registers a Go module loader into package.preload[name] on the created
-// State or Template so Lua require(name) loads it lazily. May be passed multiple times.
+// WithPreload registers a Go module loader into package.preload[name].
 func WithPreload(name string, loader GoFunc) Option {
 	return func(c *stateConfig) {
 		c.preloads = append(c.preloads, preloadSpec{name: name, loader: loader})
 	}
 }
 
-// WithJIT opts this State into the optional native JIT execution tier on supported
-// platforms (arm64/amd64 on macOS, Linux, and Windows). When omitted, States run strictly
-// on the default noJIT interpreter with zero JIT memory or dispatch overhead. On
-// unsupported platforms, -tags moeluanojit builds, or OS sandboxes that deny PROT_EXEC,
-// WithJIT gracefully falls back to the interpreter.
+// WithJIT opts this State into the optional native JIT execution tier on supported platforms.
 func WithJIT() Option {
 	return func(c *stateConfig) { c.jit = true }
 }
@@ -236,14 +273,23 @@ func wrapVMState(raw *vm.State) *State {
 
 func applyStateConfig(st *State, cfg *stateConfig) {
 	raw := st.vm
+	if cfg.hasSeed {
+		raw.SetSeed(cfg.seed)
+	}
 	if cfg.out != nil {
 		raw.SetOutput(cfg.out)
 	}
 	if cfg.errOut != nil {
 		raw.SetErrOutput(cfg.errOut)
 	}
+	if cfg.hasWarn {
+		raw.SetWarnHook(cfg.warnFunc)
+	}
 	if cfg.memLimit > 0 {
 		raw.SetMemoryLimit(cfg.memLimit)
+	}
+	if cfg.allocHook != nil {
+		raw.SetAllocHook(cfg.allocHook)
 	}
 	if cfg.ctx != nil {
 		raw.SetContext(cfg.ctx)
@@ -267,7 +313,6 @@ func applyStateConfig(st *State, cfg *stateConfig) {
 }
 
 // New creates a new Lua 5.5.1 State cloned rapidly from a compacted stdlib template.
-// By default all standard libraries (LibAll) are opened; pass WithLibs to select a subset.
 func New(opts ...Option) *State {
 	var cfg stateConfig
 	for _, opt := range opts {
@@ -289,22 +334,13 @@ func New(opts ...Option) *State {
 	return st
 }
 
-// Template is an immutable, compacted Arena snapshot of a preconfigured Lua 5.5.1 environment
-// (selected standard libraries plus custom host modules, globals, metatables, or Lua helpers).
-// Multiple goroutines may call (*Template).NewState concurrently to spawn isolated States in
-// microseconds without repeating library registration.
+// Template is an immutable, compacted Arena snapshot of a preconfigured Lua 5.5.1 environment.
 type Template struct {
 	raw *vm.Template
 }
 
-// NewTemplate builds a reusable Template snapshot by opening the selected standard libraries
-// (default LibAll; override with WithLibs), applying any WithFS / WithPreload options, and
-// invoking setup (if non-nil) once to register custom host libraries or Lua helpers.
-//
-// Callbacks registered via RegisterFunc, RegisterFunc1, Preload, RequireLib, NewFunc,
-// NewFunc1, or AddSearcher dynamically resolve the active cloned *State at call time so a
-// single Template can safely back concurrent independent States. Setup must not leave open
-// OS file handles, unreleased Pin handles, or active debug hooks.
+// NewTemplate builds a reusable Template snapshot by opening the selected standard libraries,
+// applying options, and invoking setup (if non-nil) once.
 func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) {
 	var cfg stateConfig
 	for _, opt := range opts {
@@ -324,14 +360,23 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 		} else if setup != nil {
 			raw.ApplyPackageEnv()
 		}
+		if cfg.hasSeed {
+			raw.SetSeed(cfg.seed)
+		}
 		if cfg.out != nil {
 			raw.SetOutput(cfg.out)
 		}
 		if cfg.errOut != nil {
 			raw.SetErrOutput(cfg.errOut)
 		}
+		if cfg.hasWarn {
+			raw.SetWarnHook(cfg.warnFunc)
+		}
 		if cfg.memLimit > 0 {
 			raw.SetMemoryLimit(cfg.memLimit)
+		}
+		if cfg.allocHook != nil {
+			raw.SetAllocHook(cfg.allocHook)
 		}
 		if cfg.ctx != nil {
 			raw.SetContext(cfg.ctx)
@@ -368,9 +413,6 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 }
 
 // NewState creates an isolated Lua 5.5.1 State cloned rapidly from t.
-// Per-State runtime options (WithJIT, WithContext, WithMemoryLimit, WithInstructionLimit,
-// WithOutput, WithErrorOutput, WithNoEnv, WithFS, WithPreload, and optional additional
-// WithLibs) are applied to the newly cloned State. Safe to call concurrently.
 func (t *Template) NewState(opts ...Option) *State {
 	if t == nil || t.raw == nil {
 		return New(opts...)
@@ -407,16 +449,17 @@ func (s *State) Raw() *vm.State {
 	return s.vm
 }
 
-// Close runs all remaining __gc finalizers in strict LIFO order and flushes/closes
-// all open non-standard Lua file handles. Calling Close multiple times or on a nil
-// State is safe and idempotent.
-func (s *State) Close() {
+// Close closes pending main-thread <close> variables, runs all remaining __gc finalizers in
+// strict LIFO order, flushes/closes open non-standard Lua file handles, and releases Arena memory.
+// Implements io.Closer. Calling Close multiple times or on a nil State is safe and idempotent.
+func (s *State) Close() error {
 	if !s.ready() {
-		return
+		return nil
 	}
-	s.vm.Close()
+	err := s.vm.CloseWithError()
 	s.vm.SetHost(nil)
 	s.closed = true
+	return err
 }
 
 // SetOutput redirects print() output.
@@ -440,12 +483,99 @@ func (s *State) SetMemoryLimit(bytes int64) {
 	}
 }
 
+// MemoryLimit returns the configured per-State memory cap in bytes (0 = unlimited).
+func (s *State) MemoryLimit() int64 {
+	if !s.ready() {
+		return 0
+	}
+	return s.vm.MemoryLimit()
+}
+
+// SetAllocHook installs or clears an allocation interceptor on s (matching lua_setallocf).
+func (s *State) SetAllocHook(fn AllocHook) {
+	if s.ready() {
+		s.vm.SetAllocHook(fn)
+	}
+}
+
+// AllocHook returns the currently installed allocation interceptor on s, or nil (matching lua_getallocf).
+func (s *State) AllocHook() AllocHook {
+	if !s.ready() {
+		return nil
+	}
+	return s.vm.AllocHook()
+}
+
 // MemoryUsage returns the current VM-accounted memory usage in bytes.
 func (s *State) MemoryUsage() int64 {
 	if !s.ready() {
 		return 0
 	}
 	return s.vm.MemoryUsage()
+}
+
+// AtPanic installs fn as the unprotected-error panic callback on s and returns the previous
+// callback (matching PUC-Rio lua_atpanic).
+func (s *State) AtPanic(fn PanicFunc) PanicFunc {
+	if s == nil {
+		return nil
+	}
+	prev := s.atPanic
+	s.atPanic = fn
+	return prev
+}
+
+// SetExtra attaches arbitrary host-owned context to s (analogous to LUA_EXTRASPACE).
+func (s *State) SetExtra(v any) {
+	if s.ready() {
+		s.vm.SetExtra(v)
+	}
+}
+
+// Extra retrieves the host-owned context attached via SetExtra if assignable to T
+// (Go 1.27 generic method).
+func (s *State) Extra[T any]() (T, bool) {
+	var zero T
+	if !s.ready() {
+		return zero, false
+	}
+	return s.vm.Extra[T]()
+}
+
+// CheckStack ensures the active Lua thread's stack has space for at least extra additional slots
+// (matching PUC-Rio lua_checkstack).
+func (s *State) CheckStack(extra int) bool {
+	if !s.ready() {
+		return false
+	}
+	return s.vm.CheckStack(nil, extra)
+}
+
+// Owns reports whether v belongs to this State (or is an immutable/primitive value valid in s).
+func (s *State) Owns(v Value) bool {
+	if !s.ready() {
+		return false
+	}
+	return s.vm.OwnsValue(v)
+}
+
+// MoveValues validates that s and dst share the same VM and that every value in vals belongs to s,
+// returning a transferred slice of Values (matching PUC-Rio lua_xmove safety semantics).
+func (s *State) MoveValues(dst *State, vals ...Value) ([]Value, error) {
+	if !s.ready() || !dst.ready() {
+		return nil, ErrStateClosed
+	}
+	if s.vm != dst.vm {
+		return nil, fmt.Errorf("moelua: cannot move values across different Lua VMs")
+	}
+	out := make([]Value, len(vals))
+	for i, v := range vals {
+		if !s.Owns(v) {
+			return nil, fmt.Errorf("moelua: value at index %d does not belong to source State", i)
+		}
+		out[i] = v
+	}
+	return out, nil
 }
 
 // SetContext attaches or clears the cancellation context for subsequent execution.
@@ -516,15 +646,13 @@ func (s *State) Preload(name string, loader GoFunc) error {
 		var err error
 		ls, err = s.vm.TryIntern(name)
 		if err != nil {
-			return err
+			return s.wrapError(err, ErrMem)
 		}
-		// Root the interned name across the loader allocation (emergency GC recount).
 		s.vm.PinTemp(vm.StringValue(ls))
 		v, err = s.TryNewFunc(name, loader)
 		if err != nil {
 			return err
 		}
-		// Root the newly created loader across PreloadTable().RawSetStr (emergency GC recount).
 		s.vm.PinTemp(v)
 	} else {
 		var ok bool
@@ -537,28 +665,56 @@ func (s *State) Preload(name string, loader GoFunc) error {
 	if pt := s.vm.PreloadTable(); pt != nil {
 		pt.RawSetStr(s.vm, ls, v)
 	}
-	return s.vm.ConsumeMemErr()
+	if err := s.vm.ConsumeMemErr(); err != nil {
+		return s.wrapError(err, ErrMem)
+	}
+	return nil
 }
 
 // OpenLibs opens the selected Lua 5.5.1 standard libraries on s (idempotent per library).
-// Mirrors the load bitmask of PUC-Rio Lua 5.5's luaL_openselectedlibs.
 func (s *State) OpenLibs(mask LibMask) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
 	s.vm.OpenLibs(mask)
-	return s.vm.ConsumeMemErr()
+	if err := s.vm.ConsumeMemErr(); err != nil {
+		return s.wrapError(err, ErrMem)
+	}
+	return nil
 }
 
 // PreloadLibs registers lazy loaders for the selected Lua 5.5.1 standard libraries into
-// package.preload without populating globals, mirroring the preload bitmask of PUC-Rio Lua 5.5's
-// luaL_openselectedlibs(L, load, preload). Libraries already opened on s are skipped.
+// package.preload without populating globals.
 func (s *State) PreloadLibs(mask LibMask) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
 	s.vm.PreloadLibs(mask)
-	return s.vm.ConsumeMemErr()
+	if err := s.vm.ConsumeMemErr(); err != nil {
+		return s.wrapError(err, ErrMem)
+	}
+	return nil
+}
+
+// OpenSelectedLibs opens the standard libraries selected by load immediately and registers
+// lazy package.preload loaders for any remaining libraries selected by preload
+// (matching PUC-Rio Lua 5.5 luaL_openselectedlibs).
+func (s *State) OpenSelectedLibs(load, preload LibMask) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	if load != 0 {
+		if err := s.OpenLibs(load); err != nil {
+			return err
+		}
+	}
+	rem := preload &^ load
+	if rem != 0 {
+		if err := s.PreloadLibs(rem); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RequireLib mirrors PUC-Rio Lua 5.5's luaL_requiref: if package.loaded[name] is absent or
@@ -573,70 +729,62 @@ func (s *State) RequireLib(name string, loader GoFunc, global bool) (Value, erro
 	}
 	nf := &vm.NativeFunc{
 		Name:        name,
+		HostFn:      loader,
 		Collectable: true,
 		Fn: func(raw *vm.State, args []vm.Value) ([]vm.Value, error) {
-			return loader(wrapVMState(raw), args)
+			res, err := loader(wrapVMState(raw), args)
+			return res, toVMError(err)
 		},
 	}
-	return s.vm.RequireLib(name, nf, global)
-}
-
-// CollectGarbage executes a full deterministic Lua 5.5 GC cycle (including weak-table
-// clearing and synchronous __gc finalizers).
-func (s *State) CollectGarbage() {
-	if s.ready() {
-		s.vm.CollectFull()
+	v, err := s.vm.RequireLib(name, nf, global)
+	if err != nil {
+		return Nil(), s.wrapError(err, ErrRun)
 	}
+	return v, nil
 }
 
 // Chunk is an immutable, verified Lua 5.5.1 compiled bytecode prototype.
-// A single *Chunk may be loaded into any number of independent States concurrently.
 type Chunk struct {
 	proto *bytecode.Proto
 }
 
-// Compile compiles Lua 5.5.1 source text into a verified immutable *Chunk
-// using the zero-copy string fast path.
+// Compile compiles Lua 5.5.1 source text into a verified immutable *Chunk.
 func Compile(name, src string) (*Chunk, error) {
 	p, err := compiler.Compile(name, src)
 	if err != nil {
-		return nil, err
+		return nil, &LuaError{Kind: ErrSyntax, Value: None(), Message: err.Error(), Cause: err}
 	}
 	return &Chunk{proto: p}, nil
 }
 
-// CompileReader streams Lua 5.5.1 source text from r into a verified immutable *Chunk
-// without reading the entire input into memory first.
+// CompileReader streams Lua 5.5.1 source text from r into a verified immutable *Chunk.
 func CompileReader(name string, r io.Reader) (*Chunk, error) {
 	p, err := compiler.CompileReader(name, r)
 	if err != nil {
-		return nil, err
+		return nil, &LuaError{Kind: ErrSyntax, Value: None(), Message: err.Error(), Cause: err}
 	}
 	return &Chunk{proto: p}, nil
 }
 
 // LoadChunk decodes and verifies a PUC-Rio Lua 5.5.1 binary chunk using the slice fast path.
-// Binary chunks are trusted input; verification provides panic-freedom defense in depth.
 func LoadChunk(binary []byte) (*Chunk, error) {
 	p, err := bytecode.Undump(binary)
 	if err != nil {
-		return nil, err
+		return nil, &LuaError{Kind: ErrSyntax, Value: None(), Message: err.Error(), Cause: err}
 	}
 	return &Chunk{proto: p}, nil
 }
 
-// LoadChunkReader streams and verifies a PUC-Rio Lua 5.5.1 binary chunk from r without
-// materializing the full input buffer first.
+// LoadChunkReader streams and verifies a PUC-Rio Lua 5.5.1 binary chunk from r.
 func LoadChunkReader(r io.Reader) (*Chunk, error) {
 	p, err := bytecode.UndumpReader(r)
 	if err != nil {
-		return nil, err
+		return nil, &LuaError{Kind: ErrSyntax, Value: None(), Message: err.Error(), Cause: err}
 	}
 	return &Chunk{proto: p}, nil
 }
 
 // Dump serializes the chunk into PUC-Rio Lua 5.5.1 binary bytecode format.
-// If strip is true, debug info (source name, line numbers, locals, upvalue names) is omitted.
 func (c *Chunk) Dump(strip bool) ([]byte, error) {
 	if c == nil || c.proto == nil {
 		return nil, fmt.Errorf("moelua: nil chunk")
@@ -644,8 +792,7 @@ func (c *Chunk) Dump(strip bool) ([]byte, error) {
 	return bytecode.Dump(c.proto, strip)
 }
 
-// DumpTo streams the chunk in PUC-Rio Lua 5.5.1 binary bytecode format directly to w
-// without allocating a full-size intermediate buffer.
+// DumpTo streams the chunk in PUC-Rio Lua 5.5.1 binary bytecode format directly to w.
 func (c *Chunk) DumpTo(w io.Writer, strip bool) error {
 	if c == nil || c.proto == nil {
 		return fmt.Errorf("moelua: nil chunk")
@@ -654,7 +801,6 @@ func (c *Chunk) DumpTo(w io.Writer, strip bool) error {
 }
 
 // Proto returns the underlying *bytecode.Proto for read-only inspection.
-// Callers must not mutate the returned prototype while any State may load or run it.
 func (c *Chunk) Proto() *bytecode.Proto {
 	if c == nil {
 		return nil
@@ -663,12 +809,6 @@ func (c *Chunk) Proto() *bytecode.Proto {
 }
 
 // Value is a tagged Lua 5.5 value.
-//
-// GC Anchoring Rule: Go variables holding a Value pointing to a Lua table, closure,
-// userdata, or coroutine are invisible to MoeLua's per-State Lua GC tracer.
-// If a Go value must stay alive across Lua execution or CollectGarbage() without
-// being stored in Lua globals/tables, anchor it with (*State).Pin(v) and call
-// (*Handle).Release() when done.
 type Value = vm.Value
 
 // Nil returns the Lua nil value.
@@ -684,78 +824,25 @@ func Int(i int64) Value { return vm.IntValue(i) }
 func Float(f float64) Value { return vm.FloatValue(f) }
 
 // TryString interns or wraps a Go string as a Lua string Value owned by s after checking
-// and accounting for newly allocated string storage against the State's memory limit.
+// and accounting for newly allocated string storage against the State's memory controls.
 func (s *State) TryString(str string) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
 	ls, err := s.vm.TryIntern(str)
 	if err != nil {
-		return vm.NilValue(), err
+		return vm.NilValue(), s.wrapError(err, ErrMem)
 	}
 	return vm.StringValue(ls), nil
 }
 
 // String interns or wraps a Go string as a Lua string Value owned by s.
-// Returns Nil() if the State is closed or if allocating the string would exceed the
-// configured memory limit (use TryString to inspect allocation errors).
 func (s *State) String(str string) Value {
 	v, err := s.TryString(str)
 	if err != nil {
 		return vm.NilValue()
 	}
 	return v
-}
-
-// TryNewUserdata creates a full Lua userdata carrying arbitrary Go data after checking and
-// accounting for its wrapper storage against the State's memory limit.
-func (s *State) TryNewUserdata(data any) (Value, error) {
-	if !s.ready() {
-		return vm.NilValue(), ErrStateClosed
-	}
-	return s.vm.TryNewUserdata(data, 0)
-}
-
-// NewUserdata creates a full Lua userdata carrying arbitrary Go data.
-// Returns Nil if the State is closed or allocation exceeds the configured memory limit
-// (use TryNewUserdata to inspect allocation errors).
-func (s *State) NewUserdata(data any) Value {
-	u, err := s.TryNewUserdata(data)
-	if err != nil {
-		return vm.NilValue()
-	}
-	return u
-}
-
-// NewUserdataWithMeta creates a full Lua userdata carrying arbitrary Go data and
-// attaches mt as its metatable (registering __gc finalization if present on mt).
-func (s *State) NewUserdataWithMeta(data any, mt *Table) (Value, error) {
-	if !s.ready() {
-		return vm.NilValue(), ErrStateClosed
-	}
-	mark := s.vm.PinTempMark()
-	defer s.vm.UnpinTemp(mark)
-	if mt != nil {
-		if !mt.ready() {
-			return vm.NilValue(), ErrStateClosed
-		}
-		if mt.state != s {
-			return vm.NilValue(), fmt.Errorf("moelua: metatable belongs to another State")
-		}
-		s.vm.PinTemp(vm.TableValue(mt.raw))
-	}
-	u, err := s.TryNewUserdata(data)
-	if err != nil {
-		return vm.NilValue(), err
-	}
-	if mt != nil {
-		s.vm.PinTemp(u)
-		s.vm.SetMetatableOf(u, mt.raw)
-		if err := s.vm.ConsumeMemErr(); err != nil {
-			return vm.NilValue(), err
-		}
-	}
-	return u, nil
 }
 
 // GetMetatable returns the metatable of v (table, userdata, string, or type metatable), or nil.
@@ -771,7 +858,6 @@ func (s *State) GetMetatable(v Value) *Table {
 }
 
 // SetMetatable sets the metatable of v (table, userdata, string, or type metatable).
-// Passing a nil mt clears the metatable.
 func (s *State) SetMetatable(v Value, mt *Table) error {
 	if !s.ready() {
 		return ErrStateClosed
@@ -791,56 +877,50 @@ func (s *State) SetMetatable(v Value, mt *Table) error {
 		s.vm.PinTemp(vm.TableValue(rawMT))
 	}
 	s.vm.SetMetatableOf(v, rawMT)
-	return s.vm.ConsumeMemErr()
+	if err := s.vm.ConsumeMemErr(); err != nil {
+		return s.wrapError(err, ErrMem)
+	}
+	return nil
 }
 
-// TryNewMetatable creates and registers a named metatable in the Lua registry (analogous to
-// luaL_newmetatable). If a table is already registered under name, it returns (existing, false, nil);
-// otherwise it allocates a new table with __name = name, stores it in the registry, and returns
-// (mt, true, nil). Returns an error if the State is closed or the memory limit prevents allocation
-// or registration, consuming any deferred VM memory error.
+// TryNewMetatable creates and registers a named metatable in the Lua registry (luaL_newmetatable).
 func (s *State) TryNewMetatable(name string) (*Table, bool, error) {
 	if !s.ready() {
 		return nil, false, ErrStateClosed
 	}
 	key, err := s.vm.TryIntern(name)
 	if err != nil {
-		return nil, false, err
+		return nil, false, s.wrapError(err, ErrMem)
 	}
 	reg := s.vm.Registry()
 	if existing := reg.RawGetStr(s.vm, key); existing.IsTable() {
 		return &Table{state: s, raw: s.vm.AsTable(existing)}, false, nil
 	}
-	// Root the interned name across the metatable allocation and insertions (emergency GC recount).
 	mark := s.vm.PinTempMark()
 	defer s.vm.UnpinTemp(mark)
 	s.vm.PinTemp(vm.StringValue(key))
 	mt, err := s.vm.TryNewTable(0, 4)
 	if err != nil {
-		return nil, false, err
+		return nil, false, s.wrapError(err, ErrMem)
 	}
 	s.vm.PinTemp(vm.TableValue(mt))
 	nameKey, err := s.vm.TryIntern("__name")
 	if err != nil {
-		return nil, false, err
+		return nil, false, s.wrapError(err, ErrMem)
 	}
 	s.vm.PinTemp(vm.StringValue(nameKey))
 	mt.RawSetStr(s.vm, nameKey, vm.StringValue(key))
 	if err := s.vm.ConsumeMemErr(); err != nil {
-		return nil, false, err
+		return nil, false, s.wrapError(err, ErrMem)
 	}
 	reg.RawSetStr(s.vm, key, vm.TableValue(mt))
 	if err := s.vm.ConsumeMemErr(); err != nil {
-		return nil, false, err
+		return nil, false, s.wrapError(err, ErrMem)
 	}
 	return &Table{state: s, raw: mt}, true, nil
 }
 
-// NewMetatable creates and registers a named metatable in the Lua registry (analogous to
-// luaL_newmetatable). If a table is already registered under name, it returns (existing, false);
-// otherwise it creates a new table with __name = name, stores it in the registry, and returns (mt, true).
-// Returns (nil, false) if the State is closed or the memory limit prevents allocation or registration
-// (use TryNewMetatable to inspect the error).
+// NewMetatable creates and registers a named metatable in the Lua registry (luaL_newmetatable).
 func (s *State) NewMetatable(name string) (*Table, bool) {
 	mt, created, err := s.TryNewMetatable(name)
 	if err != nil {
@@ -849,8 +929,7 @@ func (s *State) NewMetatable(name string) (*Table, bool) {
 	return mt, created
 }
 
-// GetMetatableByName retrieves a named metatable previously created with NewMetatable
-// (analogous to luaL_getmetatable), or nil if none exists.
+// GetMetatableByName retrieves a named metatable previously created with NewMetatable.
 func (s *State) GetMetatableByName(name string) *Table {
 	if !s.ready() {
 		return nil
@@ -865,8 +944,7 @@ func (s *State) GetMetatableByName(name string) *Table {
 	return nil
 }
 
-// GetMetafield retrieves the raw field named event from v's metatable, or Nil() if v has
-// no metatable or the field is absent (analogous to luaL_getmetafield).
+// GetMetafield retrieves the raw field named event from v's metatable, or Nil() if absent (luaL_getmetafield).
 func (s *State) GetMetafield(v Value, event string) Value {
 	if !s.ready() {
 		return vm.NilValue()
@@ -882,9 +960,7 @@ func (s *State) GetMetafield(v Value, event string) Value {
 	return mt.RawGetStr(s.vm, ls)
 }
 
-// CallMeta looks up event in v's metatable and, if non-nil, calls it with v and returns
-// (result, true, nil) (analogous to luaL_callmeta). Returns (Nil(), false, nil) when no
-// such metafield exists.
+// CallMeta looks up event in v's metatable and, if non-nil, calls it with v (luaL_callmeta).
 func (s *State) CallMeta(v Value, event string) (Value, bool, error) {
 	if !s.ready() {
 		return vm.NilValue(), false, ErrStateClosed
@@ -924,9 +1000,7 @@ func (s *State) Registry() *Table {
 	return &Table{state: s, raw: reg}
 }
 
-// Traceback returns a Lua 5.5 formatted stack traceback for th (or the active thread when th
-// is nil), analogous to luaL_traceback(L, L1, msg, level). Returns "" if s is closed or th
-// belongs to another State.
+// Traceback returns a Lua 5.5 formatted stack traceback for th (or the active thread when th is nil).
 func (s *State) Traceback(th *Thread, msg string, level int) string {
 	if !s.ready() {
 		return ""
@@ -941,23 +1015,7 @@ func (s *State) Traceback(th *Thread, msg string, level int) string {
 	return s.vm.Traceback(rawTh, msg, level)
 }
 
-// CheckUserdata verifies that v is a userdata whose metatable matches the registry
-// metatable named name (analogous to luaL_testudata) and whose Go payload is non-nil
-// and assignable to T.
-func (s *State) CheckUserdata[T any](v Value, name string) (T, bool) {
-	var zero T
-	if !s.ready() || !v.IsUserdata() {
-		return zero, false
-	}
-	mt := s.GetMetatableByName(name)
-	if mt == nil || s.vm.GetMetatableOf(v) != mt.raw {
-		return zero, false
-	}
-	return s.vm.UserdataData[T](s.vm.AsUserdata(v))
-}
-
 // Handle is a GC-anchored host reference to a Lua Value (analogous to luaL_ref).
-// While pinned, MoeLua's per-State Lua GC treats the referenced value as a live root.
 type Handle struct {
 	state *State
 	id    int
@@ -985,7 +1043,6 @@ func (h *Handle) Value() Value {
 }
 
 // Release unpins the reference so the Lua value may be collected when otherwise unreachable.
-// Calling Release multiple times is safe and idempotent.
 func (h *Handle) Release() {
 	if h == nil || h.id == 0 {
 		return
@@ -1003,8 +1060,7 @@ type GoFunc func(s *State, args []Value) ([]Value, error)
 // GoFunc1 is a zero-allocation single-return Go function callable from Lua.
 type GoFunc1 func(s *State, args []Value) (Value, error)
 
-// TryNewFunc wraps a GoFunc as a Lua callable Value after checking and accounting for
-// the dynamically allocated native closure against the State's memory limit.
+// TryNewFunc wraps a GoFunc as a Lua callable Value under active memory controls.
 func (s *State) TryNewFunc(name string, fn GoFunc) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
@@ -1012,18 +1068,22 @@ func (s *State) TryNewFunc(name string, fn GoFunc) (Value, error) {
 	if fn == nil {
 		return vm.NilValue(), nil
 	}
-	return s.vm.TryAllocNative(&vm.NativeFunc{
+	v, err := s.vm.TryAllocNative(&vm.NativeFunc{
 		Name:        name,
+		HostFn:      fn,
 		Collectable: true,
 		Fn: func(raw *vm.State, args []vm.Value) ([]vm.Value, error) {
-			return fn(wrapVMState(raw), args)
+			res, rerr := fn(wrapVMState(raw), args)
+			return res, toVMError(rerr)
 		},
 	})
+	if err != nil {
+		return Nil(), s.wrapError(err, ErrMem)
+	}
+	return v, nil
 }
 
-// NewFunc wraps a GoFunc as a Lua callable Value.
-// Returns Nil if the State is closed, fn is nil, or allocation exceeds the configured
-// memory limit (use TryNewFunc to inspect allocation errors).
+// NewFunc wraps a GoFunc as a Lua callable Value (returns Nil on failure).
 func (s *State) NewFunc(name string, fn GoFunc) Value {
 	v, err := s.TryNewFunc(name, fn)
 	if err != nil {
@@ -1032,8 +1092,7 @@ func (s *State) NewFunc(name string, fn GoFunc) Value {
 	return v
 }
 
-// TryNewFunc1 wraps a single-return GoFunc1 as a Lua callable Value with zero per-call
-// return-slice allocation after checking and accounting against the State's memory limit.
+// TryNewFunc1 wraps a single-return GoFunc1 as a Lua callable Value under active memory controls.
 func (s *State) TryNewFunc1(name string, fn GoFunc1) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
@@ -1041,18 +1100,22 @@ func (s *State) TryNewFunc1(name string, fn GoFunc1) (Value, error) {
 	if fn == nil {
 		return vm.NilValue(), nil
 	}
-	return s.vm.TryAllocNative(&vm.NativeFunc{
+	v, err := s.vm.TryAllocNative(&vm.NativeFunc{
 		Name:        name,
+		HostFn:      fn,
 		Collectable: true,
 		FastFn: func(raw *vm.State, args []vm.Value) (vm.Value, error) {
-			return fn(wrapVMState(raw), args)
+			res, rerr := fn(wrapVMState(raw), args)
+			return res, toVMError(rerr)
 		},
 	})
+	if err != nil {
+		return Nil(), s.wrapError(err, ErrMem)
+	}
+	return v, nil
 }
 
-// NewFunc1 wraps a single-return GoFunc1 as a Lua callable Value with zero per-call return-slice allocation.
-// Returns Nil if the State is closed, fn is nil, or allocation exceeds the configured
-// memory limit (use TryNewFunc1 to inspect allocation errors).
+// NewFunc1 wraps a single-return GoFunc1 as a Lua callable Value (returns Nil on failure).
 func (s *State) NewFunc1(name string, fn GoFunc1) Value {
 	v, err := s.TryNewFunc1(name, fn)
 	if err != nil {
@@ -1061,98 +1124,57 @@ func (s *State) NewFunc1(name string, fn GoFunc1) Value {
 	return v
 }
 
-// RegisterFunc installs a GoFunc as a global variable in _G.
-func (s *State) RegisterFunc(name string, fn GoFunc) {
-	if !s.ready() || fn == nil {
-		return
-	}
-	v, err := s.TryNewFunc(name, fn)
-	if err != nil {
-		return
-	}
-	s.SetGlobal(name, v)
-}
-
-// RegisterFunc1 installs a zero-allocation single-return GoFunc1 as a global variable in _G.
-func (s *State) RegisterFunc1(name string, fn GoFunc1) {
-	if !s.ready() || fn == nil {
-		return
-	}
-	v, err := s.TryNewFunc1(name, fn)
-	if err != nil {
-		return
-	}
-	s.SetGlobal(name, v)
-}
-
-// TrySetGlobal sets a global variable in _G after checking and accounting for the key string
-// and any table growth against the State's memory limit.
-func (s *State) TrySetGlobal(name string, v Value) error {
+// RegisterFunc installs a GoFunc as a global variable in _ENV (honoring __newindex).
+func (s *State) RegisterFunc(name string, fn GoFunc) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
-	mark := s.vm.PinTempMark()
-	defer s.vm.UnpinTemp(mark)
-	var ls *vm.LuaString
-	if v.IsNil() {
-		var ok bool
-		ls, ok = s.vm.LookupString(name)
-		if !ok {
-			return nil
-		}
-		s.vm.PinTemp(vm.StringValue(ls))
-	} else {
-		// Root v (held only by Go) across key allocation so an emergency GC triggered by
-		// TryIntern recounts it against the memory limit.
-		s.vm.PinTemp(v)
-		var err error
-		ls, err = s.vm.TryIntern(name)
-		if err != nil {
-			return err
-		}
-		s.vm.PinTemp(vm.StringValue(ls))
+	if fn == nil {
+		return s.SetGlobal(name, Nil())
 	}
-	s.vm.GlobalEnv().RawSetStr(s.vm, ls, v)
-	return s.vm.ConsumeMemErr()
+	v, err := s.TryNewFunc(name, fn)
+	if err != nil {
+		return err
+	}
+	return s.SetGlobal(name, v)
 }
 
-// SetGlobal sets a global variable in _G.
-// If the State is closed or allocating the key/storage exceeds the configured memory limit,
-// the assignment is skipped without leaving an unconsumed VM memory error (use TrySetGlobal to inspect errors).
-func (s *State) SetGlobal(name string, v Value) {
-	_ = s.TrySetGlobal(name, v)
-}
-
-// GetGlobal retrieves a global variable from _G.
-func (s *State) GetGlobal(name string) Value {
+// RegisterFunc1 installs a single-return GoFunc1 as a global variable in _ENV (honoring __newindex).
+func (s *State) RegisterFunc1(name string, fn GoFunc1) error {
 	if !s.ready() {
-		return vm.NilValue()
+		return ErrStateClosed
 	}
-	return s.vm.GetGlobal(name)
+	if fn == nil {
+		return s.SetGlobal(name, Nil())
+	}
+	v, err := s.TryNewFunc1(name, fn)
+	if err != nil {
+		return err
+	}
+	return s.SetGlobal(name, v)
 }
 
 // Compile compiles Lua 5.5.1 source text into a *Chunk while honoring this State's
-// memory limit, cancellation context, and instruction budget.
+// memory controls, cancellation context, and instruction budget.
 func (s *State) Compile(name, src string) (*Chunk, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
 	p, err := s.vm.CompileString(name, src)
 	if err != nil {
-		return nil, err
+		return nil, s.wrapError(err, ErrSyntax)
 	}
 	return &Chunk{proto: p}, nil
 }
 
-// CompileReader streams Lua 5.5.1 source text from r into a *Chunk while honoring this State's
-// memory limit, cancellation context, and instruction budget.
+// CompileReader streams Lua 5.5.1 source text from r into a *Chunk.
 func (s *State) CompileReader(name string, r io.Reader) (*Chunk, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
 	p, err := s.vm.CompileReader(name, r)
 	if err != nil {
-		return nil, err
+		return nil, s.wrapError(err, ErrSyntax)
 	}
 	return &Chunk{proto: p}, nil
 }
@@ -1167,22 +1189,107 @@ func (s *State) Load(chunk *Chunk) (Value, error) {
 	}
 	cl, err := s.vm.Load(chunk.proto)
 	if err != nil {
-		return vm.NilValue(), err
+		return vm.NilValue(), s.wrapError(err, ErrMem)
 	}
 	return vm.ClosureValue(cl), nil
 }
 
 // LoadReader streams a Lua 5.5.1 text or binary chunk from r (stripping UTF-8 BOM and
-// leading '#' line) and binds it as a closure against this State's _ENV.
-func (s *State) LoadReader(chunkName string, r io.Reader) (Value, error) {
+// leading '#' line) with optional mode (defaults to LoadModeAny "bt").
+func (s *State) LoadReader(chunkName string, r io.Reader, mode ...LoadMode) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	return s.vm.LoadChunkReader(r, chunkName)
+	fn, err := s.vm.LoadReaderWithMode(r, chunkName, resolveLoadMode(mode), true)
+	if err != nil {
+		return Nil(), s.wrapError(err, ErrSyntax)
+	}
+	return fn, nil
 }
 
-// ToString returns a safe Go string copy of a Lua string Value, or ("", false) if v is not a string
-// or s is closed. Copying guarantees the returned Go string remains valid after Lua GC or State.Close.
+// LoadBytes compiles or undumps raw Lua text/binary bytes with optional mode
+// (defaults to LoadModeAny "bt"), matching luaL_loadbufferx.
+func (s *State) LoadBytes(chunkName string, data []byte, mode ...LoadMode) (Value, error) {
+	if !s.ready() {
+		return Nil(), ErrStateClosed
+	}
+	fn, err := s.vm.LoadChunkWithMode(data, chunkName, resolveLoadMode(mode))
+	if err != nil {
+		return Nil(), s.wrapError(err, ErrSyntax)
+	}
+	return fn, nil
+}
+
+// LoadFile opens and loads a Lua 5.5.1 text or binary file with optional mode
+// (defaults to LoadModeAny "bt"), stripping UTF-8 BOM and initial '#' comment (luaL_loadfilex).
+func (s *State) LoadFile(path string, mode ...LoadMode) (Value, error) {
+	if !s.ready() {
+		return Nil(), ErrStateClosed
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		msg := fmt.Sprintf("cannot open %s: %v", path, err)
+		val := None()
+		if ls, ierr := s.vm.TryIntern(msg); ierr == nil {
+			val = vm.StringValue(ls)
+		}
+		return Nil(), &LuaError{
+			Kind:    ErrFile,
+			Value:   val,
+			Message: msg,
+			Cause:   err,
+		}
+	}
+	defer f.Close()
+	fn, err := s.vm.LoadReaderWithMode(f, "@"+path, resolveLoadMode(mode), true)
+	if err != nil {
+		return Nil(), s.wrapError(err, ErrSyntax)
+	}
+	return fn, nil
+}
+
+// LoadString compiles or undumps a Lua 5.5.1 chunk string using src as the chunk name (luaL_loadstring).
+func (s *State) LoadString(src string) (Value, error) {
+	return s.LoadStringNamed(src, src)
+}
+
+// LoadStringNamed compiles or undumps a Lua 5.5.1 chunk string with chunkName and optional mode
+// (defaults to LoadModeAny "bt").
+func (s *State) LoadStringNamed(chunkName, src string, mode ...LoadMode) (Value, error) {
+	if !s.ready() {
+		return Nil(), ErrStateClosed
+	}
+	fn, err := s.vm.LoadStringWithMode(src, chunkName, resolveLoadMode(mode))
+	if err != nil {
+		return Nil(), s.wrapError(err, ErrSyntax)
+	}
+	return fn, nil
+}
+
+// Dump serializes Lua function fn into Lua 5.5.1 binary bytecode (matching lua_dump).
+func (s *State) Dump(fn Value, strip bool) ([]byte, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	b, err := s.vm.DumpFunction(fn, strip)
+	if err != nil {
+		return nil, s.wrapError(err, ErrRun)
+	}
+	return b, nil
+}
+
+// DumpTo streams Lua function fn as Lua 5.5.1 binary bytecode directly into w (matching lua_dump).
+func (s *State) DumpTo(fn Value, w io.Writer, strip bool) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	if err := s.vm.DumpFunctionTo(fn, w, strip); err != nil {
+		return s.wrapError(err, ErrRun)
+	}
+	return nil
+}
+
+// ToString returns a safe Go string copy of a Lua string Value, or ("", false) if v is not a string.
 func (s *State) ToString(v Value) (string, bool) {
 	if !s.ready() || !v.IsString() {
 		return "", false
@@ -1195,16 +1302,27 @@ func (s *State) Call(fn Value, args ...Value) ([]Value, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	return s.vm.Call(fn, args...)
+	res, err := s.vm.Call(fn, args...)
+	if err != nil {
+		werr := s.wrapError(err, ErrRun)
+		s.notifyPanicIfUnprotected(werr)
+		return nil, werr
+	}
+	return res, nil
 }
 
-// Call1 invokes fn(args...) and returns its first result (or Nil if none) with zero
-// return-slice allocation on the hot Lua closure path.
+// Call1 invokes fn(args...) and returns its first result (or Nil if none).
 func (s *State) Call1(fn Value, args ...Value) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	return s.vm.Call1(fn, args...)
+	res, err := s.vm.Call1(fn, args...)
+	if err != nil {
+		werr := s.wrapError(err, ErrRun)
+		s.notifyPanicIfUnprotected(werr)
+		return Nil(), werr
+	}
+	return res, nil
 }
 
 // DoString compiles and executes a Lua 5.5.1 source snippet.
@@ -1228,30 +1346,28 @@ func (s *State) DoStringNamed(name, src string) ([]Value, error) {
 	return s.Call(fn)
 }
 
-// DoReader streams and executes a Lua 5.5.1 text or binary chunk from r (handling UTF-8 BOM
-// and initial '#' comment line) without buffering the entire input in memory first.
+// DoReader streams and executes a Lua 5.5.1 text or binary chunk from r.
 func (s *State) DoReader(chunkName string, r io.Reader) ([]Value, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	fn, err := s.vm.LoadChunkReader(r, chunkName)
+	fn, err := s.LoadReader(chunkName, r)
 	if err != nil {
 		return nil, err
 	}
 	return s.Call(fn)
 }
 
-// DoFile streams and executes a Lua 5.5.1 source or binary file (handling UTF-8 BOM and initial '#' comment).
+// DoFile streams and executes a Lua 5.5.1 source or binary file.
 func (s *State) DoFile(path string) ([]Value, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	f, err := os.Open(path)
+	fn, err := s.LoadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("cannot open %s: %w", path, err)
+		return nil, err
 	}
-	defer f.Close()
-	return s.DoReader("@"+path, f)
+	return s.Call(fn)
 }
 
 // DoBytes loads and executes raw Lua text or binary bytes (stripping UTF-8 BOM and leading '#' line).
@@ -1261,7 +1377,7 @@ func (s *State) DoBytes(chunkName string, data []byte) ([]Value, error) {
 	}
 	fn, err := s.vm.LoadChunk(data, chunkName)
 	if err != nil {
-		return nil, err
+		return nil, s.wrapError(err, ErrSyntax)
 	}
 	return s.Call(fn)
 }
@@ -1277,8 +1393,6 @@ func (t *Table) ready() bool {
 }
 
 // NewTable allocates a new Lua table with optional sequence/record capacity hints.
-// Returns nil if the State is closed or if allocating the requested capacity would
-// exceed the configured memory limit (use TryNewTable to inspect allocation errors).
 func (s *State) NewTable(nseq, nrec int) *Table {
 	t, err := s.TryNewTable(nseq, nrec)
 	if err != nil {
@@ -1287,16 +1401,14 @@ func (s *State) NewTable(nseq, nrec int) *Table {
 	return t
 }
 
-// TryNewTable allocates a new Lua table after checking and accounting for its requested
-// storage against the State's memory limit, returning an error if the State is closed or
-// allocation exceeds the limit.
+// TryNewTable allocates a new Lua table under active memory controls.
 func (s *State) TryNewTable(nseq, nrec int) (*Table, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
 	raw, err := s.vm.TryNewTable(nseq, nrec)
 	if err != nil {
-		return nil, err
+		return nil, s.wrapError(err, ErrMem)
 	}
 	return &Table{state: s, raw: raw}, nil
 }
@@ -1341,13 +1453,11 @@ func (t *Table) Get(key Value) Value {
 	return t.raw.RawGet(t.state.vm, key)
 }
 
-// Set performs rawset(t, key, val), returning an error if the State is closed, key is invalid,
-// or memory limit is exceeded.
+// Set performs rawset(t, key, val) with GC write barrier under memory controls.
 func (t *Table) Set(key, val Value) error {
 	if !t.ready() {
 		return ErrStateClosed
 	}
-	// Root the table and operands across any array/hash growth (emergency GC recount).
 	mark := t.state.vm.PinTempMark()
 	defer t.state.vm.UnpinTemp(mark)
 	t.state.vm.PinTemp(vm.TableValue(t.raw))
@@ -1355,9 +1465,12 @@ func (t *Table) Set(key, val Value) error {
 	t.state.vm.PinTemp(val)
 	if err := t.raw.RawSet(t.state.vm, key, val); err != nil {
 		_ = t.state.vm.ConsumeMemErr()
-		return err
+		return t.state.wrapError(err, ErrRun)
 	}
-	return t.state.vm.ConsumeMemErr()
+	if err := t.state.vm.ConsumeMemErr(); err != nil {
+		return t.state.wrapError(err, ErrMem)
+	}
+	return nil
 }
 
 // GetInt returns rawget(t, i).
@@ -1368,18 +1481,20 @@ func (t *Table) GetInt(i int64) Value {
 	return t.raw.RawGetInt(t.state.vm, i)
 }
 
-// SetInt performs rawset(t, i, val), returning an error if the State is closed or memory limit is exceeded.
+// SetInt performs rawset(t, i, val) with GC write barrier under memory controls.
 func (t *Table) SetInt(i int64, val Value) error {
 	if !t.ready() {
 		return ErrStateClosed
 	}
-	// Root the table and value across any array/hash growth (emergency GC recount).
 	mark := t.state.vm.PinTempMark()
 	defer t.state.vm.UnpinTemp(mark)
 	t.state.vm.PinTemp(vm.TableValue(t.raw))
 	t.state.vm.PinTemp(val)
 	t.raw.RawSetInt(t.state.vm, i, val)
-	return t.state.vm.ConsumeMemErr()
+	if err := t.state.vm.ConsumeMemErr(); err != nil {
+		return t.state.wrapError(err, ErrMem)
+	}
+	return nil
 }
 
 // GetString returns rawget(t, key).
@@ -1394,7 +1509,7 @@ func (t *Table) GetString(key string) Value {
 	return t.raw.RawGetStr(t.state.vm, ls)
 }
 
-// SetString performs rawset(t, key, val), returning an error if the State is closed or memory limit is exceeded.
+// SetString performs rawset(t, key, val) with GC write barrier under memory controls.
 func (t *Table) SetString(key string, val Value) error {
 	if !t.ready() {
 		return ErrStateClosed
@@ -1411,19 +1526,20 @@ func (t *Table) SetString(key string, val Value) error {
 		t.state.vm.PinTemp(vm.TableValue(t.raw))
 		t.state.vm.PinTemp(vm.StringValue(ls))
 	} else {
-		// Root val and t (possibly held only by Go) across key allocation so an emergency GC
-		// triggered by TryIntern recounts them against the memory limit.
 		t.state.vm.PinTemp(val)
 		t.state.vm.PinTemp(vm.TableValue(t.raw))
 		var err error
 		ls, err = t.state.vm.TryIntern(key)
 		if err != nil {
-			return err
+			return t.state.wrapError(err, ErrMem)
 		}
 		t.state.vm.PinTemp(vm.StringValue(ls))
 	}
 	t.raw.RawSetStr(t.state.vm, ls, val)
-	return t.state.vm.ConsumeMemErr()
+	if err := t.state.vm.ConsumeMemErr(); err != nil {
+		return t.state.wrapError(err, ErrMem)
+	}
+	return nil
 }
 
 // Metatable returns t's metatable, or nil if none is set (or t/State is closed).
@@ -1447,14 +1563,13 @@ func (t *Table) SetMetatable(mt *Table) error {
 }
 
 // Next returns the next (key, value) pair after key in t, matching Lua next(t, key).
-// Pass Nil() for key to start iteration. When no more entries exist, ok is false and err is nil.
 func (t *Table) Next(key Value) (nextKey, nextVal Value, ok bool, err error) {
 	if !t.ready() {
 		return vm.NilValue(), vm.NilValue(), false, ErrStateClosed
 	}
 	nk, nv, err := t.raw.Next(t.state.vm, key)
 	if err != nil {
-		return vm.NilValue(), vm.NilValue(), false, err
+		return vm.NilValue(), vm.NilValue(), false, t.state.wrapError(err, ErrRun)
 	}
 	if nk.IsNil() {
 		return vm.NilValue(), vm.NilValue(), false, nil
@@ -1462,132 +1577,8 @@ func (t *Table) Next(key Value) (nextKey, nextVal Value, ok bool, err error) {
 	return nk, nv, true, nil
 }
 
-// ForEach iterates over all raw entries in t using Lua next() traversal order,
-// stopping early and returning the error if fn returns a non-nil error.
-func (t *Table) ForEach(fn func(key, val Value) error) error {
-	if !t.ready() {
-		return ErrStateClosed
-	}
-	if fn == nil {
-		return nil
-	}
-	k := vm.NilValue()
-	for {
-		nk, nv, ok, err := t.Next(k)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return nil
-		}
-		if err := fn(nk, nv); err != nil {
-			return err
-		}
-		k = nk
-	}
-}
-
-// ThreadStatus identifies the lifecycle state of a Lua coroutine Thread.
-type ThreadStatus = vm.ThreadStatus
-
-const (
-	ThreadOK        ThreadStatus = vm.ThreadOK        // fresh coroutine (ready to start) or running
-	ThreadSuspended ThreadStatus = vm.ThreadSuspended // suspended via coroutine.yield
-	ThreadNormal    ThreadStatus = vm.ThreadNormal    // active coroutine resuming another coroutine
-	ThreadDead      ThreadStatus = vm.ThreadDead      // finished, errored, or closed
-)
-
-// Thread is a handle to a Lua 5.5 coroutine bound to a State.
-// Hold a Pin(th.Value()) handle if a Go-created Thread must stay alive across
-// CollectGarbage() without being referenced from Lua globals/tables.
-type Thread struct {
-	state *State
-	raw   *vm.Thread
-}
-
-func (th *Thread) ready() bool {
-	return th != nil && th.raw != nil && th.state.ready()
-}
-
-// NewThread creates a new suspended coroutine ready to execute fn (analogous to coroutine.create).
-func (s *State) NewThread(fn Value) (*Thread, error) {
-	if !s.ready() {
-		return nil, ErrStateClosed
-	}
-	mark := s.vm.PinTempMark()
-	defer s.vm.UnpinTemp(mark)
-	s.vm.PinTemp(fn)
-	raw, err := s.vm.NewThread(fn)
-	if err != nil {
-		return nil, err
-	}
-	return &Thread{state: s, raw: raw}, nil
-}
-
-// ThreadOf wraps a Lua thread Value into a *Thread handle (returns nil if v is not a thread or s is closed).
-func (s *State) ThreadOf(v Value) *Thread {
-	if !s.ready() || !v.IsThread() {
-		return nil
-	}
-	return &Thread{state: s, raw: s.vm.AsThread(v)}
-}
-
-// Value returns the underlying Lua thread Value (Nil if th is nil or its State is closed).
-func (th *Thread) Value() Value {
-	if !th.ready() {
-		return vm.NilValue()
-	}
-	return vm.ThreadValue(th.raw)
-}
-
-// Raw returns the underlying *vm.Thread (nil if th is nil or its State is closed).
-func (th *Thread) Raw() *vm.Thread {
-	if !th.ready() {
-		return nil
-	}
-	return th.raw
-}
-
-// Status returns the internal ThreadStatus of th (ThreadDead if nil or closed).
-// Note that a freshly created Thread has internal status ThreadOK before its first
-// Resume, while StatusString reports "suspended" per Lua's coroutine.status().
-func (th *Thread) Status() ThreadStatus {
-	if !th.ready() {
-		return ThreadDead
-	}
-	return th.raw.Status()
-}
-
-// StatusString returns Lua's coroutine.status(co) string ("suspended", "running", "normal", or "dead").
-func (th *Thread) StatusString() string {
-	if !th.ready() {
-		return "dead"
-	}
-	return th.raw.StatusString(th.state.vm)
-}
-
-// Resume starts or resumes th with args. When err is nil, yielded is true if th suspended
-// via coroutine.yield(results...) and false if th returned normally with results.
-// Uncatchable cancellation (WithContext / WithInstructionLimit) propagates directly as err.
-func (th *Thread) Resume(args ...Value) (results []Value, yielded bool, err error) {
-	if !th.ready() {
-		return nil, false, ErrStateClosed
-	}
-	return th.state.vm.Resume(th.raw, args...)
-}
-
-// Close closes a suspended or dead coroutine and executes any pending <close>
-// to-be-closed variable metamethods (analogous to coroutine.close).
-func (th *Thread) Close() error {
-	if !th.ready() {
-		return ErrStateClosed
-	}
-	return th.state.vm.CloseThread(th.raw)
-}
-
 // SetHostHook installs or clears a Go-level debug hook on the currently executing thread
-// (analogous to PUC-Rio lua_sethook). Passing fn == nil or mask == 0 (with count <= 0)
-// disables hooks on that thread.
+// (analogous to PUC-Rio lua_sethook).
 func (s *State) SetHostHook(fn HostHookFunc, mask HookMask, count int) {
 	if !s.ready() {
 		return
@@ -1595,14 +1586,13 @@ func (s *State) SetHostHook(fn HostHookFunc, mask HookMask, count int) {
 	var rawFn vm.HostHookFunc
 	if fn != nil {
 		rawFn = func(raw *vm.State, _ *vm.Thread, event vm.HookEvent, line int) error {
-			return fn(wrapVMState(raw), event, line)
+			return toVMError(fn(wrapVMState(raw), event, line))
 		}
 	}
-	_ = s.vm.SetHostHook(nil, rawFn, mask, count)
+	_ = s.vm.SetHostHookWithOrig(nil, rawFn, fn, mask, count)
 }
 
 // SetHostHook installs or clears a Go-level debug hook on th (analogous to PUC-Rio lua_sethook).
-// Passing fn == nil or mask == 0 (with count <= 0) disables hooks on th.
 func (th *Thread) SetHostHook(fn HostHookFunc, mask HookMask, count int) {
 	if !th.ready() {
 		return
@@ -1610,14 +1600,13 @@ func (th *Thread) SetHostHook(fn HostHookFunc, mask HookMask, count int) {
 	var rawFn vm.HostHookFunc
 	if fn != nil {
 		rawFn = func(raw *vm.State, _ *vm.Thread, event vm.HookEvent, line int) error {
-			return fn(wrapVMState(raw), event, line)
+			return toVMError(fn(wrapVMState(raw), event, line))
 		}
 	}
-	_ = th.state.vm.SetHostHook(th.raw, rawFn, mask, count)
+	_ = th.state.vm.SetHostHookWithOrig(th.raw, rawFn, fn, mask, count)
 }
 
 // FormatValue formats any Lua Value owned by s as a Go string (matching tostring without metamethods).
-// Returned strings are safely cloned copies independent of Lua GC or State.Close.
 func (s *State) FormatValue(v Value) string {
 	if !s.ready() {
 		return vm.FormatValue(v)

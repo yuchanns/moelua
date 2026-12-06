@@ -36,7 +36,7 @@ func ExampleNewTemplate() {
 		if _, err := s.RequireLib("svc", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 			mod := st.NewTable(0, 1)
 			_ = mod.SetString("id", st.NewFunc1("svc.id", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-				return cur.GetGlobal("worker_id"), nil
+				return cur.GetGlobal("worker_id")
 			}))
 			return []moelua.Value{mod.Value()}, nil
 		}, true); err != nil {
@@ -52,7 +52,9 @@ func ExampleNewTemplate() {
 	// Clone isolated worker States in microseconds without repeating setup.
 	s := tmpl.NewState(moelua.WithInstructionLimit(100_000))
 	defer s.Close()
-	s.SetGlobal("worker_id", s.String("alpha"))
+	if err := s.SetGlobal("worker_id", s.String("alpha")); err != nil {
+		panic(err)
+	}
 
 	res, err := s.DoString(`return label()`)
 	if err != nil {
