@@ -417,11 +417,11 @@ func encodeLuaUTF8(x uint64) string {
 	for {
 		buf[8-n] = byte(0x80 | (x & 0x3f))
 		x >>= 6
+		mfb >>= 1
 		n++
 		if x <= mfb {
 			break
 		}
-		mfb >>= 1
 	}
 	buf[8-n] = byte((^mfb << 1) | x)
 	return string(buf[8-n:])

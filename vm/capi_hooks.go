@@ -217,7 +217,26 @@ func (s *State) OwnsValue(v Value) bool {
 		return s.intern.frozenArena != nil && s.intern.frozenArena.IsLive(v.Ref())
 	}
 	if v.IsGCObject() {
-		return s.arena != nil && s.arena.IsLive(v.Ref())
+		if s.arena == nil || !s.arena.IsLive(v.Ref()) {
+			return false
+		}
+		k := s.arena.Header(v.Ref()).Kind
+		switch v.tag {
+		case tagString:
+			return k == gcKindShortStr || k == gcKindLongStr
+		case tagClosure:
+			return k == gcKindClosure
+		case tagNative:
+			return k == gcKindNative
+		case tagTable:
+			return k == gcKindTable
+		case tagUserdata:
+			return k == gcKindUserdata
+		case tagThread:
+			return k == gcKindThread
+		default:
+			return false
+		}
 	}
 	return true
 }
