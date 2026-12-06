@@ -192,7 +192,7 @@ func TestStaleAbortErrDoesNotPoisonHostWrites(t *testing.T) {
 		if err := tbl.Set(moelua.Int(1), moelua.Int(42)); err != nil {
 			t.Fatalf("Table.Set failed with stale abortErr: %v", err)
 		}
-		if got := tbl.GetInt(1).Int(); got != 42 {
+		if got, ok := tbl.GetInt(1).Int(); !ok || got != 42 {
 			t.Fatalf("expected tbl[1]==42, got %d", got)
 		}
 		if err := tbl.SetString("k", moelua.Int(7)); err != nil {

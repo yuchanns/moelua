@@ -659,11 +659,11 @@ func closeUpvalObj(s *State, uv *Upvalue, val Value) {
 	// closed upvalue, ensure GC traverses uv.closed if uv is already Gray or Old!
 	if uv.hdr.IsGray() {
 		uv.hdr.SetBlack()
-		if val.IsGCObject() {
+		if val.isGCObject() {
 			s.collector.BarrierBack(uv.self)
 		}
-	} else if val.IsGCObject() && uv.hdr.IsBlack() {
-		s.collector.Barrier(uv.self, val.Ref())
+	} else if val.isGCObject() && uv.hdr.IsBlack() {
+		s.collector.Barrier(uv.self, val.ref())
 	}
 }
 
@@ -704,7 +704,7 @@ func (th *Thread) setLocalSlotValue(s *State, slot int, val Value) {
 // markTBC marks th.stack[idx] as a <close> to-be-closed variable (OP_TBC / OP_TFORPREP).
 func (th *Thread) markTBC(s *State, idx int) error {
 	v := th.stackSlice(s.arena)[idx]
-	if v.IsFalsy() {
+	if v.isFalsy() {
 		return nil // nil and false are ignored for <close>
 	}
 	tm := s.getTMByObj(v, TMClose)
@@ -800,7 +800,7 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 		stack := th.stackSlice(s.arena)
 		obj := stack[idx]
 		stack[idx] = NilValue()
-		if obj.IsFalsy() {
+		if obj.isFalsy() {
 			continue
 		}
 		tm := s.getTMByObj(obj, TMClose)

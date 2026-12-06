@@ -51,7 +51,7 @@ return sum
 					errs <- err
 					return
 				}
-				if len(rets) != 1 || rets[0].Int() != 375750 {
+				if len(rets) != 1 || rets[0].rawInt() != 375750 {
 					s.Close()
 					errs <- fmt.Errorf("unexpected result: rets=%v", rets)
 					return
@@ -118,7 +118,7 @@ return t.tag
 			t.Fatal(err)
 		}
 		rets, err := s.Call(ClosureValue(cl))
-		if err != nil || len(rets) != 1 || rets[0].Int() != 6 {
+		if err != nil || len(rets) != 1 || rets[0].rawInt() != 6 {
 			s.Close()
 			t.Fatalf("state %d run failed: rets=%v err=%v", i, rets, err)
 		}
@@ -156,7 +156,7 @@ return t.tag
 	}
 	// Re-execute the original closure on a surviving State to prove sharedCode RX memory is still mapped & valid!
 	rets, err := states[n-1].Call(ClosureValue(closures[n-1]))
-	if err != nil || len(rets) != 1 || rets[0].Int() != 6 {
+	if err != nil || len(rets) != 1 || rets[0].rawInt() != 6 {
 		t.Fatalf("surviving state execution failed: rets=%v err=%v", rets, err)
 	}
 	// Close all remaining States -> refcount reaches 0 and region is freed!
@@ -189,7 +189,7 @@ return a[32]
 	s1.SetJITSIMDEnabled(true)
 	cl1, _ := s1.Load(p)
 	r1, err := s1.Call(ClosureValue(cl1))
-	if err != nil || r1[0].Float() != 35.0 {
+	if err != nil || r1[0].rawFloat() != 35.0 {
 		t.Fatalf("s1 failed: %v %v", r1, err)
 	}
 
@@ -199,7 +199,7 @@ return a[32]
 	s2.SetJITSIMDEnabled(false)
 	cl2, _ := s2.Load(p)
 	r2, err := s2.Call(ClosureValue(cl2))
-	if err != nil || r2[0].Float() != 35.0 {
+	if err != nil || r2[0].rawFloat() != 35.0 {
 		t.Fatalf("s2 failed: %v %v", r2, err)
 	}
 

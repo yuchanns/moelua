@@ -39,13 +39,13 @@ func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
 				break
 			}
 			if nk.IsInt() {
-				gotInt = append(gotInt, nk.Int())
+				gotInt = append(gotInt, nk.rawInt())
 			} else if nk.IsString() {
 				ks := s.AsString(nk).Str()
 				gotStr = append(gotStr, ks)
 				wantVal, ok := wantVals[ks]
-				if !ok || nv.Int() != wantVal {
-					t.Fatalf("nProps=%d key %q value=%d want=%d", nProps, ks, nv.Int(), wantVal)
+				if !ok || nv.rawInt() != wantVal {
+					t.Fatalf("nProps=%d key %q value=%d want=%d", nProps, ks, nv.rawInt(), wantVal)
 				}
 			} else {
 				t.Fatalf("nProps=%d unexpected key type: %v", nProps, nk)

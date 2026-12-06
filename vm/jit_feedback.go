@@ -126,7 +126,7 @@ func collectJITFeedback(s *State, cl *Closure, bp *boundProto, regs *[256]Value,
 			if !foundUV && regs != nil {
 				callee = regs[a]
 			}
-			if !callee.IsClosure() {
+			if !callee.isClosure() {
 				continue
 			}
 			ccl := s.asClosure(callee)

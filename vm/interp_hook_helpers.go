@@ -220,7 +220,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		th.nny--
 		th.inHook = false
 	}()
-	if hookFn.IsClosure() {
+	if hookFn.isClosure() {
 		cl := s.asClosure(hookFn)
 		bp := s.boundProtoOf(cl)
 		savedTop := th.top

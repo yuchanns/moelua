@@ -12,6 +12,29 @@ import (
 	"testing/fstest"
 )
 
+func mustIntVal(t testing.TB, v Value) int64 {
+	t.Helper()
+	n, ok := v.Int()
+	if !ok {
+		t.Fatalf("expected int value, got %v", v)
+	}
+	return n
+}
+
+func mustFloatVal(t testing.TB, v Value) float64 {
+	t.Helper()
+	f, ok := v.Float()
+	if !ok {
+		t.Fatalf("expected float value, got %v", v)
+	}
+	return f
+}
+
+func isBoolTrue(v Value) bool {
+	b, ok := v.Bool()
+	return ok && b
+}
+
 func mustStr(t testing.TB, s *State, v Value) string {
 	t.Helper()
 	str, ok := s.ToString(v)
@@ -38,7 +61,7 @@ func TestWithLibsSubsets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("DoString on LibNone failed: %v", err)
 		}
-		if len(res) != 1 || res[0].Int() != 42 {
+		if len(res) != 1 || mustIntVal(t, res[0]) != 42 {
 			t.Fatalf("DoString on LibNone = %v, want [42]", res)
 		}
 	})
@@ -68,7 +91,7 @@ func TestWithLibsSubsets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LibSafe execution failed: %v", err)
 		}
-		if len(res) != 5 || mustStr(t, s, res[0]) != "ABC" || res[1].Int() != 15 || res[2].Int() != 2 || mustStr(t, s, res[3]) != "1,2,3" || res[4].Float() != 4 {
+		if len(res) != 5 || mustStr(t, s, res[0]) != "ABC" || mustIntVal(t, res[1]) != 15 || mustIntVal(t, res[2]) != 2 || mustStr(t, s, res[3]) != "1,2,3" || mustFloatVal(t, res[4]) != 4 {
 			t.Fatalf("LibSafe results unexpected: %v", res)
 		}
 	})
@@ -164,7 +187,7 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LibPackageSafe script failed: %v", err)
 	}
-	if mustStr(t, s, res[0]) != "preload" || mustStr(t, s, res[1]) != "vfs" || res[2].Int() != 99 || mustStr(t, s, res[3]) != "searcher" {
+	if mustStr(t, s, res[0]) != "preload" || mustStr(t, s, res[1]) != "vfs" || mustIntVal(t, res[2]) != 99 || mustStr(t, s, res[3]) != "searcher" {
 		t.Fatalf("unexpected module outputs: %v", res)
 	}
 	if errStr := mustStr(t, s, res[4]); !strings.Contains(errStr, "diskmod") {
@@ -238,7 +261,7 @@ func TestOpenLibsIncrementalAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("incremental OpenLibs verification failed: %v", err)
 	}
-	if len(res) != 1 || res[0].Float() != 9 {
+	if len(res) != 1 || mustFloatVal(t, res[0]) != 9 {
 		t.Fatalf("unexpected result: %v", res)
 	}
 
@@ -284,7 +307,7 @@ func TestRequireLib(t *testing.T) {
 	flagVal, err := s.RequireLib("flagmod", func(st *State, args []Value) ([]Value, error) {
 		return nil, nil
 	}, false)
-	if err != nil || !flagVal.IsTrue() {
+	if err != nil || !isBoolTrue(flagVal) {
 		t.Fatalf("RequireLib nil-return = (%v, %v), want (true, nil)", flagVal, err)
 	}
 	if !s.GetGlobal("flagmod").IsNil() {
@@ -302,7 +325,7 @@ func TestRequireLib(t *testing.T) {
 		assert(require("flagmod") == true)
 		return svc.answer
 	`)
-	if err != nil || len(res) != 1 || res[0].Int() != 42 {
+	if err != nil || len(res) != 1 || mustIntVal(t, res[0]) != 42 {
 		t.Fatalf("Lua require after RequireLib failed: res=%v err=%v", res, err)
 	}
 
@@ -349,11 +372,11 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		// Register both multi-return and zero-alloc single-return Go globals in the template.
 		s.RegisterFunc("echo_worker", func(cur *State, args []Value) ([]Value, error) {
 			id, _ := cur.ToString(cur.GetGlobal("worker_id"))
-			n, _ := args[0].ToInt()
+			n, _ := args[0].Int()
 			return []Value{cur.String(id), Int(n * 10)}, nil
 		})
 		s.RegisterFunc1("bump", func(cur *State, args []Value) (Value, error) {
-			curCount := cur.GetGlobal("counter").Int() + 1
+			curCount := mustIntVal(t, cur.GetGlobal("counter")) + 1
 			cur.SetGlobal("counter", Int(curCount))
 			return Int(curCount), nil
 		})
@@ -556,7 +579,7 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PreloadLibs script failed: %v", err)
 	}
-	if len(res) != 3 || res[0].Int() != 7 || mustStr(t, s, res[1]) != "a-b" || res[2].Int() != 5 {
+	if len(res) != 3 || mustIntVal(t, res[0]) != 7 || mustStr(t, s, res[1]) != "a-b" || mustIntVal(t, res[2]) != 5 {
 		t.Fatalf("PreloadLibs unexpected results: %v", res)
 	}
 
@@ -607,7 +630,7 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	if err := g.SetString("magic", Int(123)); err != nil {
 		t.Fatalf("Globals().SetString failed: %v", err)
 	}
-	if got := s.GetGlobal("magic").Int(); got != 123 {
+	if got := mustIntVal(t, s.GetGlobal("magic")); got != 123 {
 		t.Fatalf("GetGlobal(magic) = %d, want 123", got)
 	}
 
@@ -632,7 +655,7 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	_ = tbl.SetString("v", Int(21))
 	mt := s.NewTable(0, 1)
 	_ = mt.SetString("__double", s.NewFunc1("double", func(cur *State, args []Value) (Value, error) {
-		return Int(cur.TableOf(args[0]).GetString("v").Int() * 2), nil
+		return Int(mustIntVal(t, cur.TableOf(args[0]).GetString("v")) * 2), nil
 	}))
 	if err := tbl.SetMetatable(mt); err != nil {
 		t.Fatalf("SetMetatable: %v", err)
@@ -644,7 +667,7 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 		t.Fatalf("GetMetafield(__missing) = %v, want nil", mf)
 	}
 	res, ok, err := s.CallMeta(tbl.Value(), "__double")
-	if err != nil || !ok || res.Int() != 42 {
+	if err != nil || !ok || mustIntVal(t, res) != 42 {
 		t.Fatalf("CallMeta(__double) = (%v, %v, %v), want (42, true, nil)", res, ok, err)
 	}
 	if res, ok, err := s.CallMeta(tbl.Value(), "__missing"); err != nil || ok || !res.IsNil() {
@@ -744,7 +767,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 			setter(99999)
 			return getter()
 		`)
-		if err != nil || len(res1) != 1 || res1[0].Int() != 99999 {
+		if err != nil || len(res1) != 1 || mustIntVal(t, res1[0]) != 99999 {
 			t.Fatalf("clone s1 upvalue closure after GC failed: res=%v err=%v", res1, err)
 		}
 
@@ -753,7 +776,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 			assert(ok and finalVal == 12345)
 			return getter()
 		`)
-		if err != nil || len(res2) != 1 || res2[0].Int() != 12345 {
+		if err != nil || len(res2) != 1 || mustIntVal(t, res2[0]) != 12345 {
 			t.Fatalf("clone s2 isolated coroutine failed: res=%v err=%v", res2, err)
 		}
 	})
@@ -783,7 +806,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("debug.getlocal in cloned template failed: %v", err)
 		}
-		if len(res) != 3 || mustStr(t, s, res[0]) != "x" || res[1].Int() != 42 || mustStr(t, s, res[2]) != "probe" {
+		if len(res) != 3 || mustStr(t, s, res[0]) != "x" || mustIntVal(t, res[1]) != 42 || mustStr(t, s, res[2]) != "probe" {
 			t.Fatalf("debug canonical builtin mismatch: got (%v, %v, %v), want (x, 42, probe)", res[0], res[1], res[2])
 		}
 	})
@@ -848,7 +871,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 		}
 		s := tmpl.NewState()
 		defer s.Close()
-		if !s.GetGlobal("setup_done").IsTrue() {
+		if !isBoolTrue(s.GetGlobal("setup_done")) {
 			t.Fatalf("setup_done global missing in cloned State")
 		}
 	})
@@ -986,7 +1009,7 @@ func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 			local m = require("math")
 			return m.floor(9.8)
 		`)
-		if err != nil || len(res) != 1 || res[0].Int() != 9 {
+		if err != nil || len(res) != 1 || mustIntVal(t, res[0]) != 9 {
 			t.Fatalf("require('math') after clearing global failed: res=%v err=%v", res, err)
 		}
 	})
@@ -1011,7 +1034,7 @@ func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("checking cloned default IO streams failed: %v", err)
 		}
-		if len(res) != 4 || !res[0].IsTrue() || !res[1].IsTrue() || mustStr(t, s, res[2]) != "file" || mustStr(t, s, res[3]) != "file" {
+		if len(res) != 4 || !isBoolTrue(res[0]) || !isBoolTrue(res[1]) || mustStr(t, s, res[2]) != "file" || mustStr(t, s, res[3]) != "file" {
 			t.Fatalf("cloned default IO streams mismatch: %v", res)
 		}
 	})
@@ -1163,7 +1186,7 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 					s.Close()
 					t.Fatalf("prevGlobal became dead after OpenLibs rollback (headroom=%d)", headroom)
 				}
-				if got := s.TableOf(cur).GetString("sentinel").Int(); got != 777 {
+				if got := mustIntVal(t, s.TableOf(cur).GetString("sentinel")); got != 777 {
 					s.Close()
 					t.Fatalf("restored prevGlobal sentinel = %d, want 777 (headroom=%d)", got, headroom)
 				}
@@ -1191,7 +1214,7 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 		}
 		s := tmpl.NewState()
 		defer s.Close()
-		if got := s.GetGlobal("env_val").Int(); got != 123 {
+		if got := mustIntVal(t, s.GetGlobal("env_val")); got != 123 {
 			t.Fatalf("env_val = %d, want 123", got)
 		}
 
@@ -1208,7 +1231,7 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 		}
 		sd := tmplDyn.NewState()
 		defer sd.Close()
-		if got := sd.GetGlobal("env_val").Int(); got != 123 {
+		if got := mustIntVal(t, sd.GetGlobal("env_val")); got != 123 {
 			t.Fatalf("dynamic env_val = %d, want 123", got)
 		}
 

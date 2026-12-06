@@ -128,8 +128,8 @@ func (u *Upvalue) Set(s *State, v Value) {
 		return
 	}
 	u.closed = v
-	if v.IsGCObject() && u.hdr.IsBlack() {
-		s.collector.Barrier(u.self, v.Ref())
+	if v.isGCObject() && u.hdr.IsBlack() {
+		s.collector.Barrier(u.self, v.ref())
 	}
 }
 
@@ -365,27 +365,27 @@ func (s *State) asString(v Value) *LuaString {
 	if v.tag == tagFrozenString {
 		a = s.intern.frozenArena
 	}
-	return arena.AsFast[LuaString](a, v.Ref())
+	return arena.AsFast[LuaString](a, v.ref())
 }
 
 func (s *State) asTable(v Value) *Table {
-	return arena.AsSmall[Table](s.arena, v.Ref())
+	return arena.AsSmall[Table](s.arena, v.ref())
 }
 
 func (s *State) asClosure(v Value) *Closure {
-	return arena.AsSmall[Closure](s.arena, v.Ref())
+	return arena.AsSmall[Closure](s.arena, v.ref())
 }
 
 func (s *State) asThread(v Value) *Thread {
-	return arena.AsSmall[Thread](s.arena, v.Ref())
+	return arena.AsSmall[Thread](s.arena, v.ref())
 }
 
 func (s *State) asUserdata(v Value) *Userdata {
-	return arena.AsSmall[Userdata](s.arena, v.Ref())
+	return arena.AsSmall[Userdata](s.arena, v.ref())
 }
 
 func (s *State) asArenaNative(v Value) *ArenaNative {
-	return arena.AsSmall[ArenaNative](s.arena, v.Ref())
+	return arena.AsSmall[ArenaNative](s.arena, v.ref())
 }
 
 func (s *State) asNative(v Value) *NativeFunc {
@@ -396,7 +396,7 @@ func (s *State) asNative(v Value) *NativeFunc {
 }
 
 func (s *State) asDynNative(v Value) *NativeFunc {
-	an := arena.AsSmall[ArenaNative](s.arena, v.Ref())
+	an := arena.AsSmall[ArenaNative](s.arena, v.ref())
 	nf, _ := s.goRefs.GetAs[*NativeFunc](an.goRef)
 	return nf
 }
@@ -490,14 +490,14 @@ func (s *State) AsTable(v Value) *Table {
 }
 
 func (s *State) AsClosure(v Value) *Closure {
-	if !v.IsClosure() {
+	if !v.isClosure() {
 		return nil
 	}
 	return s.asClosure(v)
 }
 
 func (s *State) AsNative(v Value) *NativeFunc {
-	if !v.IsNative() {
+	if !v.isNative() {
 		return nil
 	}
 	return s.asNative(v)
@@ -577,10 +577,10 @@ func (s *State) ArenaStats() ArenaStats {
 
 // IsLive reports whether v refers to a currently live Arena-managed GC object in this State.
 func (s *State) IsLive(v Value) bool {
-	if s.arena == nil || !v.IsGCObject() {
+	if s.arena == nil || !v.isGCObject() {
 		return false
 	}
-	return s.arena.IsLive(v.Ref())
+	return s.arena.IsLive(v.ref())
 }
 
 // newBootstrapStateWithLibs builds a fresh State from scratch with the selected stdlibs;
@@ -744,7 +744,7 @@ func (s *State) checkMemWithRoots(delta int64, r1, r2, r3 Value) error {
 }
 
 func isGCRootable(v Value) bool {
-	return v.IsGCObject()
+	return v.isGCObject()
 }
 
 // ensureStackWithRoots grows th.stack to hold need slots while rooting extra and args
@@ -1011,8 +1011,8 @@ func (s *State) SetUserdataUValue(u *Userdata, idx int, v Value) {
 		return
 	}
 	u.uvalsSlice(s.arena)[idx] = v
-	if v.IsGCObject() && u.hdr.IsBlack() {
-		s.collector.Barrier(u.self, v.Ref())
+	if v.isGCObject() && u.hdr.IsBlack() {
+		s.collector.Barrier(u.self, v.ref())
 	}
 }
 
@@ -1039,8 +1039,8 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 	u.nGCRefs = uint32(len(refs))
 	if u.hdr.IsBlack() {
 		for _, v := range refs {
-			if v.IsGCObject() {
-				s.collector.Barrier(u.self, v.Ref())
+			if v.isGCObject() {
+				s.collector.Barrier(u.self, v.ref())
 			}
 		}
 	}
@@ -1673,7 +1673,7 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		return nil, NilValue(), true, nil
 	}
 	stack := th.stackSlice(s.arena)
-	if stack[base].IsFalsy() {
+	if stack[base].isFalsy() {
 		ev := NilValue()
 		if nres > 1 {
 			ev = stack[base+1]
@@ -1736,7 +1736,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 	}()
 
 	var extraDepth uint8
-	if !fn.IsClosure() && !fn.IsNative() {
+	if !fn.isClosure() && !fn.isNative() {
 		for depth := 1; depth <= 16; depth++ {
 			tm := s.getTMByObj(fn, TMCall)
 			if tm.IsNil() {
@@ -1759,12 +1759,12 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 			fn = tm
 			args = all
 			extraDepth = uint8(depth)
-			if fn.IsClosure() || fn.IsNative() {
+			if fn.isClosure() || fn.isNative() {
 				break
 			}
 		}
 	}
-	if fn.IsNative() {
+	if fn.isNative() {
 		savedTop := th.top
 		base := savedTop
 		frames := th.framesSlice(s.arena)
@@ -2003,7 +2003,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 
 func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error) {
 	// Zero-allocation single-return fast path for direct Lua closure calls with no hooks/interrupts.
-	if fn.IsClosure() && s.abortErr == nil && !s.hasInterruptControl() &&
+	if fn.isClosure() && s.abortErr == nil && !s.hasInterruptControl() &&
 		s.nCcalls < maxCCalls && th.hookMask == 0 && !th.inHook && !th.suppressHook {
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
@@ -2168,7 +2168,7 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 // call2OnThread invokes fn(a, b) and returns its first result with zero Go slice allocations
 // on the hot non-vararg Lua closure path (used by table.sort comparators and 2-arg callbacks).
 func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
-	if fn.IsClosure() && s.abortErr == nil && !s.hasInterruptControl() &&
+	if fn.isClosure() && s.abortErr == nil && !s.hasInterruptControl() &&
 		s.nCcalls < maxCCalls && th.hookMask == 0 && !th.inHook && !th.suppressHook {
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
@@ -2372,7 +2372,7 @@ func (s *State) getMetatableOf(v Value) *Table {
 		}
 		return arena.AsSmall[Table](s.arena, s.stringMetaRef)
 	default:
-		ref := s.typeMetaRefs[v.TypeTag()]
+		ref := s.typeMetaRefs[v.typeTag()]
 		if ref == arena.NullRef {
 			return nil
 		}
@@ -2407,7 +2407,7 @@ func (s *State) setMetatableOf(v Value, mt *Table) {
 		}
 		s.protoEpoch++
 	default:
-		s.typeMetaRefs[v.TypeTag()] = mtRef
+		s.typeMetaRefs[v.typeTag()] = mtRef
 		if mt != nil {
 			mt.markProto(s)
 		}

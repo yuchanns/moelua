@@ -28,7 +28,7 @@ func TestHostHookYieldCountInterleavedCoroutines(t *testing.T) {
 			defer s.Close()
 
 			s.RegisterFunc("set_yield_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-				count := int(args[0].Int())
+				count := int(mustInt(t, args[0]))
 				st.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
 					return moelua.ErrHookYield
 				}, moelua.HookMaskCount, count)
@@ -78,7 +78,7 @@ func TestHostHookYieldCountInterleavedCoroutines(t *testing.T) {
 			if err != nil {
 				t.Fatalf("interleaved count hook yield failed: %v", err)
 			}
-			if len(res) != 3 || res[0].Int() != 720 || res[1].Int() != 5040 || res[2].Int() < 10 {
+			if len(res) != 3 || mustInt(t, res[0]) != 720 || mustInt(t, res[1]) != 5040 || mustInt(t, res[2]) < 10 {
 				t.Fatalf("unexpected results: %v", res)
 			}
 		})
@@ -149,7 +149,7 @@ func TestHostHookYieldLineByLineAndCount(t *testing.T) {
 		return nil, nil
 	})
 	s.RegisterFunc("set_count_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-		n := int(args[0].Int())
+		n := int(mustInt(t, args[0]))
 		st.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
 			if ev == moelua.HookCount {
 				return moelua.ErrHookYield
@@ -287,7 +287,7 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 					if cerr != nil {
 						return cerr
 					}
-					if res.IsTrue() {
+					if isTrue(res) {
 						return moelua.ErrHookYield
 					}
 					return nil
@@ -353,7 +353,7 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 				if cerr != nil {
 					return cerr
 				}
-				if res.IsTrue() {
+				if isTrue(res) {
 					pausedAtAdd = true
 					return moelua.ErrHookYield
 				}
@@ -371,7 +371,7 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if co.StatusString() != "suspended" {
 				t.Fatalf("expected suspended status, got %q", co.StatusString())
 			}
-			if s.GetGlobal("CAPTURED_LINE").Int() <= 0 {
+			if mustInt(t, s.GetGlobal("CAPTURED_LINE")) <= 0 {
 				t.Fatalf("expected debug.getinfo(2) currentline > 0, got %v", s.GetGlobal("CAPTURED_LINE"))
 			}
 
@@ -385,7 +385,7 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 				t.Fatalf("expected coroutine to finish after clearing hook")
 			}
 			// Mutated sum = 50 -> sum * 2 = 100.
-			if len(res) != 3 || !res[0].IsTrue() || res[1].Int() != 100 || res[2].Int() != 21 {
+			if len(res) != 3 || !isTrue(res[0]) || mustInt(t, res[1]) != 100 || mustInt(t, res[2]) != 21 {
 				t.Fatalf("unexpected completion values: %v", res)
 			}
 
@@ -423,11 +423,11 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 				if rerr != nil || !y {
 					t.Fatalf("expected suspended step before close: y=%v err=%v", y, rerr)
 				}
-				if s.GetGlobal("INITED").IsTrue() {
+				if isTrue(s.GetGlobal("INITED")) {
 					break
 				}
 			}
-			if !s.GetGlobal("INITED").IsTrue() {
+			if !isTrue(s.GetGlobal("INITED")) {
 				t.Fatalf("coroutine did not reach INITED=true before closing")
 			}
 			// Clear the debugger hook before closing so __close runs cleanly without yielding.
@@ -435,7 +435,7 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if err := co2.Close(); err != nil {
 				t.Fatalf("co2.Close failed: %v", err)
 			}
-			if co2.StatusString() != "dead" || !s.GetGlobal("CLOSED").IsTrue() {
+			if co2.StatusString() != "dead" || !isTrue(s.GetGlobal("CLOSED")) {
 				t.Fatalf("expected dead coroutine with CLOSED=true, got status=%q CLOSED=%v",
 					co2.StatusString(), s.GetGlobal("CLOSED"))
 			}
@@ -458,7 +458,7 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 				if rerr != nil || !y {
 					t.Fatalf("expected suspended step before close: y=%v err=%v", y, rerr)
 				}
-				if s.GetGlobal("INITED").IsTrue() {
+				if isTrue(s.GetGlobal("INITED")) {
 					break
 				}
 			}
@@ -508,7 +508,7 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 		assert(f2 == nil, "expected nil after debug.sethook()")
 		return true
 	`)
-	if err != nil || len(res) != 1 || !res[0].IsTrue() {
+	if err != nil || len(res) != 1 || !isTrue(res[0]) {
 		t.Fatalf("debug.gethook external hook check failed: res=%v err=%v", res, err)
 	}
 
@@ -561,7 +561,7 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 			if !strings.Contains(err.Error(), "C-call boundary") {
 				t.Fatalf("%s unexpected error: %v", tc.name, err)
 			}
-		} else if len(r) < 2 || r[0].IsTrue() || !strings.Contains(s.FormatValue(r[1]), "C-call boundary") {
+		} else if len(r) < 2 || isTrue(r[0]) || !strings.Contains(s.FormatValue(r[1]), "C-call boundary") {
 			t.Fatalf("%s expected pcall to catch C-call boundary error, got %v", tc.name, r)
 		}
 	}
@@ -660,11 +660,11 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 		return res, rerr
 	}
 	rNoHook, errNoHook := measureBudget(false)
-	if errNoHook != nil || len(rNoHook) != 1 || rNoHook[0].Int() != 3 {
+	if errNoHook != nil || len(rNoHook) != 1 || mustInt(t, rNoHook[0]) != 3 {
 		t.Fatalf("baseline 3-instruction budget failed: res=%v err=%v", rNoHook, errNoHook)
 	}
 	rClearedHook, errClearedHook := measureBudget(true)
-	if errClearedHook != nil || len(rClearedHook) != 1 || rClearedHook[0].Int() != 3 {
+	if errClearedHook != nil || len(rClearedHook) != 1 || mustInt(t, rClearedHook[0]) != 3 {
 		t.Fatalf("cleared-hook resume exceeded exact 3-instruction budget: res=%v err=%v", rClearedHook, errClearedHook)
 	}
 
@@ -783,7 +783,7 @@ func TestHostHookZeroAllocPerInvocation(t *testing.T) {
 	if _, err := s.Call1(fnPin.Value()); err != nil {
 		t.Fatal(err)
 	}
-	if hits < 100 || s.GetGlobal("SUM").Int() != 20100 {
+	if hits < 100 || mustInt(t, s.GetGlobal("SUM")) != 20100 {
 		t.Fatalf("expected host hook hits >= 100 and SUM=20100, got hits=%d SUM=%v", hits, s.GetGlobal("SUM"))
 	}
 

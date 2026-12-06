@@ -129,7 +129,9 @@ func TestArenaStringsConcurrentStatesRaceFree(t *testing.T) {
 				return
 			}
 			res, err := s.Call(cl)
-			if err != nil || len(res) != 1 || res[0].Int() <= 0 {
+			if err != nil || len(res) != 1 {
+				errCh <- fmt.Errorf("worker %d failed: res=%v err=%v", id, res, err)
+			} else if n, ok := res[0].Int(); !ok || n <= 0 {
 				errCh <- fmt.Errorf("worker %d failed: res=%v err=%v", id, res, err)
 			}
 		}(w)
@@ -163,7 +165,7 @@ func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
 	// Fast single-return Lua closure.
 	for i := range int64(100) {
 		v, err := s.Call1(fns[0], vm.IntValue(i), vm.IntValue(7))
-		if err != nil || v.Int() != i*3+7 {
+		if n, ok := v.Int(); err != nil || !ok || n != i*3+7 {
 			t.Fatalf("Call1(%d) = (%v, %v)", i, v, err)
 		}
 	}
@@ -172,11 +174,15 @@ func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
 		t.Fatalf("Call1 zero-return = (%v, %v), want nil", v, err)
 	}
 	// Multi-return closure returns first result.
-	if v, err := s.Call1(fns[2], vm.IntValue(41)); err != nil || v.Int() != 41 {
+	if v, err := s.Call1(fns[2], vm.IntValue(41)); err != nil {
+		t.Fatalf("Call1 multi-return = (%v, %v), want 41", v, err)
+	} else if n, ok := v.Int(); !ok || n != 41 {
 		t.Fatalf("Call1 multi-return = (%v, %v), want 41", v, err)
 	}
 	// Vararg closure falls back cleanly.
-	if v, err := s.Call1(fns[3], vm.IntValue(1), vm.IntValue(2), vm.IntValue(3)); err != nil || v.Int() != 3 {
+	if v, err := s.Call1(fns[3], vm.IntValue(1), vm.IntValue(2), vm.IntValue(3)); err != nil {
+		t.Fatalf("Call1 vararg = (%v, %v), want 3", v, err)
+	} else if n, ok := v.Int(); !ok || n != 3 {
 		t.Fatalf("Call1 vararg = (%v, %v), want 3", v, err)
 	}
 	// Error propagation preserves LuaError cleanly.
@@ -203,7 +209,9 @@ func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
 		}
 		tbl := s.NewTable(0, 2)
 		tbl.RawSetStr(s, s.Intern("payload"), ud)
-		if v, err := s.Call1(idFn, vm.TableValue(tbl)); err != nil || v.Int() != 1 {
+		if v, err := s.Call1(idFn, vm.TableValue(tbl)); err != nil {
+			t.Fatalf("Call1(idFn) failed: %v %v", v, err)
+		} else if n, ok := v.Int(); !ok || n != 1 {
 			t.Fatalf("Call1(idFn) failed: %v %v", v, err)
 		}
 		tbl = nil
@@ -288,7 +296,8 @@ func TestArenaStringAutoPaceInNativeCallLoops(t *testing.T) {
 		Name: "sample_arena",
 		FastFn: func(st *vm.State, args []vm.Value) (vm.Value, error) {
 			cur := st.ArenaStats().AllocBytes
-			switch args[0].Int() {
+			kind, _ := args[0].Int()
+			switch kind {
 			case 1:
 				if cur > peakDirect {
 					peakDirect = cur
@@ -340,7 +349,12 @@ func TestArenaStringAutoPaceInNativeCallLoops(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := s.Call(cl)
-	if err != nil || len(res) != 2 || res[0].Int() != 80 || res[1].Int() != 10000 {
+	if err != nil || len(res) != 2 {
+		t.Fatalf("native loop failed: res=%v err=%v", res, err)
+	}
+	r0, ok0 := res[0].Int()
+	r1, ok1 := res[1].Int()
+	if !ok0 || !ok1 || r0 != 80 || r1 != 10000 {
 		t.Fatalf("native loop failed: res=%v err=%v", res, err)
 	}
 	const maxAllowed = 4 * 1024 * 1024

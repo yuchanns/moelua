@@ -1211,7 +1211,7 @@ func (c *a64Baseline) emitOrdI(ipc int, w bytecode.Instruction, intCond, fpCond 
 }
 
 func (c *a64Baseline) emitTest(ipc int, w bytecode.Instruction) {
-	// OP_TEST: truthy = !IsFalsy(R[A]); if truthy == w.K(), jump (i.e. if IsFalsy == w.K(), skip!).
+	// OP_TEST: truthy = !isFalsy(R[A]); if truthy == w.K(), jump (i.e. if isFalsy == w.K(), skip!).
 	c.loadReg(w.A(), arm64.X0, arm64.X1)
 	c.a.SUBImm(arm64.X1, arm64.X1, uint32(tagNil))
 	c.a.CMPImm(arm64.X1, 1) // HI means truthy!
@@ -1233,7 +1233,7 @@ func (c *a64Baseline) emitTestSet(ipc int, w bytecode.Instruction) {
 	c.loadReg(w.B(), arm64.X0, arm64.X1)
 	c.a.SUBImm(arm64.X2, arm64.X1, uint32(tagNil))
 	c.a.CMPImm(arm64.X2, 1) // LS => falsy, HI => truthy
-	// Skip when IsFalsy == w.K() (i.e., if K==true skip on LS; if K==false skip on HI).
+	// Skip when isFalsy == w.K() (i.e., if K==true skip on LS; if K==false skip on HI).
 	if w.K() {
 		c.a.BCond(arm64.LS, c.pcLabels[skipTarget])
 	} else {

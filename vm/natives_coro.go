@@ -202,7 +202,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 			co.clearDeadRefs(s)
 			return false, []Value{StringValue(s.intern.Intern("cannot resume dead coroutine"))}, nil
 		}
-		if fn.IsNative() {
+		if fn.isNative() {
 			nf := s.asNative(fn)
 			if nf.Intrinsic == intrPCall && len(args) >= 1 && isFlatProtectedTarget(args[0]) {
 				if err := s.ensureStackWithRoots(co, len(args)+8, NilValue(), args); err != nil {
@@ -311,7 +311,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 					st[0] = tm
 					copy(st[1:1+len(cargs)], cargs)
 					co.top = 1 + len(cargs)
-					if tm.IsClosure() {
+					if tm.isClosure() {
 						cl := s.asClosure(tm)
 						if err := co.pushLuaFrame(s, cl, 0, len(cargs), 4); err != nil {
 							co.status = ThreadDead
@@ -413,7 +413,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 			co.clearDeadRefs(s)
 			return true, res, nil
 		}
-		if !fn.IsClosure() {
+		if !fn.isClosure() {
 			co.status = ThreadDead
 			co.clearDeadRefs(s)
 			return false, []Value{StringValue(s.intern.Intern("cannot resume non-function coroutine"))}, nil

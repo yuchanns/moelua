@@ -128,7 +128,7 @@ func nativeStringFind(s *State, args []Value) ([]Value, error) {
 		}
 		initPos = int(iv)
 	}
-	plain := len(args) >= 4 && !args[3].IsFalsy()
+	plain := len(args) >= 4 && !args[3].isFalsy()
 	start, end, caps, found, err := luastdlib.FindWithCancel(str, pat, initPos, plain, s.nativeCancelFunc())
 	if err != nil {
 		return nil, err
@@ -337,7 +337,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 					return "", false, gerr
 				}
 			}
-			if val.IsFalsy() {
+			if val.isFalsy() {
 				return "", false, nil
 			}
 			if val.IsString() || val.IsNumber() {
@@ -356,7 +356,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 			if cerr != nil {
 				return "", false, cerr
 			}
-			if len(res) == 0 || res[0].IsFalsy() {
+			if len(res) == 0 || res[0].isFalsy() {
 				return "", false, nil
 			}
 			if res[0].IsString() || res[0].IsNumber() {
@@ -390,9 +390,9 @@ func nativeStringPack(s *State, args []Value) ([]Value, error) {
 	for i, a := range args[1:] {
 		switch {
 		case a.IsInt():
-			pargs[i] = luastdlib.PackIntVal(a.Int())
+			pargs[i] = luastdlib.PackIntVal(a.rawInt())
 		case a.IsFloat():
-			pargs[i] = luastdlib.PackFloatVal(a.Float())
+			pargs[i] = luastdlib.PackFloatVal(a.rawFloat())
 		case a.IsString():
 			pargs[i] = luastdlib.PackStringVal(s.asString(a).Str())
 		default:
@@ -626,15 +626,15 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 			fa.ToString = lazyToStr
 			fargs[i] = fa
 		case a.IsBool():
-			fa := luastdlib.BoolArg(a.IsTrue())
+			fa := luastdlib.BoolArg(a.isTrue())
 			fa.ToString = lazyToStr
 			fargs[i] = fa
 		case a.IsInt():
-			fa := luastdlib.IntArg(a.Int())
+			fa := luastdlib.IntArg(a.rawInt())
 			fa.ToString = lazyToStr
 			fargs[i] = fa
 		case a.IsFloat():
-			fa := luastdlib.FloatArg(a.Float())
+			fa := luastdlib.FloatArg(a.rawFloat())
 			fa.ToString = lazyToStr
 			fargs[i] = fa
 		case a.IsString():
@@ -727,7 +727,7 @@ func nativeUTF8Codepoint(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("bad argument #3 to 'codepoint'")
 		}
 	}
-	lax := len(args) >= 4 && !args[3].IsFalsy()
+	lax := len(args) >= 4 && !args[3].isFalsy()
 	// Pass 1: validate UTF-8 and count codepoints with zero allocations, stopping early
 	// before any slice allocation if the final []Value result would exceed memLimit.
 	cancelFn := s.nativeCancelFunc()
@@ -802,7 +802,7 @@ func nativeUTF8Len(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("bad argument #3 to 'len'")
 		}
 	}
-	lax := len(args) >= 4 && !args[3].IsFalsy()
+	lax := len(args) >= 4 && !args[3].isFalsy()
 	cnt, errPos, err := luastdlib.LenWithCancel(str, i, j, lax, s.nativeCancelFunc())
 	if err != nil {
 		return nil, err
@@ -860,7 +860,7 @@ func nativeUTF8Codes(s *State, args []Value) ([]Value, error) {
 	if err := luastdlib.ValidCodesInit(str); err != nil {
 		return nil, err
 	}
-	lax := len(args) >= 2 && !args[1].IsFalsy()
+	lax := len(args) >= 2 && !args[1].isFalsy()
 	var strVal Value
 	if args[0].IsString() {
 		strVal = args[0]
@@ -1054,10 +1054,10 @@ func (w *limitedStringWriter) WriteString(s string) (int, error) {
 }
 
 func nativeStringDump(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || !args[0].IsClosure() {
+	if len(args) == 0 || !args[0].isClosure() {
 		return nil, fmt.Errorf("bad argument #1 to 'dump' (Lua function expected)")
 	}
-	strip := len(args) >= 2 && !args[1].IsFalsy()
+	strip := len(args) >= 2 && !args[1].isFalsy()
 	p := s.boundProtoOf(s.asClosure(args[0])).proto
 	cancelFn := s.nativeCancelFunc()
 	if s.abortErr != nil {

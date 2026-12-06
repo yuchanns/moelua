@@ -170,7 +170,7 @@ func (s *State) callXPCallHandler(th *Thread, xpFrameIdx int, msgh Value, errVal
 	th.inErrHandler = true
 	defer func() { th.inErrHandler = prevErrH }()
 	invokeMsgh := func(arg Value) ([]Value, error) {
-		if msgh.IsNative() && (th.hookMask == 0 || th.inHook || th.suppressHook) {
+		if msgh.isNative() && (th.hookMask == 0 || th.inHook || th.suppressHook) {
 			if ferr := s.ensureFrameCapWithRoots(th, th.nframe+1, maxFrames+128, msgh, []Value{arg}); ferr == nil {
 				savedN := th.nframe
 				th.framesSlice(s.arena)[savedN] = callFrame{
@@ -462,7 +462,7 @@ func (s *State) completeFinishOp(th *Thread, cf *callFrame, entryDepth int) (boo
 	case finishSetDrop:
 		return true, nil
 	case finishCondJump:
-		cond := !res.IsFalsy()
+		cond := !res.isFalsy()
 		if cond != cf.finishFlag {
 			cf.pc++
 		} else {
@@ -470,7 +470,7 @@ func (s *State) completeFinishOp(th *Thread, cf *callFrame, entryDepth int) (boo
 		}
 		return true, nil
 	case finishCondNot:
-		cond := res.IsFalsy()
+		cond := res.isFalsy()
 		if cond != cf.finishFlag {
 			cf.pc++
 		} else {
@@ -548,7 +548,7 @@ func (s *State) completeFinishOp(th *Thread, cf *callFrame, entryDepth int) (boo
 // or (false, nil) if completed inline via native function.
 func (s *State) pushMetamethodFrame(th *Thread, ev *frameEnv, tm Value, args []Value, fk finishKind, reg uint8, flag bool) (bool, error) {
 	var extraDepth uint8
-	if !tm.IsClosure() && !tm.IsNative() {
+	if !tm.isClosure() && !tm.isNative() {
 		cur := tm
 		curArgs := args
 		for depth := 1; depth <= 16; depth++ {
@@ -603,7 +603,7 @@ func (s *State) pushMetamethodFrame(th *Thread, ev *frameEnv, tm Value, args []V
 			curArgs = nextArgs
 			cur = callTM
 			extraDepth = uint8(depth)
-			if cur.IsClosure() || cur.IsNative() {
+			if cur.isClosure() || cur.isNative() {
 				break
 			}
 		}
@@ -615,7 +615,7 @@ func (s *State) pushMetamethodFrame(th *Thread, ev *frameEnv, tm Value, args []V
 	if th.top > slot {
 		slot = th.top
 	}
-	if tm.IsClosure() {
+	if tm.isClosure() {
 		if err := s.ensureStackWithRoots(th, slot+1+len(args)+8, tm, args); err != nil {
 			return false, err
 		}
@@ -680,13 +680,13 @@ func (s *State) pushMetamethodFrame(th *Thread, ev *frameEnv, tm Value, args []V
 	case finishSetReg:
 		th.stackSlice(s.arena)[ev.base+int(reg)] = v
 	case finishCondJump:
-		if (!v.IsFalsy()) != flag {
+		if (!v.isFalsy()) != flag {
 			cf.pc++
 		} else {
 			cf.pc += 1 + s.boundProtoOf(s.frameClosure(cf)).proto.Code[cf.pc].SJ()
 		}
 	case finishCondNot:
-		if v.IsFalsy() != flag {
+		if v.isFalsy() != flag {
 			cf.pc++
 		} else {
 			cf.pc += 1 + s.boundProtoOf(s.frameClosure(cf)).proto.Code[cf.pc].SJ()
@@ -1241,7 +1241,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 	funcIdx := ev.base + a
 	fn := th.stackSlice(s.arena)[funcIdx]
 
-	if fn.IsClosure() {
+	if fn.isClosure() {
 		cl := s.asClosure(fn)
 		if err := th.pushLuaFrame(s, cl, funcIdx, nargs, nresults); err != nil {
 			return s.catchSlow(th, ev, false, err)
@@ -1251,7 +1251,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 		}
 		return true, nil
 	}
-	if fn.IsNative() {
+	if fn.isNative() {
 		nf := s.asNative(fn)
 		if nf.Intrinsic != intrNone {
 			st := th.stackSlice(s.arena)
@@ -1304,7 +1304,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 					if needFinish {
 						callNRes = 4
 					}
-					if tm.IsClosure() {
+					if tm.isClosure() {
 						cl := s.asClosure(tm)
 						if needFinish {
 							caller := &th.framesSlice(s.arena)[ev.ci]
@@ -1660,7 +1660,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 			th.top = end
 		}
 		fn = tm
-		if fn.IsClosure() {
+		if fn.isClosure() {
 			cl := s.asClosure(fn)
 			if err := th.pushLuaFrame(s, cl, funcIdx, nargs, nresults); err != nil {
 				return s.catchSlow(th, ev, false, err)
@@ -1671,7 +1671,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 			}
 			return true, nil
 		}
-		if fn.IsNative() {
+		if fn.isNative() {
 			res, _, err := s.callNativeHooked(th, fn, funcIdx, nargs, uint8(depth), maxFrames+128)
 			if err != nil {
 				if errors.Is(err, errYieldSentinel) {
@@ -1814,7 +1814,7 @@ func (s *State) resolvePairsTM(obj Value) (fn Value, args []Value, extraDepth ui
 	}
 	cargs := []Value{obj}
 	cur := tm
-	if !cur.IsClosure() && !cur.IsNative() {
+	if !cur.isClosure() && !cur.isNative() {
 		for depth := 1; depth <= 16; depth++ {
 			callTM := s.getTMByObj(cur, TMCall)
 			if callTM.IsNil() {
@@ -1829,7 +1829,7 @@ func (s *State) resolvePairsTM(obj Value) (fn Value, args []Value, extraDepth ui
 			cargs = next
 			cur = callTM
 			extraDepth = uint8(depth)
-			if cur.IsClosure() || cur.IsNative() {
+			if cur.isClosure() || cur.isNative() {
 				break
 			}
 		}
@@ -1919,7 +1919,7 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 		return err
 	}
 	var extraDepth uint8
-	if !targetVal.IsClosure() && !targetVal.IsNative() {
+	if !targetVal.isClosure() && !targetVal.isNative() {
 		cur := targetVal
 		var prepended []Value
 		for depth := 1; depth <= 16; depth++ {
@@ -1941,7 +1941,7 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 			prepended = append(prepended, cur)
 			cur = tm
 			extraDepth = uint8(depth)
-			if cur.IsClosure() || cur.IsNative() {
+			if cur.isClosure() || cur.isNative() {
 				break
 			}
 		}
@@ -1964,7 +1964,7 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 			th.top = end
 		}
 	}
-	if targetVal.IsNative() {
+	if targetVal.isNative() {
 		nf := s.asNative(targetVal)
 		intr := nf.Intrinsic
 		st = th.stackSlice(s.arena)
@@ -2050,7 +2050,7 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 				st[calleeIdx] = tm
 				copy(st[calleeIdx+1:calleeIdx+1+len(cargs)], cargs)
 				th.top = calleeIdx + 1 + len(cargs)
-				if tm.IsClosure() {
+				if tm.isClosure() {
 					cl := s.asClosure(tm)
 					if err := th.pushLuaFrame(s, cl, calleeIdx, len(cargs), 4); err != nil {
 						th.nframe--
@@ -2189,7 +2189,7 @@ func (s *State) tforCallSlow(th *Thread, ev *frameEnv, a uint8, c int) (bool, er
 	fnIdx := base + int(a) + 3
 	st := th.stackSlice(s.arena)
 	fn := st[base+int(a)]
-	if OptimizeEnabled && (th.hookMask&(HookMaskCall|HookMaskRet) == 0 || th.inHook || th.suppressHook) && fn.IsNative() && s.asNative(fn).Intrinsic == intrNext && st[base+int(a)+1].IsTable() {
+	if OptimizeEnabled && (th.hookMask&(HookMaskCall|HookMaskRet) == 0 || th.inHook || th.suppressHook) && fn.isNative() && s.asNative(fn).Intrinsic == intrNext && st[base+int(a)+1].IsTable() {
 		t := s.asTable(st[base+int(a)+1])
 		ctrl := st[base+int(a)+3]
 		if herr := s.ensureLookupKeyHash(t, ctrl); herr != nil {
@@ -2217,7 +2217,7 @@ func (s *State) tforCallSlow(th *Thread, ev *frameEnv, a uint8, c int) (bool, er
 	if end := fnIdx + 3; th.top < end {
 		th.top = end
 	}
-	if fn.IsNative() {
+	if fn.isNative() {
 		res, _, err := s.callNativeHooked(th, fn, fnIdx, 2, 0, maxFrames+128)
 		if err != nil {
 			if errors.Is(err, errYieldSentinel) {
@@ -2247,7 +2247,7 @@ func (s *State) tforCallSlow(th *Thread, ev *frameEnv, a uint8, c int) (bool, er
 		}
 		return false, nil
 	}
-	if fn.IsClosure() {
+	if fn.isClosure() {
 		cl := s.asClosure(fn)
 		if err := th.pushLuaFrame(s, cl, fnIdx, 2, c); err != nil {
 			return s.catchSlow(th, ev, false, err)
@@ -2270,7 +2270,7 @@ func (s *State) resumeCloseTBC(th *Thread, cf *callFrame, entryDepth int) (bool,
 			break
 		}
 		obj := th.stackSlice(s.arena)[idx]
-		if obj.IsFalsy() {
+		if obj.isFalsy() {
 			continue
 		}
 		tm := s.getTMByObj(obj, TMClose)
@@ -2287,7 +2287,7 @@ func (s *State) resumeCloseTBC(th *Thread, cf *callFrame, entryDepth int) (bool,
 			cargs = []Value{obj}
 		}
 		var extraDepth uint8
-		if !tm.IsClosure() && !tm.IsNative() {
+		if !tm.isClosure() && !tm.isNative() {
 			curTM := tm
 			for depth := 1; depth <= 16; depth++ {
 				callTM := s.getTMByObj(curTM, TMCall)
@@ -2306,7 +2306,7 @@ func (s *State) resumeCloseTBC(th *Thread, cf *callFrame, entryDepth int) (bool,
 				cargs = nextArgs
 				curTM = callTM
 				extraDepth = uint8(depth)
-				if curTM.IsClosure() || curTM.IsNative() {
+				if curTM.isClosure() || curTM.isNative() {
 					break
 				}
 			}
@@ -2324,7 +2324,7 @@ func (s *State) resumeCloseTBC(th *Thread, cf *callFrame, entryDepth int) (bool,
 		if idx+2 > slotBase {
 			slotBase = idx + 2
 		}
-		if tm.IsClosure() {
+		if tm.isClosure() {
 			slot := slotBase
 			if th.top > slot {
 				slot = th.top
@@ -2468,8 +2468,8 @@ func (s *State) strToNumForLoop(v Value) (Value, error) {
 func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 	origInit, origLim, origStep := regs[a], regs[a+1], regs[a+2]
 	if BothInt(origInit, origStep) {
-		initV := origInit.Int()
-		step := origStep.Int()
+		initV := origInit.rawInt()
+		step := origStep.rawInt()
 		if step == 0 {
 			return false, fmt.Errorf("'for' step is zero")
 		}
@@ -2480,9 +2480,9 @@ func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 		var lim int64
 		var ok bool
 		if plim.IsInt() {
-			lim, ok = plim.Int(), true
+			lim, ok = plim.rawInt(), true
 		} else if plim.IsFloat() {
-			f := plim.Float()
+			f := plim.rawFloat()
 			if step < 0 {
 				lim, ok = FloatToIntCeil(f)
 			} else {
@@ -2522,9 +2522,9 @@ func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 			cnt = uint64(initV) - uint64(lim)
 			cnt /= uint64(-(step+1)) + 1
 		}
-		regs[a].SetInt(int64(cnt))
-		regs[a+1].SetInt(step)
-		regs[a+2].SetInt(initV)
+		regs[a].setInt(int64(cnt))
+		regs[a+1].setInt(step)
+		regs[a+2].setInt(initV)
 		return false, nil
 	}
 	plim, err := s.strToNumForLoop(origLim)
@@ -2539,15 +2539,15 @@ func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	lim, ok := plim.ToFloat()
+	lim, ok := plim.Float()
 	if !ok {
 		return false, fmt.Errorf("bad 'for' limit (number expected, got %s)", s.objTypeName(plim))
 	}
-	step, ok := pstep.ToFloat()
+	step, ok := pstep.Float()
 	if !ok {
 		return false, fmt.Errorf("bad 'for' step (number expected, got %s)", s.objTypeName(pstep))
 	}
-	initV, ok := pinit.ToFloat()
+	initV, ok := pinit.Float()
 	if !ok {
 		return false, fmt.Errorf("bad 'for' initial value (number expected, got %s)", s.objTypeName(pinit))
 	}
@@ -2565,9 +2565,9 @@ func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 	if skip {
 		return true, nil
 	}
-	regs[a].SetFloat(lim)
-	regs[a+1].SetFloat(step)
-	regs[a+2].SetFloat(initV)
+	regs[a].setFloat(lim)
+	regs[a+1].setFloat(step)
+	regs[a+2].setFloat(initV)
 	return false, nil
 }
 
@@ -2691,17 +2691,17 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 	case bytecode.OP_ADDK, bytecode.OP_SUBK, bytecode.OP_MULK, bytecode.OP_DIVK:
 		rb, kc := regs[uint8(w>>bytecode.PosB)], ev.consts[uint8(w>>bytecode.PosC)]
 		if rb.IsNumber() && kc.IsNumber() {
-			fb, _ := rb.ToFloat()
-			fc, _ := kc.ToFloat()
+			fb, _ := rb.Float()
+			fc, _ := kc.Float()
 			switch op {
 			case bytecode.OP_ADDK:
-				regs[a].SetFloat(fb + fc)
+				regs[a].setFloat(fb + fc)
 			case bytecode.OP_SUBK:
-				regs[a].SetFloat(fb - fc)
+				regs[a].setFloat(fb - fc)
 			case bytecode.OP_MULK:
-				regs[a].SetFloat(fb * fc)
+				regs[a].setFloat(fb * fc)
 			case bytecode.OP_DIVK:
-				regs[a].SetFloat(fb / fc)
+				regs[a].setFloat(fb / fc)
 			}
 			return coldContinue, pc + 1, nil
 		}
@@ -2710,17 +2710,17 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 	case bytecode.OP_ADD, bytecode.OP_SUB, bytecode.OP_MUL, bytecode.OP_DIV:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
 		if rb.IsNumber() && rc.IsNumber() {
-			fb, _ := rb.ToFloat()
-			fc, _ := rc.ToFloat()
+			fb, _ := rb.Float()
+			fc, _ := rc.Float()
 			switch op {
 			case bytecode.OP_ADD:
-				regs[a].SetFloat(fb + fc)
+				regs[a].setFloat(fb + fc)
 			case bytecode.OP_SUB:
-				regs[a].SetFloat(fb - fc)
+				regs[a].setFloat(fb - fc)
 			case bytecode.OP_MUL:
-				regs[a].SetFloat(fb * fc)
+				regs[a].setFloat(fb * fc)
 			case bytecode.OP_DIV:
-				regs[a].SetFloat(fb / fc)
+				regs[a].setFloat(fb / fc)
 			}
 			return coldContinue, pc + 1, nil
 		}
@@ -2729,17 +2729,17 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 	case bytecode.OP_MODK:
 		rb, kc := regs[uint8(w>>bytecode.PosB)], ev.consts[uint8(w>>bytecode.PosC)]
 		if BothInt(rb, kc) {
-			r, err := IntMod(rb.Int(), kc.Int())
+			r, err := IntMod(rb.rawInt(), kc.rawInt())
 			if err != nil {
 				return coldContinue, pc, err
 			}
-			regs[a].SetInt(r)
+			regs[a].setInt(r)
 			return coldContinue, pc + 1, nil
 		}
 		if rb.IsNumber() && kc.IsNumber() {
-			fb, _ := rb.ToFloat()
-			fc, _ := kc.ToFloat()
-			regs[a].SetFloat(FloatMod(fb, fc))
+			fb, _ := rb.Float()
+			fc, _ := kc.Float()
+			regs[a].setFloat(FloatMod(fb, fc))
 			return coldContinue, pc + 1, nil
 		}
 		return coldContinue, pc, nil
@@ -2747,9 +2747,9 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 	case bytecode.OP_POWK:
 		rb, kc := regs[uint8(w>>bytecode.PosB)], ev.consts[uint8(w>>bytecode.PosC)]
 		if rb.IsNumber() && kc.IsNumber() {
-			fb, _ := rb.ToFloat()
-			fc, _ := kc.ToFloat()
-			regs[a].SetFloat(math.Pow(fb, fc))
+			fb, _ := rb.Float()
+			fc, _ := kc.Float()
+			regs[a].setFloat(math.Pow(fb, fc))
 			return coldContinue, pc + 1, nil
 		}
 		return coldContinue, pc, nil
@@ -2757,57 +2757,57 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 	case bytecode.OP_IDIVK:
 		rb, kc := regs[uint8(w>>bytecode.PosB)], ev.consts[uint8(w>>bytecode.PosC)]
 		if BothInt(rb, kc) {
-			r, err := IntDiv(rb.Int(), kc.Int())
+			r, err := IntDiv(rb.rawInt(), kc.rawInt())
 			if err != nil {
 				return coldContinue, pc, err
 			}
-			regs[a].SetInt(r)
+			regs[a].setInt(r)
 			return coldContinue, pc + 1, nil
 		}
 		if rb.IsNumber() && kc.IsNumber() {
-			fb, _ := rb.ToFloat()
-			fc, _ := kc.ToFloat()
-			regs[a].SetFloat(math.Floor(fb / fc))
+			fb, _ := rb.Float()
+			fc, _ := kc.Float()
+			regs[a].setFloat(math.Floor(fb / fc))
 			return coldContinue, pc + 1, nil
 		}
 		return coldContinue, pc, nil
 
 	case bytecode.OP_BANDK:
 		rb, kc := regs[uint8(w>>bytecode.PosB)], ev.consts[uint8(w>>bytecode.PosC)]
-		if i1, ok := rb.ToInt(); ok {
-			regs[a].SetInt(i1 & kc.Int())
+		if i1, ok := rb.Int(); ok {
+			regs[a].setInt(i1 & kc.rawInt())
 			return coldContinue, pc + 1, nil
 		}
 		return coldContinue, pc, nil
 
 	case bytecode.OP_BORK:
 		rb, kc := regs[uint8(w>>bytecode.PosB)], ev.consts[uint8(w>>bytecode.PosC)]
-		if i1, ok := rb.ToInt(); ok {
-			regs[a].SetInt(i1 | kc.Int())
+		if i1, ok := rb.Int(); ok {
+			regs[a].setInt(i1 | kc.rawInt())
 			return coldContinue, pc + 1, nil
 		}
 		return coldContinue, pc, nil
 
 	case bytecode.OP_BXORK:
 		rb, kc := regs[uint8(w>>bytecode.PosB)], ev.consts[uint8(w>>bytecode.PosC)]
-		if i1, ok := rb.ToInt(); ok {
-			regs[a].SetInt(i1 ^ kc.Int())
+		if i1, ok := rb.Int(); ok {
+			regs[a].setInt(i1 ^ kc.rawInt())
 			return coldContinue, pc + 1, nil
 		}
 		return coldContinue, pc, nil
 
 	case bytecode.OP_SHLI:
 		rb := regs[uint8(w>>bytecode.PosB)]
-		if ib, ok := rb.ToInt(); ok {
-			regs[a].SetInt(ShiftLeft(int64(w.SC()), ib))
+		if ib, ok := rb.Int(); ok {
+			regs[a].setInt(ShiftLeft(int64(w.SC()), ib))
 			return coldContinue, pc + 1, nil
 		}
 		return coldContinue, pc, nil
 
 	case bytecode.OP_SHRI:
 		rb := regs[uint8(w>>bytecode.PosB)]
-		if ib, ok := rb.ToInt(); ok {
-			regs[a].SetInt(ShiftRight(ib, int64(w.SC())))
+		if ib, ok := rb.Int(); ok {
+			regs[a].setInt(ShiftRight(ib, int64(w.SC())))
 			return coldContinue, pc + 1, nil
 		}
 		return coldContinue, pc, nil
@@ -2815,17 +2815,17 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 	case bytecode.OP_MOD:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
 		if BothInt(rb, rc) {
-			r, err := IntMod(rb.Int(), rc.Int())
+			r, err := IntMod(rb.rawInt(), rc.rawInt())
 			if err != nil {
 				return coldContinue, pc, err
 			}
-			regs[a].SetInt(r)
+			regs[a].setInt(r)
 			return coldContinue, pc + 1, nil
 		}
 		if rb.IsNumber() && rc.IsNumber() {
-			fb, _ := rb.ToFloat()
-			fc, _ := rc.ToFloat()
-			regs[a].SetFloat(FloatMod(fb, fc))
+			fb, _ := rb.Float()
+			fc, _ := rc.Float()
+			regs[a].setFloat(FloatMod(fb, fc))
 			return coldContinue, pc + 1, nil
 		}
 		return coldContinue, pc, nil
@@ -2833,9 +2833,9 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 	case bytecode.OP_POW:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
 		if rb.IsNumber() && rc.IsNumber() {
-			fb, _ := rb.ToFloat()
-			fc, _ := rc.ToFloat()
-			regs[a].SetFloat(math.Pow(fb, fc))
+			fb, _ := rb.Float()
+			fc, _ := rc.Float()
+			regs[a].setFloat(math.Pow(fb, fc))
 			return coldContinue, pc + 1, nil
 		}
 		return coldContinue, pc, nil
@@ -2843,26 +2843,26 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 	case bytecode.OP_IDIV:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
 		if BothInt(rb, rc) {
-			r, err := IntDiv(rb.Int(), rc.Int())
+			r, err := IntDiv(rb.rawInt(), rc.rawInt())
 			if err != nil {
 				return coldContinue, pc, err
 			}
-			regs[a].SetInt(r)
+			regs[a].setInt(r)
 			return coldContinue, pc + 1, nil
 		}
 		if rb.IsNumber() && rc.IsNumber() {
-			fb, _ := rb.ToFloat()
-			fc, _ := rc.ToFloat()
-			regs[a].SetFloat(math.Floor(fb / fc))
+			fb, _ := rb.Float()
+			fc, _ := rc.Float()
+			regs[a].setFloat(math.Floor(fb / fc))
 			return coldContinue, pc + 1, nil
 		}
 		return coldContinue, pc, nil
 
 	case bytecode.OP_BAND:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
-		if i1, ok := rb.ToInt(); ok {
-			if i2, ok := rc.ToInt(); ok {
-				regs[a].SetInt(i1 & i2)
+		if i1, ok := rb.Int(); ok {
+			if i2, ok := rc.Int(); ok {
+				regs[a].setInt(i1 & i2)
 				return coldContinue, pc + 1, nil
 			}
 		}
@@ -2870,9 +2870,9 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_BOR:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
-		if i1, ok := rb.ToInt(); ok {
-			if i2, ok := rc.ToInt(); ok {
-				regs[a].SetInt(i1 | i2)
+		if i1, ok := rb.Int(); ok {
+			if i2, ok := rc.Int(); ok {
+				regs[a].setInt(i1 | i2)
 				return coldContinue, pc + 1, nil
 			}
 		}
@@ -2880,9 +2880,9 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_BXOR:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
-		if i1, ok := rb.ToInt(); ok {
-			if i2, ok := rc.ToInt(); ok {
-				regs[a].SetInt(i1 ^ i2)
+		if i1, ok := rb.Int(); ok {
+			if i2, ok := rc.Int(); ok {
+				regs[a].setInt(i1 ^ i2)
 				return coldContinue, pc + 1, nil
 			}
 		}
@@ -2890,9 +2890,9 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_SHL:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
-		if i1, ok := rb.ToInt(); ok {
-			if i2, ok := rc.ToInt(); ok {
-				regs[a].SetInt(ShiftLeft(i1, i2))
+		if i1, ok := rb.Int(); ok {
+			if i2, ok := rc.Int(); ok {
+				regs[a].setInt(ShiftLeft(i1, i2))
 				return coldContinue, pc + 1, nil
 			}
 		}
@@ -2900,9 +2900,9 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_SHR:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
-		if i1, ok := rb.ToInt(); ok {
-			if i2, ok := rc.ToInt(); ok {
-				regs[a].SetInt(ShiftRight(i1, i2))
+		if i1, ok := rb.Int(); ok {
+			if i2, ok := rc.Int(); ok {
+				regs[a].setInt(ShiftRight(i1, i2))
 				return coldContinue, pc + 1, nil
 			}
 		}
@@ -2911,8 +2911,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 	case bytecode.OP_BNOT:
 		b := uint8(w >> bytecode.PosB)
 		rb := regs[b]
-		if ib, ok := rb.ToInt(); ok {
-			regs[a].SetInt(^ib)
+		if ib, ok := rb.Int(); ok {
+			regs[a].setInt(^ib)
 			return coldContinue, pc, nil
 		}
 		f := s.getTMByObj(rb, TMBnot)
@@ -2952,7 +2952,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		tm := s.getTMByObj(rb, TMLen)
 		if tm.IsNil() {
 			if rb.IsTable() {
-				regs[a].SetInt(s.asTable(rb).Len(s))
+				regs[a].setInt(s.asTable(rb).Len(s))
 				return coldContinue, pc, nil
 			}
 			return coldContinue, pc, fmt.Errorf("attempt to get length of a %s value", rb.TypeName())
@@ -3083,7 +3083,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		tmp := regs[a+3]
 		regs[a+3] = regs[a+2]
 		regs[a+2] = tmp
-		if !tmp.IsFalsy() {
+		if !tmp.isFalsy() {
 			if err := th.markTBC(s, ev.base+int(a)+2); err != nil {
 				return coldContinue, pc, err
 			}
@@ -3156,7 +3156,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, nil
 		}
 		if ra.IsInt() && rb.IsFloat() {
-			cond := LTIntFloat(ra.Int(), rb.Float())
+			cond := LTIntFloat(ra.rawInt(), rb.rawFloat())
 			if cond != w.K() {
 				pc++
 			} else {
@@ -3165,7 +3165,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, nil
 		}
 		if ra.IsFloat() && rb.IsInt() {
-			cond := LTFloatInt(ra.Float(), rb.Int())
+			cond := LTFloatInt(ra.rawFloat(), rb.rawInt())
 			if cond != w.K() {
 				pc++
 			} else {
@@ -3205,7 +3205,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, nil
 		}
 		if ra.IsInt() && rb.IsFloat() {
-			cond := LEIntFloat(ra.Int(), rb.Float())
+			cond := LEIntFloat(ra.rawInt(), rb.rawFloat())
 			if cond != w.K() {
 				pc++
 			} else {
@@ -3214,7 +3214,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, nil
 		}
 		if ra.IsFloat() && rb.IsInt() {
-			cond := LEFloatInt(ra.Float(), rb.Int())
+			cond := LEFloatInt(ra.rawFloat(), rb.rawInt())
 			if cond != w.K() {
 				pc++
 			} else {
@@ -3287,7 +3287,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		fn := th.stackSlice(s.arena)[srcStart]
 		// Resolve __call metamethod chain IN-PLACE (max 15 hops per Lua 5.5) so tail calls stay O(1) stack!
 		extraDepth := uint8(0)
-		if !fn.IsClosure() && !fn.IsNative() {
+		if !fn.isClosure() && !fn.isNative() {
 			for depth := 1; depth <= 16; depth++ {
 				tm := s.getTMByObj(fn, TMCall)
 				if tm.IsNil() {
@@ -3309,12 +3309,12 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				}
 				fn = tm
 				extraDepth = uint8(depth)
-				if fn.IsClosure() || fn.IsNative() {
+				if fn.isClosure() || fn.isNative() {
 					break
 				}
 			}
 		}
-		if fn.IsClosure() {
+		if fn.isClosure() {
 			callee := s.asClosure(fn)
 			p := s.boundProtoOf(callee).proto
 			if err := th.ensureStack(s, funcIdx+1+max(nargs, int(p.MaxStackSize))+int(p.NumParams)+8); err != nil {
@@ -3472,7 +3472,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				} else {
 					callerCF.finish = finishTailReturn
 				}
-				if tm.IsClosure() {
+				if tm.isClosure() {
 					cl := s.asClosure(tm)
 					if err := th.pushLuaFrame(s, cl, srcStart, len(cargs), 4); err != nil {
 						th.framesSlice(s.arena)[ev.ci].finish = finishNone
@@ -3970,10 +3970,10 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			}
 			vt := s.asTable(vtv)
 			nv := vt.RawGetStr(s, s.intern.Intern("n"))
-			if !nv.IsInt() || nv.Int() < 0 || nv.Int() > math.MaxInt32/2 {
+			if !nv.IsInt() || nv.rawInt() < 0 || nv.rawInt() > math.MaxInt32/2 {
 				return coldContinue, pc, fmt.Errorf("vararg table has no proper 'n'")
 			}
-			n := int(nv.Int())
+			n := int(nv.rawInt())
 			open := want < 0
 			if open {
 				want = n
@@ -4040,7 +4040,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, fmt.Errorf("invalid vararg frame")
 		}
 		rc := regs[uint8(w>>bytecode.PosC)]
-		if idx, ok := rc.ToInt(); ok {
+		if idx, ok := rc.Int(); ok {
 			if idx >= 1 && idx <= int64(cf.nextraargs) {
 				regs[a] = th.stackSlice(s.arena)[ev.base-cf.nextraargs+int(idx)-1]
 			} else {
@@ -4081,7 +4081,7 @@ func varInfo(p *bytecode.Proto, pc, reg int) string {
 
 // objTypeName returns Lua 5.5's human-readable type name, honoring mt.__name and "light userdata" (errors.lua:268-280).
 func (s *State) objTypeName(v Value) string {
-	if v.IsLightUD() {
+	if v.isLightUD() {
 		return "light userdata"
 	}
 	if mt := s.getMetatableOf(v); mt != nil {
@@ -4104,11 +4104,11 @@ func (s *State) mmBinError(p *bytecode.Proto, pc int, tm TM, p1, p2 Value, r1, r
 		if tm != TMBnot && !p2.IsNumber() {
 			return fmt.Errorf("attempt to perform bitwise operation on a %s value%s", s.objTypeName(p2), varInfo(p, pc, r2))
 		}
-		if _, ok := p1.ToInt(); !ok {
+		if _, ok := p1.Int(); !ok {
 			return fmt.Errorf("number%s has no integer representation", varInfo(p, pc, r1))
 		}
 		if tm != TMBnot {
-			if _, ok := p2.ToInt(); !ok {
+			if _, ok := p2.Int(); !ok {
 				return fmt.Errorf("number%s has no integer representation", varInfo(p, pc, r2))
 			}
 		}
@@ -4139,16 +4139,16 @@ func (s *State) lessThan(a, b Value) (bool, error) {
 		return cmp < 0, nil
 	}
 	if BothInt(a, b) {
-		return a.Int() < b.Int(), nil
+		return a.rawInt() < b.rawInt(), nil
 	}
 	if BothFloat(a, b) {
-		return a.Float() < b.Float(), nil
+		return a.rawFloat() < b.rawFloat(), nil
 	}
 	if a.IsInt() && b.IsFloat() {
-		return LTIntFloat(a.Int(), b.Float()), nil
+		return LTIntFloat(a.rawInt(), b.rawFloat()), nil
 	}
 	if a.IsFloat() && b.IsInt() {
-		return LTFloatInt(a.Float(), b.Int()), nil
+		return LTFloatInt(a.rawFloat(), b.rawInt()), nil
 	}
 	tm := s.getTMByObj(a, TMLt)
 	if tm.IsNil() {
@@ -4164,7 +4164,7 @@ func (s *State) lessThan(a, b Value) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return len(res) > 0 && !res[0].IsFalsy(), nil
+	return len(res) > 0 && !res[0].isFalsy(), nil
 }
 
 func (s *State) equalValues(a, b Value) (bool, error) {
@@ -4185,7 +4185,7 @@ func (s *State) equalValues(a, b Value) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			return len(res) > 0 && !res[0].IsFalsy(), nil
+			return len(res) > 0 && !res[0].isFalsy(), nil
 		}
 	}
 	return false, nil
@@ -4319,7 +4319,7 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur int) (bool, err
 		}
 		cargs := []Value{lhs, rhs}
 		var extraDepth uint8
-		if !tm.IsClosure() && !tm.IsNative() {
+		if !tm.isClosure() && !tm.isNative() {
 			curTM := tm
 			for depth := 1; depth <= 16; depth++ {
 				callTM := s.getTMByObj(curTM, TMCall)
@@ -4338,7 +4338,7 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur int) (bool, err
 				cargs = nextArgs
 				curTM = callTM
 				extraDepth = uint8(depth)
-				if curTM.IsClosure() || curTM.IsNative() {
+				if curTM.isClosure() || curTM.isNative() {
 					break
 				}
 			}
@@ -4349,7 +4349,7 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur int) (bool, err
 		if th.top > slot {
 			slot = th.top
 		}
-		if tm.IsClosure() {
+		if tm.isClosure() {
 			if err := s.ensureStackWithRoots(th, slot+1+len(cargs)+8, tm, cargs); err != nil {
 				return false, err
 			}

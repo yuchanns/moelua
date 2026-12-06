@@ -635,7 +635,7 @@ func hashValue(s *State, v Value) uint32 {
 	case v.IsString():
 		return s.asString(v).hash()
 	case v.IsFloat():
-		f := v.Float()
+		f := v.rawFloat()
 		if f == 0 {
 			return 0
 		}
@@ -644,7 +644,7 @@ func hashValue(s *State, v Value) uint32 {
 		x *= 0xff51afd7ed558ccd
 		return uint32(x ^ (x >> 33))
 	case v.IsBool():
-		if v.IsTrue() {
+		if v.isTrue() {
 			return 1
 		}
 		return 2
@@ -738,7 +738,7 @@ func (t *Table) hashPutNoGrow(s *State, key, val Value) int {
 			}
 			nodes[target] = hashNode{key: key, val: val, state: nodeLive}
 			h.live++
-			if t.hdr.IsBlack() && (key.IsGCObject() || val.IsGCObject()) {
+			if t.hdr.IsBlack() && (key.isGCObject() || val.isGCObject()) {
 				s.collector.BarrierBack(t.self)
 			}
 			return target
@@ -749,7 +749,7 @@ func (t *Table) hashPutNoGrow(s *State, key, val Value) int {
 			}
 		} else if s.RawEqual(nd.key, key) {
 			nd.val = val
-			if val.IsGCObject() && t.hdr.IsBlack() {
+			if val.isGCObject() && t.hdr.IsBlack() {
 				s.collector.BarrierBack(t.self)
 			}
 			return int(idx)
@@ -769,7 +769,7 @@ func (t *Table) hashSetChecked(s *State, key, val Value) (int, error) {
 	if slot, ok := t.hashFindSlot(s, key); ok {
 		h := arena.AsSmall[tableHash](s.arena, t.hashRef)
 		h.nodesSlice(s.arena)[slot].val = val
-		if val.IsGCObject() && t.hdr.IsBlack() {
+		if val.isGCObject() && t.hdr.IsBlack() {
 			s.collector.BarrierBack(t.self)
 		}
 		return slot, nil
@@ -1159,7 +1159,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 							return
 						}
 						t.consumeArrHint(s)
-						arena.SliceFast[int64](s.arena, aref, 0, c)[0] = val.Int()
+						arena.SliceFast[int64](s.arena, aref, 0, c)[0] = val.rawInt()
 						t.arrRef = aref
 						t.arrLen = 1
 						t.arrCap = uint32(c)
@@ -1182,7 +1182,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 							return
 						}
 						t.consumeArrHint(s)
-						arena.SliceFast[float64](s.arena, aref, 0, c)[0] = val.Float()
+						arena.SliceFast[float64](s.arena, aref, 0, c)[0] = val.rawFloat()
 						t.arrRef = aref
 						t.arrLen = 1
 						t.arrCap = uint32(c)
@@ -1205,7 +1205,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 							return
 						}
 						t.consumeArrHint(s)
-						arena.SliceFast[bool](s.arena, aref, 0, c)[0] = val.IsTrue()
+						arena.SliceFast[bool](s.arena, aref, 0, c)[0] = val.isTrue()
 						t.arrRef = aref
 						t.arrLen = 1
 						t.arrCap = uint32(c)
@@ -1270,7 +1270,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				n := int64(t.arrLen)
 				if idx < n {
 					if val.IsInt() {
-						t.arrIntSlice(s.arena)[idx] = val.Int()
+						t.arrIntSlice(s.arena)[idx] = val.rawInt()
 						return
 					}
 					if !t.promoteArrToGeneric(s, val) {
@@ -1298,7 +1298,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						}
 						grown := arena.SliceFast[int64](s.arena, newRef, 0, nc)
 						copy(grown, t.arrIntSlice(s.arena))
-						grown[idx] = val.Int()
+						grown[idx] = val.rawInt()
 						if t.arrRef != arena.NullRef {
 							s.arena.Free(t.arrRef)
 						}
@@ -1307,7 +1307,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrCap = uint32(nc)
 					} else {
 						t.arrLen = uint32(n + 1)
-						t.arrIntSlice(s.arena)[idx] = val.Int()
+						t.arrIntSlice(s.arena)[idx] = val.rawInt()
 					}
 					t.hashDeleteInt(s, i)
 					return
@@ -1323,7 +1323,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				n := int64(t.arrLen)
 				if idx < n {
 					if val.IsFloat() {
-						t.arrFloatSlice(s.arena)[idx] = val.Float()
+						t.arrFloatSlice(s.arena)[idx] = val.rawFloat()
 						return
 					}
 					if !t.promoteArrToGeneric(s, val) {
@@ -1351,7 +1351,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						}
 						grown := arena.SliceFast[float64](s.arena, newRef, 0, nc)
 						copy(grown, t.arrFloatSlice(s.arena))
-						grown[idx] = val.Float()
+						grown[idx] = val.rawFloat()
 						if t.arrRef != arena.NullRef {
 							s.arena.Free(t.arrRef)
 						}
@@ -1360,7 +1360,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrCap = uint32(nc)
 					} else {
 						t.arrLen = uint32(n + 1)
-						t.arrFloatSlice(s.arena)[idx] = val.Float()
+						t.arrFloatSlice(s.arena)[idx] = val.rawFloat()
 					}
 					t.hashDeleteInt(s, i)
 					return
@@ -1376,7 +1376,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				n := int64(t.arrLen)
 				if idx < n {
 					if val.IsBool() {
-						t.arrBoolSlice(s.arena)[idx] = val.IsTrue()
+						t.arrBoolSlice(s.arena)[idx] = val.isTrue()
 						return
 					}
 					if !t.promoteArrToGeneric(s, val) {
@@ -1404,7 +1404,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						}
 						grown := arena.SliceFast[bool](s.arena, newRef, 0, nc)
 						copy(grown, t.arrBoolSlice(s.arena))
-						grown[idx] = val.IsTrue()
+						grown[idx] = val.isTrue()
 						if t.arrRef != arena.NullRef {
 							s.arena.Free(t.arrRef)
 						}
@@ -1413,7 +1413,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrCap = uint32(nc)
 					} else {
 						t.arrLen = uint32(n + 1)
-						t.arrBoolSlice(s.arena)[idx] = val.IsTrue()
+						t.arrBoolSlice(s.arena)[idx] = val.isTrue()
 					}
 					t.hashDeleteInt(s, i)
 					return
@@ -1516,11 +1516,11 @@ func (t *Table) setArrGeneric(s *State, idx int64, val Value) {
 func (t *Table) RawGet(s *State, key Value) Value {
 	switch {
 	case key.IsInt():
-		return t.RawGetInt(s, key.Int())
+		return t.RawGetInt(s, key.rawInt())
 	case key.IsString():
 		return t.RawGetStr(s, s.asString(key))
 	case key.IsFloat():
-		f := key.Float()
+		f := key.rawFloat()
 		if math.IsNaN(f) {
 			return NilValue()
 		}
@@ -1545,7 +1545,7 @@ func (t *Table) RawGet(s *State, key Value) Value {
 func (t *Table) RawSet(s *State, key, val Value) error {
 	switch {
 	case key.IsInt():
-		t.RawSetInt(s, key.Int(), val)
+		t.RawSetInt(s, key.rawInt(), val)
 		return s.ConsumeMemErr()
 	case key.IsString():
 		ls := s.asString(key)
@@ -1555,7 +1555,7 @@ func (t *Table) RawSet(s *State, key, val Value) error {
 		t.RawSetStr(s, ls, val)
 		return s.ConsumeMemErr()
 	case key.IsFloat():
-		f := key.Float()
+		f := key.rawFloat()
 		if math.IsNaN(f) {
 			return fmt.Errorf("table index is NaN")
 		}
@@ -1600,7 +1600,7 @@ func (t *Table) RawSet(s *State, key, val Value) error {
 		if err != nil {
 			return err
 		}
-		if val.IsNil() && slot >= 0 && key.IsGCObject() {
+		if val.IsNil() && slot >= 0 && key.isGCObject() {
 			t.hdr.Flags |= tblFlagHasDeadKeys
 			s.hasDeadHashKeys = true
 		}
@@ -1675,7 +1675,7 @@ func (t *Table) hashFindSlotForNext(s *State, key Value) (int, bool) {
 		return -1, false
 	}
 	if key.IsFloat() {
-		if _, ok := FloatToIntExact(key.Float()); ok {
+		if _, ok := FloatToIntExact(key.rawFloat()); ok {
 			return -1, false
 		}
 	}
@@ -1687,7 +1687,7 @@ func (t *Table) hashFindSlotForNext(s *State, key Value) (int, bool) {
 		if nd.state == nodeEmpty {
 			return -1, false
 		}
-		if !nd.key.IsDeadKey() && s.RawEqual(nd.key, key) {
+		if !nd.key.isDeadKey() && s.RawEqual(nd.key, key) {
 			return int(idx), true
 		}
 		idx = (idx + 1) & mask
@@ -1703,7 +1703,7 @@ func (t *Table) Next(s *State, key Value) (Value, Value, error) {
 	if !key.IsNil() {
 		found := false
 		if key.IsInt() {
-			i := key.Int()
+			i := key.rawInt()
 			if i >= 1 && i <= int64(arrLen) {
 				startPhase = 0
 				startIdx = int(i)

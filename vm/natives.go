@@ -69,14 +69,14 @@ func (s *State) initStringArithMetamethods(mt *Table) {
 				return nil, fmt.Errorf("attempt to %s a '%s' with a '%s'", op, args[0].TypeName(), args[1].TypeName())
 			}
 			if !floatOnly && BothInt(n1, n2) {
-				r, err := iop(n1.Int(), n2.Int())
+				r, err := iop(n1.rawInt(), n2.rawInt())
 				if err != nil {
 					return nil, err
 				}
 				return []Value{IntValue(r)}, nil
 			}
-			f1, _ := n1.ToFloat()
-			f2, _ := n2.ToFloat()
+			f1, _ := n1.Float()
+			f2, _ := n2.Float()
 			return []Value{FloatValue(fop(f1, f2))}, nil
 		}
 	}
@@ -99,9 +99,9 @@ func (s *State) initStringArithMetamethods(mt *Table) {
 			return nil, fmt.Errorf("attempt to negate a '%s' value", args[0].TypeName())
 		}
 		if n.IsInt() {
-			return []Value{IntValue(-n.Int())}, nil
+			return []Value{IntValue(-n.rawInt())}, nil
 		}
-		return []Value{FloatValue(-n.Float())}, nil
+		return []Value{FloatValue(-n.rawFloat())}, nil
 	})
 }
 
@@ -142,7 +142,7 @@ func (s *State) toStringValue(v Value) (string, error) {
 	}
 	if mt := s.getMetatableOf(v); mt != nil {
 		if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
-			if v.IsLightUD() {
+			if v.isLightUD() {
 				return s.joinStringsWithCancel(s.asString(nm).Str(), ": ", v.formatLightUDAddr())
 			}
 			return s.joinStringsWithCancel(s.asString(nm).Str(), ": ", fmt.Sprintf("0x%x", s.valueAddr(v)))
@@ -155,7 +155,7 @@ func nativeAssert(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'assert' (value expected)")
 	}
-	if args[0].IsFalsy() {
+	if args[0].isFalsy() {
 		if len(args) == 1 {
 			return nativeError(s, []Value{StringValue(s.intern.Intern("assertion failed!"))})
 		}
@@ -611,7 +611,7 @@ func nativeMathAbs(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #1 to 'abs'")
 	}
 	if args[0].IsInt() {
-		x := args[0].Int()
+		x := args[0].rawInt()
 		if x < 0 {
 			x = -x
 		}
@@ -753,14 +753,14 @@ func nativeMathFmod(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #2 to 'fmod' (number expected, got no value)")
 	}
 	if BothInt(args[0], args[1]) {
-		b := args[1].Int()
+		b := args[1].rawInt()
 		if b == 0 {
 			return nil, fmt.Errorf("bad argument #2 to 'fmod' (zero)")
 		}
 		if b == -1 {
 			return []Value{IntValue(0)}, nil
 		}
-		return []Value{IntValue(args[0].Int() % b)}, nil
+		return []Value{IntValue(args[0].rawInt() % b)}, nil
 	}
 	x, ok1, err := s.coerceFloat(args[0])
 	if err != nil {
@@ -895,7 +895,7 @@ func nativeMathToInteger(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'tointeger' (value expected)")
 	}
-	if i, ok := args[0].ToInt(); ok {
+	if i, ok := args[0].Int(); ok {
 		return []Value{IntValue(i)}, nil
 	}
 	if args[0].IsString() {
@@ -2113,7 +2113,7 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 			if err != nil {
 				return false, err
 			}
-			return !res.IsFalsy(), nil
+			return !res.isFalsy(), nil
 		}
 		return s.lessThan(a, b)
 	}

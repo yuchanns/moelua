@@ -110,11 +110,11 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 		if rb.IsTable() {
 			t := s.asTable(rb)
 			if !t.hasMeta() {
-				regs[a].SetInt(t.Len(s))
+				regs[a].setInt(t.Len(s))
 				return pc, false, false, nil
 			}
 		} else if rb.IsString() {
-			regs[a].SetInt(int64(s.asString(rb).Len))
+			regs[a].setInt(int64(s.asString(rb).Len))
 			return pc, false, false, nil
 		}
 		goto cold
@@ -127,7 +127,7 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 		if b == 0 {
 			nargs = max(0, th.top-(ev.base+int(a)+1))
 		}
-		if fn.IsNative() {
+		if fn.isNative() {
 			nf := s.asNative(fn)
 			if nf.Intrinsic != intrNone && (c == 2 || c == 0) && nargs >= 1 {
 				if execIntrinsic1(s, nf.Intrinsic, regs, a, nargs) {
@@ -163,19 +163,19 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 	case bytecode.OP_TFORCALL:
 		fn := regs[a]
 		c := int(uint8(w >> bytecode.PosC))
-		if fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() {
+		if fn.isNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() {
 			t := s.asTable(regs[a+1])
 			if !t.hasMeta() && regs[a+3].IsInt() {
-				ni := regs[a+3].Int() + 1
+				ni := regs[a+3].rawInt() + 1
 				v := t.RawGetInt(s, ni)
 				if v.IsNil() {
-					regs[a+3].SetNil()
+					regs[a+3].setNil()
 				} else {
-					regs[a+3].SetInt(ni)
+					regs[a+3].setInt(ni)
 					if c >= 2 {
 						regs[a+4] = v
 						for k := 2; k < c; k++ {
-							regs[int(a)+3+k].SetNil()
+							regs[int(a)+3+k].setNil()
 						}
 					}
 				}

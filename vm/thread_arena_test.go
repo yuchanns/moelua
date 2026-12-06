@@ -49,10 +49,10 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		if len(res) < 2 || res[0].IsFalsy() {
+		if len(res) < 2 || res[0].isFalsy() {
 			t.Fatalf("coroutine.resume failed: %v", res)
 		}
-		if v, ok := res[1].ToInt(); !ok || v != 999 {
+		if v, ok := res[1].Int(); !ok || v != 999 {
 			t.Fatalf("coroutine.resume result = %v, want 999", res[1])
 		}
 
@@ -92,7 +92,7 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 		// Borrowed args slice must still hold its original uncorrupted values, and returning a
 		// subslice aliasing the deferred buffer must survive outer_native's finishNativeArgs.
 		for i, want := range []int64{11, 22, 33} {
-			got, ok := args[i].ToInt()
+			got, ok := args[i].Int()
 			if !ok || got != want {
 				t.Fatalf("borrowed args[%d] corrupted: got %v, want %d", i, args[i], want)
 			}
@@ -134,7 +134,7 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 		t.Fatalf("got %d return values, want 3", len(res))
 	}
 	for i, want := range []int64{11, 22, 33} {
-		got, ok := res[i].ToInt()
+		got, ok := res[i].Int()
 		if !ok || got != want {
 			t.Fatalf("res[%d] = %v, want %d", i, res[i], want)
 		}

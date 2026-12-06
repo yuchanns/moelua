@@ -567,8 +567,8 @@ func TestCanceledGCSeparationPreservesAllFinalizers(t *testing.T) {
 	s.SetInstructionLimit(0)
 	s.CollectFull()
 
-	tblCount := s.GetGlobal("TBL_FNZ").Int()
-	fileCount := s.GetGlobal("FILE_FNZ").Int()
+	tblCount := s.GetGlobal("TBL_FNZ").rawInt()
+	fileCount := s.GetGlobal("FILE_FNZ").rawInt()
 	if tblCount != 5000 {
 		t.Fatalf("lost table finalizers after cancelled GC separation: got %d, want 5000", tblCount)
 	}

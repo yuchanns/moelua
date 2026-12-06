@@ -110,10 +110,10 @@ func TestAuditP0_JIT_OpGuardShape_GCInvalidation(t *testing.T) {
 		}
 	}
 	if !victimVal.IsNil() {
-		tblPtr := uintptr(s.arena.PtrSmall(victimVal.Ref()))
+		tblPtr := uintptr(s.arena.PtrSmall(victimVal.ref()))
 		for i := int64(1); i <= 1000; i++ {
 			tv := outTbl.RawGetInt(s, i)
-			if int64(uintptr(s.arena.PtrSmall(tv.Ref())))-int64(tblPtr) == 80 {
+			if int64(uintptr(s.arena.PtrSmall(tv.ref())))-int64(tblPtr) == 80 {
 				neighborVal = tv
 				neighborBefore = *s.asTable(tv)
 				break
@@ -126,7 +126,7 @@ func TestAuditP0_JIT_OpGuardShape_GCInvalidation(t *testing.T) {
 		}
 		// Victim itself must now have f6 = 987654321 and adjacent Table must remain untouched.
 		got := s.asTable(victimVal).RawGetStr(s, s.intern.Intern("f6"))
-		if !got.IsInt() || got.Int() != 987654321 {
+		if !got.IsInt() || got.rawInt() != 987654321 {
 			t.Fatalf("victim.f6 = %v, want 987654321", got)
 		}
 		if !neighborVal.IsNil() {
@@ -200,8 +200,8 @@ func TestAuditP0_JIT_InlinedCallee_GCInvalidation(t *testing.T) {
 
 	auditSetGlobal(s, "f2", f2Val)
 	res := auditDoString(t, s, `set_fn(f2); return run_loop(10), f2(1)`)
-	if res[0].Int() != 10000045 {
-		t.Fatalf("run_loop(10) with reused protoIdx returned %d, want 10000045", res[0].Int())
+	if res[0].rawInt() != 10000045 {
+		t.Fatalf("run_loop(10) with reused protoIdx returned %d, want 10000045", res[0].rawInt())
 	}
 }
 
@@ -260,13 +260,13 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 			for k, v in pairs(TBL) do cnt = cnt + 1 end
 			return eq_ff, eq_fd, ok_next, TBL[K1], TBL[dyn], cnt
 		`)
-		if !res[0].IsTrue() || !res[1].IsTrue() {
+		if !res[0].isTrue() || !res[1].isTrue() {
 			t.Fatalf("[JIT=%v] K1==K2:%v K1==dyn:%v, want both true", useJIT, res[0], res[1])
 		}
-		if !res[2].IsTrue() {
+		if !res[2].isTrue() {
 			t.Fatalf("[JIT=%v] next(TBL, dyn) failed unexpectedly", useJIT)
 		}
-		if res[3].Int() != 2 || res[4].Int() != 2 || res[5].Int() != 1 {
+		if res[3].rawInt() != 2 || res[4].rawInt() != 2 || res[5].rawInt() != 1 {
 			t.Fatalf("[JIT=%v] table corruption: TBL[K1]=%v TBL[dyn]=%v pairs_cnt=%v, want 2, 2, 1",
 				useJIT, res[3], res[4], res[5])
 		}
@@ -282,7 +282,7 @@ func TestAuditP0_PackCancel_MinInt64_NoPanic(t *testing.T) {
 	s.SetContext(ctx)
 
 	res := auditDoString(t, s, `return string.unpack("b", "abc", math.mininteger)`)
-	if len(res) != 2 || res[0].Int() != 97 || res[1].Int() != 2 {
+	if len(res) != 2 || res[0].rawInt() != 97 || res[1].rawInt() != 2 {
 		t.Fatalf("string.unpack with mininteger = %v, want 97, 2", res)
 	}
 }
@@ -326,17 +326,17 @@ func TestAuditP1_ThreadStackAndFramesShrink(t *testing.T) {
 		`)
 		mt := s.mainThread()
 		t.Logf("[JIT=%v] main peak=%.1fK -> after=%.1fK (stackLen=%d framesCap=%d) | co peak=%.1fK -> after=%.1fK",
-			useJIT, res[1].Float(), res[2].Float(), mt.stackLen, mt.framesCap, res[3].Float(), res[4].Float())
-		if res[0].Int() != 50001 {
-			t.Fatalf("[JIT=%v] deep(50000) = %d, want 50001", useJIT, res[0].Int())
+			useJIT, res[1].rawFloat(), res[2].rawFloat(), mt.stackLen, mt.framesCap, res[3].rawFloat(), res[4].rawFloat())
+		if res[0].rawInt() != 50001 {
+			t.Fatalf("[JIT=%v] deep(50000) = %d, want 50001", useJIT, res[0].rawInt())
 		}
-		if res[2].Float() > 512 {
+		if res[2].rawFloat() > 512 {
 			t.Fatalf("[JIT=%v] mainThread memory did not shrink after deep recursion: peak=%.1fK after=%.1fK",
-				useJIT, res[1].Float(), res[2].Float())
+				useJIT, res[1].rawFloat(), res[2].rawFloat())
 		}
-		if res[4].Float() > 512 {
+		if res[4].rawFloat() > 512 {
 			t.Fatalf("[JIT=%v] suspended coroutine frames/stack did not shrink: peak=%.1fK after=%.1fK",
-				useJIT, res[3].Float(), res[4].Float())
+				useJIT, res[3].rawFloat(), res[4].rawFloat())
 		}
 		if mt.framesCap > 128 || mt.stackLen > 1024 {
 			t.Fatalf("[JIT=%v] mainThread buffers stayed oversized: stackLen=%d framesCap=%d",
@@ -356,7 +356,7 @@ func TestAuditP1_CollectGarbageStepSemantics(t *testing.T) {
 		collectgarbage("collect")
 		return collectgarbage("step", 0)
 	`)
-	if rGen[0].IsTrue() {
+	if rGen[0].isTrue() {
 		t.Fatalf("generational step(0) after full collect = true, want false")
 	}
 
@@ -388,11 +388,11 @@ func TestAuditP1_CollectGarbageStepSemantics(t *testing.T) {
 		return ret1, beforeKB, after1KB, ret8, after8KB, finished, finalKB
 	`)
 	t.Logf("Incremental step: step(1)=(%v %.1fK->%.1fK) step(8)=(%v ->%.1fK) loop step(0) finished=%v final=%.1fK",
-		rInc[0], rInc[1].Float(), rInc[2].Float(), rInc[3], rInc[4].Float(), rInc[5], rInc[6].Float())
-	if rInc[0].IsTrue() {
+		rInc[0], rInc[1].rawFloat(), rInc[2].rawFloat(), rInc[3], rInc[4].rawFloat(), rInc[5], rInc[6].rawFloat())
+	if rInc[0].isTrue() {
 		t.Fatalf("incremental step(1) finished entire GC cycle in one call (ret=true), want false")
 	}
-	if !rInc[5].IsTrue() {
+	if !rInc[5].isTrue() {
 		t.Fatalf("repeated incremental step(0) did not finish GC cycle")
 	}
 }
@@ -426,9 +426,9 @@ func TestAuditP1_TableSortInPlaceAndRandomizedPivot(t *testing.T) {
 		table.sort(proxy)
 		return writes
 	`)
-	if res[0].Int() > 2 {
+	if res[0].rawInt() > 2 {
 		// Only pivot swap with up-1 and restore on partition (2 writes for 5-element already-sorted), not O(n) copy-back!
-		t.Logf("already-sorted proxy writes = %d", res[0].Int())
+		t.Logf("already-sorted proxy writes = %d", res[0].rawInt())
 	}
 	if mt.stackLen > beforeStack+256 {
 		t.Fatalf("general table.sort grew main stack from %d to %d (expected O(1) stack slots)", beforeStack, mt.stackLen)
@@ -628,7 +628,7 @@ func TestAuditP1_DebugAndCoroutineParity(t *testing.T) {
 		end)
 		return ok, err, msghCalled
 	`)
-	if rClose[0].IsTrue() || !rClose[2].IsTrue() || !strings.Contains(s.FormatValue(rClose[1]), "handled:") || !strings.Contains(s.FormatValue(rClose[1]), "close_boom") {
+	if rClose[0].isTrue() || !rClose[2].isTrue() || !strings.Contains(s.FormatValue(rClose[1]), "handled:") || !strings.Contains(s.FormatValue(rClose[1]), "close_boom") {
 		t.Fatalf("coroutine.wrap normal __close error must invoke xpcall handler; got ok=%v err=%q msgh=%v",
 			rClose[0], s.FormatValue(rClose[1]), rClose[2])
 	}
@@ -649,10 +649,10 @@ func TestAuditP1_DebugAndCoroutineParity(t *testing.T) {
 		end)
 		return ok, err, msghCalled
 	`)
-	if rMem[0].IsTrue() {
+	if rMem[0].isTrue() {
 		t.Fatalf("expected wrapped coroutine OOM error")
 	}
-	if rMem[2].IsTrue() {
+	if rMem[2].isTrue() {
 		t.Fatalf("xpcall message handler must NOT run for memory error from coroutine.wrap; err=%s", s2.FormatValue(rMem[1]))
 	}
 	if s2.FormatValue(rMem[1]) != "not enough memory" {
@@ -688,7 +688,7 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 		t.Fatalf("OP_TAILCALL error() xpcall frame 2 = (%s, %s), want (C, error)",
 			s.FormatValue(r19[0]), s.FormatValue(r19[1]))
 	}
-	if r19[2].Int() != 2 || r19[3].Int() != 1 || r19[4].Int() != 7 {
+	if r19[2].rawInt() != 2 || r19[3].rawInt() != 1 || r19[4].rawInt() != 7 {
 		t.Fatalf("OP_TAILCALL return hook transfer = (%v, %v, %v), want (2, 1, 7)", r19[2], r19[3], r19[4])
 	}
 
@@ -706,7 +706,7 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 		debug.sethook()
 		return gotk, gotv
 	`)
-	if s.FormatValue(r21[0]) != "(vararg)" || r21[1].Int() != 42 {
+	if s.FormatValue(r21[0]) != "(vararg)" || r21[1].rawInt() != 42 {
 		t.Fatalf("vararg call hook getlocal(2, -1) = (%s, %v), want ((vararg), 42)",
 			s.FormatValue(r21[0]), r21[1])
 	}
@@ -727,13 +727,13 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 		end
 		return hold(mk(), 1, 2, 3)
 	`)
-	if !r20[0].IsTrue() {
+	if !r20[0].isTrue() {
 		t.Fatalf("OP_VARARGPREP pinned dead fixed argument across GC")
 	}
 
 	// 4. Bitwise error priority: 1.5 & "abc" reports string operand before non-integer float
 	r22 := auditDoString(t, s, `local ok, err = pcall(function() return 1.5 & "abc" end); return ok, err`)
-	if r22[0].IsTrue() || !strings.Contains(s.FormatValue(r22[1]), "bitwise operation on a string value") {
+	if r22[0].isTrue() || !strings.Contains(s.FormatValue(r22[1]), "bitwise operation on a string value") {
 		t.Fatalf("1.5 & 'abc' = (%v, %s), want bitwise error on string value", r22[0], s.FormatValue(r22[1]))
 	}
 
@@ -747,8 +747,8 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 		debug.sethook()
 		return hits, sum
 	`)
-	if r25[0].Int() != 26 || r25[1].Int() != 150 {
-		t.Fatalf("ipairs count hook = (%d, %d), want (26, 150) matching faithful dispatch", r25[0].Int(), r25[1].Int())
+	if r25[0].rawInt() != 26 || r25[1].rawInt() != 150 {
+		t.Fatalf("ipairs count hook = (%d, %d), want (26, 150) matching faithful dispatch", r25[0].rawInt(), r25[1].rawInt())
 	}
 
 	// 6. bytecode.Verify accepts valid large OP_NEWTABLE and rejects mismatched TFORCALL/TFORLOOP & jump-to-VARARGPREP
@@ -812,16 +812,16 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 		local ok16f, err16f = pcall(make_chain(16, function() return "ok" end))
 		return ok15n, err15n, ok15f, res15f, ok16n, err16n, ok16f, err16f
 	`)
-	if r27[0].IsTrue() || !strings.Contains(s.FormatValue(r27[1]), "attempt to call a number value") {
+	if r27[0].isTrue() || !strings.Contains(s.FormatValue(r27[1]), "attempt to call a number value") {
 		t.Fatalf("15->__call->123 = (%v, %s), want attempt to call a number value", r27[0], s.FormatValue(r27[1]))
 	}
-	if !r27[2].IsTrue() || s.FormatValue(r27[3]) != "ok" {
+	if !r27[2].isTrue() || s.FormatValue(r27[3]) != "ok" {
 		t.Fatalf("15->__call->fn = (%v, %s), want (true, ok)", r27[2], s.FormatValue(r27[3]))
 	}
-	if r27[4].IsTrue() || !strings.Contains(s.FormatValue(r27[5]), "'__call' chain too long") {
+	if r27[4].isTrue() || !strings.Contains(s.FormatValue(r27[5]), "'__call' chain too long") {
 		t.Fatalf("16->__call->123 = (%v, %s), want '__call' chain too long", r27[4], s.FormatValue(r27[5]))
 	}
-	if r27[6].IsTrue() || !strings.Contains(s.FormatValue(r27[7]), "'__call' chain too long") {
+	if r27[6].isTrue() || !strings.Contains(s.FormatValue(r27[7]), "'__call' chain too long") {
 		t.Fatalf("16->__call->fn = (%v, %s), want '__call' chain too long", r27[6], s.FormatValue(r27[7]))
 	}
 
@@ -871,7 +871,7 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 	`)
 	if s.FormatValue(r45[0]) != "" || s.FormatValue(r45[1]) != "(no name)" ||
 		s.FormatValue(r45[2]) != "" || s.FormatValue(r45[3]) != "(no name)" ||
-		s.FormatValue(r45[4]) != "" || !r45[5].IsTrue() {
+		s.FormatValue(r45[4]) != "" || !r45[5].isTrue() {
 		t.Fatalf("debug APIs EmptyName vs NULL = (%q, %q, %q, %q, %q, %v), want (\"\", \"(no name)\", \"\", \"(no name)\", \"\", true)",
 			s.FormatValue(r45[0]), s.FormatValue(r45[1]), s.FormatValue(r45[2]), s.FormatValue(r45[3]), s.FormatValue(r45[4]), r45[5])
 	}
@@ -953,14 +953,14 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 	if !rExt[2].IsString() || s.FormatValue(rExt[2]) != "" || s.FormatValue(rExt[3]) != "upvalue" {
 		t.Fatalf("empty upval getinfo = (%v, %q), want (\"\", \"upvalue\")", rExt[2], s.FormatValue(rExt[3]))
 	}
-	if !rExt[4].IsTrue() || !rExt[5].IsString() || s.FormatValue(rExt[5]) != "" || s.FormatValue(rExt[6]) != "upvalue" {
+	if !rExt[4].isTrue() || !rExt[5].IsString() || s.FormatValue(rExt[5]) != "" || s.FormatValue(rExt[6]) != "upvalue" {
 		t.Fatalf("empty upval pcall alias getinfo = (ok=%v, name=%v, namewhat=%q), want (true, \"\", \"upvalue\")",
 			rExt[4], rExt[5], s.FormatValue(rExt[6]))
 	}
-	if rExt[7].IsTrue() || !strings.Contains(s.FormatValue(rExt[8]), "variable '' got a non-closable value") {
+	if rExt[7].isTrue() || !strings.Contains(s.FormatValue(rExt[8]), "variable '' got a non-closable value") {
 		t.Fatalf("empty <close> local error = (%v, %q), want variable '' got a non-closable value", rExt[7], s.FormatValue(rExt[8]))
 	}
-	if rExt[9].IsTrue() || !strings.Contains(s.FormatValue(rExt[10]), "(upvalue '?')") {
+	if rExt[9].isTrue() || !strings.Contains(s.FormatValue(rExt[10]), "(upvalue '?')") {
 		t.Fatalf("NULL upvalue index error = (%v, %q), want (upvalue '?')", rExt[9], s.FormatValue(rExt[10]))
 	}
 }

@@ -40,7 +40,7 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res[1].Int() != 64*(65+4)/2 {
+		if res[1].rawInt() != 64*(65+4)/2 {
 			t.Fatalf("unexpected sum: got %v", res[1])
 		}
 		if s.protoEpoch != epochBefore {

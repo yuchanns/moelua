@@ -26,7 +26,7 @@ func ExampleWithLibs() {
 		panic(err)
 	}
 	msg, _ := s.ToString(res[0])
-	fmt.Println(msg, res[1].IsTrue(), res[2].IsTrue())
+	fmt.Println(msg, res[1].ToBool(), res[2].ToBool())
 	// Output: hello, moelua true true
 }
 

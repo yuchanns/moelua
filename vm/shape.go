@@ -654,7 +654,7 @@ func (ic *ICEntry) setTabUpFast(s *State, t *Table, val Value) bool {
 				if t.tmFlags != 0 {
 					t.tmFlags = 0
 				}
-				if val.IsGCObject() && t.hdr.IsBlack() {
+				if val.isGCObject() && t.hdr.IsBlack() {
 					s.barrierBackRef(t.self)
 				}
 				return true
@@ -709,7 +709,7 @@ func (ic *ICEntry) setFieldFast(s *State, t *Table, val Value, protoEpoch uint64
 				sp := t.slotPtr(s.arena, int(ic.slot))
 				if !sp.IsNil() || ic.noMeta || (ic.protoAbsent && protoEpoch == ic.epoch) {
 					*sp = val
-					if val.IsGCObject() && t.hdr.IsBlack() {
+					if val.isGCObject() && t.hdr.IsBlack() {
 						s.barrierBackRef(t.self)
 					}
 					return true
@@ -755,7 +755,7 @@ func (ic *ICEntry) setFieldPoly(s *State, t *Table, val Value, protoEpoch uint64
 				sp := t.slotPtr(a, int(pe.slot))
 				if !sp.IsNil() || pe.noMeta || (pe.protoAbsent && protoEpoch == pe.epoch) {
 					*sp = val
-					if val.IsGCObject() && t.hdr.IsBlack() {
+					if val.isGCObject() && t.hdr.IsBlack() {
 						s.barrierBackRef(t.self)
 					}
 					return true
