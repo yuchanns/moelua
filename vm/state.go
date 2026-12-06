@@ -1728,6 +1728,7 @@ func (s *State) callProtectedModeStatus(fn Value, msgh Value, isXP bool, args []
 	}
 	abortCleanup := func(uerr error) {
 		s.abortErr = uerr
+		th.discardNativeTBCAtOrAbove(s, entryDepth)
 		th.discardTBCAtOrAbove(s, base)
 		th.closeUpvals(s, base)
 		clearTop()
@@ -1748,6 +1749,7 @@ func (s *State) callProtectedModeStatus(fn Value, msgh Value, isXP bool, args []
 		} else if le, ok := err.(*LuaError); ok && le.isErrErr {
 			st = 5
 		}
+		th.discardNativeTBCAtOrAbove(s, entryDepth)
 		th.discardTBCAtOrAbove(s, base)
 		th.closeUpvals(s, base)
 		clearTop()
@@ -1776,6 +1778,7 @@ func (s *State) callProtectedModeStatus(fn Value, msgh Value, isXP bool, args []
 			} else if le, ok := runErr.(*LuaError); ok && le.isErrErr {
 				st = 5
 			}
+			th.discardNativeTBCAtOrAbove(s, entryDepth)
 			th.discardTBCAtOrAbove(s, base)
 			th.closeUpvals(s, base)
 			clearTop()
@@ -1954,9 +1957,38 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 		} else if th.hookMask == 0 || th.inHook || th.suppressHook {
 			prevCB := th.inCCallback
 			th.inCCallback = true
+			pushedDyn := false
+			dynFrameIdx := -1
+			if fn.isDynNative() {
+				if ferr := s.ensureFrameCapWithRoots(th, th.nframe+1, maxFrames+128, fn, args); ferr == nil {
+					dynFrameIdx = th.nframe
+					th.framesSlice(s.arena)[dynFrameIdx] = callFrame{
+						kind:      frameNative,
+						base:      base + 1,
+						funcIdx:   base,
+						nresults:  -1,
+						nativeFn:  fn,
+						ftransfer: 1,
+						ntransfer: uint16(len(args)),
+						extraArgs: extraDepth,
+						dirty:     true,
+					}
+					th.nframe++
+					th.noteFrame(th.nframe)
+					pushedDyn = true
+				}
+			}
 			th.nativeArgsDepth++
-			res, err = nf.callMulti(s, stack[base+1:base+1+len(args)])
+			res, err = nf.callMulti(s, th.stackSlice(s.arena)[base+1:base+1+len(args)])
 			res = th.finishNativeArgs(s, res)
+			if pushedDyn {
+				if cerr := s.closeNativeTBCForFrame(th, dynFrameIdx, res, err); cerr != nil {
+					err = cerr
+				}
+				if th.nframe > dynFrameIdx {
+					th.nframe = dynFrameIdx
+				}
+			}
 			th.inCCallback = prevCB
 		} else {
 			prevCB := th.inCCallback

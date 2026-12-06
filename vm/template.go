@@ -242,7 +242,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 	hasHostHook := false
 	tmplGoRefs := b.goRefs.CloneWith(func(v any) any {
 		switch x := v.(type) {
-		case HostHookFunc:
+		case HostHookFunc, hostHookSlot:
 			hasHostHook = true
 			return nil
 		case *gmatchState:

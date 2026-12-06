@@ -660,6 +660,8 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 			if end := cf.base + int(s.boundProtoOf(cl).maxStack); end > maxFrameEnd {
 				maxFrameEnd = end
 			}
+		} else if cf.kind == frameNativeCont && cf.base > maxFrameEnd {
+			maxFrameEnd = cf.base
 		}
 		s.markValue(c, cf.errFunc)
 		s.markValue(c, cf.closeErr)
@@ -677,6 +679,11 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	}
 	for _, ce := range th.syncCloseSlice(a) {
 		s.markValue(c, ce)
+	}
+	for _, e := range s.nativeTBC {
+		if e.thRef == th.self {
+			s.markValue(c, e.val)
+		}
 	}
 
 	stack := th.stackSlice(a)
@@ -1167,6 +1174,8 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		if th.stackRef != arena.NullRef {
 			a.Free(th.stackRef)
 		}
+		th.freeNativeContHandles(s)
+		s.discardNativeTBCForThreadRef(ref)
 		if th.framesRef != arena.NullRef {
 			a.Free(th.framesRef)
 		}
@@ -1469,6 +1478,7 @@ func (s *State) CloseWithError() error {
 	if !s.collector.IsClosing() {
 		if mt := s.mainThread(); mt != nil {
 			mt.nny++
+			_, _, _ = mt.abortNativeConts(s, 0, NilValue(), false, true)
 			mt.nframe = 0
 			_, _, _ = mt.closeAllSync(s, 0, NilValue(), false)
 			mt.nny--
@@ -1488,6 +1498,7 @@ func (s *State) CloseWithError() error {
 		s.hashedTables = nil
 		s.twups = nil
 		s.deferredStackFrees = nil
+		s.nativeTBC = nil
 		s.extStrRefs = nil
 		s.protos = nil
 		s.freeProtoIDs = nil
