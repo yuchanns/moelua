@@ -132,7 +132,7 @@ func (s *State) getOrCreateHookTable() (*Table, error) {
 	if v := reg.RawGetStr(s, key); v.IsTable() {
 		return s.asTable(v), nil
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		if err := s.checkMem(256); err != nil {
 			return nil, err
 		}
@@ -178,7 +178,7 @@ func (s *State) topFrameIsNative(th *Thread, fn *NativeFunc) bool {
 		return false
 	}
 	top := &th.framesSlice(s.arena)[th.nframe-1]
-	return top.kind == frameNative && top.nativeFn.IsNative() && s.asNative(top.nativeFn) == fn
+	return (top.kind == frameNative || top.kind == frameNativeCont) && top.nativeFn.IsNative() && s.asNative(top.nativeFn) == fn
 }
 
 func optThreadArg(s *State, args []Value) (*Thread, []Value) {
@@ -266,7 +266,7 @@ func (s *State) formatTracebackWithCancel(th *Thread, msg string, hasMsg bool, l
 				cname = "pcall"
 			} else if cf.kind == frameXPCall {
 				cname = "xpcall"
-			} else if cf.kind == frameNative && cf.nativeFn.IsNative() {
+			} else if (cf.kind == frameNative || cf.kind == frameNativeCont) && cf.nativeFn.IsNative() {
 				cname = s.asNative(cf.nativeFn).Name
 			}
 			if cname != "" {
@@ -374,7 +374,7 @@ func nativeDebugTraceback(s *State, args []Value) ([]Value, error) {
 	if th == s.cur() && level > 0 && !hasNativeTop {
 		level--
 	}
-	if hasMsg && s.memLimit > 0 {
+	if hasMsg && s.hasMemControl() {
 		if err := s.checkMem(int64(len(msg)) + 256); err != nil {
 			return nil, err
 		}
@@ -457,7 +457,7 @@ func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, 
 	if err != nil {
 		return nil, err
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		ref := s.Ref(TableValue(info))
 		defer s.Unref(ref)
 	}
@@ -614,7 +614,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		infoRef := s.Ref(TableValue(info))
 		defer s.Unref(infoRef)
 	}
@@ -1440,6 +1440,11 @@ func nativeDebugSetUserValue(s *State, args []Value) ([]Value, error) {
 	return []Value{args[0]}, nil
 }
 
+type hostHookSlot struct {
+	fn     HostHookFunc
+	origFn any
+}
+
 func (s *State) clearHostHook(th *Thread) {
 	if th != nil && th.hostHookRef != arena.NullGoHandle {
 		if s.goRefs != nil {
@@ -1454,50 +1459,7 @@ func (s *State) clearHostHook(th *Thread) {
 // Passing fn == nil or mask == 0 (with count <= 0) disables hooks on th.
 // Installing a host hook replaces any active Lua debug.sethook on th and vice versa.
 func (s *State) SetHostHook(th *Thread, fn HostHookFunc, mask HookMask, count int) error {
-	if th == nil {
-		th = s.cur()
-	}
-	if th == nil {
-		return fmt.Errorf("cannot set hook on nil thread")
-	}
-	if !s.ownsThread(th) {
-		return fmt.Errorf("cannot set hook on thread belonging to another State")
-	}
-	const validMask = HookMaskCall | HookMaskRet | HookMaskLine | HookMaskCount
-	mask &= validMask
-	if count > 0 {
-		mask |= HookMaskCount
-	} else {
-		mask &^= HookMaskCount
-		count = 0
-	}
-	th.hook = NilValue()
-	s.clearHostHook(th)
-	if fn == nil || mask == 0 {
-		th.hookMask = 0
-		th.baseHookCount = 0
-		th.hookCount = 0
-		return nil
-	}
-	th.hostHookRef = s.goRefs.Alloc(fn)
-	th.hookMask = mask
-	th.baseHookCount = count
-	th.hookCount = count
-	if !th.hookYielded {
-		idx := th.nframe - 1
-		frames := th.framesSlice(s.arena)
-		for th == s.cur() && idx >= 0 && frames[idx].kind == frameNative {
-			idx--
-		}
-		if idx >= 0 {
-			cf := &frames[idx]
-			if cf.kind == frameLua && !cf.atCurrentPC && cf.pc > 0 {
-				cf.dirty = true
-				cf.oldPC = cf.pc - 1
-			}
-		}
-	}
-	return nil
+	return s.SetHostHookWithOrig(th, fn, fn, mask, count)
 }
 
 func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {

@@ -43,14 +43,14 @@ func (s *State) recordNewTableAlloc(_ int64, _ int)      {}
 func (s *State) noteShapeMetaKeyWrite(_ *Table, _ *LuaString) {}
 
 func (s *State) checkPreallocMem(delta int64) error {
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		return s.checkMem(delta)
 	}
 	return nil
 }
 
 func (s *State) checkPreallocMemWithRoots(delta int64, r1, r2, r3 Value) error {
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		return s.checkMemWithRoots(delta, r1, r2, r3)
 	}
 	return nil
@@ -226,7 +226,7 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 	subAP := s.asProto(subRef)
 	sbp := s.protos[subAP.protoIdx]
 	sub := sbp.proto
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		estBytes := int64(32 + len(sub.Upvalues)*56)
 		if err := s.checkMem(estBytes); err != nil {
 			return nil, 0, err
@@ -437,7 +437,7 @@ func (s *State) transitionShapeFor(oldSh *Shape, key *LuaString, tblVal, val Val
 }
 
 func (s *State) checkShapeSlotMem(t *Table, next *Shape, key *LuaString, val Value) error {
-	if s.memLimit > 0 && t.slotsLen == t.slotsCap {
+	if s.hasMemControl() && t.slotsLen == t.slotsCap {
 		if delta := t.slotsGrowthDelta(s); delta > 0 {
 			prevPinned := s.pinnedShapeRef
 			s.pinnedShapeRef = next.self

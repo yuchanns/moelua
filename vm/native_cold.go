@@ -67,7 +67,7 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 		return pc, pushed, false, serr
 
 	case bytecode.OP_NEWTABLE:
-		if !s.gcNeedsStep() && s.memLimit == 0 && !w.K() && w.VC() == 0 && w.VB() <= 2 {
+		if !s.gcNeedsStep() && !s.hasMemControl() && !w.K() && w.VC() == 0 && w.VB() <= 2 {
 			if t := s.newSmallRecordTable(); t != nil {
 				regs[a] = TableValue(t)
 				return pc + 1, false, false, nil

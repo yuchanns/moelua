@@ -80,6 +80,14 @@ const (
 	framePCall
 	frameXPCall
 	frameNative
+	frameNativeCont
+)
+
+const (
+	contFlagProtected   uint8 = 1 << 0 // lua_pcallk catch boundary
+	contFlagHasErrFunc  uint8 = 1 << 1 // lua_pcallk with non-zero errfunc
+	contFlagDirectYield uint8 = 1 << 2 // suspended directly via lua_yieldk
+	contFlagSyncCatch   uint8 = 1 << 3 // synchronous CallYieldableOnThread active on Go stack
 )
 
 // finishKind records how an interrupted opcode in a caller Lua frame should
@@ -128,6 +136,8 @@ type callFrame struct {
 	closeErr    Value
 	closeHasErr bool
 	closeResume uint8 // 0=continue pc, 1=resume OP_RETURN, 2=resume error unwind, 3=coroutine.close
+	contStatus  uint8 // frameNativeCont: pending Lua status (1=LUA_YIELD, 2=ERRRUN, 4=ERRMEM, 5=ERRERR)
+	contFlags   uint8 // frameNativeCont: contFlag* bitmask (fits in existing padding; sizeof(callFrame) stays 200)
 	closeRetSrc int
 	closeRetN   int
 	closeEntry  int
@@ -201,6 +211,8 @@ type Thread struct {
 	inErrHandler       bool // true while running xpcall message handler (allows extra frame headroom)
 	closing            bool // true while coroutine.close(co) is actively closing TBC vars on co
 	nextFrameFinalizer bool // consumed by next pushLuaFrame to tag __gc finalizer frame (CIST_FIN)
+	errStatus          uint8     // Lua 5.5 error status (2=LUA_ERRRUN, 4=LUA_ERRMEM, 5=LUA_ERRERR) when dead with error
+	lastHookEvent      HookEvent // active debug hook event while inHook is true
 }
 
 // Hook mask bits matching Lua 5.5 lua.h.
@@ -275,6 +287,9 @@ func (s *State) newThread(stackCap, frameCap int) (*Thread, error) {
 	s.collector.AddDebt(int64(s.arena.SlotSize(fref)))
 	th.framesRef = fref
 	th.framesCap = frameCap
+	if cur := s.cur(); cur != nil && cur.hostHookRef != arena.NullGoHandle && cur.hookMask != 0 {
+		s.CopyThreadHook(th, cur)
+	}
 	return th, nil
 }
 
@@ -327,7 +342,7 @@ func (th *Thread) setYieldVals(s *State, vals []Value) error {
 	}
 	if len(vals) > int(th.yieldValsCap) {
 		newCap := max(int(th.yieldValsCap)*2, len(vals), 4)
-		if s.memLimit > 0 {
+		if s.hasMemControl() {
 			var oldBytes int64
 			if th.yieldValsRef != arena.NullRef {
 				oldBytes = int64(s.arena.SlotSize(th.yieldValsRef))
@@ -452,7 +467,7 @@ func (th *Thread) ensureFrameCap(s *State, need, limit int) error {
 	if newCap > limit {
 		newCap = limit
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		var oldBytes int64
 		if th.framesRef != arena.NullRef {
 			oldBytes = int64(s.arena.SlotSize(th.framesRef))
@@ -506,7 +521,7 @@ func (th *Thread) ensureStack(s *State, need int) error {
 	if newSize > limit {
 		newSize = limit
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		delta := arenaRoundedBytes(newSize * int(unsafe.Sizeof(Value{})))
 		if th.nativeArgsDepth == 0 && th.stackRef != arena.NullRef {
 			delta -= int64(s.arena.SlotSize(th.stackRef))
@@ -933,9 +948,32 @@ func (th *Thread) IsYieldable() bool {
 	return th.nny == 0
 }
 
+// InHook reports whether th is currently executing a debug hook callback.
+func (th *Thread) InHook() bool {
+	return th != nil && th.inHook
+}
+
+func (cf *callFrame) contHandle() arena.GoHandle {
+	return arena.GoHandle(cf.concatStart)
+}
+
+func (cf *callFrame) setContHandle(h arena.GoHandle) {
+	cf.concatStart = int(h)
+}
+
+func (cf *callFrame) contOrigBase() int {
+	return cf.concatIdx
+}
+
+func (cf *callFrame) setContOrigBase(b int) {
+	cf.concatIdx = b
+}
+
 // clearDeadRefs clears all stack slots, frame entries, and transient references on a
 // completed or closed coroutine while preserving th.hook (faithful to Lua 5.5.1).
 func (th *Thread) clearDeadRefs(s *State) {
+	th.freeNativeContHandles(s)
+	th.discardNativeTBCAtOrAbove(s, 0)
 	a := s.arena
 	if stack := th.stackSlice(a); len(stack) > 0 {
 		fillNil(stack)

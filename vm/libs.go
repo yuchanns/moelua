@@ -162,7 +162,7 @@ func (s *State) unpinRuntime(id int) {
 }
 
 func (s *State) newLibTable(nseq, nrec int) *Table {
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		t, err := s.TryNewTable(nseq, nrec)
 		if err != nil {
 			s.memExceeded = true

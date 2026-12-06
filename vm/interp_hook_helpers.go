@@ -158,8 +158,11 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		return nil
 	}
 	if th.hostHookRef != arena.NullGoHandle {
-		hfn, ok := s.goRefs.GetAs[HostHookFunc](th.hostHookRef)
-		if !ok || hfn == nil {
+		var hfn HostHookFunc
+		if slot, ok := s.goRefs.GetAs[hostHookSlot](th.hostHookRef); ok {
+			hfn = slot.fn
+		}
+		if hfn == nil {
 			return nil
 		}
 		if s.nCcalls >= maxCCalls {
@@ -167,11 +170,14 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		}
 		savedTop := th.top
 		savedNFrame := th.nframe
+		prevEvent := th.lastHookEvent
 		s.nCcalls++
 		th.inHook = true
+		th.lastHookEvent = event
 		defer func() {
 			th.top = savedTop
 			th.inHook = false
+			th.lastHookEvent = prevEvent
 			s.nCcalls--
 		}()
 		err := hfn(s, th, event, line)

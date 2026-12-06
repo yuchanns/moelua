@@ -100,9 +100,9 @@ func (sh *Shape) buildIndexLazy(s *State) {
 		sz <<= 1
 	}
 	byteLen := sz * int(unsafe.Sizeof(shapeIndexEntry{}))
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		_, slotBytes := arena.SizeClassFor(byteLen)
-		if s.MemoryUsage()+int64(slotBytes) > s.memLimit {
+		if !s.allowOptionalAlloc(int64(slotBytes)) {
 			return
 		}
 	}
@@ -406,7 +406,7 @@ func (sr *shapeRegistry) Root(s *State, metaRef arena.ObjRef, metaProxy bool, ro
 	} else if shRef, ok := sr.metaRoots[rk]; ok {
 		return arena.AsSmall[Shape](s.arena, shRef)
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		if err := s.checkMemWithRoots(128, rootObj, metaRoot, NilValue()); err != nil {
 			s.memExceeded = true
 			return nil
@@ -452,7 +452,7 @@ func (sr *shapeRegistry) Transition(s *State, shRef arena.ObjRef, k *LuaString, 
 			}
 		}
 	}
-	if s.memLimit > 0 {
+	if s.hasMemControl() {
 		est := arenaAllocSize(int64(unsafe.Sizeof(Shape{})))
 		if n >= 4 && int(sh.transLen) >= int(sh.transCap) && int(sh.transCap) < maxShapeTransCap {
 			newCap := min(max(int(sh.transCap)*2, 8), maxShapeTransCap)
@@ -486,13 +486,13 @@ func (sr *shapeRegistry) Transition(s *State, shRef arena.ObjRef, k *LuaString, 
 			}
 			newCap := min(max(int(sh.transCap)*2, 8), maxShapeTransCap)
 			byteLen := newCap * int(unsafe.Sizeof(shapeTrans{}))
-			if s.memLimit > 0 {
+			if s.hasMemControl() {
 				_, newSlot := arena.SizeClassFor(byteLen)
 				var oldSlot int
 				if sh.transRef != arena.NullRef {
 					oldSlot = s.arena.SlotSize(sh.transRef)
 				}
-				if newSlot > oldSlot && s.MemoryUsage()+int64(newSlot-oldSlot) > s.memLimit {
+				if newSlot > oldSlot && !s.allowOptionalAlloc(int64(newSlot-oldSlot)) {
 					return child, nil // child shape is still valid even without caching transition
 				}
 			}
@@ -835,9 +835,9 @@ func (ic *ICEntry) polySavePrimary(s *State) {
 	a := s.arena
 	if ic.polyRef == arena.NullRef {
 		byteLen := 4 * int(unsafe.Sizeof(polyEntry{}))
-		if s.memLimit > 0 {
+		if s.hasMemControl() {
 			_, slotBytes := arena.SizeClassFor(byteLen)
-			if s.MemoryUsage()+int64(slotBytes) > s.memLimit {
+			if !s.allowOptionalAlloc(int64(slotBytes)) {
 				return
 			}
 		}

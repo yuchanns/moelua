@@ -73,6 +73,12 @@ func (s *State) gcMarkLeaf(c *arena.Collector, ref arena.ObjRef) bool {
 
 func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 	switch a.Header(ref).Kind {
+	case gcKindLongStr:
+		ls := arena.AsFast[LuaString](a, ref)
+		if ls.hdr.Flags&strFlagExternal != 0 && ls.hdr.Flags&strFlagExtFixed == 0 {
+			return int64(ls.Len)
+		}
+		return 0
 	case gcKindTable:
 		t := arena.AsSmall[Table](a, ref)
 		var total int64
@@ -126,6 +132,9 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		}
 		if u.gcRefsRef != arena.NullRef {
 			total += int64(a.SlotSize(u.gcRefsRef))
+		}
+		if u.bytesRef != arena.NullRef {
+			total += int64(a.SlotSize(u.bytesRef))
 		}
 		return total
 	case gcKindThread:
@@ -651,6 +660,8 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 			if end := cf.base + int(s.boundProtoOf(cl).maxStack); end > maxFrameEnd {
 				maxFrameEnd = end
 			}
+		} else if cf.kind == frameNativeCont && cf.base > maxFrameEnd {
+			maxFrameEnd = cf.base
 		}
 		s.markValue(c, cf.errFunc)
 		s.markValue(c, cf.closeErr)
@@ -668,6 +679,11 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	}
 	for _, ce := range th.syncCloseSlice(a) {
 		s.markValue(c, ce)
+	}
+	for _, e := range s.nativeTBC {
+		if e.thRef == th.self {
+			s.markValue(c, e.val)
+		}
 	}
 
 	stack := th.stackSlice(a)
@@ -1064,6 +1080,17 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		s.intern.unlinkBucket(ref, ls.Hash)
 		a.Free(ref)
 	case gcKindLongStr:
+		ls := arena.AsFast[LuaString](a, ref)
+		if ls.hdr.Flags&strFlagExternal != 0 && ls.ID != 0 {
+			charged, release := freeExternalString(ls.ID)
+			ls.ID = 0
+			if charged > 0 {
+				s.subExtraMem(charged)
+			}
+			if release != nil {
+				release()
+			}
+		}
 		a.Free(ref)
 	case gcKindTable:
 		t := arena.AsSmall[Table](a, ref)
@@ -1126,6 +1153,9 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		if u.gcRefsRef != arena.NullRef {
 			a.Free(u.gcRefsRef)
 		}
+		if u.bytesRef != arena.NullRef {
+			a.Free(u.bytesRef)
+		}
 		if u.dataRef != arena.NullGoHandle && s.goRefs != nil {
 			if lf, ok := s.goRefs.GetAs[*luaFile](u.dataRef); ok && lf != nil && !lf.closed {
 				if !lf.isStd {
@@ -1144,6 +1174,8 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		if th.stackRef != arena.NullRef {
 			a.Free(th.stackRef)
 		}
+		th.freeNativeContHandles(s)
+		s.discardNativeTBCForThreadRef(ref)
 		if th.framesRef != arena.NullRef {
 			a.Free(th.framesRef)
 		}
@@ -1433,28 +1465,41 @@ func (s *State) collectEmergency() {
 // __gc finalizers in strict LIFO order regardless of reachability (matching lua_close),
 // flushes/closes all open files, clears GoRefs, and releases all Arena pages back to Go.
 func (s *State) Close() {
+	_ = s.CloseWithError()
+}
+
+// CloseWithError performs a full State shutdown like Close and returns the first error
+// encountered while closing open host-created files (nil on clean close).
+func (s *State) CloseWithError() error {
 	if s.collector == nil {
-		s.closeOpenFiles()
-		return
+		return s.closeOpenFilesWithError()
 	}
 	wasInFin := s.collector.InFinalizer()
 	if !s.collector.IsClosing() {
 		if mt := s.mainThread(); mt != nil {
-			mt.nframe = 0
 			mt.nny++
+			_, _, _ = mt.abortNativeConts(s, 0, NilValue(), false, true)
+			mt.nframe = 0
 			_, _, _ = mt.closeAllSync(s, 0, NilValue(), false)
 			mt.nny--
 		}
 	}
 	s.collector.FreeAll()
-	s.closeOpenFiles()
+	closeErr := s.closeOpenFilesWithError()
 	if !wasInFin {
+		hooks := s.closeHooks
+		s.closeHooks = nil
+		for i := len(hooks) - 1; i >= 0; i-- {
+			hooks[i]()
+		}
 		s.closeJIT()
 		s.pinnedRefs = nil
 		s.tempRoots = nil
 		s.hashedTables = nil
 		s.twups = nil
 		s.deferredStackFrees = nil
+		s.nativeTBC = nil
+		s.extStrRefs = nil
 		s.protos = nil
 		s.freeProtoIDs = nil
 		if s.goRefs != nil {
@@ -1466,6 +1511,7 @@ func (s *State) Close() {
 		}
 		s.collector = nil
 	}
+	return closeErr
 }
 
 var gcParamNames = map[string]int{
