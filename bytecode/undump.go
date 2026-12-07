@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"unsafe"
 )
 
 // Lua 5.5.1 binary header constants (matching lundump.h / lua.h).
@@ -285,8 +286,9 @@ func (l *loader) readInt() (int, error) {
 	return int(v), err
 }
 
+// readSize mirrors lundump.c:loadSize, bounded by MAX_SIZE.
 func (l *loader) readSize() (int, error) {
-	v, err := l.readVarint(math.MaxInt32)
+	v, err := l.readVarint(math.MaxInt)
 	return int(v), err
 }
 
@@ -439,7 +441,16 @@ func (l *loader) readString() (string, bool, error) {
 			}
 		}
 	}
-	s := string(raw[:slen])
+	var s string
+	if slen == 0 {
+		s = ""
+	} else if l.br != nil && slen+1 > len(l.scratch) {
+		// raw is a freshly allocated, unshared []byte owned solely by this call;
+		// transfer ownership without a 2x transient copy peak.
+		s = unsafe.String(unsafe.SliceData(raw), slen)
+	} else {
+		s = string(raw[:slen])
+	}
 	l.strings = append(l.strings, s)
 	return s, true, nil
 }

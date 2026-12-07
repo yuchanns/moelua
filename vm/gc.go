@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
@@ -275,16 +276,25 @@ func (s *State) weakModeOf(t *Table) (weakK, weakV bool) {
 	ms := s.asString(mv).Str()
 	cancelFn := s.nativeCancelFunc()
 	if nul, err := indexByteWithCancel(ms, 0, cancelFn); err != nil {
+		if s.abortErr == nil {
+			s.abortErr = err
+		}
 		return false, false
 	} else if nul >= 0 {
 		ms = ms[:nul]
 	}
 	wk, err := containsByteWithCancel(ms, 'k', cancelFn)
 	if err != nil {
+		if s.abortErr == nil {
+			s.abortErr = err
+		}
 		return false, false
 	}
 	wv, err := containsByteWithCancel(ms, 'v', cancelFn)
 	if err != nil {
+		if s.abortErr == nil {
+			s.abortErr = err
+		}
 		return false, false
 	}
 	return wk, wv
@@ -1293,7 +1303,7 @@ func (s *State) gcCanRunFinalizer() bool {
 	// Match ldo.c:228-240 (luaD_checkminstack): require at least 2 C-stack slots,
 	// 2 available CallInfos, and BASIC_STACK_SIZE (40) free Lua stack slots,
 	// pre-growing without emergency GC or error raising before popping tobefnz.
-	if s.nCcalls >= maxCCalls-2 {
+	if s.nesting >= maxNesting-2 {
 		return false
 	}
 	th := s.cur()
@@ -1353,7 +1363,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 		return
 	}
 	if !tm.IsClosure() && !tm.IsNative() && s.getTMByObj(tm, TMCall).IsNil() {
-		s.emitWarning(fmt.Sprintf("error in __gc (attempt to call a %s value (metamethod '__gc'))", s.objTypeName(tm)))
+		s.emitWarning(fmt.Sprintf("error in __gc (attempt to call a %s value (metamethod '__gc'))", s.vmTypeName(tm)))
 		return
 	}
 	th := s.cur()
@@ -1528,7 +1538,7 @@ func (s *State) CollectFull() {
 
 // collectEmergency runs an emergency GC pass under memory-limit pressure without invoking __gc finalizers.
 func (s *State) collectEmergency() {
-	if s.collector == nil {
+	if s.collector == nil || s.collector.IsClosing() {
 		return
 	}
 	prev := s.preserveFramesInGC
@@ -1600,10 +1610,13 @@ var gcParamNames = map[string]int{
 func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 	opt := "collect"
 	if len(args) >= 1 && !args[0].IsNil() {
-		if !args[0].IsString() {
+		if !args[0].IsString() && !args[0].IsNumber() {
 			return nil, fmt.Errorf("bad argument #1 to 'collectgarbage' (string expected, got %s)", s.objTypeName(args[0]))
 		}
-		opt = s.asString(args[0]).Str()
+		opt = s.FormatValue(args[0])
+		if nul := strings.IndexByte(opt, 0); nul >= 0 {
+			opt = opt[:nul]
+		}
 	}
 	inFin := s.collector.InFinalizer()
 	switch opt {
@@ -1677,6 +1690,13 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			prev = "generational"
 		}
 		s.collector.SetMode(arena.ModeIncremental)
+		if err := s.collector.CancelErr(); err != nil {
+			s.abortErr = err
+			return nil, err
+		}
+		if s.abortErr != nil {
+			return nil, s.abortErr
+		}
 		return []Value{StringValue(s.intern.Intern(prev))}, nil
 	case "generational":
 		if inFin {
@@ -1687,16 +1707,26 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			prev = "generational"
 		}
 		s.collector.SetMode(arena.ModeGenMinor)
+		if err := s.collector.CancelErr(); err != nil {
+			s.abortErr = err
+			return nil, err
+		}
+		if s.abortErr != nil {
+			return nil, s.abortErr
+		}
 		return []Value{StringValue(s.intern.Intern(prev))}, nil
 	case "param":
-		if len(args) < 2 || !args[1].IsString() {
+		if len(args) < 2 || (!args[1].IsString() && !args[1].IsNumber()) {
 			got := "no value"
 			if len(args) >= 2 {
 				got = s.objTypeName(args[1])
 			}
 			return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (string expected, got %s)", got)
 		}
-		name := s.asString(args[1]).Str()
+		name := s.FormatValue(args[1])
+		if nul := strings.IndexByte(name, 0); nul >= 0 {
+			name = name[:nul]
+		}
 		idx, ok := gcParamNames[name]
 		if !ok {
 			return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (invalid option '%s')", name)
@@ -1716,12 +1746,16 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 				return nil, fmt.Errorf("bad argument #3 to 'collectgarbage' (number expected, got %s)", s.objTypeName(args[2]))
 			}
 		}
+		// Match PUC-Rio lbaselib.c:245 + lapi.c:1175-1176,1237-1241:
+		// LUA_GCPARAM does not call checkvalres (returns -1 inside finalizers)
+		// and truncates value via (int)value before checking >= 0.
 		if inFin {
-			return []Value{NilValue()}, nil
+			return []Value{IntValue(-1)}, nil
 		}
+		iv := int32(nv)
 		var prev uint64
-		if nv >= 0 {
-			prev = s.collector.SetParam(idx, uint64(nv), true)
+		if iv >= 0 {
+			prev = s.collector.SetParam(idx, uint64(iv), true)
 		} else {
 			prev = s.collector.SetParam(idx, 0, false)
 		}

@@ -184,7 +184,7 @@ func isPow2(x uint64) bool {
 	return (x & (x - 1)) == 0
 }
 
-func packGetDetails(h *packHeader, totalSize uint64, fmtStr string, pos int) (opt kOption, size uint64, nToAlign uint64, nextPos int, err error) {
+func packGetDetails(h *packHeader, totalSize uint64, fmtStr string, pos int, fnName string) (opt kOption, size uint64, nToAlign uint64, nextPos int, err error) {
 	opt, size, pos, err = packGetOption(h, fmtStr, pos)
 	if err != nil {
 		return kNop, 0, 0, pos, err
@@ -192,14 +192,14 @@ func packGetDetails(h *packHeader, totalSize uint64, fmtStr string, pos int) (op
 	align := size
 	if opt == kPaddAlign {
 		if pos >= len(fmtStr) {
-			return kNop, 0, 0, pos, errors.New("invalid next option for option 'X'")
+			return kNop, 0, 0, pos, fmt.Errorf("bad argument #1 to '%s' (invalid next option for option 'X')", fnName)
 		}
 		opt2, align2, pos2, err2 := packGetOption(h, fmtStr, pos)
 		if err2 != nil {
 			return kNop, 0, 0, pos2, err2
 		}
 		if opt2 == kChar || align2 == 0 {
-			return kNop, 0, 0, pos2, errors.New("invalid next option for option 'X'")
+			return kNop, 0, 0, pos2, fmt.Errorf("bad argument #1 to '%s' (invalid next option for option 'X')", fnName)
 		}
 		align = align2
 		pos = pos2
@@ -211,7 +211,7 @@ func packGetDetails(h *packHeader, totalSize uint64, fmtStr string, pos int) (op
 			align = h.maxAlign
 		}
 		if !isPow2(align) {
-			return kNop, 0, 0, pos, errors.New("format asks for alignment not power of 2")
+			return kNop, 0, 0, pos, fmt.Errorf("bad argument #1 to '%s' (format asks for alignment not power of 2)", fnName)
 		}
 		szModA := totalSize & (align - 1)
 		nToAlign = (align - szModA) & (align - 1)
@@ -219,7 +219,7 @@ func packGetDetails(h *packHeader, totalSize uint64, fmtStr string, pos int) (op
 	return opt, size, nToAlign, pos, nil
 }
 
-func packIntBytes(buf *[]byte, n uint64, isLittle bool, size int, neg bool) {
+func packIntBytes(buf *strings.Builder, n uint64, isLittle bool, size int, neg bool) {
 	var tmp [packMaxIntSize]byte
 	if isLittle {
 		tmp[0] = byte(n)
@@ -244,7 +244,7 @@ func packIntBytes(buf *[]byte, n uint64, isLittle bool, size int, neg bool) {
 			}
 		}
 	}
-	*buf = append(*buf, tmp[:size]...)
+	_, _ = buf.Write(tmp[:size])
 }
 
 func unpackIntBytes(data string, isLittle bool, size int, isSigned bool) (int64, error) {
@@ -286,7 +286,7 @@ func unpackIntBytes(data string, isLittle bool, size int, isSigned bool) (int64,
 	return int64(res), nil
 }
 
-func packArgToInt(v PackValue, argIdx int) (int64, error) {
+func packArgToInt(v PackValue, argIdx int, cancelFn func() error) (int64, error) {
 	switch v.Kind {
 	case PackInt:
 		return v.Int, nil
@@ -296,35 +296,43 @@ func packArgToInt(v PackValue, argIdx int) (int64, error) {
 		}
 		return 0, fmt.Errorf("bad argument #%d to 'pack' (number has no integer representation)", argIdx)
 	case PackString:
-		if i, ok := StrToInt(v.Str); ok {
+		iv, fv, isInt, ok, err := StrToNumWithCancel(v.Str, cancelFn)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return 0, fmt.Errorf("bad argument #%d to 'pack' (number expected)", argIdx)
+		}
+		if isInt {
+			return iv, nil
+		}
+		if i, ok := floatToInt(fv); ok {
 			return i, nil
 		}
-		if f, ok := StrToFloat(v.Str); ok {
-			if i, ok := floatToInt(f); ok {
-				return i, nil
-			}
-			return 0, fmt.Errorf("bad argument #%d to 'pack' (number has no integer representation)", argIdx)
-		}
-		return 0, fmt.Errorf("bad argument #%d to 'pack' (number expected)", argIdx)
+		return 0, fmt.Errorf("bad argument #%d to 'pack' (number has no integer representation)", argIdx)
 	default:
 		return 0, fmt.Errorf("bad argument #%d to 'pack' (number expected)", argIdx)
 	}
 }
 
-func packArgToFloat(v PackValue, argIdx int) (float64, error) {
+func packArgToFloat(v PackValue, argIdx int, cancelFn func() error) (float64, error) {
 	switch v.Kind {
 	case PackFloat:
 		return v.Flt, nil
 	case PackInt:
 		return float64(v.Int), nil
 	case PackString:
-		if i, f, isInt, ok := StrToNum(v.Str); ok {
-			if isInt {
-				return float64(i), nil
-			}
-			return f, nil
+		iv, fv, isInt, ok, err := StrToNumWithCancel(v.Str, cancelFn)
+		if err != nil {
+			return 0, err
 		}
-		return 0, fmt.Errorf("bad argument #%d to 'pack' (number expected)", argIdx)
+		if !ok {
+			return 0, fmt.Errorf("bad argument #%d to 'pack' (number expected)", argIdx)
+		}
+		if isInt {
+			return float64(iv), nil
+		}
+		return fv, nil
 	default:
 		return 0, fmt.Errorf("bad argument #%d to 'pack' (number expected)", argIdx)
 	}
@@ -343,11 +351,54 @@ func packArgToString(v PackValue, argIdx int) (string, error) {
 	}
 }
 
-func trimAtNUL(s string) string {
-	if idx := strings.IndexByte(s, 0); idx >= 0 {
-		return s[:idx]
+// packCancelChunk bounds the bytes scanned or copied between cancelFn polls.
+const packCancelChunk = 65536
+
+var packZeroChunk [packCancelChunk]byte
+
+// trimAtNUL truncates a format string at its first NUL (luaL_checkstring + C string
+// semantics), polling cancelFn between 64 KiB scan chunks.
+func trimAtNUL(s string, cancelFn func() error) (string, error) {
+	idx, err := indexByteChunked(s, 0, cancelFn)
+	if err != nil {
+		return "", err
 	}
-	return s
+	if idx >= 0 {
+		return s[:idx], nil
+	}
+	return s, nil
+}
+
+func indexByteChunked(s string, c byte, cancelFn func() error) (int, error) {
+	if cancelFn == nil || len(s) <= packCancelChunk {
+		return strings.IndexByte(s, c), nil
+	}
+	for off := 0; off < len(s); off += packCancelChunk {
+		if err := cancelFn(); err != nil {
+			return -1, err
+		}
+		end := min(len(s), off+packCancelChunk)
+		if idx := strings.IndexByte(s[off:end], c); idx >= 0 {
+			return off + idx, nil
+		}
+	}
+	return -1, nil
+}
+
+// writePadChunked appends n LUAL_PACKPADBYTE bytes from a static zero block,
+// polling cancelFn between 64 KiB chunks.
+func writePadChunked(b *strings.Builder, n uint64, cancelFn func() error) error {
+	for n > 0 {
+		if cancelFn != nil && n > packCancelChunk {
+			if err := cancelFn(); err != nil {
+				return err
+			}
+		}
+		k := min(n, packCancelChunk)
+		_, _ = b.Write(packZeroChunk[:k])
+		n -= k
+	}
+	return nil
 }
 
 // Pack implements Lua 5.5.1 string.pack(fmt, v1, v2, ...).
@@ -364,9 +415,12 @@ func PackWithLimits(fmtStr string, checkSize func(int64) error, args ...PackValu
 // PackWithControls implements Lua 5.5.1 string.pack with optional output size-limit
 // and cooperative cancellation callbacks polled during format scanning.
 func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func() error, args ...PackValue) (string, error) {
-	fmtStr = trimAtNUL(fmtStr)
+	fmtStr, err := trimAtNUL(fmtStr, cancelFn)
+	if err != nil {
+		return "", err
+	}
 	h := initPackHeader()
-	var buf []byte
+	var buf strings.Builder
 	var totalSize uint64
 	argIdx := 0
 	pos := 0
@@ -379,13 +433,19 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 				return "", err
 			}
 		}
-		opt, size, nToAlign, nextPos, err := packGetDetails(&h, totalSize, fmtStr, pos)
+		opt, size, nToAlign, nextPos, err := packGetDetails(&h, totalSize, fmtStr, pos, "pack")
 		if err != nil {
 			return "", err
 		}
 		pos = nextPos
 		if size > packMaxSize-nToAlign || size+nToAlign > packMaxSize-totalSize {
-			return "", ErrResultTooLong
+			return "", fmt.Errorf("bad argument #%d to 'pack' (result too long)", argIdx+1)
+		}
+		// Kchar copies then pads through luaL_prepbuffsize (lauxlib.c:561), which
+		// reserves room for the final '\0' and rejects sz >= MAX_SIZE - B->n
+		// before any allocation or memory-limit charge.
+		if opt == kChar && size > 0 && size >= packMaxSize-totalSize-nToAlign {
+			return "", ErrStringTooLarge
 		}
 		nextTotal := totalSize + nToAlign + size
 		if nextTotal > totalSize && checkSize != nil {
@@ -394,20 +454,25 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 			}
 		}
 		totalSize = nextTotal
-		for i := uint64(0); i < nToAlign; i++ {
-			buf = append(buf, packPadByte)
+		if err := writePadChunked(&buf, nToAlign, cancelFn); err != nil {
+			return "", err
 		}
 
 		switch opt {
 		case kPadding:
-			buf = append(buf, packPadByte)
+			buf.WriteByte(packPadByte)
 			continue
 		case kPaddAlign, kNop:
 			continue
 		}
 
 		if argIdx >= len(args) {
-			return "", fmt.Errorf("bad argument #%d to 'pack' (value expected)", argIdx+2)
+			switch opt {
+			case kChar, kString, kZstr:
+				return "", fmt.Errorf("bad argument #%d to 'pack' (string expected, got no value)", argIdx+2)
+			default:
+				return "", fmt.Errorf("bad argument #%d to 'pack' (number expected, got no value)", argIdx+2)
+			}
 		}
 		v := args[argIdx]
 		argNum := argIdx + 2
@@ -415,7 +480,7 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 
 		switch opt {
 		case kInt:
-			n, err := packArgToInt(v, argNum)
+			n, err := packArgToInt(v, argNum, cancelFn)
 			if err != nil {
 				return "", err
 			}
@@ -428,7 +493,7 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 			packIntBytes(&buf, uint64(n), h.isLittle, int(size), n < 0)
 
 		case kUint:
-			n, err := packArgToInt(v, argNum)
+			n, err := packArgToInt(v, argNum, cancelFn)
 			if err != nil {
 				return "", err
 			}
@@ -440,7 +505,7 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 			packIntBytes(&buf, uint64(n), h.isLittle, int(size), false)
 
 		case kFloat:
-			f, err := packArgToFloat(v, argNum)
+			f, err := packArgToFloat(v, argNum, cancelFn)
 			if err != nil {
 				return "", err
 			}
@@ -451,10 +516,10 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 			} else {
 				binary.BigEndian.PutUint32(tmp[:], bits)
 			}
-			buf = append(buf, tmp[:]...)
+			_, _ = buf.Write(tmp[:])
 
 		case kNumber, kDouble:
-			f, err := packArgToFloat(v, argNum)
+			f, err := packArgToFloat(v, argNum, cancelFn)
 			if err != nil {
 				return "", err
 			}
@@ -465,7 +530,7 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 			} else {
 				binary.BigEndian.PutUint64(tmp[:], bits)
 			}
-			buf = append(buf, tmp[:]...)
+			_, _ = buf.Write(tmp[:])
 
 		case kChar:
 			s, err := packArgToString(v, argNum)
@@ -475,9 +540,11 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 			if uint64(len(s)) > size {
 				return "", fmt.Errorf("bad argument #%d to 'pack' (string longer than given size)", argNum)
 			}
-			buf = append(buf, s...)
-			if pad := size - uint64(len(s)); pad > 0 {
-				buf = append(buf, make([]byte, pad)...)
+			if err := writeStringChunked(&buf, s, cancelFn); err != nil {
+				return "", err
+			}
+			if err := writePadChunked(&buf, size-uint64(len(s)), cancelFn); err != nil {
+				return "", err
 			}
 
 		case kString:
@@ -489,8 +556,8 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 			if size < packSizeLuaInt && slen >= (uint64(1)<<(size*8)) {
 				return "", fmt.Errorf("bad argument #%d to 'pack' (string length does not fit in given size)", argNum)
 			}
-			if slen > packMaxSize-totalSize {
-				return "", ErrResultTooLong
+			if slen > 0 && slen >= packMaxSize-totalSize {
+				return "", ErrStringTooLarge
 			}
 			if slen > 0 && checkSize != nil {
 				if err := checkSize(int64(totalSize + slen)); err != nil {
@@ -498,7 +565,9 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 				}
 			}
 			packIntBytes(&buf, slen, h.isLittle, int(size), false)
-			buf = append(buf, s...)
+			if err := writeStringChunked(&buf, s, cancelFn); err != nil {
+				return "", err
+			}
 			totalSize += slen
 
 		case kZstr:
@@ -506,24 +575,28 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 			if err != nil {
 				return "", err
 			}
-			if strings.IndexByte(s, 0) >= 0 {
+			if hasZero, err := hasZeroByteChunked(s, cancelFn); err != nil {
+				return "", err
+			} else if hasZero {
 				return "", fmt.Errorf("bad argument #%d to 'pack' (string contains zeros)", argNum)
 			}
 			slen := uint64(len(s)) + 1
-			if slen > packMaxSize-totalSize {
-				return "", ErrResultTooLong
+			if slen >= packMaxSize-totalSize {
+				return "", ErrStringTooLarge
 			}
 			if checkSize != nil {
 				if err := checkSize(int64(totalSize + slen)); err != nil {
 					return "", err
 				}
 			}
-			buf = append(buf, s...)
-			buf = append(buf, 0)
+			if err := writeStringChunked(&buf, s, cancelFn); err != nil {
+				return "", err
+			}
+			buf.WriteByte(0)
 			totalSize += slen
 		}
 	}
-	return string(buf), nil
+	return buf.String(), nil
 }
 
 // PackSize implements Lua 5.5.1 string.packsize(fmt).
@@ -534,7 +607,10 @@ func PackSize(fmtStr string) (int64, error) {
 // PackSizeWithCancel implements Lua 5.5.1 string.packsize(fmt), polling cancelFn
 // periodically while scanning the format string (including no-output options).
 func PackSizeWithCancel(fmtStr string, cancelFn func() error) (int64, error) {
-	fmtStr = trimAtNUL(fmtStr)
+	fmtStr, err := trimAtNUL(fmtStr, cancelFn)
+	if err != nil {
+		return 0, err
+	}
 	h := initPackHeader()
 	var totalSize uint64
 	pos := 0
@@ -546,20 +622,20 @@ func PackSizeWithCancel(fmtStr string, cancelFn func() error) (int64, error) {
 				return 0, err
 			}
 		}
-		opt, size, nToAlign, nextPos, err := packGetDetails(&h, totalSize, fmtStr, pos)
+		opt, size, nToAlign, nextPos, err := packGetDetails(&h, totalSize, fmtStr, pos, "packsize")
 		if err != nil {
 			return 0, err
 		}
 		pos = nextPos
 		if opt == kString || opt == kZstr {
-			return 0, errors.New("variable-length format")
+			return 0, errors.New("bad argument #1 to 'packsize' (variable-length format)")
 		}
 		if size > packMaxSize-nToAlign {
-			return 0, errors.New("format result too large")
+			return 0, errors.New("bad argument #1 to 'packsize' (format result too large)")
 		}
 		step := size + nToAlign
 		if totalSize > packMaxSize-step {
-			return 0, errors.New("format result too large")
+			return 0, errors.New("bad argument #1 to 'packsize' (format result too large)")
 		}
 		totalSize += step
 	}
@@ -577,10 +653,13 @@ func UnpackEach(fmtStr, data string, init int64, emit func(PackValue) error) (in
 // UnpackEachWithCancel is like UnpackEach, additionally polling cancelFn periodically
 // while scanning the format string (including options that emit no values).
 func UnpackEachWithCancel(fmtStr, data string, init int64, cancelFn func() error, emit func(PackValue) error) (int64, error) {
-	fmtStr = trimAtNUL(fmtStr)
+	fmtStr, err := trimAtNUL(fmtStr, cancelFn)
+	if err != nil {
+		return 0, err
+	}
 	pos := posrelatI(init, len(data)) - 1
 	if pos > len(data) {
-		return 0, errors.New("initial position out of string")
+		return 0, errors.New("bad argument #3 to 'unpack' (initial position out of string)")
 	}
 	h := initPackHeader()
 	fpos := 0
@@ -593,14 +672,14 @@ func UnpackEachWithCancel(fmtStr, data string, init int64, cancelFn func() error
 				return 0, err
 			}
 		}
-		opt, size, nToAlign, nextPos, err := packGetDetails(&h, uint64(pos), fmtStr, fpos)
+		opt, size, nToAlign, nextPos, err := packGetDetails(&h, uint64(pos), fmtStr, fpos, "unpack")
 		if err != nil {
 			return 0, err
 		}
 		fpos = nextPos
 		rem := uint64(len(data) - pos)
 		if nToAlign > rem || size > rem-nToAlign {
-			return 0, errors.New("data string too short")
+			return 0, errors.New("bad argument #2 to 'unpack' (data string too short)")
 		}
 		pos += int(nToAlign)
 
@@ -649,7 +728,7 @@ func UnpackEachWithCancel(fmtStr, data string, init int64, cancelFn func() error
 			slen := uint64(rawLen)
 			avail := uint64(len(data) - pos - int(size))
 			if slen > avail {
-				return 0, errors.New("data string too short")
+				return 0, errors.New("bad argument #2 to 'unpack' (data string too short)")
 			}
 			start := pos + int(size)
 			if err := emit(PackStringVal(data[start : start+int(slen)])); err != nil {
@@ -658,9 +737,12 @@ func UnpackEachWithCancel(fmtStr, data string, init int64, cancelFn func() error
 			pos += int(slen)
 
 		case kZstr:
-			idx := strings.IndexByte(data[pos:], 0)
+			idx, err := indexByteChunked(data[pos:], 0, cancelFn)
+			if err != nil {
+				return 0, err
+			}
 			if idx < 0 {
-				return 0, errors.New("unfinished string for format 'z'")
+				return 0, errors.New("bad argument #2 to 'unpack' (unfinished string for format 'z')")
 			}
 			if err := emit(PackStringVal(data[pos : pos+idx])); err != nil {
 				return 0, err

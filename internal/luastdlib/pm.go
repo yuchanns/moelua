@@ -816,11 +816,8 @@ func GSubTableWithLimits(s, pattern string, lookup func(key CaptureVal) (string,
 	})
 }
 
-// Sentinel errors matching official PUC-Rio Lua 5.5.1 lauxlib.c / lstrlib.c messages.
-var (
-	ErrStringTooLarge = errors.New("resulting string too large")
-	ErrResultTooLong  = errors.New("result too long")
-)
+// ErrStringTooLarge is the sentinel error matching official PUC-Rio Lua 5.5.1 lauxlib.c / lstrlib.c messages.
+var ErrStringTooLarge = errors.New("resulting string too large")
 
 func writeCheckedString(b *strings.Builder, str string, checkSize func(int64) error) error {
 	if len(str) > 0 {

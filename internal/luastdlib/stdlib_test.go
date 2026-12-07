@@ -1486,7 +1486,7 @@ func TestCoercionsAndEdgePaths(t *testing.T) {
 		args []PackValue
 		want string
 	}{
-		{"i4", nil, "value expected"},
+		{"i4", nil, "number expected, got no value"},
 		{"i4", []PackValue{PackFloatVal(1.5)}, "no integer representation"},
 		{"i4", []PackValue{PackStringVal("1.5")}, "no integer representation"},
 		{"i4", []PackValue{PackStringVal("abc")}, "number expected"},

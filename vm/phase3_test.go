@@ -526,7 +526,7 @@ func TestCodexReviewRound2VMRegressions(t *testing.T) {
 		defer s.Close()
 		s.SetMemoryLimit(65536)
 		cl, err := s.LoadChunk([]byte(`
-			local ok, err = pcall(function() return table.unpack({}, 1, 999999) end)
+			local ok, err = pcall(function() return table.unpack({}, 1, 500000) end)
 			assert(not ok and tostring(err):find("not enough memory", 1, true), "unpack bypassed memLimit: " .. tostring(err))
 			-- Also test vararg stack growth directly.
 			local function rec(n, ...)
@@ -1571,6 +1571,8 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 			local f = assert(io.tmpfile())
 			local ok, e = pcall(function() return f:read(math.maxinteger) end)
 			assert(not ok and tostring(e):find("too large", 1, true), tostring(e))
+			ok, e = pcall(f.read, f, -1)
+			assert(not ok and tostring(e):find("resulting string too large", 1, true), tostring(e))
 			assert(f:write("hello"))
 			assert(f:seek("set", 0))
 			assert(f:read(1 << 28) == "hello")
@@ -1591,6 +1593,8 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 		cl2, err := s2.LoadChunk([]byte(`
 			local f = assert(io.tmpfile())
 			local ok, e = pcall(function() return f:read(math.maxinteger) end)
+			assert(not ok and tostring(e):find("resulting string too large", 1, true), tostring(e))
+			ok, e = pcall(function() return f:read(1 << 20) end)
 			assert(not ok and tostring(e):find("not enough memory", 1, true), tostring(e))
 			f:close()
 			return "ok"
@@ -5534,11 +5538,15 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 	})
 
 	t.Run("p0_string_pack_huge_c_catchable_with_memlimit", func(t *testing.T) {
+		// lstrlib.c:getnum stops at (MAX_SIZE-9)/10, so "c9223372036854775807" asks
+		// luaL_prepbuffsize for ~9.2e17 bytes: below MAX_SIZE, refused by the quota.
 		s := NewState()
 		defer s.Close()
 		s.SetMemoryLimit(64 << 20)
 		cl, err := s.LoadChunk([]byte(`
 			local ok, msg = pcall(string.pack, "c9223372036854775807", "")
+			assert(ok == false and tostring(msg):find("not enough memory", 1, true), "got: " .. tostring(msg))
+			ok, msg = pcall(string.pack, "c134217728", "")
 			assert(ok == false and tostring(msg):find("not enough memory", 1, true), "got: " .. tostring(msg))
 			return "ok"
 		`), "=pack_huge_c")

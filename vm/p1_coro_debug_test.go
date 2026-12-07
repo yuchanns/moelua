@@ -547,7 +547,7 @@ func TestP1XPCallCloseOrderImmediateMsgh(t *testing.T) {
 // - LUAI_MAXCCALLS (200) + headroom (201..219) + LUA_ERRERR ("error in error handling") at 220.
 // - Recursive xpcall msgh terminates cleanly without exponential blowup.
 // - Stack/frame overflow inside msgh yields "error in error handling".
-// - load() shares VM s.nCcalls + protected call depth and reports bare "C stack overflow",
+// - load() shares VM s.nesting + protected call depth and reports bare "C stack overflow",
 //   while standalone compiler.Compile still returns *compiler.SyntaxError.
 func TestP1CStackOverflowHeadroomAndLoadShare(t *testing.T) {
 	s := NewState()
@@ -753,7 +753,7 @@ func TestP1CoroutineHookInheritance(t *testing.T) {
 // - OP_RETURN0 sets ftransfer >= 1, ntransfer == 0.
 // - pcall/xpcall HookReturn exposes [true, res...] / [false, err] and honors debug.setlocal.
 // - xpcall HookCall exposes original [fn, msgh, args...] before shifting.
-// - debug.getlocal/setlocal on C frames uses cFrameLocalLimit.
+// - debug.getlocal/setlocal on C frames uses nativeFrameLocalLimit.
 func TestP1TransferInfoAndCFrameLocals(t *testing.T) {
 	s := NewState()
 	defer s.Close()
@@ -860,7 +860,7 @@ func TestP1TransferInfoAndCFrameLocals(t *testing.T) {
 		assert(sawXPCallRetOK and ok3 and x1 == 7 and x2 == 999)
 		assert(xpCallLocals[1] == targetOK and xpCallLocals[2] == msgh and xpCallLocals[3] == 3 and xpCallLocals[4] == 4)
 
-		-- 4. debug.getlocal on a C frame stops at cFrameLocalLimit (does not expose callee locals).
+		-- 4. debug.getlocal on a C frame stops at nativeFrameLocalLimit (does not expose callee locals).
 		local cFrameLocalsCount = 0
 		pcall(function()
 			local secret1, secret2, secret3 = 11, 22, 33

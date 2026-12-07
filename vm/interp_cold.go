@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/yuchanns/moelua/bytecode"
+	"github.com/yuchanns/moelua/internal/luastdlib"
 	"github.com/yuchanns/moelua/internal/arena"
 )
 
@@ -207,19 +208,19 @@ func (s *State) countProtectedFrames(th *Thread) int {
 	return pcalls
 }
 
-// checkCStackEntry mirrors PUC-Rio lstate.c:136-148 (luaE_incCstack / luaE_checkcstack):
-//   - nextDepth < maxCCalls (200): ok
-//   - nextDepth == maxCCalls (200): raises "C stack overflow" (LUA_ERRRUN, invokes msgh)
-//   - 201 .. maxCCallsErrHandler-1 (219): allowed error-handling headroom
-//   - >= maxCCallsErrHandler (220): raises LUA_ERRERR ("error in error handling", bypasses msgh)
-func (s *State) checkCStackEntry(nextDepth int) error {
-	if nextDepth < maxCCalls {
+// checkNesting mirrors PUC-Rio lstate.c:136-148 (luaE_incCstack / luaE_checkcstack):
+//   - nextDepth < maxNesting (200): ok
+//   - nextDepth == maxNesting (200): raises "C stack overflow" (LUA_ERRRUN, invokes msgh)
+//   - 201 .. maxNestingErrHandler-1 (219): allowed error-handling headroom
+//   - >= maxNestingErrHandler (220): raises LUA_ERRERR ("error in error handling", bypasses msgh)
+func (s *State) checkNesting(nextDepth int) error {
+	if nextDepth < maxNesting {
 		return nil
 	}
-	if nextDepth == maxCCalls {
+	if nextDepth == maxNesting {
 		return fmt.Errorf("C stack overflow")
 	}
-	if nextDepth >= maxCCallsErrHandler {
+	if nextDepth >= maxNestingErrHandler {
 		return &LuaError{
 			Val:      StringValue(s.intern.Intern("error in error handling")),
 			isErrErr: true,
@@ -259,8 +260,8 @@ func (s *State) outerXPCatchIdx(th *Thread, limit int) int {
 //
 //go:noinline
 func (s *State) callXPCallHandler(th *Thread, xpFrameIdx int, msgh Value, errVal Value) (Value, bool, bool, error) {
-	savedNCcalls := s.nCcalls
-	defer func() { s.nCcalls = savedNCcalls }()
+	savedNesting := s.nesting
+	defer func() { s.nesting = savedNesting }()
 	if xpFrameIdx >= 0 && xpFrameIdx < th.framesLen() {
 		th.framesSlice(s.arena)[xpFrameIdx].errHandling = true
 		defer func() {
@@ -278,17 +279,17 @@ func (s *State) callXPCallHandler(th *Thread, xpFrameIdx int, msgh Value, errVal
 		// Mirror ldo.c:luaD_callnoyield -> luaE_incCstack: hold one C-call slot per
 		// re-invocation across this iterative loop so recursive msgh / xpcall hits
 		// "C stack overflow" at 200, gets 201..219 headroom, and raises LUA_ERRERR at 220.
-		s.nCcalls++
-		if cerr := s.checkCStackEntry(s.nCcalls + pcalls); cerr != nil {
+		s.nesting++
+		if cerr := s.checkNesting(s.nesting + pcalls); cerr != nil {
 			if isErrErr(cerr) {
 				return StringValue(s.intern.Intern("error in error handling")), false, true, nil
 			}
 			errVal = StringValue(s.intern.Intern("C stack overflow"))
 			continue
 		}
-		s.nCcalls--
+		s.nesting--
 		hres, herr := s.callOnThread(th, msgh, []Value{errVal})
-		s.nCcalls++
+		s.nesting++
 		if herr != nil {
 			if errors.Is(herr, errCoroCloseSelf) || isUncatchableErr(herr) {
 				return NilValue(), false, false, herr
@@ -582,8 +583,11 @@ func (s *State) completeFinishOp(th *Thread, cf *callFrame, entryDepth int) (boo
 		}
 		return true, nil
 	case finishConcat:
-		// Store metamethod result back at concatIdx and resume remaining right-to-left steps.
+		// Store metamethod result back at concatIdx and clear consumed right-hand slot (lvm.c:729).
 		st[cf.concatIdx] = res
+		if cf.concatIdx+1 < len(st) {
+			st[cf.concatIdx+1] = NilValue()
+		}
 		if cf.concatIdx > cf.concatStart {
 			pushed, err := s.concatStep(th, cf, cf.concatStart, cf.concatIdx, entryDepth)
 			if err != nil {
@@ -693,11 +697,11 @@ func (s *State) pushMetamethodFrame(th *Thread, ev *frameEnv, tm Value, args []V
 							mm = "concat"
 						}
 						if mm != "" {
-							return false, fmt.Errorf("attempt to call a %s value (metamethod '%s')", cur.TypeName(), mm)
+							return false, fmt.Errorf("attempt to call a %s value (metamethod '%s')", s.vmTypeName(cur), mm)
 						}
 					}
 				}
-				return false, fmt.Errorf("attempt to call a %s value", cur.TypeName())
+				return false, fmt.Errorf("attempt to call a %s value", s.vmTypeName(cur))
 			}
 			if depth > 15 {
 				return false, fmt.Errorf("'__call' chain too long")
@@ -1028,7 +1032,7 @@ func (s *State) walkIndexChainOrFn(orig *Table, key *LuaString) (val Value, fnTM
 			}
 			tm = s.getTMByObj(cur, TMIndex)
 			if tm.IsNil() {
-				return NilValue(), NilValue(), NilValue(), false, fmt.Errorf("attempt to index a %s value", cur.TypeName())
+				return NilValue(), NilValue(), NilValue(), false, fmt.Errorf("attempt to index a %s value", s.vmTypeName(cur))
 			}
 		}
 		if tm.IsFunction() {
@@ -1295,7 +1299,7 @@ func (s *State) finishGetYieldable(th *Thread, ev *frameEnv, obj, key Value, dst
 				if loop == 0 {
 					info = s.indexVarInfo(th, ev)
 				}
-				return false, fmt.Errorf("attempt to index a %s value%s", cur.TypeName(), info)
+				return false, fmt.Errorf("attempt to index a %s value%s", s.vmTypeName(cur), info)
 			}
 		}
 		if tm.IsFunction() {
@@ -1331,7 +1335,7 @@ func (s *State) finishSetYieldable(th *Thread, ev *frameEnv, obj, key, val Value
 				if loop == 0 {
 					info = s.indexVarInfo(th, ev)
 				}
-				return false, fmt.Errorf("attempt to index a %s value%s", s.objTypeName(cur), info)
+				return false, fmt.Errorf("attempt to index a %s value%s", s.vmTypeName(cur), info)
 			}
 		}
 		if tm.IsFunction() {
@@ -1364,7 +1368,7 @@ func (s *State) finishGet(obj, key Value) (Value, error) {
 		} else {
 			tm = s.getTMByObj(cur, TMIndex)
 			if tm.IsNil() {
-				return NilValue(), fmt.Errorf("attempt to index a %s value", s.objTypeName(cur))
+				return NilValue(), fmt.Errorf("attempt to index a %s value", s.vmTypeName(cur))
 			}
 		}
 		if !tm.IsFunction() {
@@ -1705,7 +1709,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 	for depth := 1; depth <= 16; depth++ {
 		tm := s.getTMByObj(fn, TMCall)
 		if tm.IsNil() {
-			return s.catchSlow(th, ev, false, fmt.Errorf("attempt to call a %s value%s", fn.TypeName(), varInfo(ev.bp.proto, th.framesSlice(s.arena)[ev.ci].pc-1, a)))
+			return s.catchSlow(th, ev, false, fmt.Errorf("attempt to call a %s value%s", s.vmTypeName(fn), varInfo(ev.bp.proto, th.framesSlice(s.arena)[ev.ci].pc-1, a)))
 		}
 		if depth > 15 {
 			return s.catchSlow(th, ev, false, fmt.Errorf("'__call' chain too long"))
@@ -1910,7 +1914,7 @@ func (s *State) resolvePairsTM(obj Value) (fn Value, args []Value, extraDepth ui
 		for depth := 1; depth <= 16; depth++ {
 			callTM := s.getTMByObj(cur, TMCall)
 			if callTM.IsNil() {
-				return NilValue(), nil, 0, true, fmt.Errorf("attempt to call a %s value (metamethod 'pairs')", s.objTypeName(cur))
+				return NilValue(), nil, 0, true, fmt.Errorf("attempt to call a %s value (metamethod 'pairs')", s.vmTypeName(cur))
 			}
 			if depth > 15 {
 				return NilValue(), nil, 0, true, fmt.Errorf("'__call' chain too long")
@@ -2032,7 +2036,7 @@ func (s *State) tryDispatchYieldableIntrinsic(th *Thread, callerCI, funcIdx, nar
 			return true, true, nil
 		}
 		if tm.IsNative() && s.asNative(tm).Intrinsic != intrNone {
-			if err = s.checkCStackEntry(s.nCcalls + s.countProtectedFrames(th) + 1); err != nil {
+			if err = s.checkNesting(s.nesting + s.countProtectedFrames(th) + 1); err != nil {
 				return true, false, err
 			}
 			if needFinish {
@@ -2042,9 +2046,9 @@ func (s *State) tryDispatchYieldableIntrinsic(th *Thread, callerCI, funcIdx, nar
 				caller.oldTop = funcIdx
 				caller.closeRetN = nresults
 			}
-			s.nCcalls++
+			s.nesting++
 			subHandled, subPushed, subErr := s.tryDispatchYieldableIntrinsic(th, callerCI, funcIdx, len(cargs), callNRes, tmExtra, entryDepth)
-			s.nCcalls--
+			s.nesting--
 			if subHandled {
 				if subErr != nil {
 					if !errors.Is(subErr, errYieldSentinel) && needFinish && th.nframe > callerCI {
@@ -2192,7 +2196,7 @@ func (s *State) pushProtectedCallModeExtra(th *Thread, funcIdx, nargs, nresults 
 	}
 	// Enforce Lua 5.5 LUAI_MAXCCALLS (200) inside the protected boundary (matching lapi.c:1097-1109
 	// + lstate.c:136-148) so pcall catches "C stack overflow" and xpcall runs msgh in headroom!
-	if cerr := s.checkCStackEntry(s.nCcalls + s.countProtectedFrames(th)); cerr != nil {
+	if cerr := s.checkNesting(s.nesting + s.countProtectedFrames(th)); cerr != nil {
 		if s.handleError(th, entryDepth, cerr) {
 			return th.nframe != outerDepth-1, nil
 		}
@@ -2205,7 +2209,7 @@ func (s *State) pushProtectedCallModeExtra(th *Thread, funcIdx, nargs, nresults 
 		for depth := 1; depth <= 16; depth++ {
 			tm := s.getTMByObj(cur, TMCall)
 			if tm.IsNil() {
-				err := fmt.Errorf("attempt to call a %s value", cur.TypeName())
+				err := fmt.Errorf("attempt to call a %s value", s.vmTypeName(cur))
 				if s.handleError(th, entryDepth, err) {
 					return true, nil
 				}
@@ -2346,15 +2350,15 @@ func (s *State) pushProtectedCallModeExtra(th *Thread, funcIdx, nargs, nresults 
 					return true, nil
 				}
 				if tm.IsNative() && s.asNative(tm).Intrinsic != intrNone {
-					if cerr := s.checkCStackEntry(s.nCcalls + s.countProtectedFrames(th) + 1); cerr != nil {
+					if cerr := s.checkNesting(s.nesting + s.countProtectedFrames(th) + 1); cerr != nil {
 						if s.handleError(th, entryDepth, cerr) {
 							return true, nil
 						}
 						return false, uncaught(cerr)
 					}
-					s.nCcalls++
+					s.nesting++
 					subHandled, subPushed, subErr := s.tryDispatchYieldableIntrinsic(th, outerDepth-1, calleeIdx, len(cargs), 4, tmExtra, entryDepth)
-					s.nCcalls--
+					s.nesting--
 					if subHandled {
 						if subErr != nil {
 							if errors.Is(subErr, errYieldSentinel) {
@@ -2634,9 +2638,9 @@ func (s *State) resumeCloseTBC(th *Thread, cf *callFrame, entryDepth int) (bool,
 				callTM := s.getTMByObj(curTM, TMCall)
 				if callTM.IsNil() {
 					if depth == 1 {
-						return false, fmt.Errorf("attempt to call a %s value (metamethod 'close')", curTM.TypeName())
+						return false, fmt.Errorf("attempt to call a %s value (metamethod 'close')", s.vmTypeName(curTM))
 					}
-					return false, fmt.Errorf("attempt to call a %s value", curTM.TypeName())
+					return false, fmt.Errorf("attempt to call a %s value", s.vmTypeName(curTM))
 				}
 				if depth > 15 {
 					return false, fmt.Errorf("'__call' chain too long")
@@ -2838,7 +2842,7 @@ func (s *State) strToNumForLoop(v Value) (Value, error) {
 	if !v.IsString() {
 		return v, nil
 	}
-	iv, fv, isInt, ok, err := s.strToNum(s.asString(v).Str())
+	iv, fv, isInt, ok, err := luastdlib.StrToNumWithCancel(s.asString(v).Str(), s.nativeCancelFunc())
 	if err != nil {
 		return NilValue(), err
 	}
@@ -2891,10 +2895,10 @@ func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 				}
 			}
 			if !ok {
-				return false, fmt.Errorf("bad 'for' limit (number expected, got %s)", s.objTypeName(plim))
+				return false, fmt.Errorf("bad 'for' limit (number expected, got %s)", s.vmTypeName(plim))
 			}
 		} else {
-			return false, fmt.Errorf("bad 'for' limit (number expected, got %s)", s.objTypeName(plim))
+			return false, fmt.Errorf("bad 'for' limit (number expected, got %s)", s.vmTypeName(plim))
 		}
 		if (step > 0 && initV > lim) || (step < 0 && initV < lim) {
 			return true, nil
@@ -2928,15 +2932,15 @@ func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 	}
 	lim, ok := plim.ToFloat()
 	if !ok {
-		return false, fmt.Errorf("bad 'for' limit (number expected, got %s)", s.objTypeName(plim))
+		return false, fmt.Errorf("bad 'for' limit (number expected, got %s)", s.vmTypeName(plim))
 	}
 	step, ok := pstep.ToFloat()
 	if !ok {
-		return false, fmt.Errorf("bad 'for' step (number expected, got %s)", s.objTypeName(pstep))
+		return false, fmt.Errorf("bad 'for' step (number expected, got %s)", s.vmTypeName(pstep))
 	}
 	initV, ok := pinit.ToFloat()
 	if !ok {
-		return false, fmt.Errorf("bad 'for' initial value (number expected, got %s)", s.objTypeName(pinit))
+		return false, fmt.Errorf("bad 'for' initial value (number expected, got %s)", s.vmTypeName(pinit))
 	}
 	if step == 0 {
 		return false, fmt.Errorf("'for' step is zero")
@@ -3307,7 +3311,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			if rb.IsFloat() {
 				return coldContinue, pc, fmt.Errorf("number%s has no integer representation", varInfo(ev.bp.proto, ipc, int(b)))
 			}
-			return coldContinue, pc, fmt.Errorf("attempt to perform bitwise operation on a %s value%s", s.objTypeName(rb), varInfo(ev.bp.proto, ipc, int(b)))
+			return coldContinue, pc, fmt.Errorf("attempt to perform bitwise operation on a %s value%s", s.vmTypeName(rb), varInfo(ev.bp.proto, ipc, int(b)))
 		}
 		pushed, err := s.pushMetamethodFrame(th, ev, f, []Value{rb, rb}, finishSetReg, a, false)
 		if err != nil {
@@ -3323,7 +3327,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		rb := regs[b]
 		f := s.getTMByObj(rb, TMUnm)
 		if f.IsNil() {
-			return coldContinue, pc, fmt.Errorf("attempt to perform arithmetic on a %s value%s", s.objTypeName(rb), varInfo(ev.bp.proto, ipc, int(b)))
+			return coldContinue, pc, fmt.Errorf("attempt to perform arithmetic on a %s value%s", s.vmTypeName(rb), varInfo(ev.bp.proto, ipc, int(b)))
 		}
 		pushed, err := s.pushMetamethodFrame(th, ev, f, []Value{rb, rb}, finishSetReg, a, false)
 		if err != nil {
@@ -3335,7 +3339,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		return coldContinue, pc, nil
 
 	case bytecode.OP_LEN:
-		rb := regs[uint8(w>>bytecode.PosB)]
+		b := uint8(w >> bytecode.PosB)
+		rb := regs[b]
 		if rb.IsString() {
 			regs[a].SetInt(int64(s.asString(rb).ByteLen()))
 			return coldContinue, pc, nil
@@ -3346,7 +3351,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				regs[a].SetInt(s.asTable(rb).Len(s))
 				return coldContinue, pc, nil
 			}
-			return coldContinue, pc, fmt.Errorf("attempt to get length of a %s value", rb.TypeName())
+			return coldContinue, pc, fmt.Errorf("attempt to get length of a %s value%s", s.vmTypeName(rb), varInfo(ev.bp.proto, ipc, int(b)))
 		}
 		pushed, err := s.pushMetamethodFrame(th, ev, tm, []Value{rb, rb}, finishSetReg, a, false)
 		if err != nil {
@@ -3433,7 +3438,9 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_CONCAT:
 		b := int(uint8(w >> bytecode.PosB))
-		pushed, err := s.concatYieldable(th, &th.framesSlice(s.arena)[ev.ci], ev.base+int(a), b, entryDepth)
+		cf := &th.framesSlice(s.arena)[ev.ci]
+		cf.pc = pc
+		pushed, err := s.concatYieldable(th, cf, ev.base+int(a), b, entryDepth)
 		if err != nil {
 			return coldContinue, pc, err
 		}
@@ -3689,7 +3696,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			for depth := 1; depth <= 16; depth++ {
 				tm := s.getTMByObj(fn, TMCall)
 				if tm.IsNil() {
-					return coldContinue, pc, fmt.Errorf("attempt to call a %s value%s", fn.TypeName(), varInfo(ev.bp.proto, ipc, int(a)))
+					return coldContinue, pc, fmt.Errorf("attempt to call a %s value%s", s.vmTypeName(fn), varInfo(ev.bp.proto, ipc, int(a)))
 				}
 				if depth > 15 {
 					return coldContinue, pc, fmt.Errorf("'__call' chain too long")
@@ -3882,13 +3889,13 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 					return coldReload, 0, nil
 				}
 				if tm.IsNative() && s.asNative(tm).Intrinsic != intrNone {
-					if cerr := s.checkCStackEntry(s.nCcalls + s.countProtectedFrames(th) + 1); cerr != nil {
+					if cerr := s.checkNesting(s.nesting + s.countProtectedFrames(th) + 1); cerr != nil {
 						th.framesSlice(s.arena)[ev.ci].finish = finishNone
 						return coldContinue, pc, cerr
 					}
-					s.nCcalls++
+					s.nesting++
 					subHandled, subPushed, subErr := s.tryDispatchYieldableIntrinsic(th, ev.ci, srcStart, len(cargs), 4, tmExtra, entryDepth)
-					s.nCcalls--
+					s.nesting--
 					if subHandled {
 						if subErr != nil {
 							if !errors.Is(subErr, errYieldSentinel) && th.nframe > ev.ci {
@@ -4548,14 +4555,31 @@ func varInfo(p *bytecode.Proto, pc, reg int) string {
 	return fmt.Sprintf(" (%s '%s')", kind, name)
 }
 
-// objTypeName returns Lua 5.5's human-readable type name, honoring mt.__name and "light userdata" (errors.lua:268-280).
+// objTypeName matches PUC-Rio lauxlib.c:197-208 (luaL_typeerror):
+// checks mt.__name first (for any value with a metatable), then "light userdata",
+// then standard TypeName().
 func (s *State) objTypeName(v Value) string {
-	if v.IsLightUD() {
-		return "light userdata"
-	}
 	if mt := s.getMetatableOf(v); mt != nil {
 		if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
 			return s.asString(nm).Str()
+		}
+	}
+	if v.IsLightUD() {
+		return "light userdata"
+	}
+	return v.TypeName()
+}
+
+// vmTypeName matches PUC-Rio ltm.c:91-100 (luaT_objtypename):
+// honors mt.__name ONLY on tables and full userdata; returns standard TypeName()
+// for all other types (so light userdata is "userdata" and primitive metatables
+// do not override VM type error names).
+func (s *State) vmTypeName(v Value) string {
+	if v.IsTable() || v.IsUserdata() {
+		if mt := s.getMetatableOf(v); mt != nil {
+			if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
+				return s.asString(nm).Str()
+			}
 		}
 	}
 	return v.TypeName()
@@ -4568,10 +4592,10 @@ func (s *State) mmBinError(p *bytecode.Proto, pc int, tm TM, p1, p2 Value, r1, r
 	case TMBand, TMBor, TMBxor, TMShl, TMShr, TMBnot:
 		// Per Lua 5.5.1 ltm.c:156-160: report non-number operand BEFORE "no integer representation".
 		if !p1.IsNumber() {
-			return fmt.Errorf("attempt to perform bitwise operation on a %s value%s", s.objTypeName(p1), varInfo(p, pc, r1))
+			return fmt.Errorf("attempt to perform bitwise operation on a %s value%s", s.vmTypeName(p1), varInfo(p, pc, r1))
 		}
 		if tm != TMBnot && !p2.IsNumber() {
-			return fmt.Errorf("attempt to perform bitwise operation on a %s value%s", s.objTypeName(p2), varInfo(p, pc, r2))
+			return fmt.Errorf("attempt to perform bitwise operation on a %s value%s", s.vmTypeName(p2), varInfo(p, pc, r2))
 		}
 		if _, ok := p1.ToInt(); !ok {
 			return fmt.Errorf("number%s has no integer representation", varInfo(p, pc, r1))
@@ -4581,18 +4605,18 @@ func (s *State) mmBinError(p *bytecode.Proto, pc int, tm TM, p1, p2 Value, r1, r
 				return fmt.Errorf("number%s has no integer representation", varInfo(p, pc, r2))
 			}
 		}
-		return fmt.Errorf("attempt to perform bitwise operation on a %s value%s", s.objTypeName(bad), varInfo(p, pc, badReg))
+		return fmt.Errorf("attempt to perform bitwise operation on a %s value%s", s.vmTypeName(bad), varInfo(p, pc, badReg))
 	default:
 		if p1.IsNumber() {
 			bad = p2
 			badReg = r2
 		}
-		return fmt.Errorf("attempt to perform arithmetic on a %s value%s", s.objTypeName(bad), varInfo(p, pc, badReg))
+		return fmt.Errorf("attempt to perform arithmetic on a %s value%s", s.vmTypeName(bad), varInfo(p, pc, badReg))
 	}
 }
 
 func (s *State) compareError(a, b Value) error {
-	t1, t2 := s.objTypeName(a), s.objTypeName(b)
+	t1, t2 := s.vmTypeName(a), s.vmTypeName(b)
 	if t1 == t2 {
 		return fmt.Errorf("attempt to compare two %s values", t1)
 	}
@@ -4624,10 +4648,7 @@ func (s *State) lessThan(a, b Value) (bool, error) {
 		tm = s.getTMByObj(b, TMLt)
 	}
 	if tm.IsNil() {
-		if a.TypeName() == b.TypeName() {
-			return false, fmt.Errorf("attempt to compare two %s values", a.TypeName())
-		}
-		return false, fmt.Errorf("attempt to compare %s with %s", a.TypeName(), b.TypeName())
+		return false, s.compareError(a, b)
 	}
 	res, err := s.Call(tm, a, b)
 	if err != nil {
@@ -4664,74 +4685,13 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n, entryDepth 
 	if n <= 1 {
 		return false, nil
 	}
-	allSimple := true
-	totalLen := 0
-	var numStrs []string
-	st := th.stackSlice(s.arena)
-	for i := 0; i < n; i++ {
-		v := st[start+i]
-		if v.IsString() {
-			totalLen += len(s.asString(v).Str())
-		} else if v.IsNumber() {
-			ns := s.FormatValue(v)
-			totalLen += len(ns)
-			numStrs = append(numStrs, ns)
-		} else {
-			allSimple = false
-			break
-		}
-	}
-	if allSimple {
-		if totalLen > (1<<30) || (s.memLimit > 0 && int64(totalLen)+48 > s.memLimit-s.MemoryUsage()) {
-			if err := s.checkMem(int64(totalLen) + 48); err != nil {
-				return false, err
-			}
-			st = th.stackSlice(s.arena)
-		}
-		cancelFn := s.nativeCancelFunc()
-		var sb strings.Builder
-		if cancelFn == nil {
-			sb.Grow(totalLen)
-		} else {
-			if totalLen > strCloneCancelChunk {
-				if err := cancelFn(); err != nil {
-					return false, err
-				}
-			}
-			sb.Grow(min(totalLen, strCloneCancelChunk))
-		}
-		copyWork := 0
-		ni := 0
-		for i := 0; i < n; i++ {
-			v := st[start+i]
-			var part string
-			if v.IsString() {
-				part = s.asString(v).Str()
-			} else {
-				part = numStrs[ni]
-				ni++
-			}
-			if err := writeStringWithCancel(&sb, part, cancelFn, &copyWork); err != nil {
-				return false, err
-			}
-		}
-		out := sb.String()
-		ls, err := s.TryIntern(out)
-		if err != nil {
-			return false, err
-		}
-		th.stackSlice(s.arena)[start] = StringValue(ls)
-		if s.gcNeedsCheck() {
-			s.gcCheckStep(start + 1)
-			if s.abortErr != nil {
-				return false, s.abortErr
-			}
-		}
-		return false, nil
-	}
 	return s.concatStep(th, cf, start, start+n-1, entryDepth)
 }
 
+// concatStep implements PUC-Rio lvm.c:690-731 (luaV_concat): right-to-left
+// concatenation that coalesces every contiguous run of string/number operands
+// into a single allocation (avoiding O(K^2 * L) fallback when a leftmost/middle
+// operand uses __concat), with empty-string fast paths and the lvm.c MAX_SIZE overflow check.
 func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int) (bool, error) {
 	cfIdx := th.nframe - 1
 	cancelFn := s.nativeCancelFunc()
@@ -4740,39 +4700,109 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 		lhs := st[cur-1]
 		rhs := st[cur]
 		if (lhs.IsString() || lhs.IsNumber()) && (rhs.IsString() || rhs.IsNumber()) {
-			ls, rs := s.FormatValue(lhs), s.FormatValue(rhs)
-			totalLen := len(ls) + len(rs)
-			if s.memLimit > 0 {
-				if err := s.checkMem(int64(totalLen) + 48); err != nil {
-					return false, err
+			// Empty-string fast paths (lvm.c:699-703,729).
+			if rhs.IsString() && s.asString(rhs).Len == 0 {
+				if lhs.IsNumber() {
+					interned, err := s.TryIntern(s.FormatValue(lhs))
+					if err != nil {
+						return false, err
+					}
+					st = th.stackSlice(s.arena)
+					st[cur-1] = StringValue(interned)
 				}
+				st[cur] = NilValue()
+				cur--
+				continue
 			}
-			var joined string
-			if cancelFn != nil && totalLen > strCloneCancelChunk {
-				var sb strings.Builder
-				work := 0
-				if err := writeStringWithCancel(&sb, ls, cancelFn, &work); err != nil {
+			if lhs.IsString() && s.asString(lhs).Len == 0 {
+				if rhs.IsNumber() {
+					interned, err := s.TryIntern(s.FormatValue(rhs))
+					if err != nil {
+						return false, err
+					}
+					st = th.stackSlice(s.arena)
+					st[cur-1] = StringValue(interned)
+				} else {
+					st[cur-1] = rhs
+				}
+				st[cur] = NilValue()
+				cur--
+				continue
+			}
+			// Coalesce the full contiguous string/number run [runStart..cur] (lvm.c:704-727).
+			runStart := cur - 1
+			for runStart > start {
+				v := st[runStart-1]
+				if !v.IsString() && !v.IsNumber() {
+					break
+				}
+				runStart--
+			}
+			var totalLen int64
+			var numStrs []string
+			for i := runStart; i <= cur; i++ {
+				v := st[i]
+				var partLen int64
+				if v.IsString() {
+					partLen = int64(s.asString(v).Len)
+				} else {
+					ns := s.FormatValue(v)
+					partLen = int64(len(ns))
+					numStrs = append(numStrs, ns)
+				}
+				// lvm.c:715-716: l >= MAX_SIZE - sizeof(TString) - tl.
+				if partLen >= int64(math.MaxInt)-int64(luaStringHeaderSize)-totalLen {
+					return false, errStringLengthOverflow
+				}
+				totalLen += partLen
+			}
+			if s.memLimit > 0 && totalLen+int64(luaStringHeaderSize) > s.memLimit-s.MemoryUsage() {
+				if err := s.checkMem(totalLen + int64(luaStringHeaderSize)); err != nil {
 					return false, err
 				}
-				if err := writeStringWithCancel(&sb, rs, cancelFn, &work); err != nil {
-					return false, err
-				}
-				joined = sb.String()
+				st = th.stackSlice(s.arena)
+			}
+			var sb strings.Builder
+			tLen := int(totalLen)
+			if cancelFn == nil {
+				sb.Grow(tLen)
 			} else {
-				joined = ls + rs
+				if tLen > strCloneCancelChunk {
+					if err := cancelFn(); err != nil {
+						return false, err
+					}
+				}
+				sb.Grow(min(tLen, strCloneCancelChunk))
 			}
-			interned, err := s.TryIntern(joined)
+			copyWork := 0
+			ni := 0
+			for i := runStart; i <= cur; i++ {
+				v := st[i]
+				var part string
+				if v.IsString() {
+					part = s.asString(v).Str()
+				} else {
+					part = numStrs[ni]
+					ni++
+				}
+				if err := writeStringWithCancel(&sb, part, cancelFn, &copyWork); err != nil {
+					return false, err
+				}
+			}
+			interned, err := s.TryIntern(sb.String())
 			if err != nil {
 				return false, err
 			}
-			th.stackSlice(s.arena)[cur-1] = StringValue(interned)
+			st = th.stackSlice(s.arena)
+			st[runStart] = StringValue(interned)
+			fillNil(st[runStart+1 : cur+1])
 			if s.gcNeedsCheck() {
-				s.gcCheckStep(cur)
+				s.gcCheckStep(runStart + 1)
 				if s.abortErr != nil {
 					return false, s.abortErr
 				}
 			}
-			cur--
+			cur = runStart
 			continue
 		}
 		tm := s.getTMByObj(lhs, TMConcat)
@@ -4781,10 +4811,21 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 		}
 		if tm.IsNil() {
 			bad := lhs
+			badSlot := cur - 1
 			if lhs.IsString() || lhs.IsNumber() {
 				bad = rhs
+				badSlot = cur
 			}
-			return false, fmt.Errorf("attempt to concatenate a %s value", bad.TypeName())
+			var info string
+			if cl := s.frameClosure(cf); cl != nil {
+				p := s.boundProtoOf(cl).proto
+				errPC := cf.pc - 1
+				if errPC < 0 {
+					errPC = 0
+				}
+				info = varInfo(p, errPC, badSlot-cf.base)
+			}
+			return false, fmt.Errorf("attempt to concatenate a %s value%s", s.vmTypeName(bad), info)
 		}
 		cargs := []Value{lhs, rhs}
 		var extraDepth uint8
@@ -4794,9 +4835,9 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 				callTM := s.getTMByObj(curTM, TMCall)
 				if callTM.IsNil() {
 					if depth == 1 {
-						return false, fmt.Errorf("attempt to call a %s value (metamethod 'concat')", curTM.TypeName())
+						return false, fmt.Errorf("attempt to call a %s value (metamethod 'concat')", s.vmTypeName(curTM))
 					}
-					return false, fmt.Errorf("attempt to call a %s value", curTM.TypeName())
+					return false, fmt.Errorf("attempt to call a %s value", s.vmTypeName(curTM))
 				}
 				if depth > 15 {
 					return false, fmt.Errorf("'__call' chain too long")
@@ -4868,6 +4909,10 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 				if th.nframe > cfIdx {
 					th.framesSlice(s.arena)[cfIdx].finish = finishNone
 				}
+				st = th.stackSlice(s.arena)
+				if slot+1+len(cargs) <= len(st) {
+					fillNil(st[slot : slot+1+len(cargs)])
+				}
 				th.top = slot
 				return false, ierr
 			}
@@ -4877,6 +4922,10 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 			th.framesSlice(s.arena)[cfIdx].finish = finishNone
 			st = th.stackSlice(s.arena)
 			st[cur-1] = st[slot]
+			st[cur] = NilValue()
+			if slot+1+len(cargs) <= len(st) {
+				fillNil(st[slot : slot+1+len(cargs)])
+			}
 			th.top = slot
 			if s.gcNeedsCheck() {
 				s.gcCheckStep(cur)
@@ -4902,6 +4951,10 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 			th.yieldNativeFn = tm
 			return false, errYieldSentinel
 		}
+		st = th.stackSlice(s.arena)
+		if slot+1+len(cargs) <= len(st) {
+			fillNil(st[slot : slot+1+len(cargs)])
+		}
 		th.top = slot
 		if err != nil {
 			if !errors.Is(err, errCoroCloseSelf) {
@@ -4910,10 +4963,11 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 			return false, err
 		}
 		if len(res) > 0 {
-			th.stackSlice(s.arena)[cur-1] = res[0]
+			st[cur-1] = res[0]
 		} else {
-			th.stackSlice(s.arena)[cur-1] = NilValue()
+			st[cur-1] = NilValue()
 		}
+		st[cur] = NilValue()
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(cur)
 			if s.abortErr != nil {

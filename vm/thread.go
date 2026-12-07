@@ -196,7 +196,7 @@ type Thread struct {
 	yieldedNative      bool     // true if suspended inside a native call (for HookMaskRet on resume)
 	hookYielded        bool     // true while suspended via CIST_HOOKYIELD (cleared on resumed instruction)
 	inHook             bool
-	inCCallback        bool // true while a native callee is running directly inside callOnThread
+	inNativeCallback        bool // true while a native callee is running directly inside callOnThread
 	suppressHook       bool // true inside __gc finalizers (matching L->allowhook = 0 without clobbering hookMask)
 	inErrHandler       bool // true while running xpcall message handler (allows extra frame headroom)
 	closing            bool // true while coroutine.close(co) is actively closing TBC vars on co

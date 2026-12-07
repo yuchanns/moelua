@@ -906,7 +906,7 @@ func (si *stringInterner) tryIntern(s string) (*LuaString, error) {
 		si.nuse++
 		return ls, nil
 	}
-	if int64(len(s)) >= math.MaxInt64-int64(luaStringHeaderSize) {
+	if int64(len(s)) >= int64(math.MaxInt)-int64(luaStringHeaderSize) {
 		return nil, errBlockTooBig
 	}
 	total := luaStringHeaderSize + len(s)

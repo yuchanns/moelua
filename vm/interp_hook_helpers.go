@@ -188,7 +188,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		if !ok || hfn == nil {
 			return nil
 		}
-		if s.nCcalls >= maxCCalls {
+		if s.nesting >= maxNesting {
 			return &LuaError{Val: StringValue(s.intern.Intern("C stack overflow"))}
 		}
 		savedTop := th.top
@@ -202,7 +202,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 				}
 			}
 		}
-		s.nCcalls++
+		s.nesting++
 		th.inHook = true
 		keepInHook := false
 		defer func() {
@@ -210,7 +210,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 			if !keepInHook {
 				th.inHook = false
 			}
-			s.nCcalls--
+			s.nesting--
 		}()
 		err := hfn(s, th, event, line)
 		if th.nframe > savedNFrame {

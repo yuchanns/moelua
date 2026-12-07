@@ -20,7 +20,7 @@ func (s *State) checkStringArg(args []Value, idx int, fnName string) (string, er
 	if v.IsNumber() {
 		return s.FormatValue(v), nil
 	}
-	return "", fmt.Errorf("bad argument #%d to '%s' (string expected, got %s)", idx+1, fnName, v.TypeName())
+	return "", fmt.Errorf("bad argument #%d to '%s' (string expected, got %s)", idx+1, fnName, s.objTypeName(v))
 }
 
 func captureToValue(s *State, c luastdlib.CaptureVal, srcLen int) (Value, error) {
@@ -290,12 +290,9 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	repl := args[2]
 	maxRepl := -1
 	if len(args) >= 4 && !args[3].IsNil() {
-		iv, ok, err := s.coerceInt(args[3])
+		iv, err := s.checkIntArg(args[3], 4, "gsub")
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #4 to 'gsub' (number expected)")
 		}
 		if iv < 0 {
 			maxRepl = 0
@@ -383,7 +380,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 			return "", false, fmt.Errorf("invalid replacement value (a %s)", res[0].TypeName())
 		}, maxRepl, cancelFn, checkSize)
 	default:
-		return nil, fmt.Errorf("bad argument #3 to 'gsub' (string/function/table expected, got %s)", repl.TypeName())
+		return nil, fmt.Errorf("bad argument #3 to 'gsub' (string/function/table expected, got %s)", s.objTypeName(repl))
 	}
 	if err != nil {
 		return nil, err
@@ -422,21 +419,13 @@ func nativeStringPack(s *State, args []Value) ([]Value, error) {
 			pargs[i] = luastdlib.PackValue{Kind: ^luastdlib.PackKind(0)}
 		}
 	}
-	if err := s.preCoercePackArgs(fmtStr, pargs); err != nil {
-		return nil, err
-	}
 	var checkSize func(int64) error
 	if s.memLimit > 0 {
 		checkSize = func(n int64) error {
 			return s.checkMem(n + 48)
 		}
 	}
-	var res string
-	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
-		res, err = s.packWithCancel(fmtStr, checkSize, cancelFn, pargs)
-	} else {
-		res, err = luastdlib.PackWithControls(fmtStr, checkSize, nil, pargs...)
-	}
+	res, err := luastdlib.PackWithControls(fmtStr, checkSize, s.nativeCancelFunc(), pargs...)
 	if err != nil {
 		return nil, err
 	}
@@ -458,30 +447,24 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 	}
 	initPos := int64(1)
 	if len(args) >= 3 && !args[2].IsNil() {
-		var ok bool
-		initPos, ok, err = s.coerceInt(args[2])
+		initPos, err = s.checkIntArg(args[2], 3, "unpack")
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'unpack' (number expected)")
 		}
 	}
 	// Pass 1: validate format/data and count decoded outputs with zero slice allocations,
 	// enforcing memLimit and cancellation controls before allocating any result storage.
 	cancelFn := s.nativeCancelFunc()
 	runUnpack := func(emit func(luastdlib.PackValue) error) (int64, error) {
-		if cancelFn != nil {
-			return unpackEachWithCancel(fmtStr, data, initPos, cancelFn, emit)
-		}
-		return luastdlib.UnpackEachWithCancel(fmtStr, data, initPos, nil, emit)
+		return luastdlib.UnpackEachWithCancel(fmtStr, data, initPos, cancelFn, emit)
 	}
+	maxUnpackRes := int64(s.availableReturnSlots())
 	var count int64
 	var strBytes int64
 	nextPos, err := runUnpack(func(pv luastdlib.PackValue) error {
 		count++
-		if count > 1_000_000 {
-			return fmt.Errorf("too many results to unpack")
+		if count+1 > maxUnpackRes {
+			return fmt.Errorf("stack overflow (too many results)")
 		}
 		if s.memLimit > 0 {
 			checkNow := (count & 63) == 0
@@ -608,20 +591,9 @@ func nativeStringPackSize(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	cancelFn := s.nativeCancelFunc()
-	if cancelFn != nil {
-		if nul, cerr := indexByteWithCancel(fmtStr, 0, cancelFn); cerr != nil {
-			return nil, cerr
-		} else if nul >= 0 {
-			fmtStr = fmtStr[:nul]
-		}
-	}
-	sz, err := luastdlib.PackSizeWithCancel(fmtStr, cancelFn)
+	sz, err := luastdlib.PackSizeWithCancel(fmtStr, s.nativeCancelFunc())
 	if err != nil {
-		if isUncatchableErr(err) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("bad argument #1 to 'packsize' (%s)", err.Error())
+		return nil, err
 	}
 	return []Value{IntValue(sz)}, nil
 }
@@ -631,9 +603,16 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	hasStrSpec, err := containsByteWithCancel(fmtStr, 's', s.nativeCancelFunc())
+	cancelFn := s.nativeCancelFunc()
+	hasStrSpec, err := containsByteWithCancel(fmtStr, 's', cancelFn)
 	if err != nil {
 		return nil, err
+	}
+	if !hasStrSpec {
+		hasStrSpec, err = containsByteWithCancel(fmtStr, 'q', cancelFn)
+		if err != nil {
+			return nil, err
+		}
 	}
 	fargs := make([]luastdlib.FormatArg, len(args)-1)
 	for i, a := range args[1:] {
@@ -666,9 +645,6 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 		default:
 			fargs[i] = luastdlib.FormatArg{Kind: luastdlib.ArgPointer, Ptr: s.valueAddr(a), ToString: lazyToStr}
 		}
-	}
-	if err := s.preCoerceFormatArgs(fmtStr, fargs); err != nil {
-		return nil, err
 	}
 	var bufTracked int64
 	defer func() {
@@ -725,12 +701,9 @@ func nativeUTF8Char(s *State, args []Value) ([]Value, error) {
 				return nil, err
 			}
 		}
-		cp, ok, err := s.coerceInt(a)
+		cp, err := s.checkIntArg(a, i+1, "utf8.char")
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #%d to 'utf8.char' (number expected)", i+1)
 		}
 		cps[i] = cp
 	}
@@ -752,36 +725,54 @@ func nativeUTF8Codepoint(s *State, args []Value) ([]Value, error) {
 	}
 	i := int64(1)
 	if len(args) >= 2 && !args[1].IsNil() {
-		var ok bool
-		i, ok, err = s.coerceInt(args[1])
+		i, err = s.checkIntArg(args[1], 2, "codepoint")
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #2 to 'codepoint'")
 		}
 	}
 	j := i
 	if len(args) >= 3 && !args[2].IsNil() {
-		var ok bool
-		j, ok, err = s.coerceInt(args[2])
+		j, err = s.checkIntArg(args[2], 3, "codepoint")
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'codepoint'")
-		}
 	}
 	lax := len(args) >= 4 && !args[3].IsFalsy()
+	// Match PUC-Rio lutf8lib.c:122-135: validate bounds and check byte-span stack
+	// capacity BEFORE UTF-8 decoding (INT_MAX -> "string slice too long",
+	// luaL_checkstack -> "stack overflow (string slice too long)").
+	uPosRel := func(pos int64, length int) int64 {
+		if pos >= 0 {
+			return pos
+		}
+		if uint64(0)-uint64(pos) > uint64(length) {
+			return 0
+		}
+		return int64(length) + pos + 1
+	}
+	posi := uPosRel(i, len(str))
+	pose := uPosRel(j, len(str))
+	if posi < 1 {
+		return nil, fmt.Errorf("bad argument #2 to 'codepoint' (out of bounds)")
+	}
+	if pose > int64(len(str)) {
+		return nil, fmt.Errorf("bad argument #3 to 'codepoint' (out of bounds)")
+	}
+	if posi > pose {
+		return nil, nil
+	}
+	if pose-posi >= math.MaxInt32 {
+		return nil, fmt.Errorf("string slice too long")
+	}
+	if span := pose - posi + 1; span > int64(s.availableReturnSlots()) {
+		return nil, fmt.Errorf("stack overflow (string slice too long)")
+	}
 	// Pass 1: validate UTF-8 and count codepoints with zero allocations, stopping early
 	// before any slice allocation if the final []Value result would exceed memLimit.
 	cancelFn := s.nativeCancelFunc()
 	var count int64
 	if err := luastdlib.CodepointEach(str, i, j, lax, func(_ int64) error {
 		count++
-		if count > 1_000_000 {
-			return fmt.Errorf("string slice too long")
-		}
 		if cancelFn != nil && (count&1023) == 0 {
 			if cerr := cancelFn(); cerr != nil {
 				return cerr
@@ -827,24 +818,16 @@ func nativeUTF8Len(s *State, args []Value) ([]Value, error) {
 	}
 	i := int64(1)
 	if len(args) >= 2 && !args[1].IsNil() {
-		var ok bool
-		i, ok, err = s.coerceInt(args[1])
+		i, err = s.checkIntArg(args[1], 2, "len")
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #2 to 'len'")
 		}
 	}
 	j := int64(-1)
 	if len(args) >= 3 && !args[2].IsNil() {
-		var ok bool
-		j, ok, err = s.coerceInt(args[2])
+		j, err = s.checkIntArg(args[2], 3, "len")
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'len'")
 		}
 	}
 	lax := len(args) >= 4 && !args[3].IsFalsy()
@@ -875,6 +858,8 @@ func makeUTF8CodesIterFn(lax bool) func(*State, []Value) ([]Value, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Match PUC-Rio lutf8lib.c:234: lua_tointeger(L, 2) treats non-integer
+		// control values as 0 instead of raising an error.
 		pos := int64(0)
 		if len(iargs) >= 2 && !iargs[1].IsNil() {
 			var ok bool
@@ -883,7 +868,7 @@ func makeUTF8CodesIterFn(lax bool) func(*State, []Value) ([]Value, error) {
 				return nil, err
 			}
 			if !ok {
-				return nil, fmt.Errorf("bad argument #2 to 'codes' (number expected)")
+				pos = 0
 			}
 		}
 		nextPos, cp, ok, err := luastdlib.NextWithCancel(sv, pos, lax, s.nativeCancelFunc())
@@ -930,26 +915,20 @@ func nativeUTF8Offset(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	if len(args) < 2 {
-		return nil, fmt.Errorf("bad argument #2 to 'offset' (number expected)")
+		return nil, fmt.Errorf("bad argument #2 to 'offset' (number expected, got no value)")
 	}
-	n, ok, err := s.coerceInt(args[1])
+	n, err := s.checkIntArg(args[1], 2, "offset")
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #2 to 'offset' (number expected)")
 	}
 	i := int64(1)
 	if n < 0 {
 		i = int64(len(str)) + 1
 	}
 	if len(args) >= 3 && !args[2].IsNil() {
-		i, ok, err = s.coerceInt(args[2])
+		i, err = s.checkIntArg(args[2], 3, "offset")
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'offset' (number expected)")
 		}
 	}
 	start, end, found, err := luastdlib.OffsetWithCancel(str, n, i, s.nativeCancelFunc())

@@ -61,9 +61,9 @@ func (s *State) resetAndCloseThread(co *Thread) (errVal Value, hasErr bool, errI
 	if cur := s.cur(); cur != nil && cur != co {
 		parentProt = s.countProtectedFrames(cur)
 	}
-	s.nCcalls += parentProt
+	s.nesting += parentProt
 	errVal, hasErr, _, errIsMem = co.closeAllSyncWithKind(s, 0, errVal, hasInitErr, errIsMem)
-	s.nCcalls -= parentProt
+	s.nesting -= parentProt
 	co.nny--
 	co.closing = false
 	co.status = ThreadDead
@@ -92,14 +92,14 @@ func (s *State) Resume(co *Thread, args ...Value) ([]Value, bool, error) {
 	if !s.ownsThread(co) {
 		return nil, false, fmt.Errorf("cannot resume thread belonging to another State")
 	}
-	if s.nCcalls == 0 {
+	if s.nesting == 0 {
 		s.abortErr = nil
 	}
 	ok, res, uerr := s.resumeThread(co, args)
 	if uerr == nil && s.abortErr != nil {
 		uerr = s.abortErr
 	}
-	if s.nCcalls == 0 {
+	if s.nesting == 0 {
 		s.abortErr = nil
 	}
 	if uerr != nil {
@@ -132,12 +132,12 @@ func (s *State) CloseThread(co *Thread) error {
 		}
 		return fmt.Errorf("cannot close a running coroutine from Go")
 	case "dead", "suspended":
-		if s.nCcalls == 0 {
+		if s.nesting == 0 {
 			s.abortErr = nil
 		}
 		errVal, hasErr, errIsMem, uerr := s.resetAndCloseThread(co)
 		if uerr != nil {
-			if s.nCcalls == 0 {
+			if s.nesting == 0 {
 				s.abortErr = nil
 			}
 			return uerr
@@ -257,7 +257,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 	if parent != nil {
 		parentProt = s.countProtectedFrames(parent)
 	}
-	if s.nCcalls+parentProt >= maxCCalls {
+	if s.nesting+parentProt >= maxNesting {
 		return false, []Value{StringValue(s.intern.Intern("C stack overflow"))}, nil
 	}
 	if s.ctx != nil {
@@ -272,9 +272,9 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 	co.lastErrNative = NilValue()
 	s.setCur(co)
 	inc := 1 + parentProt
-	s.nCcalls += inc
+	s.nesting += inc
 	defer func() {
-		s.nCcalls -= inc
+		s.nesting -= inc
 		co.setCallerThread(s, nil)
 		s.setCur(parent)
 		parent.status = parentStatus
@@ -402,13 +402,13 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 						goto runCoro
 					}
 					if tm.IsNative() && s.asNative(tm).Intrinsic != intrNone {
-						if cerr := s.checkCStackEntry(s.nCcalls + s.countProtectedFrames(co) + 1); cerr != nil {
+						if cerr := s.checkNesting(s.nesting + s.countProtectedFrames(co) + 1); cerr != nil {
 							co.stackSlice(s.arena)[0] = NilValue()
 							return s.failCoroDead(co, cerr)
 						}
-						s.nCcalls++
+						s.nesting++
 						subHandled, subPushed, subErr := s.tryDispatchYieldableIntrinsic(co, -1, 0, len(cargs), 4, tmExtra, 0)
-						s.nCcalls--
+						s.nesting--
 						if subHandled {
 							if subErr != nil {
 								if errors.Is(subErr, errYieldSentinel) {

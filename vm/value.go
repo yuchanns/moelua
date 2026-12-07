@@ -860,3 +860,82 @@ func (s *State) FormatValue(v Value) string {
 		return fmt.Sprintf("userdata: 0x%x", s.valueAddr(v))
 	}
 }
+
+// coerceFloat converts an int, float, or numeric string Value to float64 (matching lua_tonumberx),
+// polling execution controls when parsing long numeral strings.
+func (s *State) coerceFloat(v Value) (float64, bool, error) {
+	if v.IsFloat() {
+		return v.Float(), true, nil
+	}
+	if v.IsInt() {
+		return float64(v.Int()), true, nil
+	}
+	if v.IsString() {
+		iv, fv, isInt, ok, err := luastdlib.StrToNumWithCancel(s.asString(v).Str(), s.nativeCancelFunc())
+		if err != nil {
+			return 0, false, err
+		}
+		if !ok {
+			return 0, false, nil
+		}
+		if isInt {
+			return float64(iv), true, nil
+		}
+		return fv, true, nil
+	}
+	return 0, false, nil
+}
+
+// coerceInt converts an int, exact-integer float, or numeric string Value to int64
+// (matching lua_tointegerx), polling execution controls when parsing long numeral strings.
+func (s *State) coerceInt(v Value) (int64, bool, error) {
+	if v.IsInt() {
+		return v.Int(), true, nil
+	}
+	if v.IsFloat() {
+		i, ok := FloatToIntExact(v.Float())
+		return i, ok, nil
+	}
+	if v.IsString() {
+		iv, fv, isInt, ok, err := luastdlib.StrToNumWithCancel(s.asString(v).Str(), s.nativeCancelFunc())
+		if err != nil {
+			return 0, false, err
+		}
+		if !ok {
+			return 0, false, nil
+		}
+		if isInt {
+			return iv, true, nil
+		}
+		i, ok := FloatToIntExact(fv)
+		return i, ok, nil
+	}
+	return 0, false, nil
+}
+
+// coerceIntKind is like coerceInt, also reporting whether v was a numeric value/string
+// without an exact integer representation.
+func (s *State) coerceIntKind(v Value) (val int64, ok bool, nonIntNum bool, err error) {
+	if v.IsInt() {
+		return v.Int(), true, false, nil
+	}
+	if v.IsFloat() {
+		i, iok := FloatToIntExact(v.Float())
+		return i, iok, !iok, nil
+	}
+	if v.IsString() {
+		iv, fv, isInt, nok, serr := luastdlib.StrToNumWithCancel(s.asString(v).Str(), s.nativeCancelFunc())
+		if serr != nil {
+			return 0, false, false, serr
+		}
+		if !nok {
+			return 0, false, false, nil
+		}
+		if isInt {
+			return iv, true, false, nil
+		}
+		i, iok := FloatToIntExact(fv)
+		return i, iok, !iok, nil
+	}
+	return 0, false, false, nil
+}

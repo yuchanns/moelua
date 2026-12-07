@@ -327,7 +327,7 @@ func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool
 			return false
 		}
 		if n > 1_000_000 {
-			lMessage(progName, "too many arguments to script")
+			lMessage(progName, "stack overflow (too many arguments to script)")
 			return false
 		}
 		if n > 0 {

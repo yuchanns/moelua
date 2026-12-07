@@ -132,7 +132,7 @@ func scanFormatSpec(fmtStr string, start int) (form string, nextPos int, err err
 	return "%" + fmtStr[start:p], p, nil
 }
 
-func formatArgToInt(arg FormatArg, argIdx int) (int64, error) {
+func formatArgToInt(arg FormatArg, argIdx int, cancelFn func() error) (int64, error) {
 	switch arg.Kind {
 	case ArgInt:
 		return arg.Int, nil
@@ -142,35 +142,43 @@ func formatArgToInt(arg FormatArg, argIdx int) (int64, error) {
 		}
 		return 0, fmt.Errorf("bad argument #%d to 'format' (number has no integer representation)", argIdx)
 	case ArgString:
-		if i, ok := StrToInt(arg.Str); ok {
+		iv, fv, isInt, ok, err := StrToNumWithCancel(arg.Str, cancelFn)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
+		}
+		if isInt {
+			return iv, nil
+		}
+		if i, ok := floatToInt(fv); ok {
 			return i, nil
 		}
-		if f, ok := StrToFloat(arg.Str); ok {
-			if i, ok := floatToInt(f); ok {
-				return i, nil
-			}
-			return 0, fmt.Errorf("bad argument #%d to 'format' (number has no integer representation)", argIdx)
-		}
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
+		return 0, fmt.Errorf("bad argument #%d to 'format' (number has no integer representation)", argIdx)
 	default:
 		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
 	}
 }
 
-func formatArgToFloat(arg FormatArg, argIdx int) (float64, error) {
+func formatArgToFloat(arg FormatArg, argIdx int, cancelFn func() error) (float64, error) {
 	switch arg.Kind {
 	case ArgFloat:
 		return arg.Flt, nil
 	case ArgInt:
 		return float64(arg.Int), nil
 	case ArgString:
-		if i, f, isInt, ok := StrToNum(arg.Str); ok {
-			if isInt {
-				return float64(i), nil
-			}
-			return f, nil
+		iv, fv, isInt, ok, err := StrToNumWithCancel(arg.Str, cancelFn)
+		if err != nil {
+			return 0, err
 		}
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
+		if !ok {
+			return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
+		}
+		if isInt {
+			return float64(iv), nil
+		}
+		return fv, nil
 	default:
 		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
 	}
@@ -659,6 +667,13 @@ func addLiteral(b *strings.Builder, arg FormatArg, argIdx int, checkCancel func(
 		}
 		return nil
 	case ArgBool:
+		if arg.ToString != nil {
+			s, err := arg.ToString()
+			if err != nil {
+				return err
+			}
+			return writeStringChunked(b, s, checkCancel)
+		}
 		if arg.Bool {
 			b.WriteString("true")
 		} else {
@@ -666,6 +681,13 @@ func addLiteral(b *strings.Builder, arg FormatArg, argIdx int, checkCancel func(
 		}
 		return nil
 	case ArgNil:
+		if arg.ToString != nil {
+			s, err := arg.ToString()
+			if err != nil {
+				return err
+			}
+			return writeStringChunked(b, s, checkCancel)
+		}
 		b.WriteString("nil")
 		return nil
 	default:
@@ -768,7 +790,7 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 			if err != nil {
 				return "", err
 			}
-			n, err := formatArgToInt(arg, argNum)
+			n, err := formatArgToInt(arg, argNum, cancelFn)
 			if err != nil {
 				return "", err
 			}
@@ -778,11 +800,11 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 			writePadded(&b, "", string([]byte{byte(n)}), pf.width, pf.flagMinus, false)
 
 		case 'd', 'i':
-			pf, err := checkAndParseFormat(form, fmtFlagsI, true)
+			n, err := formatArgToInt(arg, argNum, cancelFn)
 			if err != nil {
 				return "", err
 			}
-			n, err := formatArgToInt(arg, argNum)
+			pf, err := checkAndParseFormat(form, fmtFlagsI, true)
 			if err != nil {
 				return "", err
 			}
@@ -792,11 +814,11 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 			formatInteger(&b, pf, n)
 
 		case 'u':
-			pf, err := checkAndParseFormat(form, fmtFlagsU, true)
+			n, err := formatArgToInt(arg, argNum, cancelFn)
 			if err != nil {
 				return "", err
 			}
-			n, err := formatArgToInt(arg, argNum)
+			pf, err := checkAndParseFormat(form, fmtFlagsU, true)
 			if err != nil {
 				return "", err
 			}
@@ -806,11 +828,11 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 			formatInteger(&b, pf, n)
 
 		case 'o', 'x', 'X':
-			pf, err := checkAndParseFormat(form, fmtFlagsX, true)
+			n, err := formatArgToInt(arg, argNum, cancelFn)
 			if err != nil {
 				return "", err
 			}
-			n, err := formatArgToInt(arg, argNum)
+			pf, err := checkAndParseFormat(form, fmtFlagsX, true)
 			if err != nil {
 				return "", err
 			}
@@ -824,7 +846,7 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 			if err != nil {
 				return "", err
 			}
-			f, err := formatArgToFloat(arg, argNum)
+			f, err := formatArgToFloat(arg, argNum, cancelFn)
 			if err != nil {
 				return "", err
 			}
@@ -834,11 +856,11 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 			formatHexFloat(&b, pf, f)
 
 		case 'f', 'e', 'E', 'g', 'G':
-			pf, err := checkAndParseFormat(form, fmtFlagsF, true)
+			f, err := formatArgToFloat(arg, argNum, cancelFn)
 			if err != nil {
 				return "", err
 			}
-			f, err := formatArgToFloat(arg, argNum)
+			pf, err := checkAndParseFormat(form, fmtFlagsF, true)
 			if err != nil {
 				return "", err
 			}
@@ -892,6 +914,11 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 			}
 			if err := addLiteral(&b, arg, argNum, cancelFn); err != nil {
 				return "", err
+			}
+			if checkSize != nil {
+				if err := checkSize(int64(b.Len())); err != nil {
+					return "", err
+				}
 			}
 
 		case 's':

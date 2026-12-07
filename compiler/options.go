@@ -22,8 +22,8 @@ type config struct {
 	hasSkipHeaderOpt bool
 	checkMem         func(int64) error
 	cancelFn         func() error
-	enterCCall       func() error
-	leaveCCall       func()
+	enterNesting     func() error
+	leaveNesting     func()
 }
 
 // Option configures compilation behavior.
@@ -75,14 +75,14 @@ func WithCancel(fn func() error) Option {
 	}
 }
 
-// WithCCallCheck registers optional enter/leave callbacks invoked around each
-// syntactic nesting level (matching PUC-Rio lparser.c:570 enterlevel/leavelevel
-// sharing L->nCcalls with the VM). When set, an error returned by enter aborts
-// compilation with that exact error (e.g. bare "C stack overflow").
-func WithCCallCheck(enter func() error, leave func()) Option {
+// WithNestingCheck installs enter/leave hooks run around each syntactic nesting
+// level, so parsing shares the caller's nesting budget (as lparser.c enterlevel
+// shares L->nCcalls with the VM). An error from enter aborts compilation with
+// that exact error, e.g. "C stack overflow".
+func WithNestingCheck(enter func() error, leave func()) Option {
 	return func(c *config) {
-		c.enterCCall = enter
-		c.leaveCCall = leave
+		c.enterNesting = enter
+		c.leaveNesting = leave
 	}
 }
 

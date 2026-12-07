@@ -282,8 +282,11 @@ func (c *Collector) IsRunning() bool { return c.running }
 // Stop pauses automatic GC steps.
 func (c *Collector) Stop() { c.running = false }
 
-// Restart resumes automatic GC steps.
-func (c *Collector) Restart() { c.running = true }
+// Restart resumes automatic GC steps and resets accumulated debt (lapi.c:1184-1187).
+func (c *Collector) Restart() {
+	c.debt = 0
+	c.running = true
+}
 
 // IsEmergency reports whether the collector is currently inside an emergency GC cycle.
 func (c *Collector) IsEmergency() bool { return c.emergency }
