@@ -201,6 +201,7 @@ type Thread struct {
 	inErrHandler       bool // true while running xpcall message handler (allows extra frame headroom)
 	closing            bool // true while coroutine.close(co) is actively closing TBC vars on co
 	nextFrameFinalizer bool // consumed by next pushLuaFrame to tag __gc finalizer frame (CIST_FIN)
+	errIsMem           bool // true when co.errObj originated from a memory error (LUA_ERRMEM)
 }
 
 // Hook mask bits matching Lua 5.5 lua.h.
@@ -215,9 +216,32 @@ func (th *Thread) hasHook() bool {
 	return !th.hook.IsNil() || th.hostHookRef != arena.NullGoHandle
 }
 
+// inheritHook copies hook configuration from parent onto a newly created coroutine
+// (matching PUC-Rio lstate.c:291-294 lua_newthread). Lua hooks copy the hookf sentinel
+// (th.hook) without copying registry._HOOKKEY[parent], while HostHookFunc allocates
+// an independent GoRefs handle so parent and child lifetimes remain decoupled.
+func (th *Thread) inheritHook(s *State, parent *Thread) {
+	if parent == nil {
+		return
+	}
+	th.hookMask = parent.hookMask
+	th.baseHookCount = parent.baseHookCount
+	th.hookCount = parent.baseHookCount
+	th.hook = parent.hook
+	if parent.hostHookRef != arena.NullGoHandle && s.goRefs != nil {
+		if raw, ok := s.goRefs.Get(parent.hostHookRef); ok {
+			if fn, ok := raw.(HostHookFunc); ok && fn != nil {
+				th.hostHookRef = s.goRefs.Alloc(fn)
+			}
+		}
+	}
+}
+
 const (
 	defaultFrameCap = 32
-	maxStackSlots   = 2_000_000
+	luaMaxStack     = 1_000_000                // LUAI_MAXSTACK (luaconf.h:703)
+	stackErrSpace   = 200                      // STACKERRSPACE (ldo.c:182)
+	maxStackSlots   = luaMaxStack + stackSlack // usable slots + register-window slack
 )
 
 func arenaRoundedBytes(n int) int64 {
@@ -454,6 +478,9 @@ func (th *Thread) ensureFrameCap(s *State, need, limit int) error {
 		return nil
 	}
 	if need > limit {
+		if th.inErrHandler {
+			return &LuaError{Val: StringValue(s.intern.Intern("error in error handling")), isErrErr: true}
+		}
 		return fmt.Errorf("stack overflow")
 	}
 	newCap := th.framesCap * 2
@@ -616,10 +643,13 @@ func (th *Thread) ensureStack(s *State, need int) error {
 	}
 	limit := maxStackSlots
 	if th.inErrHandler {
-		limit = maxStackSlots + 8192
+		limit = maxStackSlots + stackErrSpace
 	}
 	if need < 0 || need+stackSlack > limit {
-		return fmt.Errorf("stack overflow")
+		if th.inErrHandler {
+			return &LuaError{Val: StringValue(s.intern.Intern("error in error handling")), isErrErr: true}
+		}
+		return errStackOverflow
 	}
 	newSize := th.stackLen * 2
 	if newSize < 128 {
@@ -931,13 +961,23 @@ func (th *Thread) discardTBCAtOrAbove(s *State, level int) {
 
 // closeAllSync closes upvalues and all <close> variables >= level synchronously (used on unwind/close).
 func (th *Thread) closeAllSync(s *State, level int, errVal Value, hasErr bool) (Value, bool, bool) {
-	ev, he, raised, _ := th.closeAllSyncWithKind(s, level, errVal, hasErr, false)
+	ev, he, raised, _, _ := th.closeAllSyncWithXP(s, level, errVal, hasErr, false, false, -1)
 	return ev, he, raised
 }
 
 // closeAllSyncWithKind closes upvalues and all <close> variables >= level synchronously,
 // also tracking whether the resulting error is a memory error (matching ldo.c:luaD_closeprotected).
 func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr bool, errIsMem bool) (Value, bool, bool, bool) {
+	ev, he, raised, memOut, _ := th.closeAllSyncWithXP(s, level, errVal, hasErr, errIsMem, false, -1)
+	return ev, he, raised, memOut
+}
+
+// closeAllSyncWithXP closes upvalues and all <close> variables >= level synchronously.
+// When xpCatchIdx >= 0 points to an active enclosing frameXPCall (matching ldo.c:1061-1099
+// where L->errfunc stays active throughout luaD_closeprotected), every non-LUA_ERRMEM,
+// non-LUA_ERRERR failure raised while closing a <close> variable invokes the xpcall
+// message handler immediately BEFORE closing outer <close> variables.
+func (th *Thread) closeAllSyncWithXP(s *State, level int, errVal Value, hasErr bool, errIsMem bool, errIsErr bool, xpCatchIdx int) (Value, bool, bool, bool, bool) {
 	th.closeUpvals(s, level)
 	raised := false
 	prevCurRef := s.curRef
@@ -973,6 +1013,7 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 			hasErr = true
 			raised = true
 			errIsMem = true
+			errIsErr = false
 		}
 		setErrPin(errVal)
 	}
@@ -990,6 +1031,20 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 			s.Unref(prevCurPin)
 		}
 	}()
+	applyXP := func(rawVal Value, isMem, isEE, alreadyHandled bool) (Value, bool, bool, bool) {
+		if xpCatchIdx >= 0 && !alreadyHandled && !isMem && !isEE {
+			frames := th.framesSlice(s.arena)
+			if xpCatchIdx < len(frames) && frames[xpCatchIdx].kind == frameXPCall && !frames[xpCatchIdx].errHandling {
+				hv, hmErr, heeErr, uerr := s.callXPCallHandler(th, xpCatchIdx, frames[xpCatchIdx].errFunc, rawVal)
+				if uerr != nil {
+					s.abortErr = uerr
+					return NilValue(), false, false, true
+				}
+				return hv, hmErr, heeErr, false
+			}
+		}
+		return s.normalizeErrVal(rawVal), isMem, isEE, false
+	}
 	for th.tbcLen > 0 {
 		tbc := th.tbcSlice(s.arena)
 		if int(tbc[th.tbcLen-1]) < level {
@@ -1005,11 +1060,18 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 		}
 		tm := s.getTMByObj(obj, TMClose)
 		if tm.IsNil() {
-			errVal = StringValue(s.intern.Intern("attempt to call a nil value (metamethod 'close')"))
+			rawVal := StringValue(s.intern.Intern("attempt to call a nil value (metamethod 'close')"))
+			var aborted bool
+			errVal, errIsMem, errIsErr, aborted = applyXP(rawVal, false, false, false)
+			if aborted {
+				if !errors.Is(s.abortErr, errCoroCloseSelf) {
+					th.discardTBCAtOrAbove(s, level)
+				}
+				return errVal, hasErr, raised, errIsMem, errIsErr
+			}
 			setErrPin(errVal)
 			hasErr = true
 			raised = true
-			errIsMem = false
 			continue
 		}
 		var args []Value
@@ -1025,7 +1087,7 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 		}
 		if _, err := s.callOnThread(th, tm, args); err != nil {
 			if errors.Is(err, errYieldSentinel) {
-				return errVal, hasErr, raised, errIsMem
+				return errVal, hasErr, raised, errIsMem, errIsErr
 			}
 			if errors.Is(err, errCoroCloseSelf) {
 				if th.closing {
@@ -1035,25 +1097,34 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 					continue
 				}
 				s.abortErr = err
-				return errVal, hasErr, raised, errIsMem
+				return errVal, hasErr, raised, errIsMem, errIsErr
 			}
 			if isUncatchableErr(err) {
 				s.abortErr = err
 				th.discardTBCAtOrAbove(s, level)
-				return errVal, hasErr, raised, errIsMem
+				return errVal, hasErr, raised, errIsMem, errIsErr
 			}
-			errVal = errorToLuaValue(s, err)
+			mErr := isMemError(err)
+			eeErr := isErrErr(err)
+			alreadyXP := false
+			if le, ok := err.(*LuaError); ok && le.xpHandled {
+				alreadyXP = true
+			}
+			rawVal := s.rawRuntimeErrorToValue(th, err)
+			var aborted bool
+			errVal, errIsMem, errIsErr, aborted = applyXP(rawVal, mErr, eeErr, alreadyXP)
+			if aborted {
+				if !errors.Is(s.abortErr, errCoroCloseSelf) {
+					th.discardTBCAtOrAbove(s, level)
+				}
+				return errVal, hasErr, raised, errIsMem, errIsErr
+			}
 			setErrPin(errVal)
 			hasErr = true
-			errIsMem = isMemError(err)
-			if le, ok := err.(*LuaError); ok && le.xpHandled {
-				raised = false
-			} else {
-				raised = true
-			}
+			raised = true
 		}
 	}
-	return errVal, hasErr, raised, errIsMem
+	return errVal, hasErr, raised, errIsMem, errIsErr
 }
 
 // pushLuaFrame pushes a Lua closure frame onto th's flat call stack (zero Go recursion!).
@@ -1180,6 +1251,7 @@ func (th *Thread) clearDeadRefs(s *State) {
 	th.top = 0
 	th.highStack = 0
 	th.highFrames = 0
+	th.errIsMem = false
 	if th.openUpvalsRef != arena.NullRef {
 		a.Free(th.openUpvalsRef)
 		th.openUpvalsRef = arena.NullRef
@@ -1309,8 +1381,4 @@ func errorToLuaValue(s *State, err error) Value {
 		return StringValue(ls)
 	}
 	return StringValue(s.intern.Intern("not enough memory"))
-}
-
-func (th *Thread) FormatStatusError(s *State) error {
-	return fmt.Errorf("%s", s.FormatValue(th.errObj))
 }

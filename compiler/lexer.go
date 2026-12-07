@@ -122,6 +122,8 @@ type lexState struct {
 	checkMem     func(int64) error
 	memUsed      int64
 	cancelFn     func() error
+	enterCCall   func() error
+	leaveCCall   func()
 	scanSteps    int64
 
 	fs  *funcState
@@ -138,6 +140,8 @@ func newLexState(name string, src string, cfg config) *lexState {
 		maxRecursion: cfg.maxRecursion,
 		checkMem:     cfg.checkMem,
 		cancelFn:     cfg.cancelFn,
+		enterCCall:   cfg.enterCCall,
+		leaveCCall:   cfg.leaveCCall,
 		buff:         make([]byte, 0, 64),
 	}
 	ls.lookahead.tok = tkEOS
@@ -185,6 +189,8 @@ func newLexStateReader(name string, r io.Reader, cfg config) *lexState {
 		maxRecursion: cfg.maxRecursion,
 		checkMem:     cfg.checkMem,
 		cancelFn:     cfg.cancelFn,
+		enterCCall:   cfg.enterCCall,
+		leaveCCall:   cfg.leaveCCall,
 		buff:         make([]byte, 0, 64),
 	}
 	ls.lookahead.tok = tkEOS

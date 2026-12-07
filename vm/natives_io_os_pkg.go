@@ -3,7 +3,6 @@ package vm
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -425,8 +424,10 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 	var err error
 	if s.compilerReaderFn != nil {
 		// Default compiler: preserve string fast path while honoring memLimit, execution controls,
-		// and exact Lua 5.5 file-header stripping policy (load(str) does NOT strip BOM/#!).
-		opts := []compiler.Option{compiler.SkipFileHeader(stripFileHeader)}
+		// shared VM nCcalls budget (lparser.c:570), and exact Lua 5.5 file-header stripping policy.
+		ccallOpt, ccallCleanup := s.compilerCCallOpt()
+		defer ccallCleanup()
+		opts := []compiler.Option{compiler.SkipFileHeader(stripFileHeader), ccallOpt}
 		if s.memLimit > 0 {
 			opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
 				return s.checkMem(n)
@@ -610,7 +611,9 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	}
 	var p *bytecode.Proto
 	if s.compilerReaderFn != nil {
-		opts := []compiler.Option{compiler.SkipFileHeader(false)}
+		ccallOpt, ccallCleanup := s.compilerCCallOpt()
+		defer ccallCleanup()
+		opts := []compiler.Option{compiler.SkipFileHeader(false), ccallOpt}
 		if checkMem != nil {
 			opts = append(opts, compiler.WithMemoryCheck(checkMem))
 		}
@@ -776,6 +779,24 @@ func (s *State) checkPreCancel() error {
 	return nil
 }
 
+// compilerCCallOpt wires compiler enterLevel/leaveLevel into the State's shared nCcalls
+// budget (matching PUC-Rio lparser.c:570 enterlevel -> luaE_incCstack).
+func (s *State) compilerCCallOpt() (compiler.Option, func()) {
+	savedNCcalls := s.nCcalls
+	opt := compiler.WithCCallCheck(
+		func() error {
+			s.nCcalls++
+			return s.checkCStackEntry(s.nCcalls + s.countProtectedFrames(s.cur()))
+		},
+		func() {
+			s.nCcalls--
+		},
+	)
+	return opt, func() {
+		s.nCcalls = savedNCcalls
+	}
+}
+
 // CompileString compiles Lua 5.5.1 source text into a verified *bytecode.Proto while
 // honoring the State's memory limit, cancellation context, and instruction budget.
 func (s *State) CompileString(name, src string) (*bytecode.Proto, error) {
@@ -786,7 +807,9 @@ func (s *State) CompileString(name, src string) (*bytecode.Proto, error) {
 	defer func() {
 		s.tempBytes -= compileTempBytes
 	}()
-	var opts []compiler.Option
+	ccallOpt, ccallCleanup := s.compilerCCallOpt()
+	defer ccallCleanup()
+	opts := []compiler.Option{ccallOpt}
 	if s.memLimit > 0 {
 		opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
 			if n <= compileTempBytes {
@@ -820,7 +843,9 @@ func (s *State) CompileReader(name string, r io.Reader) (*bytecode.Proto, error)
 	defer func() {
 		s.tempBytes -= compileTempBytes
 	}()
-	var opts []compiler.Option
+	ccallOpt, ccallCleanup := s.compilerCCallOpt()
+	defer ccallCleanup()
+	opts := []compiler.Option{ccallOpt}
 	if s.memLimit > 0 {
 		opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
 			if n <= compileTempBytes {
@@ -1410,23 +1435,6 @@ func nativeIOType(s *State, args []Value) ([]Value, error) {
 		return []Value{StringValue(s.intern.Intern("closed file"))}, nil
 	}
 	return []Value{StringValue(s.intern.Intern("file"))}, nil
-}
-
-func shellCommand(ctx context.Context, cmdStr string) *exec.Cmd {
-	var cmd *exec.Cmd
-	if ctx != nil {
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(ctx, "cmd", "/C", cmdStr)
-		} else {
-			cmd = exec.CommandContext(ctx, "/bin/sh", "-c", cmdStr)
-		}
-		configureCancelableCmd(cmd)
-		return cmd
-	}
-	if runtime.GOOS == "windows" {
-		return exec.Command("cmd", "/C", cmdStr)
-	}
-	return exec.Command("/bin/sh", "-c", cmdStr)
 }
 
 func (s *State) inheritedStdStreams(cmd *exec.Cmd) {
@@ -3177,6 +3185,7 @@ func nativeOSExecute(s *State, args []Value) ([]Value, error) {
 			return nil, cerr
 		}
 	}
+	s.flushOpenFiles()
 	cmd := shellCommand(s.ctx, s.FormatValue(args[0]))
 	s.inheritedStdStreams(cmd)
 	s.childExecDepth.Add(1)

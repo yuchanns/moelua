@@ -2,7 +2,19 @@
 
 package vm
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+)
+
+func shellCommand(ctx context.Context, cmdStr string) *exec.Cmd {
+	if ctx != nil {
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", cmdStr)
+		configureCancelableCmd(cmd)
+		return cmd
+	}
+	return exec.Command("/bin/sh", "-c", cmdStr)
+}
 
 func configureCancelableCmd(_ *exec.Cmd) {}
 

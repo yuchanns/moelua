@@ -229,6 +229,7 @@ type LuaError struct {
 	hasMsg    bool
 	xpHandled bool // true once an enclosing xpcall message handler has already run for this error
 	isMemErr  bool // true for LUA_ERRMEM allocation failures (bypass xpcall message handlers per Lua 5.5 §2.3)
+	isErrErr  bool // true for LUA_ERRERR ("error in error handling", bypasses xpcall message handlers per ldo.c:134)
 }
 
 func (e *LuaError) Error() string {
