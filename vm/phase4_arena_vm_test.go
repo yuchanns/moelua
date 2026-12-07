@@ -208,7 +208,7 @@ func TestPhase4GoRefsUserdataAndDynamicNativeReclamation(t *testing.T) {
 		s.SetGlobal("HOST_FN", fnVal)
 
 		res, err := s.Call(fnVal)
-		if err != nil || len(res) != 1 || res[0].Int() != 32*1024 {
+		if err != nil || len(res) != 1 || res[0].intVal() != 32*1024 {
 			t.Fatalf("dynamic native call failed: res=%v err=%v", res, err)
 		}
 		if live := s.ArenaStats().GoRefsLive; live != baseRefs+2 {
@@ -391,7 +391,7 @@ func TestPhase4HighDensityMultiVMGoGCIsolation(t *testing.T) {
 			defer wg.Done()
 			v, err := st.Call1(st.GetGlobal("SUM"))
 			want := int64(50*id + 50*51/2)
-			if err != nil || !v.IsInt() || v.Int() != want {
+			if err != nil || !v.IsInt() || v.intVal() != want {
 				errs <- fmt.Errorf("vm %d SUM = (%v, %v), want %d", id, v, err, want)
 				return
 			}
@@ -448,7 +448,7 @@ func TestPhase4ShapeTransitionCacheCapsWithoutOverflow(t *testing.T) {
 			t.Fatalf("holder[%d] is not a table: %v", idx+1, tv)
 		}
 		got := s.asTable(tv).RawGetStr(s, s.Intern(fmt.Sprintf("k%d", idx)))
-		if !got.IsInt() || got.Int() != int64(idx+1) {
+		if !got.IsInt() || got.intVal() != int64(idx+1) {
 			t.Fatalf("table %d key k%d = %v, want %d", idx, idx, got, idx+1)
 		}
 	}
@@ -544,7 +544,7 @@ func TestPhase4FreshStateCompactedFootprint(t *testing.T) {
 		t.Fatal(err)
 	}
 	v, err := s.Call1(cl)
-	if err != nil || !v.IsInt() || v.Int() != 3*200*201/2 {
+	if err != nil || !v.IsInt() || v.intVal() != 3*200*201/2 {
 		t.Fatalf("compact_mutate returned (%v, %v), want %d", v, err, 3*200*201/2)
 	}
 	// Progressive runtime pages should keep small-script backing well below legacy 64 KiB-per-class overhead.

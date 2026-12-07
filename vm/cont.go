@@ -7,6 +7,11 @@ import (
 	"github.com/yuchanns/moelua/internal/arena"
 )
 
+// ErrYielded is the sentinel error returned by Yield, YieldCont, CallCont, and PCallCont
+// when a coroutine suspends. Host functions observing ErrYielded from CallCont or PCallCont
+// must return it immediately to the VM.
+var ErrYielded = errYieldSentinel
+
 // NativeContFunc is invoked when a coroutine resumes after yielding inside YieldCont,
 // CallCont, or PCallCont (matching PUC-Rio lua_KFunction).
 // status is ErrYield when resuming without error (from YieldCont, CallCont, or PCallCont),
@@ -186,7 +191,7 @@ func (s *State) callContInternal(fn, msgh Value, protected bool, args []Value, c
 
 	var extraDepth uint8
 	callArgs := args
-	if !fn.IsClosure() && !fn.IsNative() {
+	if !fn.isClosure() && !fn.isNative() {
 		cur := fn
 		for depth := 1; depth <= 16; depth++ {
 			tm := s.getTMByObj(cur, TMCall)
@@ -240,7 +245,7 @@ func (s *State) callContInternal(fn, msgh Value, protected bool, args []Value, c
 			cur = tm
 			callArgs = all
 			extraDepth = uint8(depth)
-			if cur.IsClosure() || cur.IsNative() {
+			if cur.isClosure() || cur.isNative() {
 				break
 			}
 		}
@@ -316,7 +321,7 @@ func (s *State) callContInternal(fn, msgh Value, protected bool, args []Value, c
 	s.nCcalls++
 	defer func() { s.nCcalls-- }()
 
-	if fn.IsClosure() {
+	if fn.isClosure() {
 		cl := s.asClosure(fn)
 		if err := th.pushLuaFrame(s, cl, callSlot, len(callArgs), -1); err != nil {
 			if protected {
@@ -726,7 +731,7 @@ func (s *State) MarkNativeTBC(v Value, slot int) error {
 // CloseValue invokes v's __close metamethod once (passing (v) when !hasErr or (v, errVal) when hasErr).
 // Falsy values (nil/false) are no-ops returning nil.
 func (s *State) CloseValue(v Value, errVal Value, hasErr bool) error {
-	if v.IsFalsy() {
+	if v.isFalsy() {
 		return nil
 	}
 	tm := s.getTMByObj(v, TMClose)
@@ -772,7 +777,7 @@ func (s *State) CloseNativeSlot(minSlot int) error {
 		}
 		th.nativeTBCLen--
 		buf[th.nativeTBCLen] = nativeTBCEntry{}
-		if top.val.IsFalsy() {
+		if top.val.isFalsy() {
 			continue
 		}
 		if err := s.CloseValue(top.val, errVal, hasErr); err != nil {

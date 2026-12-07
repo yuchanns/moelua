@@ -65,7 +65,7 @@ func makeStrBinArith(tm TM, op string, iop func(int64, int64) (int64, error), fo
 			return nil, fmt.Errorf("attempt to %s a '%s' with a '%s'", op, args[0].TypeName(), args[1].TypeName())
 		}
 		if !floatOnly && BothInt(n1, n2) {
-			r, err := iop(n1.Int(), n2.Int())
+			r, err := iop(n1.intVal(), n2.intVal())
 			if err != nil {
 				return nil, err
 			}
@@ -89,9 +89,9 @@ func nativeStrUnm(st *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("attempt to negate a '%s' value", args[0].TypeName())
 	}
 	if n.IsInt() {
-		return []Value{IntValue(-n.Int())}, nil
+		return []Value{IntValue(-n.intVal())}, nil
 	}
-	return []Value{FloatValue(-n.Float())}, nil
+	return []Value{FloatValue(-n.floatVal())}, nil
 }
 
 // initStringArithMetamethods installs Lua 5.4/5.5 string-to-number arithmetic metamethods
@@ -145,7 +145,7 @@ func (s *State) toStringValue(v Value) (string, error) {
 	}
 	if mt := s.getMetatableOf(v); mt != nil {
 		if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
-			if v.IsLightUD() {
+			if v.isLightUD() {
 				return s.joinStringsWithCancel(s.strOf(nm), ": ", v.formatLightUDAddr())
 			}
 			return s.joinStringsWithCancel(s.strOf(nm), ": ", fmt.Sprintf("0x%x", s.valueAddr(v)))
@@ -158,7 +158,7 @@ func nativeAssert(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'assert' (value expected)")
 	}
-	if args[0].IsFalsy() {
+	if args[0].isFalsy() {
 		if len(args) == 1 {
 			return nativeError(s, []Value{StringValue(s.intern.Intern("assertion failed!"))})
 		}
@@ -219,7 +219,7 @@ func (s *State) FormatArgError(arg int, extramsg string) string {
 		return fmt.Sprintf("bad argument #%d (%s)", arg, extramsg)
 	}
 	name := "?"
-	if th.curNativeFn.IsNative() {
+	if th.curNativeFn.isNative() {
 		if nf := s.asNative(th.curNativeFn); nf != nil && nf.Name != "" {
 			name = nf.Name
 		}
@@ -640,7 +640,7 @@ func nativeMathAbs(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #1 to 'abs'")
 	}
 	if args[0].IsInt() {
-		x := args[0].Int()
+		x := args[0].intVal()
 		if x < 0 {
 			x = -x
 		}
@@ -782,14 +782,14 @@ func nativeMathFmod(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #2 to 'fmod' (number expected, got no value)")
 	}
 	if BothInt(args[0], args[1]) {
-		b := args[1].Int()
+		b := args[1].intVal()
 		if b == 0 {
 			return nil, fmt.Errorf("bad argument #2 to 'fmod' (zero)")
 		}
 		if b == -1 {
 			return []Value{IntValue(0)}, nil
 		}
-		return []Value{IntValue(args[0].Int() % b)}, nil
+		return []Value{IntValue(args[0].intVal() % b)}, nil
 	}
 	x, ok1, err := s.coerceFloat(args[0])
 	if err != nil {
@@ -2096,7 +2096,7 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 			if err != nil {
 				return false, err
 			}
-			return !res.IsFalsy(), nil
+			return !res.isFalsy(), nil
 		}
 		return s.lessThan(a, b)
 	}

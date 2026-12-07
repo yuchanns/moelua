@@ -18,65 +18,65 @@ func TestHostOpsArithAndCompare(t *testing.T) {
 
 	// Integer and float arithmetic across all 14 ArithOps.
 	v, err := s.Arith(OpAdd, IntValue(10), IntValue(3))
-	if err != nil || !v.IsInt() || v.Int() != 13 {
+	if err != nil || !v.IsInt() || v.intVal() != 13 {
 		t.Fatalf("OpAdd int = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpSub, FloatValue(10), IntValue(3))
-	if err != nil || !v.IsFloat() || v.Float() != 7 {
+	if err != nil || !v.IsFloat() || v.floatVal() != 7 {
 		t.Fatalf("OpSub float = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpMul, IntValue(6), IntValue(7))
-	if err != nil || v.Int() != 42 {
+	if err != nil || v.intVal() != 42 {
 		t.Fatalf("OpMul = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpMod, IntValue(-7), IntValue(3))
-	if err != nil || v.Int() != 2 {
+	if err != nil || v.intVal() != 2 {
 		t.Fatalf("OpMod floor = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpPow, IntValue(2), IntValue(10))
-	if err != nil || !v.IsFloat() || v.Float() != 1024 {
+	if err != nil || !v.IsFloat() || v.floatVal() != 1024 {
 		t.Fatalf("OpPow = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpDiv, IntValue(5), IntValue(2))
-	if err != nil || !v.IsFloat() || v.Float() != 2.5 {
+	if err != nil || !v.IsFloat() || v.floatVal() != 2.5 {
 		t.Fatalf("OpDiv = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpIDiv, IntValue(-7), IntValue(2))
-	if err != nil || !v.IsInt() || v.Int() != -4 {
+	if err != nil || !v.IsInt() || v.intVal() != -4 {
 		t.Fatalf("OpIDiv = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpBAnd, IntValue(0x0f), IntValue(0x36))
-	if err != nil || v.Int() != 0x06 {
+	if err != nil || v.intVal() != 0x06 {
 		t.Fatalf("OpBAnd = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpBOr, IntValue(0x0a), IntValue(0x05))
-	if err != nil || v.Int() != 0x0f {
+	if err != nil || v.intVal() != 0x0f {
 		t.Fatalf("OpBOr = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpBXor, IntValue(0xff), IntValue(0x0f))
-	if err != nil || v.Int() != 0xf0 {
+	if err != nil || v.intVal() != 0xf0 {
 		t.Fatalf("OpBXor = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpShl, IntValue(1), IntValue(8))
-	if err != nil || v.Int() != 256 {
+	if err != nil || v.intVal() != 256 {
 		t.Fatalf("OpShl = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpShr, IntValue(256), IntValue(3))
-	if err != nil || v.Int() != 32 {
+	if err != nil || v.intVal() != 32 {
 		t.Fatalf("OpShr = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpUnm, IntValue(42), NilValue())
-	if err != nil || v.Int() != -42 {
+	if err != nil || v.intVal() != -42 {
 		t.Fatalf("OpUnm = (%v, %v)", v, err)
 	}
 	v, err = s.Arith(OpBNot, IntValue(0), NilValue())
-	if err != nil || v.Int() != -1 {
+	if err != nil || v.intVal() != -1 {
 		t.Fatalf("OpBNot = (%v, %v)", v, err)
 	}
 
 	// String arithmetic via string metatable (matching lua_arith).
 	v, err = s.Arith(OpDiv, StringValue(s.Intern("10")), StringValue(s.Intern("4")))
-	if err != nil || !v.IsFloat() || v.Float() != 2.5 {
+	if err != nil || !v.IsFloat() || v.floatVal() != 2.5 {
 		t.Fatalf("OpDiv string metamethod = (%v, %v)", v, err)
 	}
 	if _, err := s.Arith(OpIDiv, IntValue(10), IntValue(0)); err == nil || !strings.Contains(err.Error(), "divide by zero") {
@@ -109,11 +109,11 @@ func TestHostOpsArithAndCompare(t *testing.T) {
 	}
 	t1, t2, getSeen := res[0], res[1], res[2]
 	v, err = s.Arith(OpUnm, t1, NilValue())
-	if err != nil || v.Int() != 99 {
+	if err != nil || v.intVal() != 99 {
 		t.Fatalf("custom __unm = (%v, %v)", v, err)
 	}
 	seen, err := s.Call1(getSeen)
-	if err != nil || !seen.IsTrue() {
+	if err != nil || !seen.isTrue() {
 		t.Fatalf("__unm should receive (a, a), seen=%v err=%v", seen, err)
 	}
 
@@ -203,7 +203,7 @@ func TestHostOpsConcatLenAndConversions(t *testing.T) {
 
 	// Conversions + PushFString.
 	nv, ok, err := s.StringToNumber(" 0x10 ")
-	if err != nil || !ok || !nv.IsInt() || nv.Int() != 16 {
+	if err != nil || !ok || !nv.IsInt() || nv.intVal() != 16 {
 		t.Fatalf("StringToNumber = (%v, %v, %v)", nv, ok, err)
 	}
 	if ns, ok := s.FormatNumber(FloatValue(2.0)); !ok || ns != "2.0" {
@@ -242,7 +242,7 @@ func TestHostOpsClosuresUpvaluesAndTables(t *testing.T) {
 			if !ok {
 				return NilValue(), errors.New("missing upvalue")
 			}
-			next := IntValue(cur.Int() + 1)
+			next := IntValue(cur.intVal() + 1)
 			if !s.SetCurrentUpvalue(1, next) {
 				return NilValue(), errors.New("failed to set upvalue")
 			}
@@ -266,10 +266,10 @@ func TestHostOpsClosuresUpvaluesAndTables(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := s.Call(fn)
-	if err != nil || len(res) != 3 || res[0].Int() != 11 || res[1].Int() != 12 || res[2].Int() != 101 {
+	if err != nil || len(res) != 3 || res[0].intVal() != 11 || res[1].intVal() != 12 || res[2].intVal() != 101 {
 		t.Fatalf("closure upvalue results = (%v, %v)", res, err)
 	}
-	if uv, ok := s.ClosureUpvalue(c1, 1); !ok || uv.Int() != 12 {
+	if uv, ok := s.ClosureUpvalue(c1, 1); !ok || uv.intVal() != 12 {
 		t.Fatalf("ClosureUpvalue(c1, 1) = (%v, %v)", uv, ok)
 	}
 
@@ -300,7 +300,7 @@ func TestHostOpsClosuresUpvaluesAndTables(t *testing.T) {
 		t.Fatal(err)
 	}
 	v1, err := s.TableField(proxy, "k")
-	if err != nil || v1.Int() != 7 {
+	if err != nil || v1.intVal() != 7 {
 		t.Fatalf("TableField = (%v, %v)", v1, err)
 	}
 	v2, err := s.TableGetInt(proxy, 3)
@@ -308,7 +308,7 @@ func TestHostOpsClosuresUpvaluesAndTables(t *testing.T) {
 		t.Fatalf("TableGetInt = (%v, %v)", v2, err)
 	}
 	v3, err := s.TableGet(proxy, BoolValue(true))
-	if err != nil || v3.Int() != 55 {
+	if err != nil || v3.intVal() != 55 {
 		t.Fatalf("TableGet = (%v, %v)", v3, err)
 	}
 }
@@ -384,13 +384,13 @@ func TestHostOpsGCAndDebug(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := s.Call(fn)
-	if err != nil || len(res) != 1 || res[0].Int() != 999 {
+	if err != nil || len(res) != 1 || res[0].intVal() != 999 {
 		t.Fatalf("SetLocal mutation result = (%v, %v)", res, err)
 	}
 	if gotInfo.Name != "foo" || gotInfo.CurrentLine != 2 || gotInfo.ShortSrc != "test_dbg.lua" || !gotInfo.IsVararg || len(gotInfo.ActiveLines) == 0 {
 		t.Fatalf("unexpected DebugInfo: %+v", gotInfo)
 	}
-	if gotLocalName != "x" || gotLocalVal.Int() != 12 {
+	if gotLocalName != "x" || gotLocalVal.intVal() != 12 {
 		t.Fatalf("GetLocal = (%q, %v)", gotLocalName, gotLocalVal)
 	}
 	if gotWhere != "test_dbg.lua:2: " {
@@ -423,7 +423,7 @@ func TestHostOpsGCAndDebug(t *testing.T) {
 		t.Fatalf("GetFuncInfo = (%+v, %v)", finfo, err)
 	}
 	uname, uval, ok := s.GetUpvalue(f1, 1)
-	if !ok || uname != "a" || uval.Int() != 10 {
+	if !ok || uname != "a" || uval.intVal() != 10 {
 		t.Fatalf("GetUpvalue = (%q, %v, %v)", uname, uval, ok)
 	}
 	id1, ok1 := s.UpvalueID(f1, 1)
@@ -442,7 +442,7 @@ func TestHostOpsGCAndDebug(t *testing.T) {
 		t.Fatalf("SetUpvalue = (%q, %v)", name, ok)
 	}
 	sum, err := s.Call1(f1, IntValue(1), IntValue(2))
-	if err != nil || sum.Int() != 53 {
+	if err != nil || sum.intVal() != 53 {
 		t.Fatalf("f1(1,2) after join+set = (%v, %v)", sum, err)
 	}
 
@@ -496,7 +496,7 @@ func TestHostOpsLoadDumpAuxAndThreads(t *testing.T) {
 		t.Fatal(err)
 	}
 	rv, err := s.Call1(loadedBin)
-	if err != nil || rv.Int() != 42 {
+	if err != nil || rv.intVal() != 42 {
 		t.Fatalf("loaded binary result = (%v, %v)", rv, err)
 	}
 	// Stripped chunk reports Source="=?" and ShortSrc="?".
@@ -524,18 +524,18 @@ func TestHostOpsLoadDumpAuxAndThreads(t *testing.T) {
 		t.Fatal(err)
 	}
 	rv, err = s.Call1(ffn)
-	if err != nil || rv.Int() != 77 {
+	if err != nil || rv.intVal() != 77 {
 		t.Fatalf("LoadFileWithMode result = (%v, %v)", rv, err)
 	}
 
 	// FileResult, ExecResult, GSub.
-	if fr := s.FileResult(nil, ""); len(fr) != 1 || !fr[0].IsTrue() {
+	if fr := s.FileResult(nil, ""); len(fr) != 1 || !fr[0].isTrue() {
 		t.Fatalf("FileResult(nil) = %v", fr)
 	}
-	if fr := s.FileResult(&os.PathError{Op: "open", Path: "a.txt", Err: syscall.ENOENT}, "a.txt"); len(fr) != 3 || !fr[0].IsNil() || !strings.Contains(s.FormatValue(fr[1]), "a.txt:") || fr[2].Int() != int64(syscall.ENOENT) {
+	if fr := s.FileResult(&os.PathError{Op: "open", Path: "a.txt", Err: syscall.ENOENT}, "a.txt"); len(fr) != 3 || !fr[0].IsNil() || !strings.Contains(s.FormatValue(fr[1]), "a.txt:") || fr[2].intVal() != int64(syscall.ENOENT) {
 		t.Fatalf("FileResult(ENOENT) = %v (%q)", fr, s.FormatValue(fr[1]))
 	}
-	if er := s.ExecResult(nil); len(er) != 3 || !er[0].IsTrue() || s.FormatValue(er[1]) != "exit" || er[2].Int() != 0 {
+	if er := s.ExecResult(nil); len(er) != 3 || !er[0].isTrue() || s.FormatValue(er[1]) != "exit" || er[2].intVal() != 0 {
 		t.Fatalf("ExecResult(nil) = %v", er)
 	}
 	var _ *exec.ExitError
@@ -556,7 +556,7 @@ func TestHostOpsLoadDumpAuxAndThreads(t *testing.T) {
 		t.Fatalf("CheckStack failed")
 	}
 	cr, err := s.CallInThread(co, fn)
-	if err != nil || len(cr) != 1 || cr[0].Int() != 42 {
+	if err != nil || len(cr) != 1 || cr[0].intVal() != 42 {
 		t.Fatalf("CallInThread = (%v, %v)", cr, err)
 	}
 	// Run a yielding coroutine with a <close> variable, then ResetThread and reuse it.
@@ -573,13 +573,13 @@ func TestHostOpsLoadDumpAuxAndThreads(t *testing.T) {
 		t.Fatal(err)
 	}
 	yres, yielded, err := s.Resume(co)
-	if err != nil || !yielded || len(yres) != 1 || yres[0].Int() != 123 {
+	if err != nil || !yielded || len(yres) != 1 || yres[0].intVal() != 123 {
 		t.Fatalf("Resume = (%v, %v, %v)", yres, yielded, err)
 	}
 	if err := s.ResetThread(co); err != nil {
 		t.Fatal(err)
 	}
-	if !s.GetGlobal("closed").IsTrue() {
+	if !s.GetGlobal("closed").isTrue() {
 		t.Fatalf("ResetThread did not run <close> metamethod")
 	}
 	if co.Status() != ThreadOK || co.StatusString(s) != "dead" {
@@ -590,7 +590,7 @@ func TestHostOpsLoadDumpAuxAndThreads(t *testing.T) {
 		t.Fatal(err)
 	}
 	r2, y2, err := s.Resume(co)
-	if err != nil || y2 || len(r2) != 1 || r2[0].Int() != 42 {
+	if err != nil || y2 || len(r2) != 1 || r2[0].intVal() != 42 {
 		t.Fatalf("reused thread Resume = (%v, %v, %v)", r2, y2, err)
 	}
 
@@ -608,7 +608,7 @@ func TestHostOpsLoadDumpAuxAndThreads(t *testing.T) {
 		t.Fatal(err)
 	}
 	mres, err := s2.Call1(reqFn)
-	if err != nil || mres.Int() != 9 {
+	if err != nil || mres.intVal() != 9 {
 		t.Fatalf("preloaded math require = (%v, %v)", mres, err)
 	}
 }

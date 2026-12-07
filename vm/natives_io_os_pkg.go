@@ -1238,13 +1238,18 @@ func (s *State) initIOLib() *Table {
 	s.registerStdFunc(ioTbl, stdBuiltinIOTmpfile)
 	s.registerStdFunc(ioTbl, stdBuiltinIOType)
 	s.registerStdFunc(ioTbl, stdBuiltinIOPopen)
+	if !s.memExceeded {
+		if reg := s.registry(); reg != nil {
+			reg.RawSetStr(s, s.intern.Intern("FILE*"), TableValue(fileMT))
+		}
+	}
 	if s.memExceeded {
 		s.fileMetaRef = prevFileMeta
 		return nil
 	}
-	s.stdinRef = stdinUD.Ref()
-	s.stdoutRef = stdoutUD.Ref()
-	s.stderrRef = stderrUD.Ref()
+	s.stdinRef = stdinUD.ref()
+	s.stdoutRef = stdoutUD.ref()
+	s.stderrRef = stderrUD.ref()
 	s.stdinInput = stdinUD
 	s.defaultInput = stdinUD
 	s.defaultOutput = stdoutUD
@@ -2698,7 +2703,7 @@ func makeLinesIter(s *State, fileVal Value, fmts []Value, autoClose bool) ([]Val
 		Fn: func(s *State, _ []Value) ([]Value, error) {
 			uvs := arena.AsSmall[ArenaNative](s.arena, anRef).upvalsSlice(s.arena)
 			curFileVal := uvs[0]
-			curAutoClose := !uvs[2].IsFalsy()
+			curAutoClose := !uvs[2].isFalsy()
 			curFmts := uvs[3:]
 			lf, ok := s.asLuaFile(curFileVal)
 			if !ok || lf.closed {
@@ -2731,7 +2736,7 @@ func makeLinesIter(s *State, fileVal Value, fmts []Value, autoClose bool) ([]Val
 		return nil, err
 	}
 	nf.upvals = nil
-	anRef = iterVal.Ref()
+	anRef = iterVal.ref()
 	if autoClose {
 		return []Value{iterVal, NilValue(), NilValue(), fileVal}, nil
 	}
@@ -2881,7 +2886,7 @@ func nativeOSTime(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	tm := resolveLocalDateTime(year, month, day, hour, min, sec, !isdstVal.IsNil(), !isdstVal.IsFalsy())
+	tm := resolveLocalDateTime(year, month, day, hour, min, sec, !isdstVal.IsNil(), !isdstVal.isFalsy())
 	// Normalize fields back into table per Lua 5.5 loslib.c:setallfields (honoring __newindex).
 	normFields := [9]struct {
 		name string
@@ -3381,7 +3386,7 @@ func nativeOSExit(s *State, args []Value) ([]Value, error) {
 	if len(args) >= 1 && !args[0].IsNil() {
 		a := args[0]
 		if a.IsBool() {
-			if a.IsFalse() {
+			if a.isFalse() {
 				code = 1
 			}
 		} else {
@@ -3399,7 +3404,7 @@ func nativeOSExit(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	s.flushOpenFiles()
-	if len(args) >= 2 && !args[1].IsFalsy() {
+	if len(args) >= 2 && !args[1].isFalsy() {
 		s.Close()
 	}
 	os.Exit(code)
@@ -3645,7 +3650,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !existing.IsFalsy() {
+	if !existing.isFalsy() {
 		return []Value{existing}, nil
 	}
 	sv, err := s.pkgField("searchers")

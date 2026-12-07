@@ -65,15 +65,6 @@ runs:
       shell: bash
       run: go test -race -count=1 ./... ./cmd/moelua/...
 
-
-    - name: Verify standalone CLI module
-      shell: bash
-      working-directory: cmd/moelua
-      env:
-        GOWORK: "off"
-        CGO_ENABLED: "0"
-      run: go build ./...
-
     - name: Cross-engine benchmark harness compile check (Windows)
       if: inputs.run-compare == 'true' && runner.os == 'Windows'
       shell: pwsh

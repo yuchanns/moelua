@@ -474,7 +474,7 @@ return ok, err
 			if err != nil {
 				t.Fatalf("%s: unexpected uncaught error: %v", mode, err)
 			}
-			if len(res) < 2 || !res[0].IsFalsy() || !strings.Contains(s.FormatValue(res[1]), "interrupted!") {
+			if len(res) < 2 || res[0].ToBool() || !strings.Contains(s.FormatValue(res[1]), "interrupted!") {
 				t.Fatalf("%s: expected (false, 'interrupted!'), got %v", mode, res)
 			}
 		})
@@ -573,7 +573,7 @@ func runOfficialTestSourceJIT(t *testing.T, dir, file, src string) (bool, string
 	if err != nil {
 		return false, err.Error(), out.String()
 	}
-	if len(res) == 0 || res[0].IsFalsy() {
+	if len(res) == 0 || !res[0].ToBool() {
 		var msg string
 		if len(res) > 1 {
 			msg = s.FormatValue(res[1])

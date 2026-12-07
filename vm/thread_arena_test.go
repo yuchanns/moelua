@@ -49,7 +49,7 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		if len(res) < 2 || res[0].IsFalsy() {
+		if len(res) < 2 || res[0].isFalsy() {
 			t.Fatalf("coroutine.resume failed: %v", res)
 		}
 		if v, ok := res[1].ToInt(); !ok || v != 999 {

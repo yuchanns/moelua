@@ -130,8 +130,8 @@ func (u *Upvalue) Set(s *State, v Value) {
 		return
 	}
 	u.closed = v
-	if v.IsGCObject() && u.hdr.IsBlack() {
-		s.collector.Barrier(u.self, v.Ref())
+	if v.isGCObject() && u.hdr.IsBlack() {
+		s.collector.Barrier(u.self, v.ref())
 	}
 }
 
@@ -455,27 +455,27 @@ func (s *State) asString(v Value) *LuaString {
 	if v.tag == tagFrozenString {
 		a = s.intern.frozenArena()
 	}
-	return arena.AsFast[LuaString](a, v.Ref())
+	return arena.AsFast[LuaString](a, v.ref())
 }
 
 func (s *State) asTable(v Value) *Table {
-	return arena.AsSmall[Table](s.arena, v.Ref())
+	return arena.AsSmall[Table](s.arena, v.ref())
 }
 
 func (s *State) asClosure(v Value) *Closure {
-	return arena.AsSmall[Closure](s.arena, v.Ref())
+	return arena.AsSmall[Closure](s.arena, v.ref())
 }
 
 func (s *State) asThread(v Value) *Thread {
-	return arena.AsSmall[Thread](s.arena, v.Ref())
+	return arena.AsSmall[Thread](s.arena, v.ref())
 }
 
 func (s *State) asUserdata(v Value) *Userdata {
-	return arena.AsSmall[Userdata](s.arena, v.Ref())
+	return arena.AsSmall[Userdata](s.arena, v.ref())
 }
 
 func (s *State) asArenaNative(v Value) *ArenaNative {
-	return arena.AsSmall[ArenaNative](s.arena, v.Ref())
+	return arena.AsSmall[ArenaNative](s.arena, v.ref())
 }
 
 func (s *State) asNative(v Value) *NativeFunc {
@@ -486,7 +486,7 @@ func (s *State) asNative(v Value) *NativeFunc {
 }
 
 func (s *State) asDynNative(v Value) *NativeFunc {
-	an := arena.AsSmall[ArenaNative](s.arena, v.Ref())
+	an := arena.AsSmall[ArenaNative](s.arena, v.ref())
 	nf, _ := s.goRefs.GetAs[*NativeFunc](an.goRef)
 	return nf
 }
@@ -580,14 +580,14 @@ func (s *State) AsTable(v Value) *Table {
 }
 
 func (s *State) AsClosure(v Value) *Closure {
-	if !v.IsClosure() {
+	if !v.isClosure() {
 		return nil
 	}
 	return s.asClosure(v)
 }
 
 func (s *State) AsNative(v Value) *NativeFunc {
-	if !v.IsNative() {
+	if !v.isNative() {
 		return nil
 	}
 	return s.asNative(v)
@@ -757,18 +757,21 @@ func (s *State) ArenaStats() ArenaStats {
 
 // IsLive reports whether v refers to a currently live Arena-managed GC object in this State.
 func (s *State) IsLive(v Value) bool {
-	if s.arena == nil || !v.IsGCObject() {
+	if s.arena == nil || !v.isGCObject() {
 		return false
 	}
-	return s.arena.IsLive(v.Ref())
+	return s.arena.IsLive(v.ref())
 }
 
 // newBootstrapStateWithLibs builds a fresh State from scratch with the selected stdlibs;
 // used once to construct a reusable Template snapshot.
 func newBootstrapStateWithLibs(mask LibMask) *State {
-	a := arena.New()
-	s := &State{
-		arena:     a,
+	return initBootstrapStateInto(&State{}, mask)
+}
+
+func initBootstrapStateInto(s *State, mask LibMask) *State {
+	*s = State{
+		arena:     arena.New(),
 		intern:    newBootstrapStringInterner(),
 		startTime: time.Now(),
 	}
@@ -932,7 +935,7 @@ func (s *State) checkMemWithRoots(delta int64, r1, r2, r3 Value) error {
 }
 
 func isGCRootable(v Value) bool {
-	return v.IsGCObject()
+	return v.isGCObject()
 }
 
 // ensureStackWithRoots grows th.stack to hold need slots while rooting extra and args
@@ -1249,8 +1252,8 @@ func (s *State) SetUserdataUValue(u *Userdata, idx int, v Value) {
 		v = NilValue()
 	}
 	u.uvalsSlice(s.arena)[idx] = v
-	if v.IsGCObject() && u.hdr.IsBlack() {
-		s.collector.Barrier(u.self, v.Ref())
+	if v.isGCObject() && u.hdr.IsBlack() {
+		s.collector.Barrier(u.self, v.ref())
 	}
 }
 
@@ -1277,8 +1280,8 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 	u.nGCRefs = uint32(len(refs))
 	if u.hdr.IsBlack() {
 		for _, v := range refs {
-			if v.IsGCObject() {
-				s.collector.Barrier(u.self, v.Ref())
+			if v.isGCObject() {
+				s.collector.Barrier(u.self, v.ref())
 			}
 		}
 	}
@@ -1341,6 +1344,12 @@ func (s *State) allocArenaNativeWithUpvals(nf *NativeFunc, upvals []Value) (Valu
 		an.nUpvals = uint16(len(upvals))
 	}
 	return ArenaNativeValue(an), nil
+}
+
+func (s *State) fireAtPanic(err error) {
+	if err != nil && s.nCcalls == 1 && s.ext != nil && s.ext.atPanic != nil && !IsYieldError(err) && !errors.Is(err, errCoroCloseSelf) {
+		s.ext.atPanic(s, err)
+	}
 }
 
 // materializeLuaError caches a cloned Go string message on an uncaught *LuaError when it
@@ -1751,6 +1760,11 @@ func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Val
 	return res, errVal, kind == ErrOK, nil
 }
 
+// NewLuaError constructs a materialized *LuaError whose message remains valid across GC and Close.
+func (s *State) NewLuaError(kind ErrorKind, val Value) error {
+	return s.materializeLuaError(&LuaError{Val: val, Kind: kind})
+}
+
 // CallProtectedKind invokes fn(args...) in protected mode and returns the structured ErrorKind
 // (ErrOK, ErrRun, ErrMem, or ErrErr) alongside results or error object.
 func (s *State) CallProtectedKind(fn Value, msgh Value, args ...Value) ([]Value, ErrorKind, Value, error) {
@@ -1935,7 +1949,7 @@ func (s *State) callProtectedModeKind(fn Value, msgh Value, isXP bool, args []Va
 		return nil, ErrOK, NilValue(), nil
 	}
 	stack := th.stackSlice(s.arena)
-	if stack[base].IsFalsy() {
+	if stack[base].isFalsy() {
 		ev := NilValue()
 		if nres > 1 {
 			ev = stack[base+1]
@@ -2004,7 +2018,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 	}()
 
 	var extraDepth uint8
-	if !fn.IsClosure() && !fn.IsNative() {
+	if !fn.isClosure() && !fn.isNative() {
 		for depth := 1; depth <= 16; depth++ {
 			tm := s.getTMByObj(fn, TMCall)
 			if tm.IsNil() {
@@ -2027,12 +2041,12 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 			fn = tm
 			args = all
 			extraDepth = uint8(depth)
-			if fn.IsClosure() || fn.IsNative() {
+			if fn.isClosure() || fn.isNative() {
 				break
 			}
 		}
 	}
-	if fn.IsNative() {
+	if fn.isNative() {
 		savedTop := th.top
 		base := savedTop
 		frames := th.framesSlice(s.arena)
@@ -2164,6 +2178,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 		}
 		if s.nCcalls == 1 {
 			err = s.materializeLuaError(err)
+			s.fireAtPanic(err)
 		}
 		return res, err
 	}
@@ -2273,6 +2288,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 		le := &LuaError{Val: ev, Kind: kind, xpHandled: xpHandled, isMemErr: isMem}
 		if s.nCcalls == 1 {
 			_ = s.materializeLuaError(le)
+			s.fireAtPanic(le)
 		}
 		return nil, le
 	}
@@ -2296,7 +2312,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 
 func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error) {
 	// Zero-allocation single-return fast path for direct Lua closure calls with no hooks/interrupts.
-	if fn.IsClosure() && s.abortErr == nil && !s.hasInterruptControl() &&
+	if fn.isClosure() && s.abortErr == nil && !s.hasInterruptControl() &&
 		s.nCcalls < maxCCalls && th.hookMask == 0 && !th.inHook && !th.suppressHook {
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
@@ -2419,6 +2435,7 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 							le := &LuaError{Val: ev, Kind: kind, xpHandled: xpHandled, isMemErr: isMem}
 							if s.nCcalls == 1 {
 								_ = s.materializeLuaError(le)
+								s.fireAtPanic(le)
 							}
 							retErr = le
 						}
@@ -2464,7 +2481,7 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 // call2OnThread invokes fn(a, b) and returns its first result with zero Go slice allocations
 // on the hot non-vararg Lua closure path (used by table.sort comparators and 2-arg callbacks).
 func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
-	if fn.IsClosure() && s.abortErr == nil && !s.hasInterruptControl() &&
+	if fn.isClosure() && s.abortErr == nil && !s.hasInterruptControl() &&
 		s.nCcalls < maxCCalls && th.hookMask == 0 && !th.inHook && !th.suppressHook {
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
@@ -2594,6 +2611,7 @@ func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
 							le := &LuaError{Val: ev, Kind: kind, xpHandled: xpHandled, isMemErr: isMem}
 							if s.nCcalls == 1 {
 								_ = s.materializeLuaError(le)
+								s.fireAtPanic(le)
 							}
 							retErr = le
 						}
@@ -2673,7 +2691,7 @@ func (s *State) getMetatableOf(v Value) *Table {
 		}
 		return arena.AsSmall[Table](s.arena, s.stringMetaRef)
 	default:
-		ref := s.typeMetaRefs[v.TypeTag()]
+		ref := s.typeMetaRefs[v.typeTag()]
 		if ref == arena.NullRef {
 			return nil
 		}
@@ -2711,7 +2729,7 @@ func (s *State) setMetatableOf(v Value, mt *Table) {
 		}
 		s.protoEpoch++
 	default:
-		s.typeMetaRefs[v.TypeTag()] = mtRef
+		s.typeMetaRefs[v.typeTag()] = mtRef
 		if mt != nil {
 			mt.markProto(s)
 		}
@@ -2735,14 +2753,7 @@ func (s *State) TableGetInt(v Value, i int64) (Value, error) { return s.tableGet
 // GetGlobalMM retrieves a global from registry[LUA_RIDX_GLOBALS], honoring `__index`
 // metamethods (matching PUC-Rio `lua_getglobal`).
 func (s *State) GetGlobalMM(name string) (Value, error) {
-	ls, err := s.TryIntern(name)
-	if err != nil {
-		return NilValue(), err
-	}
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
-	s.PinTemp(StringValue(ls))
-	return s.tableGetStrAny(s.globalEnvValue(), ls)
+	return s.TableField(s.globalEnvValue(), name)
 }
 
 // TryAllocNative checks a dynamically allocated native closure against the State's memory
@@ -2957,7 +2968,7 @@ func (s *State) Arith(op ArithOp, a, b Value) (Value, error) {
 		}
 	default:
 		if BothInt(a, b) {
-			i1, i2 := a.Int(), b.Int()
+			i1, i2 := a.intVal(), b.intVal()
 			switch op {
 			case OpAdd:
 				return IntValue(i1 + i2), nil
@@ -3236,10 +3247,10 @@ func (s *State) StringToNumber(str string) (Value, bool, error) {
 // FormatNumber converts a numeric Value to its Lua 5.5 string form (matching lua_numbertocstring).
 func (s *State) FormatNumber(v Value) (string, bool) {
 	if v.IsInt() {
-		return strconv.FormatInt(v.Int(), 10), true
+		return strconv.FormatInt(v.intVal(), 10), true
 	}
 	if v.IsFloat() {
-		return FormatFloat(v.Float()), true
+		return FormatFloat(v.floatVal()), true
 	}
 	return "", false
 }
@@ -3475,10 +3486,10 @@ func (s *State) ClosureUpvalue(fn Value, idx int) (Value, bool) {
 	if idx < 1 {
 		return NilValue(), false
 	}
-	if fn.IsDynNative() {
+	if fn.isDynNative() {
 		return s.nativeUpvalGet(fn, idx-1)
 	}
-	if fn.IsClosure() {
+	if fn.isClosure() {
 		cl := s.asClosure(fn)
 		if idx > s.closureUpvalCount(cl) {
 			return NilValue(), false
@@ -3496,10 +3507,10 @@ func (s *State) SetClosureUpvalue(fn Value, idx int, val Value) bool {
 	if val.IsNone() {
 		val = NilValue()
 	}
-	if fn.IsDynNative() {
+	if fn.isDynNative() {
 		return s.nativeUpvalSet(fn, idx-1, val)
 	}
-	if fn.IsClosure() {
+	if fn.isClosure() {
 		cl := s.asClosure(fn)
 		if idx > s.closureUpvalCount(cl) {
 			return false
@@ -3553,17 +3564,17 @@ func (s *State) Owns(v Value) bool {
 	if v.IsNone() || v.tag == tagDeadKey {
 		return false
 	}
-	if !v.IsGCObject() {
+	if !v.isGCObject() {
 		if v.tag == tagFrozenString {
 			fa := s.intern.frozenArena()
-			return fa != nil && fa.IsLive(v.Ref())
+			return fa != nil && fa.IsLive(v.ref())
 		}
 		return true
 	}
-	if s.arena == nil || !s.arena.IsLive(v.Ref()) {
+	if s.arena == nil || !s.arena.IsLive(v.ref()) {
 		return false
 	}
-	kind := s.arena.Header(v.Ref()).Kind
+	kind := s.arena.Header(v.ref()).Kind
 	switch v.tag {
 	case tagString:
 		return kind == gcKindShortStr || kind == gcKindLongStr
@@ -3602,6 +3613,37 @@ func (s *State) CheckStack(th *Thread, extra int) bool {
 		return false
 	}
 	return th.ensureStack(s, need) == nil
+}
+
+// TableByRef dereferences a Table ObjRef in s.arena (returning nil if ref == 0 or s is closed).
+func (s *State) TableByRef(ref uint32) *Table {
+	if ref == 0 || s.arena == nil {
+		return nil
+	}
+	return arena.AsSmall[Table](s.arena, arena.ObjRef(ref))
+}
+
+// ThreadByRef dereferences a Thread ObjRef in s.arena (returning nil if ref == 0 or s is closed).
+func (s *State) ThreadByRef(ref uint32) *Thread {
+	if ref == 0 || s.arena == nil {
+		return nil
+	}
+	return arena.AsSmall[Thread](s.arena, arena.ObjRef(ref))
+}
+
+// AdjustExtraMem accounts for Go-side host buffer bytes against this State's memory limit
+// (positive reserves and checks memLimit/AllocHook; negative releases).
+func (s *State) AdjustExtraMem(delta int64) error {
+	if delta > 0 && s.memCtrl {
+		if err := s.checkMem(delta); err != nil {
+			return err
+		}
+	}
+	s.extraMemBytes += delta
+	if s.extraMemBytes < 0 {
+		s.extraMemBytes = 0
+	}
+	return nil
 }
 
 // CallInThread invokes fn(args...) on the specified thread th (which must belong to this State).

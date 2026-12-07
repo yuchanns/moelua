@@ -262,6 +262,14 @@ const (
 	HookMaskCount HookMask = 1 << 3
 )
 
+// SelfRef returns this Thread's raw Arena object reference.
+func (th *Thread) SelfRef() uint32 {
+	if th == nil {
+		return 0
+	}
+	return uint32(th.self)
+}
+
 func (th *Thread) hasHook() bool {
 	return !th.hook.IsNil() || th.hostHookRef != arena.NullGoHandle
 }
@@ -401,7 +409,7 @@ func (th *Thread) hasAnyTBCAtOrAbove(a *arena.Arena, stackLevel, frameLevel int)
 
 // pushNativeTBC registers a Go-owned <close> variable in th's per-Thread noscan Arena stack.
 func (th *Thread) pushNativeTBC(s *State, frameIdx, stackPos, slot int, v Value) error {
-	if v.IsFalsy() {
+	if v.isFalsy() {
 		return nil
 	}
 	if s.getTMByObj(v, TMClose).IsNil() {
@@ -858,11 +866,11 @@ func closeUpvalObj(s *State, uv *Upvalue, val Value) {
 	// closed upvalue, ensure GC traverses uv.closed if uv is already Gray or Old!
 	if uv.hdr.IsGray() {
 		uv.hdr.SetBlack()
-		if val.IsGCObject() {
+		if val.isGCObject() {
 			s.collector.BarrierBack(uv.self)
 		}
-	} else if val.IsGCObject() && uv.hdr.IsBlack() {
-		s.collector.Barrier(uv.self, val.Ref())
+	} else if val.isGCObject() && uv.hdr.IsBlack() {
+		s.collector.Barrier(uv.self, val.ref())
 	}
 }
 
@@ -903,7 +911,7 @@ func (th *Thread) setLocalSlotValue(s *State, slot int, val Value) {
 // markTBC marks th.stack[idx] as a <close> to-be-closed variable (OP_TBC / OP_TFORPREP).
 func (th *Thread) markTBC(s *State, idx int) error {
 	v := th.stackSlice(s.arena)[idx]
-	if v.IsFalsy() {
+	if v.isFalsy() {
 		return nil // nil and false are ignored for <close>
 	}
 	tm := s.getTMByObj(v, TMClose)
@@ -1025,7 +1033,7 @@ func (th *Thread) closeAllSyncAtFrame(s *State, stackLevel, frameLevel int, errV
 		if !ok {
 			break
 		}
-		if obj.IsFalsy() {
+		if obj.isFalsy() {
 			continue
 		}
 		tm := s.getTMByObj(obj, TMClose)

@@ -101,16 +101,24 @@ func generateHooked(src string, withRegcheck bool) string {
 		1,
 	)
 	// Disable native intrinsic fast-inlining when call/return hooks are active so native hooks fire (db.lua:554)!
+	const nativeHookOld = "\t\t\t} else if OptimizeEnabled && fn.isNative() {\n"
+	if !strings.Contains(fn, nativeHookOld) {
+		panic("interpgen: could not locate native fast-inline hook guard")
+	}
 	fn = strings.Replace(fn,
-		"\t\t\t} else if OptimizeEnabled && fn.IsNative() {\n",
-		"\t\t\t} else if OptimizeEnabled && fn.IsNative() && th.hookMask&(HookMaskCall|HookMaskRet) == 0 {\n",
+		nativeHookOld,
+		"\t\t\t} else if OptimizeEnabled && fn.isNative() && th.hookMask&(HookMaskCall|HookMaskRet) == 0 {\n",
 		1,
 	)
 	// Disable ipairs OP_TFORCALL fast path when any debug hook or instruction limit is active
 	// so iterator hooks, line/count hooks, and instruction budgets account for OP_TFORLOOP.
+	const ipairsHookOld = "\t\t\tif OptimizeEnabled && fn.isNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() {\n"
+	if !strings.Contains(fn, ipairsHookOld) {
+		panic("interpgen: could not locate ipairs OP_TFORCALL hook guard")
+	}
 	fn = strings.Replace(fn,
-		"\t\t\tif OptimizeEnabled && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() {\n",
-		"\t\t\tif OptimizeEnabled && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() && th.hookMask == 0 && s.insnLimit <= 0 {\n",
+		ipairsHookOld,
+		"\t\t\tif OptimizeEnabled && fn.isNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() && th.hookMask == 0 && s.insnLimit <= 0 {\n",
 		1,
 	)
 	// Fire call hook on inline OP_CALL Lua frame push (via noinline helper to keep runHooked compact).

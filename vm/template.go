@@ -152,7 +152,13 @@ func getStdTemplate(mask LibMask) *Template {
 // collects temporary setup garbage, freezes bootstrap strings, and compacts the Arena
 // snapshot into a concurrency-safe reusable *Template.
 func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
-	b := newBootstrapStateWithLibs(mask)
+	return BuildTemplateInto(&State{}, mask, setup)
+}
+
+// BuildTemplateInto is like BuildTemplate but initializes the temporary bootstrap State inside
+// dst so embedders wrapping vm.State at struct offset 0 can safely resolve their wrapper during setup.
+func BuildTemplateInto(dst *State, mask LibMask, setup func(*State) error) (*Template, error) {
+	b := initBootstrapStateInto(dst, mask)
 	if setup != nil {
 		if err := setup(b); err != nil {
 			b.Close()

@@ -84,7 +84,7 @@ func allHarnesses() []vmHarness {
 			name: "MoeLua",
 			newIdle: func() (any, func()) {
 				s := moelua.New()
-				return s, s.Close
+				return s, func() { _ = s.Close() }
 			},
 			runInit: func(k any, code string) error {
 				_, err := k.(*moelua.State).DoString(code)
@@ -95,7 +95,7 @@ func allHarnesses() []vmHarness {
 			name: "MoeLua-JIT",
 			newIdle: func() (any, func()) {
 				s := moelua.New(moelua.WithJIT())
-				return s, s.Close
+				return s, func() { _ = s.Close() }
 			},
 			runInit: func(k any, code string) error {
 				_, err := k.(*moelua.State).DoString(code)

@@ -222,6 +222,7 @@ type LuaError struct {
 	isMemErr  bool // true for LUA_ERRMEM allocation failures (bypass xpcall message handlers per Lua 5.5 §2.3)
 }
 
+// Error formats the Lua error message as a Go string.
 func (e *LuaError) Error() string {
 	if e.hasMsg {
 		return e.msg
@@ -345,19 +346,46 @@ func LightUDValue(p unsafe.Pointer) Value {
 	return Value{bits: uint64(uintptr(p)), tag: tagLightUD}
 }
 
+// LightUDAddrValue constructs a light userdata carrying an opaque uintptr address.
+func LightUDAddrValue(addr uintptr) Value {
+	return Value{bits: uint64(addr), tag: tagLightUD}
+}
+
+// ValueRef returns the raw Arena object reference encoded inside a reference Value.
+func ValueRef(v Value) uint32 {
+	return uint32(v.bits)
+}
+
+// TableRefValue constructs a Table Value from a raw Arena object reference (0 -> NilValue).
+func TableRefValue(ref uint32) Value {
+	return tableRefValue(arena.ObjRef(ref))
+}
+
+// ThreadRefValue constructs a Thread Value from a raw Arena object reference (0 -> NilValue).
+func ThreadRefValue(ref uint32) Value {
+	return threadRefValue(arena.ObjRef(ref))
+}
+
 // LightUDTokenValue constructs a non-owning light userdata identified by an opaque uint64 token
 // without pinning any Go heap pointer (used by debug.upvalueid).
 func LightUDTokenValue(id uint64) Value {
 	return Value{bits: id, tag: tagTokenLightUD}
 }
 
-func (v Value) IsNone() bool      { return v.tag == tagNone }
-func (v Value) IsNil() bool       { return v.tag == tagNil }
+// IsNone reports whether v is the LUA_TNONE "no value" sentinel.
+func (v Value) IsNone() bool { return v.tag == tagNone }
+
+// IsNil reports whether v is Lua nil.
+func (v Value) IsNil() bool { return v.tag == tagNil }
+
+// IsNoneOrNil reports whether v is either None or nil.
 func (v Value) IsNoneOrNil() bool { return v.tag == tagNil || v.tag == tagNone }
-func (v Value) IsFalse() bool     { return v.tag == tagFalse }
-func (v Value) IsTrue() bool      { return v.tag == tagTrue }
-func (v Value) IsBool() bool      { return v.tag-tagFalse <= 1 }
-func (v Value) IsInteger() bool   { return v.IsInt() }
+
+func (v Value) isFalse() bool { return v.tag == tagFalse }
+func (v Value) isTrue() bool  { return v.tag == tagTrue }
+
+// IsBool reports whether v is a Lua boolean.
+func (v Value) IsBool() bool { return v.tag-tagFalse <= 1 }
 
 // Bool returns (b, true) if v is a Lua boolean, or (false, false) otherwise.
 func (v Value) Bool() (bool, bool) {
@@ -375,8 +403,8 @@ func (v Value) ToBool() bool {
 	return v.tag != tagNil && v.tag != tagFalse && v.tag != tagNone
 }
 
-// IsFalsy reports whether v is nil or false in 1 SUB + 1 CMP.
-func (v Value) IsFalsy() bool {
+// isFalsy reports whether v is nil or false in 1 SUB + 1 CMP.
+func (v Value) isFalsy() bool {
 	return v.tag-tagNil <= 1
 }
 
@@ -385,24 +413,44 @@ func (v Value) IsNumber() bool {
 	return v.tag <= 1
 }
 
-func (v Value) IsString() bool          { return v.tag-tagFrozenString <= 1 }
-func (v Value) CanCoerceString() bool   { return v.IsString() || v.IsNumber() }
-func (v Value) IsFrozenString() bool    { return v.tag == tagFrozenString }
-func (v Value) IsTable() bool           { return v.tag == tagTable }
-func (v Value) IsClosure() bool         { return v.tag == tagClosure }
-func (v Value) IsStaticNative() bool    { return v.tag == tagStaticNative }
-func (v Value) IsDynNative() bool       { return v.tag == tagNative }
-func (v Value) IsNative() bool          { return v.tag == tagStaticNative || v.tag == tagNative }
-func (v Value) IsGoFunction() bool      { return v.tag == tagStaticNative || v.tag == tagNative }
-func (v Value) IsThread() bool          { return v.tag == tagThread }
-func (v Value) IsUserdata() bool        { return v.tag == tagUserdata }
-func (v Value) IsLightUD() bool         { return v.tag-tagLightUD <= 1 }
-func (v Value) IsLightUserdata() bool   { return v.tag-tagLightUD <= 1 }
-func (v Value) IsAnyUserdata() bool     { return v.tag == tagUserdata || v.tag-tagLightUD <= 1 }
+// IsString reports whether v is a Lua string.
+func (v Value) IsString() bool { return v.tag-tagFrozenString <= 1 }
+
+// CanCoerceString reports whether v is a Lua string or number coercible to string.
+func (v Value) CanCoerceString() bool { return v.IsString() || v.IsNumber() }
+
+func (v Value) isFrozenString() bool { return v.tag == tagFrozenString }
+
+// IsTable reports whether v is a Lua table.
+func (v Value) IsTable() bool { return v.tag == tagTable }
+
+func (v Value) isClosure() bool      { return v.tag == tagClosure }
+func (v Value) isStaticNative() bool { return v.tag == tagStaticNative }
+func (v Value) isDynNative() bool    { return v.tag == tagNative }
+func (v Value) isNative() bool       { return v.tag == tagStaticNative || v.tag == tagNative }
+
+// IsGoFunction reports whether v is a Go/native function.
+func (v Value) IsGoFunction() bool { return v.tag == tagStaticNative || v.tag == tagNative }
+
+// IsThread reports whether v is a Lua coroutine thread.
+func (v Value) IsThread() bool { return v.tag == tagThread }
+
+// IsUserdata reports whether v is a full Lua userdata.
+func (v Value) IsUserdata() bool { return v.tag == tagUserdata }
+
+func (v Value) isLightUD() bool { return v.tag-tagLightUD <= 1 }
+
+// IsLightUserdata reports whether v is a Lua light userdata.
+func (v Value) IsLightUserdata() bool { return v.tag-tagLightUD <= 1 }
+
+// IsAnyUserdata reports whether v is either a full or light userdata.
+func (v Value) IsAnyUserdata() bool { return v.tag == tagUserdata || v.tag-tagLightUD <= 1 }
+
+// IsFunction reports whether v is a Lua closure or Go/native function.
 func (v Value) IsFunction() bool {
 	return v.tag == tagClosure || v.tag == tagStaticNative || v.tag == tagNative
 }
-func (v Value) IsDeadKey() bool { return v.tag == tagDeadKey }
+func (v Value) isDeadKey() bool { return v.tag == tagDeadKey }
 
 // LightUserdata returns (addr, true) if v is a light userdata, or (0, false) otherwise.
 func (v Value) LightUserdata() (uintptr, bool) {
@@ -412,14 +460,14 @@ func (v Value) LightUserdata() (uintptr, bool) {
 	return 0, false
 }
 
-// IsGCObject reports whether v holds a per-State Arena ObjRef managed by State.collector
+// isGCObject reports whether v holds a per-State Arena ObjRef managed by State.collector
 // (dynamic String, Closure, DynNative, Table, Userdata, or Thread).
-func (v Value) IsGCObject() bool {
+func (v Value) isGCObject() bool {
 	return v.tag-tagFirstGC <= tagLastGC-tagFirstGC
 }
 
-// Ref returns the underlying arena.ObjRef stored in v (only meaningful for Arena-backed tags).
-func (v Value) Ref() arena.ObjRef {
+// ref returns the underlying arena.ObjRef stored in v (only meaningful for Arena-backed tags).
+func (v Value) ref() arena.ObjRef {
 	return arena.ObjRef(v.bits)
 }
 
@@ -427,14 +475,8 @@ func (v Value) staticNativeIdx() uint32 {
 	return uint32(v.bits)
 }
 
-// AsLightUD returns nil for null/token light userdata.
-// Non-nil light userdata identity addresses are exposed via LightUDAddr.
-func (v Value) AsLightUD() unsafe.Pointer {
-	return nil
-}
-
-// LightUDAddr returns the opaque pointer address or token ID of a light userdata Value.
-func (v Value) LightUDAddr() uintptr {
+// lightUDAddr returns the opaque pointer address or token ID of a light userdata Value.
+func (v Value) lightUDAddr() uintptr {
 	return uintptr(v.bits)
 }
 
@@ -442,12 +484,12 @@ func (v Value) formatLightUDAddr() string {
 	return fmt.Sprintf("0x%x", v.bits)
 }
 
-func (v *Value) SetNil() {
+func (v *Value) setNil() {
 	v.bits = 0
 	v.tag = tagNil
 }
 
-func (v *Value) SetBool(b bool) {
+func (v *Value) setBool(b bool) {
 	v.bits = 0
 	if b {
 		v.tag = tagTrue
@@ -459,29 +501,29 @@ func (v *Value) SetBool(b bool) {
 // ToFloat converts an int or float Value to float64.
 func (v Value) ToFloat() (float64, bool) {
 	if v.IsFloat() {
-		return v.Float(), true
+		return v.floatVal(), true
 	}
 	if v.IsInt() {
-		return float64(v.Int()), true
+		return float64(v.intVal()), true
 	}
 	return 0, false
 }
 
-// NumFloat returns v as float64 when v.IsNumber() is already known to be true.
-func (v Value) NumFloat() float64 {
+// numFloat returns v as float64 when v.IsNumber() is already known to be true.
+func (v Value) numFloat() float64 {
 	if v.IsFloat() {
-		return v.Float()
+		return v.floatVal()
 	}
-	return float64(v.Int())
+	return float64(v.intVal())
 }
 
 // ToInt converts an int or exact-integer float Value to int64.
 func (v Value) ToInt() (int64, bool) {
 	if v.IsInt() {
-		return v.Int(), true
+		return v.intVal(), true
 	}
 	if v.IsFloat() {
-		return FloatToIntExact(v.Float())
+		return FloatToIntExact(v.floatVal())
 	}
 	return 0, false
 }
@@ -489,10 +531,10 @@ func (v Value) ToInt() (int64, bool) {
 // CoerceFloat converts an int, float, or numeric string Value to float64 (matching lua_tonumberx).
 func (s *State) CoerceFloat(v Value) (float64, bool) {
 	if v.IsFloat() {
-		return v.Float(), true
+		return v.floatVal(), true
 	}
 	if v.IsInt() {
-		return float64(v.Int()), true
+		return float64(v.intVal()), true
 	}
 	if v.IsString() {
 		if i, f, isInt, ok := luastdlib.StrToNum(s.strOf(v)); ok {
@@ -508,10 +550,10 @@ func (s *State) CoerceFloat(v Value) (float64, bool) {
 // CoerceInt converts an int, exact-integer float, or numeric string Value to int64 (matching lua_tointegerx).
 func (s *State) CoerceInt(v Value) (int64, bool) {
 	if v.IsInt() {
-		return v.Int(), true
+		return v.intVal(), true
 	}
 	if v.IsFloat() {
-		return FloatToIntExact(v.Float())
+		return FloatToIntExact(v.floatVal())
 	}
 	if v.IsString() {
 		if i, f, isInt, ok := luastdlib.StrToNum(s.strOf(v)); ok {
@@ -544,8 +586,8 @@ var valTypeTags = [17]int{
 	tagNone:         -1, // LUA_TNONE
 }
 
-// TypeTag returns the Lua 5.5 numeric type tag (-1..8 matching lua.h LUA_T*).
-func (v Value) TypeTag() int {
+// typeTag returns the Lua 5.5 numeric type tag (-1..8 matching lua.h LUA_T*).
+func (v Value) typeTag() int {
 	if v.tag < uint64(len(valTypeTags)) {
 		return valTypeTags[v.tag]
 	}
@@ -554,7 +596,7 @@ func (v Value) TypeTag() int {
 
 // Type returns the Lua 5.5 ValueType of v.
 func (v Value) Type() ValueType {
-	return ValueType(v.TypeTag())
+	return ValueType(v.typeTag())
 }
 
 var valTypeNames = [17]string{
@@ -593,15 +635,15 @@ func RawEqual(a, b Value) bool {
 	}
 	if a.tag == b.tag {
 		if a.IsFloat() {
-			return a.Float() == b.Float()
+			return a.floatVal() == b.floatVal()
 		}
 		return a.bits == b.bits
 	}
 	if a.IsInt() && b.IsFloat() {
-		return eqIntFloat(a.Int(), b.Float())
+		return eqIntFloat(a.intVal(), b.floatVal())
 	}
 	if a.IsFloat() && b.IsInt() {
-		return eqIntFloat(b.Int(), a.Float())
+		return eqIntFloat(b.intVal(), a.floatVal())
 	}
 	return false
 }
@@ -615,7 +657,7 @@ func (s *State) RawEqual(a, b Value) bool {
 	}
 	if a.tag == b.tag {
 		if a.IsFloat() {
-			return a.Float() == b.Float()
+			return a.floatVal() == b.floatVal()
 		}
 		if a.bits == b.bits {
 			return true
@@ -645,10 +687,10 @@ func (s *State) RawEqual(a, b Value) bool {
 		return s.StringOf(sa) == s.StringOf(sb)
 	}
 	if a.IsInt() && b.IsFloat() {
-		return eqIntFloat(a.Int(), b.Float())
+		return eqIntFloat(a.intVal(), b.floatVal())
 	}
 	if a.IsFloat() && b.IsInt() {
-		return eqIntFloat(b.Int(), a.Float())
+		return eqIntFloat(b.intVal(), a.floatVal())
 	}
 	return false
 }
@@ -848,23 +890,23 @@ func FormatValue(v Value) string {
 		return "no value"
 	case v.IsNil():
 		return "nil"
-	case v.IsFalse():
+	case v.isFalse():
 		return "false"
-	case v.IsTrue():
+	case v.isTrue():
 		return "true"
 	case v.IsInt():
-		return strconv.FormatInt(v.Int(), 10)
+		return strconv.FormatInt(v.intVal(), 10)
 	case v.IsFloat():
-		return FormatFloat(v.Float())
+		return FormatFloat(v.floatVal())
 	case v.IsString():
 		return fmt.Sprintf("string: 0x%x", v.bits)
 	case v.IsTable():
 		return fmt.Sprintf("table: 0x%x", v.bits)
-	case v.IsClosure(), v.IsNative():
+	case v.isClosure(), v.isNative():
 		return fmt.Sprintf("function: 0x%x", v.bits)
 	case v.IsThread():
 		return fmt.Sprintf("thread: 0x%x", v.bits)
-	case v.IsLightUD():
+	case v.isLightUD():
 		return "userdata: " + v.formatLightUDAddr()
 	default:
 		return fmt.Sprintf("userdata: 0x%x", v.bits)
@@ -880,12 +922,12 @@ func (s *State) valueAddr(v Value) uintptr {
 		return uintptr(unsafe.Pointer(lookupStaticNative(v.staticNativeIdx())))
 	case tagFrozenString:
 		if fa := s.intern.frozenArena(); fa != nil {
-			return uintptr(fa.PtrFast(v.Ref()))
+			return uintptr(fa.PtrFast(v.ref()))
 		}
 		return uintptr(v.bits)
 	case tagString, tagClosure, tagNative, tagTable, tagUserdata, tagThread:
 		if s.arena != nil {
-			return uintptr(s.arena.PtrFast(v.Ref()))
+			return uintptr(s.arena.PtrFast(v.ref()))
 		}
 		return uintptr(v.bits)
 	default:
@@ -901,23 +943,23 @@ func (s *State) FormatValue(v Value) string {
 		return "no value"
 	case v.IsNil():
 		return "nil"
-	case v.IsFalse():
+	case v.isFalse():
 		return "false"
-	case v.IsTrue():
+	case v.isTrue():
 		return "true"
 	case v.IsInt():
-		return strconv.FormatInt(v.Int(), 10)
+		return strconv.FormatInt(v.intVal(), 10)
 	case v.IsFloat():
-		return FormatFloat(v.Float())
+		return FormatFloat(v.floatVal())
 	case v.IsString():
 		return strings.Clone(s.strOf(v))
 	case v.IsTable():
 		return fmt.Sprintf("table: 0x%x", s.valueAddr(v))
-	case v.IsClosure(), v.IsNative():
+	case v.isClosure(), v.isNative():
 		return fmt.Sprintf("function: 0x%x", s.valueAddr(v))
 	case v.IsThread():
 		return fmt.Sprintf("thread: 0x%x", s.valueAddr(v))
-	case v.IsLightUD():
+	case v.isLightUD():
 		return "userdata: " + v.formatLightUDAddr()
 	default:
 		return fmt.Sprintf("userdata: 0x%x", s.valueAddr(v))

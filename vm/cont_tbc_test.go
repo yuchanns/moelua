@@ -18,7 +18,7 @@ func TestYieldAndYieldContChainedAndBoundary(t *testing.T) {
 		}
 		v := int64(0)
 		if len(args) > 0 && args[0].IsInt() {
-			v = args[0].Int()
+			v = args[0].intVal()
 		}
 		return []Value{IntValue(ctx + v)}, nil
 	}
@@ -28,7 +28,7 @@ func TestYieldAndYieldContChainedAndBoundary(t *testing.T) {
 		}
 		v := int64(0)
 		if len(args) > 0 && args[0].IsInt() {
-			v = args[0].Int()
+			v = args[0].intVal()
 		}
 		return s.YieldCont(ctx+v, cont2, IntValue(ctx+v))
 	}
@@ -38,7 +38,7 @@ func TestYieldAndYieldContChainedAndBoundary(t *testing.T) {
 		Fn: func(s *State, args []Value) ([]Value, error) {
 			start := int64(0)
 			if len(args) > 0 && args[0].IsInt() {
-				start = args[0].Int()
+				start = args[0].intVal()
 			}
 			return s.YieldCont(start+1, cont1, IntValue(start+1))
 		},
@@ -101,19 +101,19 @@ func TestCallContSyncZeroGoRefsAndNestedYield(t *testing.T) {
 		Name: "callWrap",
 		Fn: func(s *State, args []Value) ([]Value, error) {
 			fn := args[0]
-			tag := args[1].Int()
+			tag := args[1].intVal()
 			res, err := s.CallCont(fn, args[2:], tag, func(s *State, status ErrorKind, ctx int64, r []Value) ([]Value, error) {
 				contCalls++
 				if status != ErrYield {
 					return nil, fmt.Errorf("expected ErrYield, got %v", status)
 				}
-				return []Value{IntValue(r[0].Int() + ctx)}, nil
+				return []Value{IntValue(r[0].intVal() + ctx)}, nil
 			})
 			if err != nil {
 				return nil, err
 			}
 			// Sync path: cont was NOT called.
-			return []Value{IntValue(res[0].Int() + tag)}, nil
+			return []Value{IntValue(res[0].intVal() + tag)}, nil
 		},
 	})
 	s.SetGlobal("callWrap", callWrapper)

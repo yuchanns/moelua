@@ -1264,13 +1264,13 @@ end
 	if err != nil {
 		t.Fatalf("State.Call(xpcall) returned unexpected error: %v", err)
 	}
-	if len(res) != 2 || !res[0].IsFalse() {
+	if b0, ok := res[0].Bool(); len(res) != 2 || !ok || b0 {
 		t.Fatalf("expected [false, false], got %v", res)
 	}
-	if !res[1].IsFalse() {
+	if b1, ok := res[1].Bool(); !ok || b1 {
 		t.Fatalf("message handler ran after <close>: got HANDLER_SAW_CLOSED=%v, want false", res[1])
 	}
-	if !s.GetGlobal("CLOSED").IsTrue() {
+	if bc, ok := s.GetGlobal("CLOSED").Bool(); !ok || !bc {
 		t.Fatalf("<close> handler did not run after message handler")
 	}
 	trace := s.FormatValue(s.GetGlobal("HANDLER_TRACE"))
@@ -1298,7 +1298,9 @@ end, "cr")
 	if err != nil {
 		t.Fatalf("hooked State.Call(xpcall) error: %v", err)
 	}
-	if len(res2) != 2 || !res2[0].IsFalse() || !res2[1].IsFalse() {
+	if b0, ok0 := res2[0].Bool(); len(res2) != 2 || !ok0 || b0 {
+		t.Fatalf("hooked State.Call(xpcall) expected [false, false], got %v", res2)
+	} else if b1, ok1 := res2[1].Bool(); !ok1 || b1 {
 		t.Fatalf("hooked State.Call(xpcall) expected [false, false], got %v", res2)
 	}
 	clearHook, err := s.LoadChunk([]byte(`
@@ -1630,7 +1632,10 @@ func TestCallProtectedAbortClosesCapturedUpvalues(t *testing.T) {
 			if err != nil {
 				t.Fatalf("calling escaped closure after abort failed: %v", err)
 			}
-			if len(res) != 1 || !res[0].IsInt() || res[0].Int() != 42 {
+			if len(res) != 1 {
+				t.Fatalf("escaped closure lost captured upvalue after %s abort: got %v, want 42", mode, res)
+			}
+			if iv, ok := res[0].Int(); !ok || iv != 42 {
 				t.Fatalf("escaped closure lost captured upvalue after %s abort: got %v, want 42", mode, res)
 			}
 			if !s.GetGlobal("CLOSED_ON_ABORT").IsNil() {
@@ -1973,7 +1978,7 @@ return w.oldLoaded == nil, w.oldPreload == nil, w.mod == nil, w.pre == nil, #fin
 		t.Fatal(err)
 	}
 	nFin, okFin := res[4].ToInt()
-	if len(res) != 5 || !res[0].IsTrue() || !res[1].IsTrue() || !res[2].IsTrue() || !res[3].IsTrue() || !okFin || nFin != 2 {
+	if len(res) != 5 || !res[0].ToBool() || !res[1].ToBool() || !res[2].ToBool() || !res[3].ToBool() || !okFin || nFin != 2 {
 		t.Fatalf("expected replaced _LOADED/_PRELOAD caches and payloads to be collected & finalized, got %v", res)
 	}
 
@@ -2872,10 +2877,12 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 			if s.GlobalEnv() != alt {
 				t.Fatalf("GlobalEnv() did not reflect updated registry[2]")
 			}
-			if got := s.GetGlobal("marker"); !got.IsInt() || got.Int() != 123 {
-				t.Fatalf("GetGlobal(marker) = %v, want 123", got)
+			if got, ok := s.GetGlobal("marker").Int(); !ok || got != 123 {
+				t.Fatalf("GetGlobal(marker) = %v, want 123", s.GetGlobal("marker"))
 			}
-			if got, err := s.GetGlobalMM("marker"); err != nil || !got.IsInt() || got.Int() != 123 {
+			if got, err := s.GetGlobalMM("marker"); err != nil {
+				t.Fatalf("GetGlobalMM(marker) = (%v, %v), want (123, nil)", got, err)
+			} else if iv, ok := got.Int(); !ok || iv != 123 {
 				t.Fatalf("GetGlobalMM(marker) = (%v, %v), want (123, nil)", got, err)
 			}
 			c2, err := s.LoadChunk([]byte(`return marker`), "=go_load")
@@ -2883,7 +2890,10 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 				t.Fatal(err)
 			}
 			res, err := s.Call(c2)
-			if err != nil || len(res) != 1 || !res[0].IsInt() || res[0].Int() != 123 {
+			if err != nil || len(res) != 1 {
+				t.Fatalf("LoadChunk after registry[2] swap returned (%v, %v), want (123, nil)", res, err)
+			}
+			if iv, ok := res[0].Int(); !ok || iv != 123 {
 				t.Fatalf("LoadChunk after registry[2] swap returned (%v, %v), want (123, nil)", res, err)
 			}
 		})

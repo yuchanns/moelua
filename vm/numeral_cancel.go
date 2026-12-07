@@ -546,10 +546,10 @@ func parseHexFloatWithCancel(s string, neg bool, cancelFn func() error) (float64
 // polling execution controls when parsing long numeral strings.
 func (s *State) coerceFloat(v Value) (float64, bool, error) {
 	if v.IsFloat() {
-		return v.Float(), true, nil
+		return v.floatVal(), true, nil
 	}
 	if v.IsInt() {
-		return float64(v.Int()), true, nil
+		return float64(v.intVal()), true, nil
 	}
 	if v.IsString() {
 		iv, fv, isInt, ok, err := s.strToNum(s.strOf(v))
@@ -571,10 +571,10 @@ func (s *State) coerceFloat(v Value) (float64, bool, error) {
 // (matching lua_tointegerx), polling execution controls when parsing long numeral strings.
 func (s *State) coerceInt(v Value) (int64, bool, error) {
 	if v.IsInt() {
-		return v.Int(), true, nil
+		return v.intVal(), true, nil
 	}
 	if v.IsFloat() {
-		i, ok := FloatToIntExact(v.Float())
+		i, ok := FloatToIntExact(v.floatVal())
 		return i, ok, nil
 	}
 	if v.IsString() {
@@ -598,10 +598,10 @@ func (s *State) coerceInt(v Value) (int64, bool, error) {
 // without an exact integer representation.
 func (s *State) coerceIntKind(v Value) (val int64, ok bool, nonIntNum bool, err error) {
 	if v.IsInt() {
-		return v.Int(), true, false, nil
+		return v.intVal(), true, false, nil
 	}
 	if v.IsFloat() {
-		i, iok := FloatToIntExact(v.Float())
+		i, iok := FloatToIntExact(v.floatVal())
 		return i, iok, !iok, nil
 	}
 	if v.IsString() {
@@ -619,6 +619,38 @@ func (s *State) coerceIntKind(v Value) (val int64, ok bool, nonIntNum bool, err 
 		return i, iok, !iok, nil
 	}
 	return 0, false, false, nil
+}
+
+// CoerceIntKind converts v (int, exact float, or numeric string) to int64, distinguishing
+// numeric values with no exact integer representation (nonIntNum == true) and propagating
+// cancellation errors (matching luaL_checkinteger).
+func (s *State) CoerceIntKind(v Value) (val int64, ok bool, nonIntNum bool, err error) {
+	return s.coerceIntKind(v)
+}
+
+// CoerceFloatCancel converts v (int, float, or numeric string) to float64 while honoring
+// State cancellation controls (matching luaL_checknumber).
+func (s *State) CoerceFloatCancel(v Value) (float64, bool, error) {
+	if v.IsFloat() {
+		return v.floatVal(), true, nil
+	}
+	if v.IsInt() {
+		return float64(v.intVal()), true, nil
+	}
+	if v.IsString() {
+		iv, fv, isInt, ok, err := s.strToNum(s.strOf(v))
+		if err != nil {
+			return 0, false, err
+		}
+		if !ok {
+			return 0, false, nil
+		}
+		if isInt {
+			return float64(iv), true, nil
+		}
+		return fv, true, nil
+	}
+	return 0, false, nil
 }
 
 // preCoerceFormatArgs pre-parses any long string argument consumed by a numeric string.format

@@ -418,7 +418,7 @@ func TestConcurrentIndependentStatesPerStateRuntime(t *testing.T) {
 				errs <- err
 				return
 			}
-			if len(res) != 1 || res[0].Int() != int64(200+len(buf)) {
+			if len(res) != 1 || res[0].intVal() != int64(200+len(buf)) {
 				errs <- err
 				return
 			}

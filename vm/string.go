@@ -1025,6 +1025,12 @@ func (si *stringInterner) Intern(s string) *LuaString {
 
 // SetSeed updates this State's per-State string hash seed, rehashing dynamic short strings,
 // invalidating cached dynamic long-string hashes, and rehashing live tables with string keys.
+// Seed returns this State's current string hash seed.
+func (s *State) Seed() uint32 {
+	return s.intern.seed
+}
+
+// SetSeed changes this State's string hash seed and rehashes all live strings and tables.
 func (s *State) SetSeed(seed uint32) {
 	if seed == 0 {
 		seed = 0x9e3779b9
@@ -1209,6 +1215,9 @@ func (s *State) TryExternalStringPrecharged(buf []byte, precharged int64) (Value
 		ls, err := s.TryInternBytes(buf)
 		if err != nil {
 			return NilValue(), err
+		}
+		if precharged > 0 {
+			s.subExtraMem(precharged)
 		}
 		return StringValue(ls), nil
 	}

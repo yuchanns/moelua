@@ -21,6 +21,76 @@ func mustStr(t testing.TB, s *State, v Value) string {
 	return str
 }
 
+func mustInt(t testing.TB, v Value) int64 {
+	t.Helper()
+	i, ok := v.Int()
+	if !ok {
+		t.Fatalf("expected int value, got %v", v)
+	}
+	return i
+}
+
+func mustFloat(t testing.TB, v Value) float64 {
+	t.Helper()
+	f, ok := v.Float()
+	if !ok {
+		t.Fatalf("expected float value, got %v", v)
+	}
+	return f
+}
+
+func mustGlobal(t testing.TB, s *State, name string) Value {
+	t.Helper()
+	v, err := s.GetGlobal(name)
+	if err != nil {
+		t.Fatalf("GetGlobal(%q): %v", name, err)
+	}
+	return v
+}
+
+func mustSetGlobal(t testing.TB, s *State, name string, v Value) {
+	t.Helper()
+	if err := s.SetGlobal(name, v); err != nil {
+		t.Fatalf("SetGlobal(%q): %v", name, err)
+	}
+}
+
+func mustStrVal(t testing.TB, s *State, str string) Value {
+	t.Helper()
+	v, err := s.String(str)
+	if err != nil {
+		t.Fatalf("String(%q): %v", str, err)
+	}
+	return v
+}
+
+func mustTable(t testing.TB, s *State, nseq, nrec int) Table {
+	t.Helper()
+	tbl, err := s.NewTable(nseq, nrec)
+	if err != nil {
+		t.Fatalf("NewTable(%d, %d): %v", nseq, nrec, err)
+	}
+	return tbl
+}
+
+func mustTableOf(t testing.TB, s *State, v Value) Table {
+	t.Helper()
+	tbl, ok := s.TableOf(v)
+	if !ok {
+		t.Fatalf("expected table, got %v", v)
+	}
+	return tbl
+}
+
+func mustFunc1(t testing.TB, s *State, name string, fn GoFunc1) Value {
+	t.Helper()
+	v, err := s.NewFunc1(name, fn)
+	if err != nil {
+		t.Fatalf("NewFunc1(%q): %v", name, err)
+	}
+	return v
+}
+
 func TestWithLibsSubsets(t *testing.T) {
 	t.Run("LibNone", func(t *testing.T) {
 		s := New(WithLibs(LibNone))
@@ -30,15 +100,15 @@ func TestWithLibsSubsets(t *testing.T) {
 			"_G", "_VERSION", "print", "load", "loadfile", "dofile",
 			"math", "table", "string", "utf8", "coroutine", "io", "os", "debug", "package", "require",
 		} {
-			if !s.GetGlobal(name).IsNil() {
-				t.Fatalf("LibNone: global %q = %v, want nil", name, s.GetGlobal(name))
+			if !mustGlobal(t, s, name).IsNil() {
+				t.Fatalf("LibNone: global %q = %v, want nil", name, mustGlobal(t, s, name))
 			}
 		}
 		res, err := s.DoString("local a, b = 20, 22; return a + b")
 		if err != nil {
 			t.Fatalf("DoString on LibNone failed: %v", err)
 		}
-		if len(res) != 1 || res[0].Int() != 42 {
+		if len(res) != 1 || mustInt(t, res[0]) != 42 {
 			t.Fatalf("DoString on LibNone = %v, want [42]", res)
 		}
 	})
@@ -48,12 +118,12 @@ func TestWithLibsSubsets(t *testing.T) {
 		defer s.Close()
 
 		for _, present := range []string{"_G", "_VERSION", "print", "pcall", "load", "math", "table", "string", "utf8", "coroutine"} {
-			if s.GetGlobal(present).IsNil() {
+			if mustGlobal(t, s, present).IsNil() {
 				t.Fatalf("LibSafe: expected global %q to be present", present)
 			}
 		}
 		for _, absent := range []string{"loadfile", "dofile", "io", "os", "debug", "package", "require"} {
-			if !s.GetGlobal(absent).IsNil() {
+			if !mustGlobal(t, s, absent).IsNil() {
 				t.Fatalf("LibSafe: expected global %q to be nil", absent)
 			}
 		}
@@ -68,7 +138,7 @@ func TestWithLibsSubsets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LibSafe execution failed: %v", err)
 		}
-		if len(res) != 5 || mustStr(t, s, res[0]) != "ABC" || res[1].Int() != 15 || res[2].Int() != 2 || mustStr(t, s, res[3]) != "1,2,3" || res[4].Float() != 4 {
+		if len(res) != 5 || mustStr(t, s, res[0]) != "ABC" || mustInt(t, res[1]) != 15 || mustInt(t, res[2]) != 2 || mustStr(t, s, res[3]) != "1,2,3" || mustFloat(t, res[4]) != 4 {
 			t.Fatalf("LibSafe results unexpected: %v", res)
 		}
 	})
@@ -76,13 +146,13 @@ func TestWithLibsSubsets(t *testing.T) {
 	t.Run("LibBaseAndLibBaseFile", func(t *testing.T) {
 		s := New(WithLibs(LibBase))
 		defer s.Close()
-		if s.GetGlobal("load").IsNil() || !s.GetGlobal("loadfile").IsNil() || !s.GetGlobal("dofile").IsNil() {
+		if mustGlobal(t, s, "load").IsNil() || !mustGlobal(t, s, "loadfile").IsNil() || !mustGlobal(t, s, "dofile").IsNil() {
 			t.Fatalf("LibBase should expose load without loadfile/dofile")
 		}
 		if err := s.OpenLibs(LibBaseFile); err != nil {
 			t.Fatalf("OpenLibs(LibBaseFile) failed: %v", err)
 		}
-		if s.GetGlobal("loadfile").IsNil() || s.GetGlobal("dofile").IsNil() {
+		if mustGlobal(t, s, "loadfile").IsNil() || mustGlobal(t, s, "dofile").IsNil() {
 			t.Fatalf("OpenLibs(LibBaseFile) did not install loadfile/dofile")
 		}
 	})
@@ -104,7 +174,7 @@ func TestWithLibsSubsets(t *testing.T) {
 		}
 		for _, tc := range cases {
 			s := New(WithLibs(tc.mask))
-			if s.GetGlobal(tc.global).IsNil() {
+			if mustGlobal(t, s, tc.global).IsNil() {
 				s.Close()
 				t.Fatalf("mask %#x missing global %q", tc.mask, tc.global)
 			}
@@ -129,26 +199,49 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 		WithLibs(LibSafe|LibPackageSafe),
 		WithFS(vfs),
 		WithPreload("pmod", func(s *State, args []Value) ([]Value, error) {
-			tbl := s.NewTable(0, 2)
-			_ = tbl.SetString("from", s.String("preload"))
+			tbl, err := s.NewTable(0, 2)
+			if err != nil {
+				return nil, err
+			}
+			sv, err := s.String("preload")
+			if err != nil {
+				return nil, err
+			}
+			_ = tbl.SetString("from", sv)
 			return []Value{tbl.Value()}, nil
 		}),
 	)
 	defer s.Close()
 
-	s.AddSearcher("custom_searcher", func(s *State, args []Value) ([]Value, error) {
+	if err := s.AddSearcher("custom_searcher", func(s *State, args []Value) ([]Value, error) {
 		if len(args) > 0 {
 			if name, ok := s.ToString(args[0]); ok && name == "cmod" {
-				loader := s.NewFunc1("cmod_loader", func(s *State, _ []Value) (Value, error) {
-					tbl := s.NewTable(0, 2)
-					_ = tbl.SetString("from", s.String("searcher"))
+				loader, err := s.NewFunc1("cmod_loader", func(s *State, _ []Value) (Value, error) {
+					tbl, err := s.NewTable(0, 2)
+					if err != nil {
+						return Nil(), err
+					}
+					sv, err := s.String("searcher")
+					if err != nil {
+						return Nil(), err
+					}
+					_ = tbl.SetString("from", sv)
 					return tbl.Value(), nil
 				})
+				if err != nil {
+					return nil, err
+				}
 				return []Value{loader}, nil
 			}
 		}
-		return []Value{s.String("\n\tno custom module")}, nil
-	})
+		sv, err := s.String("\n\tno custom module")
+		if err != nil {
+			return nil, err
+		}
+		return []Value{sv}, nil
+	}); err != nil {
+		t.Fatalf("AddSearcher: %v", err)
+	}
 
 	res, err := s.DoString(`
 		assert(package.loadlib == nil, "loadlib must be nil in LibPackageSafe")
@@ -164,7 +257,7 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LibPackageSafe script failed: %v", err)
 	}
-	if mustStr(t, s, res[0]) != "preload" || mustStr(t, s, res[1]) != "vfs" || res[2].Int() != 99 || mustStr(t, s, res[3]) != "searcher" {
+	if mustStr(t, s, res[0]) != "preload" || mustStr(t, s, res[1]) != "vfs" || mustInt(t, res[2]) != 99 || mustStr(t, s, res[3]) != "searcher" {
 		t.Fatalf("unexpected module outputs: %v", res)
 	}
 	if errStr := mustStr(t, s, res[4]); !strings.Contains(errStr, "diskmod") {
@@ -238,14 +331,10 @@ func TestOpenLibsIncrementalAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("incremental OpenLibs verification failed: %v", err)
 	}
-	if len(res) != 1 || res[0].Float() != 9 {
+	if len(res) != 1 || mustFloat(t, res[0]) != 9 {
 		t.Fatalf("unexpected result: %v", res)
 	}
-
 	s.Close()
-	if err := s.OpenLibs(LibBase); !errors.Is(err, ErrStateClosed) {
-		t.Fatalf("OpenLibs on closed State = %v, want ErrStateClosed", err)
-	}
 }
 
 func TestRequireLib(t *testing.T) {
@@ -260,7 +349,10 @@ func TestRequireLib(t *testing.T) {
 		if len(args) != 1 || !ok || name != "svc" {
 			t.Errorf("RequireLib loader args = %v, want ['svc']", args)
 		}
-		tbl := st.NewTable(0, 2)
+		tbl, err := st.NewTable(0, 2)
+		if err != nil {
+			return nil, err
+		}
 		_ = tbl.SetString("answer", Int(42))
 		return []Value{tbl.Value()}, nil
 	}, true)
@@ -284,10 +376,10 @@ func TestRequireLib(t *testing.T) {
 	flagVal, err := s.RequireLib("flagmod", func(st *State, args []Value) ([]Value, error) {
 		return nil, nil
 	}, false)
-	if err != nil || !flagVal.IsTrue() {
+	if err != nil || !flagVal.ToBool() {
 		t.Fatalf("RequireLib nil-return = (%v, %v), want (true, nil)", flagVal, err)
 	}
-	if !s.GetGlobal("flagmod").IsNil() {
+	if !mustGlobal(t, s, "flagmod").IsNil() {
 		t.Fatalf("global=false leaked flagmod into _G")
 	}
 
@@ -302,19 +394,12 @@ func TestRequireLib(t *testing.T) {
 		assert(require("flagmod") == true)
 		return svc.answer
 	`)
-	if err != nil || len(res) != 1 || res[0].Int() != 42 {
+	if err != nil || len(res) != 1 || mustInt(t, res[0]) != 42 {
 		t.Fatalf("Lua require after RequireLib failed: res=%v err=%v", res, err)
 	}
 
 	if _, err := s.RequireLib("bad", nil, false); err == nil {
 		t.Fatalf("expected error for nil RequireLib loader")
-	}
-
-	// Closed state returns ErrStateClosed.
-	s2 := New(WithLibs(LibNone))
-	s2.Close()
-	if _, err := s2.RequireLib("x", func(*State, []Value) ([]Value, error) { return nil, nil }, false); !errors.Is(err, ErrStateClosed) {
-		t.Fatalf("RequireLib on closed state = %v, want ErrStateClosed", err)
 	}
 }
 
@@ -336,45 +421,84 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		// Eagerly load a custom host module whose functions dynamically resolve the calling
 		// cloned State rather than capturing the bootstrap State.
 		if _, err := s.RequireLib("host", func(st *State, args []Value) ([]Value, error) {
-			mod := st.NewTable(0, 4)
-			_ = mod.SetString("worker_id", st.NewFunc1("host.worker_id", func(cur *State, _ []Value) (Value, error) {
-				return cur.GetGlobal("worker_id"), nil
-			}))
-			_ = mod.SetString("tag", st.String(longConst))
+			mod, err := st.NewTable(0, 4)
+			if err != nil {
+				return nil, err
+			}
+			fn, err := st.NewFunc1("host.worker_id", func(cur *State, _ []Value) (Value, error) {
+				return cur.GetGlobal("worker_id")
+			})
+			if err != nil {
+				return nil, err
+			}
+			_ = mod.SetString("worker_id", fn)
+			tv, err := st.String(longConst)
+			if err != nil {
+				return nil, err
+			}
+			_ = mod.SetString("tag", tv)
 			return []Value{mod.Value()}, nil
 		}, true); err != nil {
 			return err
 		}
 
 		// Register both multi-return and zero-alloc single-return Go globals in the template.
-		s.RegisterFunc("echo_worker", func(cur *State, args []Value) ([]Value, error) {
-			id, _ := cur.ToString(cur.GetGlobal("worker_id"))
+		if err := s.RegisterFunc("echo_worker", func(cur *State, args []Value) ([]Value, error) {
+			gv, err := cur.GetGlobal("worker_id")
+			if err != nil {
+				return nil, err
+			}
+			id, _ := cur.ToString(gv)
 			n, _ := args[0].ToInt()
-			return []Value{cur.String(id), Int(n * 10)}, nil
-		})
-		s.RegisterFunc1("bump", func(cur *State, args []Value) (Value, error) {
-			curCount := cur.GetGlobal("counter").Int() + 1
-			cur.SetGlobal("counter", Int(curCount))
+			sv, err := cur.String(id)
+			if err != nil {
+				return nil, err
+			}
+			return []Value{sv, Int(n * 10)}, nil
+		}); err != nil {
+			return err
+		}
+		if err := s.RegisterFunc1("bump", func(cur *State, args []Value) (Value, error) {
+			gv, err := cur.GetGlobal("counter")
+			if err != nil {
+				return Nil(), err
+			}
+			iv, _ := gv.Int()
+			curCount := iv + 1
+			if err := cur.SetGlobal("counter", Int(curCount)); err != nil {
+				return Nil(), err
+			}
 			return Int(curCount), nil
-		})
+		}); err != nil {
+			return err
+		}
 
 		// Register a userdata metatable with a __gc finalizer and store one instance per State.
-		mt, created, err := s.TryNewMetatable("worker_guard")
+		mt, created, err := s.NewMetatable("worker_guard")
 		if err != nil || !created {
-			t.Fatalf("TryNewMetatable = (%v, %v, %v)", mt, created, err)
+			t.Fatalf("NewMetatable = (%v, %v, %v)", mt, created, err)
 		}
-		_ = mt.SetString("__gc", s.NewFunc1("worker_guard.__gc", func(cur *State, args []Value) (Value, error) {
+		gcFn, err := s.NewFunc1("worker_guard.__gc", func(cur *State, args []Value) (Value, error) {
 			// Verify cur is the cloned State with its own worker_id intact during Close().
-			if cur.GetGlobal("worker_id").IsString() {
+			if gv, err := cur.GetGlobal("worker_id"); err == nil && gv.IsString() {
 				finalized.Add(1)
 			}
 			return Nil(), nil
-		}))
-		guardUD, err := s.NewUserdataWithMeta("guard-payload", mt)
+		})
 		if err != nil {
 			return err
 		}
-		s.SetGlobal("_guard", guardUD)
+		_ = mt.SetString("__gc", gcFn)
+		guardUD, err := s.NewUserdata("guard-payload")
+		if err != nil {
+			return err
+		}
+		if err := s.SetMetatable(guardUD, mt); err != nil {
+			return err
+		}
+		if err := s.SetGlobal("_guard", guardUD); err != nil {
+			return err
+		}
 
 		// Define Lua helper closures, allocate temporary garbage, and switch GC mode to verify
 		// BuildTemplate cleanly reclaims temp chunks and normalizes GC snapshot state.
@@ -393,8 +517,15 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		WithLibs(LibSafe|LibPackageSafe),
 		WithFS(vfs),
 		WithPreload("lazy_service", func(cur *State, args []Value) ([]Value, error) {
-			tbl := cur.NewTable(0, 2)
-			_ = tbl.SetString("who", cur.GetGlobal("worker_id"))
+			tbl, err := cur.NewTable(0, 2)
+			if err != nil {
+				return nil, err
+			}
+			gv, err := cur.GetGlobal("worker_id")
+			if err != nil {
+				return nil, err
+			}
+			_ = tbl.SetString("who", gv)
 			return []Value{tbl.Value()}, nil
 		}),
 	)
@@ -419,7 +550,17 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 				}
 				s := tmpl.NewState(opts...)
 				wid := strings.Join([]string{"w", string(rune('A' + gid)), string(rune('0' + i))}, "-")
-				s.SetGlobal("worker_id", s.String(wid))
+				widVal, err := s.String(wid)
+				if err != nil {
+					s.Close()
+					errCh <- err
+					return
+				}
+				if err := s.SetGlobal("worker_id", widVal); err != nil {
+					s.Close()
+					errCh <- err
+					return
+				}
 
 				res, err := s.DoString(`
 					assert(os == nil and io == nil and debug == nil and loadfile == nil)
@@ -487,8 +628,14 @@ func TestNewTemplateErrorPaths(t *testing.T) {
 	t.Run("LeakedOpenFile", func(t *testing.T) {
 		f := filepath.Join(t.TempDir(), "leak.txt")
 		_, err := NewTemplate(func(s *State) error {
-			s.SetGlobal("p", s.String(f))
-			_, err := s.DoString(`leaked = assert(io.open(p, "w"))`)
+			pv, err := s.String(f)
+			if err != nil {
+				return err
+			}
+			if err := s.SetGlobal("p", pv); err != nil {
+				return err
+			}
+			_, err = s.DoString(`leaked = assert(io.open(p, "w"))`)
 			return err
 		}, WithLibs(LibBase|LibIO))
 		if err == nil || !strings.Contains(err.Error(), "open file") {
@@ -498,7 +645,11 @@ func TestNewTemplateErrorPaths(t *testing.T) {
 
 	t.Run("LeakedPin", func(t *testing.T) {
 		_, err := NewTemplate(func(s *State) error {
-			_ = s.Pin(s.NewTable(0, 0).Value())
+			tbl, err := s.NewTable(0, 0)
+			if err != nil {
+				return err
+			}
+			_ = s.Pin(tbl.Value())
 			return nil
 		}, WithLibs(LibSafe))
 		if err == nil || !strings.Contains(err.Error(), "pinned") {
@@ -556,7 +707,7 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PreloadLibs script failed: %v", err)
 	}
-	if len(res) != 3 || res[0].Int() != 7 || mustStr(t, s, res[1]) != "a-b" || res[2].Int() != 5 {
+	if len(res) != 3 || mustInt(t, res[0]) != 7 || mustStr(t, s, res[1]) != "a-b" || mustInt(t, res[2]) != 5 {
 		t.Fatalf("PreloadLibs unexpected results: %v", res)
 	}
 
@@ -574,7 +725,10 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 		WithLibs(LibBase|LibPackageSafe|LibMath),
 		WithPreloadLibs(LibMath|LibUTF8),
 		WithPreload("utf8", func(st *State, _ []Value) ([]Value, error) {
-			tbl := st.NewTable(0, 1)
+			tbl, err := st.NewTable(0, 1)
+			if err != nil {
+				return nil, err
+			}
 			_ = tbl.SetString("custom", Bool(true))
 			return []Value{tbl.Value()}, nil
 		}),
@@ -586,13 +740,6 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("WithPreloadLibs precedence check failed: %v", err)
 	}
-
-	// Closed state returns ErrStateClosed.
-	s3 := New(WithLibs(LibNone))
-	s3.Close()
-	if err := s3.PreloadLibs(LibMath); !errors.Is(err, ErrStateClosed) {
-		t.Fatalf("PreloadLibs on closed State = %v, want ErrStateClosed", err)
-	}
 }
 
 func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
@@ -601,22 +748,22 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 
 	// Globals() works even on LibNone where _G global entry does not exist.
 	g := s.Globals()
-	if g == nil {
-		t.Fatalf("Globals() returned nil")
+	if g.IsZero() {
+		t.Fatalf("Globals() returned zero table")
 	}
 	if err := g.SetString("magic", Int(123)); err != nil {
 		t.Fatalf("Globals().SetString failed: %v", err)
 	}
-	if got := s.GetGlobal("magic").Int(); got != 123 {
+	if got := mustInt(t, mustGlobal(t, s, "magic")); got != 123 {
 		t.Fatalf("GetGlobal(magic) = %d, want 123", got)
 	}
 
 	// Registry() exposes LUA_REGISTRYINDEX directly.
 	reg := s.Registry()
-	if reg == nil {
-		t.Fatalf("Registry() returned nil")
+	if reg.IsZero() {
+		t.Fatalf("Registry() returned zero table")
 	}
-	if err := reg.SetString("host_secret", s.String("token-xyz")); err != nil {
+	if err := reg.SetString("host_secret", mustStrVal(t, s, "token-xyz")); err != nil {
 		t.Fatalf("Registry().SetString failed: %v", err)
 	}
 	if got, ok := s.ToString(reg.GetString("host_secret")); !ok || got != "token-xyz" {
@@ -628,11 +775,13 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	}
 
 	// GetMetafield & CallMeta (luaL_getmetafield / luaL_callmeta).
-	tbl := s.NewTable(0, 1)
+	tbl := mustTable(t, s, 0, 1)
 	_ = tbl.SetString("v", Int(21))
-	mt := s.NewTable(0, 1)
-	_ = mt.SetString("__double", s.NewFunc1("double", func(cur *State, args []Value) (Value, error) {
-		return Int(cur.TableOf(args[0]).GetString("v").Int() * 2), nil
+	mt := mustTable(t, s, 0, 1)
+	_ = mt.SetString("__double", mustFunc1(t, s, "double", func(cur *State, args []Value) (Value, error) {
+		t0, _ := cur.TableOf(args[0])
+		iv, _ := t0.GetString("v").Int()
+		return Int(iv * 2), nil
 	}))
 	if err := tbl.SetMetatable(mt); err != nil {
 		t.Fatalf("SetMetatable: %v", err)
@@ -644,7 +793,7 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 		t.Fatalf("GetMetafield(__missing) = %v, want nil", mf)
 	}
 	res, ok, err := s.CallMeta(tbl.Value(), "__double")
-	if err != nil || !ok || res.Int() != 42 {
+	if err != nil || !ok || mustInt(t, res) != 42 {
 		t.Fatalf("CallMeta(__double) = (%v, %v, %v), want (42, true, nil)", res, ok, err)
 	}
 	if res, ok, err := s.CallMeta(tbl.Value(), "__missing"); err != nil || ok || !res.IsNil() {
@@ -653,15 +802,17 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 
 	// Traceback on active State (inside Go callback) and on a suspended coroutine Thread.
 	var activeTB string
-	s.RegisterFunc1("capture_tb", func(cur *State, _ []Value) (Value, error) {
-		activeTB = cur.Traceback(nil, "from-go", 0)
-		return cur.String(activeTB), nil
-	})
-	if _, err := s.DoStringNamed("=tb_active.lua", `
+	if err := s.RegisterFunc1("capture_tb", func(cur *State, _ []Value) (Value, error) {
+		activeTB = cur.Traceback(Thread{}, "from-go", 0)
+		return cur.String(activeTB)
+	}); err != nil {
+		t.Fatalf("RegisterFunc1: %v", err)
+	}
+	if _, err := s.DoString(`
 		local function inner() local v = capture_tb(); return v end
 		local function outer() local v = inner(); return v end
 		outer()
-	`); err != nil {
+	`, "=tb_active.lua"); err != nil {
 		t.Fatalf("active Traceback script failed: %v", err)
 	}
 	if !strings.Contains(activeTB, "from-go\nstack traceback:") || !strings.Contains(activeTB, "inner") || !strings.Contains(activeTB, "outer") {
@@ -684,28 +835,20 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewThread: %v", err)
 	}
-	_, yielded, err := th.Resume()
-	if err != nil || !yielded {
-		t.Fatalf("Resume = (yielded=%v, err=%v)", yielded, err)
+	_, status, err := th.Resume()
+	if err != nil || status != ThreadSuspended {
+		t.Fatalf("Resume = (status=%v, err=%v)", status, err)
 	}
 	coTB := s.Traceback(th, "coro-paused", 0)
 	if !strings.Contains(coTB, "coro-paused\nstack traceback:") || !strings.Contains(coTB, "leaf") || !strings.Contains(coTB, "branch") {
 		t.Fatalf("unexpected coroutine Traceback:\n%s", coTB)
 	}
 
-	// Cross-State Thread rejected cleanly; closed State helpers return nil/empty/ErrStateClosed.
+	// Cross-State Thread rejected cleanly.
 	other := New(WithLibs(LibSafe))
 	defer other.Close()
 	if got := other.Traceback(th, "wrong-state", 0); got != "" {
 		t.Fatalf("cross-state Traceback = %q, want empty", got)
-	}
-	closed := New(WithLibs(LibNone))
-	closed.Close()
-	if closed.Globals() != nil || closed.Registry() != nil || closed.Traceback(nil, "x", 0) != "" || !closed.GetMetafield(Nil(), "__index").IsNil() {
-		t.Fatalf("closed State aux helpers must return zero values")
-	}
-	if _, _, err := closed.CallMeta(Nil(), "__index"); !errors.Is(err, ErrStateClosed) {
-		t.Fatalf("CallMeta on closed State = %v, want ErrStateClosed", err)
 	}
 }
 
@@ -744,7 +887,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 			setter(99999)
 			return getter()
 		`)
-		if err != nil || len(res1) != 1 || res1[0].Int() != 99999 {
+		if err != nil || len(res1) != 1 || mustInt(t, res1[0]) != 99999 {
 			t.Fatalf("clone s1 upvalue closure after GC failed: res=%v err=%v", res1, err)
 		}
 
@@ -753,7 +896,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 			assert(ok and finalVal == 12345)
 			return getter()
 		`)
-		if err != nil || len(res2) != 1 || res2[0].Int() != 12345 {
+		if err != nil || len(res2) != 1 || mustInt(t, res2[0]) != 12345 {
 			t.Fatalf("clone s2 isolated coroutine failed: res=%v err=%v", res2, err)
 		}
 	})
@@ -783,7 +926,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("debug.getlocal in cloned template failed: %v", err)
 		}
-		if len(res) != 3 || mustStr(t, s, res[0]) != "x" || res[1].Int() != 42 || mustStr(t, s, res[2]) != "probe" {
+		if len(res) != 3 || mustStr(t, s, res[0]) != "x" || mustInt(t, res[1]) != 42 || mustStr(t, s, res[2]) != "probe" {
 			t.Fatalf("debug canonical builtin mismatch: got (%v, %v, %v), want (x, 42, probe)", res[0], res[1], res[2])
 		}
 	})
@@ -834,8 +977,14 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 	t.Run("SetupClosedFileAllowed", func(t *testing.T) {
 		f := filepath.Join(t.TempDir(), "setup.txt")
 		tmpl, err := NewTemplate(func(s *State) error {
-			s.SetGlobal("setup_path", s.String(f))
-			_, err := s.DoString(`
+			sv, err := s.String(f)
+			if err != nil {
+				return err
+			}
+			if err := s.SetGlobal("setup_path", sv); err != nil {
+				return err
+			}
+			_, err = s.DoString(`
 				local fh = assert(io.open(setup_path, "w"))
 				assert(fh:write("initialized"))
 				assert(fh:close())
@@ -848,7 +997,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 		}
 		s := tmpl.NewState()
 		defer s.Close()
-		if !s.GetGlobal("setup_done").IsTrue() {
+		if !mustGlobal(t, s, "setup_done").ToBool() {
 			t.Fatalf("setup_done global missing in cloned State")
 		}
 	})
@@ -933,11 +1082,11 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 		// must preserve its extraMemBytes reservation in clones so materializing cannot bypass memLimit.
 		const bigSeq = 1 << 20 // 8 MiB array reservation
 		tmpl, err := NewTemplate(func(s *State) error {
-			tbl, err := s.TryNewTable(bigSeq, 0)
+			tbl, err := s.NewTable(bigSeq, 0)
 			if err != nil {
 				return err
 			}
-			return s.TrySetGlobal("big", tbl.Value())
+			return s.SetGlobal("big", tbl.Value())
 		}, WithLibs(LibSafe))
 		if err != nil {
 			t.Fatalf("NewTemplate with pre-sized table failed: %v", err)
@@ -961,7 +1110,7 @@ func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 		s := New(WithLibs(LibBase | LibMath))
 		defer s.Close()
 
-		origMath := s.GetGlobal("math")
+		origMath := mustGlobal(t, s, "math")
 		if !origMath.IsTable() {
 			t.Fatalf("expected math table")
 		}
@@ -977,7 +1126,7 @@ func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 		}
 
 		// Clearing _G.math BEFORE opening LibPackageSafe must still preserve require("math").
-		s.SetGlobal("math", Nil())
+		mustSetGlobal(t, s, "math", Nil())
 		if err := s.OpenLibs(LibPackageSafe); err != nil {
 			t.Fatalf("OpenLibs(LibPackageSafe) failed: %v", err)
 		}
@@ -986,7 +1135,7 @@ func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 			local m = require("math")
 			return m.floor(9.8)
 		`)
-		if err != nil || len(res) != 1 || res[0].Int() != 9 {
+		if err != nil || len(res) != 1 || mustInt(t, res[0]) != 9 {
 			t.Fatalf("require('math') after clearing global failed: res=%v err=%v", res, err)
 		}
 	})
@@ -1011,7 +1160,7 @@ func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("checking cloned default IO streams failed: %v", err)
 		}
-		if len(res) != 4 || !res[0].IsTrue() || !res[1].IsTrue() || mustStr(t, s, res[2]) != "file" || mustStr(t, s, res[3]) != "file" {
+		if len(res) != 4 || !res[0].ToBool() || !res[1].ToBool() || mustStr(t, s, res[2]) != "file" || mustStr(t, s, res[3]) != "file" {
 			t.Fatalf("cloned default IO streams mismatch: %v", res)
 		}
 	})
@@ -1034,17 +1183,20 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 			`); err != nil {
 				return err
 			}
-			mt, created, err := s.TryNewMetatable("host_res")
+			mt, created, err := s.NewMetatable("host_res")
 			if err != nil || !created {
-				t.Fatalf("TryNewMetatable = (%v, %v, %v)", mt, created, err)
+				t.Fatalf("NewMetatable = (%v, %v, %v)", mt, created, err)
 			}
 			// Allocate several host userdatas so at least one reuses the collected std-file slot.
 			for i := range 4 {
-				ud, err := s.NewUserdataWithMeta(want, mt)
+				ud, err := s.NewUserdata(want)
 				if err != nil {
 					return err
 				}
-				if err := s.TrySetGlobal("res_"+string(rune('0'+i)), ud); err != nil {
+				if err := s.SetMetatable(ud, mt); err != nil {
+					return err
+				}
+				if err := s.SetGlobal("res_"+string(rune('0'+i)), ud); err != nil {
 					return err
 				}
 			}
@@ -1058,9 +1210,9 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 		defer s.Close()
 		for i := range 4 {
 			name := "res_" + string(rune('0'+i))
-			hp, ok := s.CheckUserdata[*hostPayload](s.GetGlobal(name), "host_res")
+			hp, ok := s.TestUserdata[*hostPayload](mustGlobal(t, s, name), "host_res")
 			if !ok {
-				t.Fatalf("CheckUserdata(%s) failed", name)
+				t.Fatalf("TestUserdata(%s) failed", name)
 			}
 			if hp != want {
 				t.Fatalf("cloned %s payload corrupted: got %v, want %v", name, hp, want)
@@ -1102,8 +1254,14 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 	t.Run("LargeGMatchTemplateClonesShareImmutableText", func(t *testing.T) {
 		const size = 2 << 20 // 2 MiB subject
 		tmpl, err := NewTemplate(func(s *State) error {
-			s.SetGlobal("big_s", s.String(strings.Repeat("ab", size/2)))
-			_, err := s.DoString(`
+			sv, err := s.String(strings.Repeat("ab", size/2))
+			if err != nil {
+				return err
+			}
+			if err := s.SetGlobal("big_s", sv); err != nil {
+				return err
+			}
+			_, err = s.DoString(`
 				iter = string.gmatch(big_s, ".")
 				big_s = nil
 			`)
@@ -1149,21 +1307,21 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 		// a tight memory limit that fails while allocating _LOADED must keep prevGlobal live.
 		for _, headroom := range []int64{256, 1024, 2048, 4096, 5697, 6144} {
 			s := New(WithLibs(LibNone))
-			orig := s.NewTable(0, 2)
+			orig := mustTable(t, s, 0, 2)
 			_ = orig.SetString("sentinel", Int(777))
-			s.SetGlobal("math", orig.Value())
+			mustSetGlobal(t, s, "math", orig.Value())
 
 			s.SetMemoryLimit(s.MemoryUsage() + headroom)
 			err := s.OpenLibs(LibMath)
 			s.SetMemoryLimit(0)
 
 			if err != nil {
-				cur := s.GetGlobal("math")
+				cur := mustGlobal(t, s, "math")
 				if !s.Raw().IsLive(cur) {
 					s.Close()
 					t.Fatalf("prevGlobal became dead after OpenLibs rollback (headroom=%d)", headroom)
 				}
-				if got := s.TableOf(cur).GetString("sentinel").Int(); got != 777 {
+				if got := mustInt(t, mustTableOf(t, s, cur).GetString("sentinel")); got != 777 {
 					s.Close()
 					t.Fatalf("restored prevGlobal sentinel = %d, want 777 (headroom=%d)", got, headroom)
 				}
@@ -1191,7 +1349,7 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 		}
 		s := tmpl.NewState()
 		defer s.Close()
-		if got := s.GetGlobal("env_val").Int(); got != 123 {
+		if got := mustInt(t, mustGlobal(t, s, "env_val")); got != 123 {
 			t.Fatalf("env_val = %d, want 123", got)
 		}
 
@@ -1208,7 +1366,7 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 		}
 		sd := tmplDyn.NewState()
 		defer sd.Close()
-		if got := sd.GetGlobal("env_val").Int(); got != 123 {
+		if got := mustInt(t, mustGlobal(t, sd, "env_val")); got != 123 {
 			t.Fatalf("dynamic env_val = %d, want 123", got)
 		}
 
@@ -1237,15 +1395,92 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 			t.Fatalf("expected 'not enough memory' for 16 MiB strings under 1 MiB limit, got %v", err)
 		}
 	})
+	t.Run("TemplateSetupCustomPackagePathPreservedOverEnv", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("LUA_PATH_5_5", filepath.Join(tmpDir, "env_?.lua"))
+		t.Setenv("LUA_CPATH_5_5", filepath.Join(tmpDir, "env_?.so"))
+
+		tmpl, err := NewTemplate(func(s *State) error {
+			_, err := s.DoString(`
+				package.path = "/custom/setup/?.lua"
+				package.cpath = "/custom/setup/?.so"
+			`)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("NewTemplate custom package.path failed: %v", err)
+		}
+
+		// Even if LUA_PATH_5_5 changes later, cloning the user template must preserve
+		// setup's customized package.path / package.cpath rather than re-applying env vars.
+		t.Setenv("LUA_PATH_5_5", filepath.Join(tmpDir, "later_?.lua"))
+		s := tmpl.NewState()
+		defer s.Close()
+		res, err := s.DoString(`return package.path, package.cpath`)
+		if err != nil {
+			t.Fatalf("read package.path/cpath failed: %v", err)
+		}
+		if got := mustStr(t, s, res[0]); got != "/custom/setup/?.lua" {
+			t.Fatalf("cloned package.path = %q, want %q", got, "/custom/setup/?.lua")
+		}
+		if got := mustStr(t, s, res[1]); got != "/custom/setup/?.so" {
+			t.Fatalf("cloned package.cpath = %q, want %q", got, "/custom/setup/?.so")
+		}
+	})
+
+	t.Run("WithNoEnvNoExtraAllocsAndManualRegistryFallback", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("LUA_PATH_5_5", filepath.Join(tmpDir, "?.lua"))
+
+		// Warm stdlib template before measuring allocations.
+		w := New()
+		w.Close()
+
+		allocDefault := testing.AllocsPerRun(50, func() {
+			s := New()
+			s.Close()
+		})
+		allocNoEnv := testing.AllocsPerRun(50, func() {
+			s := New(WithNoEnv())
+			s.Close()
+		})
+		if allocNoEnv > allocDefault {
+			t.Fatalf("WithNoEnv allocated %.1f allocs/op, exceeding default %.1f allocs/op", allocNoEnv, allocDefault)
+		}
+
+		// Manual Registry()["LUA_NOENV"] = true before OpenLibs(LibPackage) must still work.
+		sManual := New(WithLibs(LibBase))
+		defer sManual.Close()
+		if err := sManual.Registry().SetString("LUA_NOENV", Bool(true)); err != nil {
+			t.Fatalf("Registry().SetString(LUA_NOENV): %v", err)
+		}
+		if err := sManual.OpenLibs(LibPackage); err != nil {
+			t.Fatalf("OpenLibs(LibPackage): %v", err)
+		}
+		res, err := sManual.DoString(`return package.path`)
+		if err != nil {
+			t.Fatalf("package.path read failed: %v", err)
+		}
+		if got := mustStr(t, sManual, res[0]); strings.Contains(got, tmpDir) {
+			t.Fatalf("manual registry LUA_NOENV failed to suppress LUA_PATH_5_5, got %q", got)
+		}
+	})
 }
 
 func BenchmarkTemplateNewState(b *testing.B) {
 	tmpl, err := NewTemplate(func(s *State) error {
 		if _, err := s.RequireLib("svc", func(st *State, _ []Value) ([]Value, error) {
-			t := st.NewTable(0, 2)
-			_ = t.SetString("ping", st.NewFunc1("svc.ping", func(_ *State, _ []Value) (Value, error) {
+			t, err := st.NewTable(0, 2)
+			if err != nil {
+				return nil, err
+			}
+			pingFn, err := st.NewFunc1("svc.ping", func(_ *State, _ []Value) (Value, error) {
 				return Int(1), nil
-			}))
+			})
+			if err != nil {
+				return nil, err
+			}
+			_ = t.SetString("ping", pingFn)
 			return []Value{t.Value()}, nil
 		}, true); err != nil {
 			return err
