@@ -379,7 +379,6 @@ type State struct {
 	pkgAllowOS         bool
 	hasDeadHashKeys    bool
 	preserveFramesInGC bool
-	lastResumeErrIsMem bool
 	applyEnvInSetup    bool
 	noEnv              bool
 }
@@ -937,12 +936,22 @@ func isGCRootable(v Value) bool {
 // ensureStackWithRoots grows th.stack to hold need slots while rooting extra and args
 // across any emergency GC triggered when s.memCtrl is active. Zero overhead when stack fits.
 func (s *State) ensureStackWithRoots(th *Thread, need int, extra Value, args []Value) error {
+	return s.ensureStackWithRoots3(th, need, extra, NilValue(), NilValue(), args)
+}
+
+func (s *State) ensureStackWithRoots2(th *Thread, need int, extra1, extra2 Value, args []Value) error {
+	return s.ensureStackWithRoots3(th, need, extra1, extra2, NilValue(), args)
+}
+
+func (s *State) ensureStackWithRoots3(th *Thread, need int, extra1, extra2, extra3 Value, args []Value) error {
 	if need+stackSlack <= th.stackLen {
 		return nil
 	}
 	if s.memCtrl {
 		mark := s.PinTempMark()
-		s.PinTemp(extra)
+		s.PinTemp(extra1)
+		s.PinTemp(extra2)
+		s.PinTemp(extra3)
 		for _, a := range args {
 			s.PinTemp(a)
 		}
@@ -956,12 +965,17 @@ func (s *State) ensureStackWithRoots(th *Thread, need int, extra Value, args []V
 // ensureFrameCapWithRoots grows th.frames to hold need entries while rooting extra and args
 // across any emergency GC triggered when s.memCtrl is active. Zero overhead when frames fit.
 func (s *State) ensureFrameCapWithRoots(th *Thread, need, limit int, extra Value, args []Value) error {
+	return s.ensureFrameCapWithRoots2(th, need, limit, extra, NilValue(), args)
+}
+
+func (s *State) ensureFrameCapWithRoots2(th *Thread, need, limit int, extra1, extra2 Value, args []Value) error {
 	if need <= th.framesCap {
 		return nil
 	}
 	if s.memCtrl {
 		mark := s.PinTempMark()
-		s.PinTemp(extra)
+		s.PinTemp(extra1)
+		s.PinTemp(extra2)
 		for _, a := range args {
 			s.PinTemp(a)
 		}
@@ -1714,10 +1728,28 @@ func (s *State) Call1(fn Value, args ...Value) (Value, error) {
 // CallProtected invokes fn(args...) in protected mode with message handler msgh
 // (analogous to lua_pcall with a C message handler, without pushing a Lua xpcall wrapper frame).
 func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Value, bool, error) {
-	return s.callProtectedMode(fn, msgh, !msgh.IsNil(), args, true, NilValue())
+	res, kind, errVal, abortErr := s.callProtectedModeKind(fn, msgh, !msgh.IsNil(), args, true, NilValue())
+	if abortErr != nil {
+		return nil, NilValue(), false, abortErr
+	}
+	return res, errVal, kind == ErrOK, nil
+}
+
+// CallProtectedKind invokes fn(args...) in protected mode and returns the structured ErrorKind
+// (ErrOK, ErrRun, ErrMem, or ErrErr) alongside results or error object.
+func (s *State) CallProtectedKind(fn Value, msgh Value, args ...Value) ([]Value, ErrorKind, Value, error) {
+	return s.callProtectedModeKind(fn, msgh, !msgh.IsNil(), args, true, NilValue())
 }
 
 func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value, topProtected bool, nativeFn Value) ([]Value, Value, bool, error) {
+	res, kind, errVal, abortErr := s.callProtectedModeKind(fn, msgh, isXP, args, topProtected, nativeFn)
+	if abortErr != nil {
+		return nil, NilValue(), false, abortErr
+	}
+	return res, errVal, kind == ErrOK, nil
+}
+
+func (s *State) callProtectedModeKind(fn Value, msgh Value, isXP bool, args []Value, topProtected bool, nativeFn Value) ([]Value, ErrorKind, Value, error) {
 	th := s.cur()
 	if s.nCcalls == 0 {
 		s.abortErr = nil
@@ -1727,24 +1759,24 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		if s.nCcalls == 0 {
 			s.abortErr = nil
 		}
-		return nil, NilValue(), false, err
+		return nil, ErrRun, NilValue(), err
 	}
 	if s.ctx != nil {
 		if err := s.ctx.Err(); err != nil {
 			s.abortErr = err
-			return nil, NilValue(), false, err
+			return nil, ErrRun, NilValue(), err
 		}
 	}
 	if s.insnLimit > 0 && s.insnCount > s.insnLimit {
 		s.abortErr = ErrInstructionLimit
-		return nil, NilValue(), false, ErrInstructionLimit
+		return nil, ErrRun, NilValue(), ErrInstructionLimit
 	}
 	cLimit := maxCCalls
 	if th.inErrHandler {
 		cLimit = maxCCallsErrHandler
 	}
 	if s.nCcalls >= cLimit {
-		return nil, StringValue(s.intern.Intern("C stack overflow")), false, nil
+		return nil, ErrRun, StringValue(s.intern.Intern("C stack overflow")), nil
 	}
 	s.nCcalls++
 	th.nny++
@@ -1769,12 +1801,8 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 	}
 	var nargs int
 	if isXP {
-		rootArgs := make([]Value, 2+len(args))
-		rootArgs[0] = nativeFn
-		rootArgs[1] = msgh
-		copy(rootArgs[2:], args)
-		if err := s.ensureStackWithRoots(th, base+3+len(args)+8, fn, rootArgs); err != nil {
-			return nil, errorToLuaValue(s, err), false, nil
+		if err := s.ensureStackWithRoots3(th, base+3+len(args)+8, fn, nativeFn, msgh, args); err != nil {
+			return nil, errKindOf(err), errorToLuaValue(s, err), nil
 		}
 		stack := th.stackSlice(s.arena)
 		stack[base] = nativeFn
@@ -1784,11 +1812,8 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		th.top = base + 3 + len(args)
 		nargs = 2 + len(args)
 	} else {
-		rootArgs := make([]Value, 1+len(args))
-		rootArgs[0] = nativeFn
-		copy(rootArgs[1:], args)
-		if err := s.ensureStackWithRoots(th, base+2+len(args)+8, fn, rootArgs); err != nil {
-			return nil, errorToLuaValue(s, err), false, nil
+		if err := s.ensureStackWithRoots2(th, base+2+len(args)+8, fn, nativeFn, args); err != nil {
+			return nil, errKindOf(err), errorToLuaValue(s, err), nil
 		}
 		stack := th.stackSlice(s.arena)
 		stack[base] = nativeFn
@@ -1800,8 +1825,10 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 	setupEnd := base + 1 + nargs
 	th.noteStack(setupEnd)
 	entryDepth := th.nframe
+	prevErrKind := th.lastErrKind
+	th.lastErrKind = ErrOK
 	clearTop := func() {
-		th.nframe = entryDepth
+		th.abortNativeConts(s, entryDepth)
 		stack := th.stackSlice(s.arena)
 		fslice := th.framesSlice(s.arena)
 		if entryDepth == 0 && th.openUpvalsLen == 0 {
@@ -1829,23 +1856,26 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 	}
 	abortCleanup := func(uerr error) {
 		s.abortErr = uerr
-		th.discardTBCAtOrAbove(s, base)
+		th.discardTBCAtFrame(s, base, entryDepth)
 		th.closeUpvals(s, base)
 		clearTop()
 	}
 	pushed, err := s.pushProtectedCallMode(th, base, nargs, -1, isXP, entryDepth, topProtected)
 	if err != nil {
 		if errors.Is(err, errCoroCloseSelf) {
-			return nil, NilValue(), false, err
+			th.lastErrKind = prevErrKind
+			return nil, ErrRun, NilValue(), err
 		}
 		if isUncatchableErr(err) {
+			th.lastErrKind = prevErrKind
 			abortCleanup(err)
-			return nil, NilValue(), false, err
+			return nil, ErrRun, NilValue(), err
 		}
-		th.discardTBCAtOrAbove(s, base)
+		th.discardTBCAtFrame(s, base, entryDepth)
 		th.closeUpvals(s, base)
 		clearTop()
-		return nil, errorToLuaValue(s, err), false, nil
+		th.lastErrKind = prevErrKind
+		return nil, errKindOf(err), errorToLuaValue(s, err), nil
 	}
 	if pushed {
 		runErr := s.runThread(th, entryDepth)
@@ -1858,30 +1888,35 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		}
 		if runErr != nil {
 			if errors.Is(runErr, errCoroCloseSelf) {
-				return nil, NilValue(), false, runErr
+				th.lastErrKind = prevErrKind
+				return nil, ErrRun, NilValue(), runErr
 			}
 			if isUncatchableErr(runErr) {
+				th.lastErrKind = prevErrKind
 				abortCleanup(runErr)
-				return nil, NilValue(), false, runErr
+				return nil, ErrRun, NilValue(), runErr
 			}
-			th.discardTBCAtOrAbove(s, base)
+			th.discardTBCAtFrame(s, base, entryDepth)
 			th.closeUpvals(s, base)
 			clearTop()
-			return nil, errorToLuaValue(s, runErr), false, nil
+			th.lastErrKind = prevErrKind
+			return nil, errKindOf(runErr), errorToLuaValue(s, runErr), nil
 		}
 	}
 	if s.gcNeedsCheck() {
 		s.gcCheckStep(th.top)
 		if s.abortErr != nil {
 			uerr := s.abortErr
+			th.lastErrKind = prevErrKind
 			abortCleanup(uerr)
-			return nil, NilValue(), false, uerr
+			return nil, ErrRun, NilValue(), uerr
 		}
 	}
 	nres := th.top - base
 	if nres <= 0 {
+		th.lastErrKind = prevErrKind
 		clearTop()
-		return nil, NilValue(), true, nil
+		return nil, ErrOK, NilValue(), nil
 	}
 	stack := th.stackSlice(s.arena)
 	if stack[base].IsFalsy() {
@@ -1889,16 +1924,22 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		if nres > 1 {
 			ev = stack[base+1]
 		}
+		kind := th.lastErrKind
+		if kind == ErrOK {
+			kind = ErrRun
+		}
+		th.lastErrKind = prevErrKind
 		clearTop()
-		return nil, ev, false, nil
+		return nil, kind, ev, nil
 	}
 	var res []Value
 	if nres > 1 {
 		res = make([]Value, nres-1)
 		copy(res, stack[base+1:th.top])
 	}
+	th.lastErrKind = prevErrKind
 	clearTop()
-	return res, NilValue(), true, nil
+	return res, ErrOK, NilValue(), nil
 }
 
 func slicesOverlapValues(a, b []Value) bool {
@@ -2041,10 +2082,29 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 			res, err = nf.callMulti(s, stack[base+1:base+1+len(args)])
 			res = th.finishNativeArgs(s, res)
 			th.inCCallback = prevCB
+			if th.nativeTBCLen > 0 {
+				var closeErrVal Value
+				hasCloseErr := err != nil && !IsYieldError(err) && !errors.Is(err, errCoroCloseSelf) && !isUncatchableErr(err)
+				if hasCloseErr {
+					closeErrVal = s.runtimeErrorToValue(th, err)
+				}
+				if !isUncatchableErr(err) && !errors.Is(err, errCoroCloseSelf) {
+					newEV, _, raised, newIsMem := th.closeAllSyncAtFrame(s, base, max(0, th.nframe-1), closeErrVal, hasCloseErr, isMemError(err))
+					if s.abortErr != nil {
+						err = s.abortErr
+					} else if raised {
+						kind := ErrRun
+						if newIsMem {
+							kind = ErrMem
+						}
+						err = &LuaError{Val: newEV, Kind: kind, isMemErr: newIsMem}
+					}
+				}
+			}
 		} else {
 			prevCB := th.inCCallback
 			th.inCCallback = true
-			res, _, err = s.callNativeHooked(th, fn, base, len(args), extraDepth, maxFrames+128)
+			res, _, err = s.callNativeHooked(th, fn, base, len(args), extraDepth, maxFrames+128, -1)
 			th.inCCallback = prevCB
 		}
 		if err == nil && len(res) > 0 && slicesOverlapValues(res, th.stackSlice(s.arena)) {
@@ -2159,9 +2219,9 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 		}
 		if isUncatchableErr(err) {
 			s.abortErr = err
-			th.discardTBCAtOrAbove(s, funcIdx)
+			th.discardTBCAtFrame(s, funcIdx, entryDepth)
 			th.closeUpvals(s, funcIdx)
-			th.nframe = entryDepth
+			th.abortNativeConts(s, entryDepth)
 			clearTopStack()
 			return nil, err
 		}
@@ -2171,24 +2231,27 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 			xpHandled = true
 		}
 		ev := s.runtimeErrorToValue(th, err)
-		ev, _, raised := th.closeAllSync(s, funcIdx, ev, true)
+		ev, _, raised, isMem := th.closeAllSyncAtFrame(s, funcIdx, entryDepth, ev, true, isMem)
 		if raised {
 			xpHandled = false
-			isMem = false
 		}
 		if s.abortErr != nil {
 			uerr := s.abortErr
 			if !errors.Is(uerr, errCoroCloseSelf) {
-				th.discardTBCAtOrAbove(s, funcIdx)
+				th.discardTBCAtFrame(s, funcIdx, entryDepth)
 			}
 			th.closeUpvals(s, funcIdx)
-			th.nframe = entryDepth
+			th.abortNativeConts(s, entryDepth)
 			clearTopStack()
 			return nil, uerr
 		}
-		th.nframe = entryDepth
+		th.abortNativeConts(s, entryDepth)
 		clearTopStack()
-		le := &LuaError{Val: ev, xpHandled: xpHandled, isMemErr: isMem}
+		kind := ErrRun
+		if isMem {
+			kind = ErrMem
+		}
+		le := &LuaError{Val: ev, Kind: kind, xpHandled: xpHandled, isMemErr: isMem}
 		if s.nCcalls == 1 {
 			_ = s.materializeLuaError(le)
 		}
@@ -2302,9 +2365,9 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 						retErr = err
 					} else if isUncatchableErr(err) {
 						s.abortErr = err
-						th.discardTBCAtOrAbove(s, funcIdx)
+						th.discardTBCAtFrame(s, funcIdx, entryDepth)
 						th.closeUpvals(s, funcIdx)
-						th.nframe = entryDepth
+						th.abortNativeConts(s, entryDepth)
 						clearTop()
 						retErr = err
 					} else {
@@ -2314,24 +2377,27 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 							xpHandled = true
 						}
 						ev := s.runtimeErrorToValue(th, err)
-						ev, _, raised := th.closeAllSync(s, funcIdx, ev, true)
+						ev, _, raised, isMem := th.closeAllSyncAtFrame(s, funcIdx, entryDepth, ev, true, isMem)
 						if raised {
 							xpHandled = false
-							isMem = false
 						}
 						if s.abortErr != nil {
 							uerr := s.abortErr
 							if !errors.Is(uerr, errCoroCloseSelf) {
-								th.discardTBCAtOrAbove(s, funcIdx)
+								th.discardTBCAtFrame(s, funcIdx, entryDepth)
 							}
 							th.closeUpvals(s, funcIdx)
-							th.nframe = entryDepth
+							th.abortNativeConts(s, entryDepth)
 							clearTop()
 							retErr = uerr
 						} else {
-							th.nframe = entryDepth
+							th.abortNativeConts(s, entryDepth)
 							clearTop()
-							le := &LuaError{Val: ev, xpHandled: xpHandled, isMemErr: isMem}
+							kind := ErrRun
+							if isMem {
+								kind = ErrMem
+							}
+							le := &LuaError{Val: ev, Kind: kind, xpHandled: xpHandled, isMemErr: isMem}
 							if s.nCcalls == 1 {
 								_ = s.materializeLuaError(le)
 							}
@@ -2474,9 +2540,9 @@ func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
 						retErr = err
 					} else if isUncatchableErr(err) {
 						s.abortErr = err
-						th.discardTBCAtOrAbove(s, funcIdx)
+						th.discardTBCAtFrame(s, funcIdx, entryDepth)
 						th.closeUpvals(s, funcIdx)
-						th.nframe = entryDepth
+						th.abortNativeConts(s, entryDepth)
 						clearTop()
 						retErr = err
 					} else {
@@ -2486,24 +2552,27 @@ func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
 							xpHandled = true
 						}
 						ev := s.runtimeErrorToValue(th, err)
-						ev, _, raised := th.closeAllSync(s, funcIdx, ev, true)
+						ev, _, raised, isMem := th.closeAllSyncAtFrame(s, funcIdx, entryDepth, ev, true, isMem)
 						if raised {
 							xpHandled = false
-							isMem = false
 						}
 						if s.abortErr != nil {
 							uerr := s.abortErr
 							if !errors.Is(uerr, errCoroCloseSelf) {
-								th.discardTBCAtOrAbove(s, funcIdx)
+								th.discardTBCAtFrame(s, funcIdx, entryDepth)
 							}
 							th.closeUpvals(s, funcIdx)
-							th.nframe = entryDepth
+							th.abortNativeConts(s, entryDepth)
 							clearTop()
 							retErr = uerr
 						} else {
-							th.nframe = entryDepth
+							th.abortNativeConts(s, entryDepth)
 							clearTop()
-							le := &LuaError{Val: ev, xpHandled: xpHandled, isMemErr: isMem}
+							kind := ErrRun
+							if isMem {
+								kind = ErrMem
+							}
+							le := &LuaError{Val: ev, Kind: kind, xpHandled: xpHandled, isMemErr: isMem}
 							if s.nCcalls == 1 {
 								_ = s.materializeLuaError(le)
 							}

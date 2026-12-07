@@ -152,6 +152,9 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		if th.tbcRef != arena.NullRef {
 			total += int64(a.SlotSize(th.tbcRef))
 		}
+		if th.nativeTBCRef != arena.NullRef {
+			total += int64(a.SlotSize(th.nativeTBCRef))
+		}
 		if th.yieldValsRef != arena.NullRef {
 			total += int64(a.SlotSize(th.yieldValsRef))
 		}
@@ -690,6 +693,11 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	for _, ce := range th.syncCloseSlice(a) {
 		s.markValue(c, ce)
 	}
+	if th.nativeTBCLen > 0 {
+		for _, e := range th.nativeTBCSlice(a) {
+			s.markValue(c, e.val)
+		}
+	}
 
 	stack := th.stackSlice(a)
 	lim := th.top
@@ -1183,6 +1191,15 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 			a.Free(th.stackRef)
 		}
 		if th.framesRef != arena.NullRef {
+			if s.goRefs != nil && th.nframe > 0 {
+				frames := th.framesSlice(a)
+				lim := min(th.nframe, len(frames))
+				for i := range lim {
+					if ref := frames[i].contRef; ref != arena.NullGoHandle {
+						s.goRefs.Free(ref)
+					}
+				}
+			}
 			a.Free(th.framesRef)
 		}
 		if th.openUpvalsRef != arena.NullRef {
@@ -1190,6 +1207,9 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		}
 		if th.tbcRef != arena.NullRef {
 			a.Free(th.tbcRef)
+		}
+		if th.nativeTBCRef != arena.NullRef {
+			a.Free(th.nativeTBCRef)
 		}
 		if th.yieldValsRef != arena.NullRef {
 			a.Free(th.yieldValsRef)
@@ -1539,7 +1559,7 @@ func (s *State) CloseWithError() error {
 	wasInFin := s.collector.InFinalizer()
 	if !s.collector.IsClosing() {
 		if mt := s.mainThread(); mt != nil {
-			mt.nframe = 0
+			mt.abortNativeConts(s, 0)
 			mt.nny++
 			errVal, _, raised := mt.closeAllSync(s, 0, NilValue(), false)
 			mt.nny--

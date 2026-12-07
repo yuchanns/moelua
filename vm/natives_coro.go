@@ -99,7 +99,7 @@ func (s *State) CloseThread(co *Thread) error {
 		}
 		co.closing = true
 		co.hookYielded = false
-		co.nframe = 0
+		co.abortNativeConts(s, 0)
 		co.nny++
 		hasInitErr := co.status == ThreadDead && !co.errObj.IsNil()
 		errVal := co.errObj
@@ -157,7 +157,7 @@ func (s *State) takeYieldVals(co *Thread) []Value {
 }
 
 func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
-	s.lastResumeErrIsMem = false
+	co.lastErrKind = ErrOK
 	if co == s.cur() || co.closing {
 		return false, []Value{StringValue(s.intern.Intern("cannot resume non-suspended coroutine"))}, nil
 	}
@@ -337,13 +337,15 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 						}
 						goto runCoro
 					}
-					res, _, err := s.callNativeHooked(co, tm, 0, len(cargs), tmExtra, maxFrames+128)
+					res, keptFrame, err := s.callNativeHooked(co, tm, 0, len(cargs), tmExtra, maxFrames+128, 4)
 					if errors.Is(err, errYieldSentinel) {
 						co.status = ThreadSuspended
-						co.yieldDst = 0
-						co.yieldNRes = 4
-						co.yieldedNative = true
-						co.yieldNativeFn = tm
+						if !keptFrame {
+							co.yieldDst = 0
+							co.yieldNRes = 4
+							co.yieldedNative = true
+							co.yieldNativeFn = tm
+						}
 						return true, s.takeYieldVals(co), nil
 					}
 					co.status = ThreadDead
@@ -378,13 +380,15 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 			st := co.stackSlice(s.arena)
 			st[0] = fn
 			copy(st[1:1+len(args)], args)
-			res, _, err := s.callNativeHooked(co, fn, 0, len(args), 0, maxFrames+128)
+			res, keptFrame, err := s.callNativeHooked(co, fn, 0, len(args), 0, maxFrames+128, -1)
 			if errors.Is(err, errYieldSentinel) {
 				co.status = ThreadSuspended
-				co.yieldDst = 0
-				co.yieldNRes = -1
-				co.yieldedNative = true
-				co.yieldNativeFn = fn
+				if !keptFrame {
+					co.yieldDst = 0
+					co.yieldNRes = -1
+					co.yieldedNative = true
+					co.yieldNativeFn = fn
+				}
 				return true, s.takeYieldVals(co), nil
 			}
 			co.status = ThreadDead
@@ -482,6 +486,40 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 			if !s.needsHookedRun(co) {
 				co.hookYielded = false
 			}
+			goto runCoro
+		}
+		if co.nframe > 0 && co.framesSlice(s.arena)[co.nframe-1].kind == frameNative &&
+			co.framesSlice(s.arena)[co.nframe-1].contFlags&contFlagYielded != 0 {
+			resSlot := s.liveStackTop(co)
+			if err := s.ensureStackWithRoots(co, resSlot+len(args)+4, NilValue(), args); err != nil {
+				if !s.handleError(co, 0, err) {
+					if errors.Is(s.abortErr, errCoroCloseSelf) {
+						return s.finishCoroCloseSelf(co)
+					}
+					if isUncatchableErr(s.abortErr) {
+						uerr := s.abortErr
+						co.status = ThreadDead
+						co.discardTBCAtOrAbove(s, 0)
+						co.closeUpvals(s, 0)
+						co.clearDeadRefs(s)
+						return false, nil, uerr
+					}
+					co.status = ThreadDead
+					ev := s.runtimeErrorToValue(co, err)
+					co.lastErrKind = errKindOf(err)
+					co.clearUnusedRefs(s)
+					co.errObj = ev
+					return false, []Value{ev}, nil
+				}
+				goto runCoro
+			}
+			if len(args) > 0 {
+				copy(co.stackSlice(s.arena)[resSlot:resSlot+len(args)], args)
+			}
+			co.top = resSlot + len(args)
+			topCF := &co.framesSlice(s.arena)[co.nframe-1]
+			topCF.contResStart = int32(resSlot)
+			topCF.contResCount = int32(len(args))
 			goto runCoro
 		}
 		yieldedNative := co.yieldedNative
@@ -685,7 +723,7 @@ runCoro:
 			return false, nil, err
 		}
 		ev := s.runtimeErrorToValue(co, err)
-		s.lastResumeErrIsMem = isMemError(err)
+		co.lastErrKind = errKindOf(err)
 		co.status = ThreadDead
 		co.clearUnusedRefs(s)
 		co.errObj = ev
@@ -710,7 +748,7 @@ func (s *State) finishCoroCloseSelf(co *Thread) (bool, []Value, error) {
 	}
 	co.closing = true
 	co.hookYielded = false
-	co.nframe = 0
+	co.abortNativeConts(s, 0)
 	co.nny++
 	errVal, hasErr, _ := co.closeAllSync(s, 0, NilValue(), false)
 	co.nny--
@@ -825,7 +863,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				return nil, uerr
 			}
 			if !ok {
-				errIsMem := s.lastResumeErrIsMem
+				errIsMem := co.lastErrKind == ErrMem
 				var errVal Value
 				if len(res) > 0 {
 					errVal = res[0]
@@ -835,7 +873,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				if !wasActive {
 					co.closing = true
 					co.hookYielded = false
-					co.nframe = 0
+					co.abortNativeConts(s, 0)
 					errVal, _, _, errIsMem = co.closeAllSyncWithKind(s, 0, errVal, true, errIsMem)
 					co.closing = false
 					co.status = ThreadDead
@@ -890,7 +928,7 @@ func nativeCoroClose(s *State, args []Value) ([]Value, error) {
 	case "dead", "suspended":
 		co.closing = true
 		co.hookYielded = false
-		co.nframe = 0
+		co.abortNativeConts(s, 0)
 		co.nny++
 		hasInitErr := co.status == ThreadDead && !co.errObj.IsNil()
 		errVal := co.errObj
