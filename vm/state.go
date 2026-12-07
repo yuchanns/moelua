@@ -202,15 +202,21 @@ func (an *ArenaNative) upvalsSlice(a *arena.Arena) []Value {
 	return arena.SliceFast[Value](a, an.upvalsRef, 0, int(an.nUpvals))
 }
 
-func (an *ArenaNative) upvalID(s *State, idx int) uint64 {
+func (an *ArenaNative) upvalID(s *State, idx int) (uint64, error) {
 	total := max(int(an.nUpvals), int(an.numUpvals))
 	if idx < 0 || idx >= total {
-		return 0
+		return 0, nil
 	}
 	if an.upvalIDsRef == arena.NullRef {
+		if s.memLimit > 0 {
+			delta := arenaAllocSize(int64(total) * 8)
+			if err := s.checkMemWithRoots(delta, Value{bits: uint64(an.self), tag: tagNative}, NilValue(), NilValue()); err != nil {
+				return 0, err
+			}
+		}
 		ref, err := s.arena.AllocZeroed(total * 8)
 		if err != nil {
-			return 0
+			return 0, s.memError()
 		}
 		s.collector.AddDebt(int64(s.arena.SlotSize(ref)))
 		an.upvalIDsRef = ref
@@ -219,7 +225,7 @@ func (an *ArenaNative) upvalID(s *State, idx int) uint64 {
 	if ids[idx] == 0 {
 		ids[idx] = globalUpvalTokenID.Add(1)
 	}
-	return ids[idx]
+	return ids[idx], nil
 }
 
 func (u *Userdata) uvalsSlice(a *arena.Arena) []Value {
@@ -646,7 +652,7 @@ func (s *State) MemoryUsage() int64 {
 	if s.intern.bootstrapping && s.intern.bootArena != nil {
 		arenaBytes += s.intern.bootArena.AllocBytes()
 	}
-	n := arenaBytes + s.extraMemBytes + s.tempBytes
+	n := arenaBytes + s.extraMemBytes + s.tempBytes + s.intern.bucketBytes()
 	if n < 0 {
 		return 0
 	}
@@ -1021,20 +1027,57 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 	if u == nil {
 		return nil
 	}
-	if u.gcRefsRef != arena.NullRef {
-		s.arena.Free(u.gcRefsRef)
-		u.gcRefsRef = arena.NullRef
-		u.nGCRefs = 0
-	}
 	if len(refs) == 0 {
+		if u.gcRefsRef != arena.NullRef {
+			s.arena.Free(u.gcRefsRef)
+			u.gcRefsRef = arena.NullRef
+			u.nGCRefs = 0
+		}
 		return nil
+	}
+	if s.memLimit > 0 {
+		newBytes := arenaAllocSize(int64(len(refs)) * int64(unsafe.Sizeof(Value{})))
+		var oldBytes int64
+		if u.gcRefsRef != arena.NullRef {
+			oldBytes = int64(s.arena.SlotSize(u.gcRefsRef))
+		}
+		if delta := newBytes - oldBytes; delta > 0 {
+			if len(refs) <= 2 {
+				var r2, r3 Value
+				r2 = refs[0]
+				if len(refs) == 2 {
+					r3 = refs[1]
+				}
+				if err := s.checkMemWithRoots(delta, UserdataValue(u), r2, r3); err != nil {
+					return err
+				}
+			} else {
+				pins := make([]int, 0, len(refs)+1)
+				pins = append(pins, s.Ref(UserdataValue(u)))
+				for _, rv := range refs {
+					if rv.IsGCObject() {
+						pins = append(pins, s.Ref(rv))
+					}
+				}
+				err := s.checkMem(delta)
+				for _, id := range pins {
+					s.Unref(id)
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
 	}
 	ref, err := s.arena.Alloc(len(refs) * int(unsafe.Sizeof(Value{})))
 	if err != nil {
-		return err
+		return s.memError()
 	}
 	s.collector.AddDebt(int64(s.arena.SlotSize(ref)))
 	copy(arena.SliceFast[Value](s.arena, ref, 0, len(refs)), refs)
+	if u.gcRefsRef != arena.NullRef {
+		s.arena.Free(u.gcRefsRef)
+	}
 	u.gcRefsRef = ref
 	u.nGCRefs = uint32(len(refs))
 	if u.hdr.IsBlack() {
@@ -2435,13 +2478,19 @@ func (s *State) GetGlobalMM(name string) (Value, error) {
 }
 
 // TryIntern interns or wraps str as a *LuaString after checking newly allocated string
-// storage against the State's memory limit.
+// storage (and any short-string bucket growth) against the State's memory limit.
 func (s *State) TryIntern(str string) (*LuaString, error) {
 	if ls, ok := s.intern.lookupExistingShort(str); ok {
 		return ls, nil
 	}
+	need := arenaAllocSize(int64(len(str)) + int64(luaStringHeaderSize))
+	if len(str) <= maxShortStringLen {
+		need += s.intern.nextBucketGrowDelta()
+	}
 	if s.memLimit > 0 {
-		need := int64(len(str)) + int64(luaStringHeaderSize)
+		if need > s.memLimit {
+			return nil, s.memError()
+		}
 		if len(str) > 0 && s.MemoryUsage()+need > s.memLimit {
 			// Guard against str aliasing an unrooted Arena slot that emergency GC might sweep.
 			str = strings.Clone(str)
@@ -2449,8 +2498,14 @@ func (s *State) TryIntern(str string) (*LuaString, error) {
 		if err := s.checkMem(need); err != nil {
 			return nil, err
 		}
+	} else if int64(len(str))+int64(luaStringHeaderSize) > (1 << 30) {
+		return nil, s.memError()
 	}
-	return s.intern.Intern(str), nil
+	ls, err := s.intern.tryIntern(str)
+	if err != nil {
+		return nil, s.memError()
+	}
+	return ls, nil
 }
 
 // TryAllocNative checks a dynamically allocated native closure against the State's memory

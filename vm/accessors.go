@@ -240,7 +240,7 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 	curUpvals := curCl.upvalsSlice(s.arena)
 	for i, ud := range sub.Upvalues {
 		if ud.InStack != 0 {
-			uv := th.findOrCreateUpval(s, base+int(ud.Idx))
+			uv := th.findOrCreateUpvalPinned(s, base+int(ud.Idx), ClosureValue(cl))
 			if uv == nil {
 				return nil, 0, s.memError()
 			}
@@ -300,7 +300,7 @@ func (s *State) nativeUpvalSet(fn Value, idx int, val Value) bool {
 	return true
 }
 
-func (s *State) nativeUpvalID(fn Value, idx int) uint64 {
+func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
 	if fn.IsDynNative() {
 		return s.asArenaNative(fn).upvalID(s, idx)
 	}
@@ -319,7 +319,7 @@ func (s *State) nativeUpvalID(fn Value, idx int) uint64 {
 	if ids[idx] == 0 {
 		ids[idx] = globalUpvalTokenID.Add(1)
 	}
-	return ids[idx]
+	return ids[idx], nil
 }
 
 func (s *State) userdataUValCount(u *Userdata) int { return int(u.nUValues) }

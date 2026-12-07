@@ -520,6 +520,9 @@ var fixedErrMsgs = [...]string{
 	"not enough memory",
 	"C stack overflow",
 	"<no error object>",
+	"error in error handling",
+	"interrupted!",
+	"variable '?' got a non-closable value",
 }
 
 func newBootstrapStringInterner() stringInterner {
@@ -621,6 +624,43 @@ func (si *stringInterner) checkSizes() {
 	if len(si.buckets) > minStrBuckets && int(si.nuse) < len(si.buckets)/4 {
 		si.resizeBuckets(len(si.buckets) / 2)
 	}
+}
+
+// checkSizesEmergency shrinks oversized short-string buckets during emergency GC so
+// reclaimed short strings immediately release bucket slice memory under SetMemoryLimit.
+func (si *stringInterner) checkSizesEmergency() {
+	for len(si.buckets) > minStrBuckets && int(si.nuse) < len(si.buckets)/4 {
+		si.resizeBuckets(len(si.buckets) / 2)
+	}
+}
+
+func (si *stringInterner) bucketBytes() int64 {
+	return int64(len(si.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0)))
+}
+
+func (si *stringInterner) nextBucketGrowDelta() int64 {
+	if len(si.buckets) == 0 {
+		return int64(minStrBuckets) * int64(unsafe.Sizeof(arena.ObjRef(0)))
+	}
+	if int(si.nuse) >= len(si.buckets) {
+		return int64(len(si.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0)))
+	}
+	return 0
+}
+
+func (si *stringInterner) lookupFrozenShort(s string) (*LuaString, bool) {
+	if len(s) > maxShortStringLen || len(si.frozenBuckets) == 0 {
+		return nil, false
+	}
+	h := hashString(s, si.seed)
+	for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
+		ls := arena.AsSmall[LuaString](si.frozenArena, ref)
+		if ls.Hash == h && ls.Len == uint32(len(s)) && ls.Str() == s {
+			return ls, true
+		}
+		ref = ls.HNext
+	}
+	return nil, false
 }
 
 // LiveDynamicShort returns the number of live dynamic short strings in this State.
@@ -773,16 +813,17 @@ func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 	return nil, false
 }
 
-// Intern returns a canonical *LuaString for short strings (<= 40 bytes) or allocates a long string
-// with lazy hashing inside the per-State noscan Arena (managed by State.collector).
-func (si *stringInterner) Intern(s string) *LuaString {
+// tryIntern returns a canonical *LuaString for short strings (<= 40 bytes) or allocates a long
+// string inside the per-State noscan Arena, returning an error instead of panicking or falling
+// back to a NullRef transient string when Arena allocation fails.
+func (si *stringInterner) tryIntern(s string) (*LuaString, error) {
 	if len(s) <= maxShortStringLen {
 		h := hashString(s, si.seed)
 		if len(si.frozenBuckets) > 0 {
 			for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
 				ls := arena.AsSmall[LuaString](si.frozenArena, ref)
 				if ls.Hash == h && ls.Len == uint32(len(s)) && ls.Str() == s {
-					return ls
+					return ls, nil
 				}
 				ref = ls.HNext
 			}
@@ -798,7 +839,7 @@ func (si *stringInterner) Intern(s string) *LuaString {
 						ls.hdr.SetWhite(si.collector.CurrentWhite())
 						ls.hdr.SetAge(arena.AgeNew)
 					}
-					return ls
+					return ls, nil
 				}
 				ref = ls.HNext
 			}
@@ -814,7 +855,7 @@ func (si *stringInterner) Intern(s string) *LuaString {
 			ref, err = si.collector.Alloc(total, gcKindShortStr)
 		}
 		if err != nil {
-			panic(err)
+			return nil, err
 		}
 		ls := arena.AsSmall[LuaString](a, ref)
 		ls.ID = si.nextID
@@ -839,7 +880,7 @@ func (si *stringInterner) Intern(s string) *LuaString {
 		ls.HNext = si.buckets[idx]
 		si.buckets[idx] = ref
 		si.nuse++
-		return ls
+		return ls, nil
 	}
 	total := luaStringHeaderSize + len(s)
 	a := si.activeArena()
@@ -853,7 +894,7 @@ func (si *stringInterner) Intern(s string) *LuaString {
 		ref, err = si.collector.Alloc(total, gcKindLongStr)
 	}
 	if err != nil {
-		return newTransientLongString(s)
+		return nil, err
 	}
 	ls := arena.AsFast[LuaString](a, ref)
 	ls.Len = uint32(len(s))
@@ -866,5 +907,18 @@ func (si *stringInterner) Intern(s string) *LuaString {
 	if len(s) > 0 {
 		copy(a.Bytes(ref, total)[luaStringHeaderSize:], s)
 	}
-	return ls
+	return ls, nil
+}
+
+// Intern returns a canonical *LuaString for short strings (<= 40 bytes) or allocates a long string
+// with lazy hashing inside the per-State noscan Arena (managed by State.collector).
+func (si *stringInterner) Intern(s string) *LuaString {
+	ls, err := si.tryIntern(s)
+	if err == nil {
+		return ls
+	}
+	if mem, ok := si.lookupFrozenShort("not enough memory"); ok {
+		return mem
+	}
+	panic(err)
 }

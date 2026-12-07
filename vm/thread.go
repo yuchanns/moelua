@@ -361,8 +361,22 @@ func (th *Thread) pushSyncCloseErr(s *State, v Value) int {
 	idx := int(th.syncCloseLen)
 	if idx >= int(th.syncCloseCap) {
 		newCap := max(int(th.syncCloseCap)*2, 4)
+		if s.memLimit > 0 {
+			newBytes := arenaRoundedBytes(newCap * int(unsafe.Sizeof(Value{})))
+			var oldBytes int64
+			if th.syncCloseRef != arena.NullRef {
+				oldBytes = int64(s.arena.SlotSize(th.syncCloseRef))
+			}
+			if delta := newBytes - oldBytes; delta > 0 {
+				if err := s.checkMemWithRoots(delta, threadRefValue(th.self), v, NilValue()); err != nil {
+					s.memExceeded = true
+					return -1
+				}
+			}
+		}
 		ref, err := s.arena.Alloc(newCap * int(unsafe.Sizeof(Value{})))
 		if err != nil {
+			s.memExceeded = true
 			return -1
 		}
 		s.collector.AddDebt(int64(s.arena.SlotSize(ref)))
@@ -599,6 +613,10 @@ func windowIn(stack []Value, base int) *[256]Value {
 }
 
 func (th *Thread) findOrCreateUpval(s *State, stackIdx int) *Upvalue {
+	return th.findOrCreateUpvalPinned(s, stackIdx, NilValue())
+}
+
+func (th *Thread) findOrCreateUpvalPinned(s *State, stackIdx int, pin Value) *Upvalue {
 	a := s.arena
 	n := int(th.openUpvalsLen)
 	ups := th.openUpvalsSlice(a)
@@ -608,6 +626,34 @@ func (th *Thread) findOrCreateUpval(s *State, stackIdx int) *Upvalue {
 	}
 	if i > 0 && int(arena.AsSmall[Upvalue](a, ups[i-1]).stackIdx) == stackIdx {
 		return arena.AsSmall[Upvalue](a, ups[i-1])
+	}
+	if s.memLimit > 0 {
+		delta := arenaRoundedBytes(int(unsafe.Sizeof(Upvalue{})))
+		if n >= int(th.openUpvalsCap) {
+			newCap := max(int(th.openUpvalsCap)*2, 4)
+			newBytes := arenaRoundedBytes(newCap * int(unsafe.Sizeof(arena.ObjRef(0))))
+			var oldBytes int64
+			if th.openUpvalsRef != arena.NullRef {
+				oldBytes = int64(a.SlotSize(th.openUpvalsRef))
+			}
+			if d := newBytes - oldBytes; d > 0 {
+				delta += d
+			}
+		}
+		if err := s.checkMemWithRoots(delta, threadRefValue(th.self), pin, NilValue()); err != nil {
+			s.memExceeded = true
+			return nil
+		}
+		// Emergency GC may have unlinked dead open upvalues; refresh slice and insertion point.
+		n = int(th.openUpvalsLen)
+		ups = th.openUpvalsSlice(a)
+		i = n
+		for i > 0 && int(arena.AsSmall[Upvalue](a, ups[i-1]).stackIdx) > stackIdx {
+			i--
+		}
+		if i > 0 && int(arena.AsSmall[Upvalue](a, ups[i-1]).stackIdx) == stackIdx {
+			return arena.AsSmall[Upvalue](a, ups[i-1])
+		}
 	}
 	uvRef, err := s.collector.Alloc(int(unsafe.Sizeof(Upvalue{})), gcKindUpvalue)
 	if err != nil {
@@ -709,11 +755,23 @@ func (th *Thread) markTBC(s *State, idx int) error {
 	}
 	tm := s.getTMByObj(v, TMClose)
 	if tm.IsNil() {
-		return &LuaError{Val: StringValue(s.intern.Intern("variable got a non-closable value"))}
+		return &LuaError{Val: StringValue(s.intern.Intern("variable '?' got a non-closable value"))}
 	}
 	n := int(th.tbcLen)
 	if n >= int(th.tbcCap) {
 		newCap := max(int(th.tbcCap)*2, 4)
+		if s.memLimit > 0 {
+			newBytes := arenaRoundedBytes(newCap * 4)
+			var oldBytes int64
+			if th.tbcRef != arena.NullRef {
+				oldBytes = int64(s.arena.SlotSize(th.tbcRef))
+			}
+			if delta := newBytes - oldBytes; delta > 0 {
+				if err := s.checkMemWithRoots(delta, threadRefValue(th.self), v, NilValue()); err != nil {
+					return err
+				}
+			}
+		}
 		ref, err := s.arena.Alloc(newCap * 4)
 		if err != nil {
 			return s.memError()
@@ -781,9 +839,40 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 		prevCurPin = s.Ref(threadRefValue(prevCurRef))
 	}
 	s.curRef = th.self
+	savedTop := th.top
 	errSlot := th.pushSyncCloseErr(s, errVal)
+	var fallbackErrPin int
+	setErrPin := func(v Value) {
+		if errSlot >= 0 {
+			th.setSyncCloseErr(s, errSlot, v)
+			return
+		}
+		if fallbackErrPin != 0 {
+			s.Unref(fallbackErrPin)
+			fallbackErrPin = 0
+		}
+		if v.IsGCObject() {
+			fallbackErrPin = s.Ref(v)
+		}
+	}
+	if errSlot < 0 && s.memExceeded {
+		s.memExceeded = false
+		if !errIsMem {
+			errVal = StringValue(s.intern.Intern("not enough memory"))
+			hasErr = true
+			raised = true
+			errIsMem = true
+		}
+		setErrPin(errVal)
+	}
 	defer func() {
+		if fallbackErrPin != 0 {
+			s.Unref(fallbackErrPin)
+		}
 		th.popSyncCloseErr(s, errSlot)
+		if th.top > savedTop {
+			th.top = savedTop
+		}
 		s.curRef = prevCurRef
 		if prevCurRef != arena.NullRef && prevCurRef != th.self {
 			arena.AsSmall[Thread](s.arena, prevCurRef).status = prevStatus
@@ -806,7 +895,7 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 		tm := s.getTMByObj(obj, TMClose)
 		if tm.IsNil() {
 			errVal = StringValue(s.intern.Intern("attempt to call a nil value (metamethod 'close')"))
-			th.setSyncCloseErr(s, errSlot, errVal)
+			setErrPin(errVal)
 			hasErr = true
 			raised = true
 			errIsMem = false
@@ -817,6 +906,11 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 			args = []Value{obj, errVal}
 		} else {
 			args = []Value{obj}
+		}
+		// Keep th.top >= idx so callOnThread pushes the __close frame at or above idx
+		// and never overwrites surviving outer slots or lower pending <close> variables (lfunc.c:151).
+		if th.top < idx {
+			th.top = idx
 		}
 		if _, err := s.callOnThread(th, tm, args); err != nil {
 			if errors.Is(err, errYieldSentinel) {
@@ -838,7 +932,7 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 				return errVal, hasErr, raised, errIsMem
 			}
 			errVal = errorToLuaValue(s, err)
-			th.setSyncCloseErr(s, errSlot, errVal)
+			setErrPin(errVal)
 			hasErr = true
 			errIsMem = isMemError(err)
 			if le, ok := err.(*LuaError); ok && le.xpHandled {
@@ -934,14 +1028,42 @@ func (th *Thread) IsYieldable() bool {
 }
 
 // clearDeadRefs clears all stack slots, frame entries, and transient references on a
-// completed or closed coroutine while preserving th.hook (faithful to Lua 5.5.1).
+// completed or closed coroutine while preserving th.hook (faithful to Lua 5.5.1),
+// immediately shrinking the coroutine's backing stack and freeing framesRef so
+// dead coroutine stacks are reclaimed immediately (including under emergency GC).
 func (th *Thread) clearDeadRefs(s *State) {
 	a := s.arena
-	if stack := th.stackSlice(a); len(stack) > 0 {
-		fillNil(stack)
-	}
-	if frames := th.framesSlice(a); len(frames) > 0 {
-		clear(frames)
+	if th.self != s.mainThreadRef {
+		if th.stackRef != arena.NullRef {
+			if th.stackLen > 8 {
+				if sref, err := a.Alloc(int(unsafe.Sizeof(Value{}))); err == nil {
+					arena.SliceFast[Value](a, sref, 0, 1)[0] = NilValue()
+					a.Free(th.stackRef)
+					th.stackRef = sref
+					th.stackLen = 1
+					th.stackGen++
+				} else {
+					a.Free(th.stackRef)
+					th.stackRef = arena.NullRef
+					th.stackLen = 0
+					th.stackGen++
+				}
+			} else if th.stackLen > 0 {
+				fillNil(th.stackSlice(a))
+			}
+		}
+		if th.framesRef != arena.NullRef {
+			a.Free(th.framesRef)
+			th.framesRef = arena.NullRef
+			th.framesCap = 0
+		}
+	} else {
+		if stack := th.stackSlice(a); len(stack) > 0 {
+			fillNil(stack)
+		}
+		if frames := th.framesSlice(a); len(frames) > 0 {
+			clear(frames)
+		}
 	}
 	th.nframe = 0
 	th.top = 0
@@ -1072,7 +1194,10 @@ func errorToLuaValue(s *State, err error) Value {
 		}
 		return le.Val
 	}
-	return StringValue(s.intern.Intern(err.Error()))
+	if ls, ierr := s.TryIntern(err.Error()); ierr == nil {
+		return StringValue(ls)
+	}
+	return StringValue(s.intern.Intern("not enough memory"))
 }
 
 func (th *Thread) FormatStatusError(s *State) error {

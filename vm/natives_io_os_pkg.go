@@ -1179,13 +1179,17 @@ func formatOSErr(err error) string {
 	return err.Error()
 }
 
-func ioFail(s *State, err error) []Value {
+func ioFail(s *State, err error) ([]Value, error) {
 	code := int64(1)
 	var errno syscall.Errno
 	if errors.As(err, &errno) && errno != 0 {
 		code = int64(errno)
 	}
-	return []Value{NilValue(), StringValue(s.intern.Intern(formatOSErr(err))), IntValue(code)}
+	ls, ierr := s.TryIntern(formatOSErr(err))
+	if ierr != nil {
+		return nil, ierr
+	}
+	return []Value{NilValue(), StringValue(ls), IntValue(code)}, nil
 }
 
 func isValidIOMode(mode string) bool {
@@ -1256,7 +1260,7 @@ func nativeIOOpen(s *State, args []Value) ([]Value, error) {
 	}
 	lf, err := openFileWithMode(filename, mode)
 	if err != nil {
-		return ioFail(s, err), nil
+		return ioFail(s, err)
 	}
 	ud, err := s.tryNewFileUD(lf)
 	if err != nil {
@@ -1355,7 +1359,7 @@ func nativeIOFlush(s *State, _ []Value) ([]Value, error) {
 func nativeIOTmpfile(s *State, _ []Value) ([]Value, error) {
 	f, err := os.CreateTemp("", "moelua-tmp-*")
 	if err != nil {
-		return ioFail(s, err), nil
+		return ioFail(s, err)
 	}
 	var remPath string
 	if os.Remove(f.Name()) != nil {
@@ -1481,26 +1485,26 @@ func nativeIOPopen(s *State, args []Value) ([]Value, error) {
 	if mode[0] == 'w' {
 		pr, pw, perr := os.Pipe()
 		if perr != nil {
-			return ioFail(s, perr), nil
+			return ioFail(s, perr)
 		}
 		cmd.Stdin = pr
 		if err = cmd.Start(); err != nil {
 			_ = pr.Close()
 			_ = pw.Close()
-			return ioFail(s, err), nil
+			return ioFail(s, err)
 		}
 		_ = pr.Close()
 		f = pw
 	} else {
 		pr, pw, perr := os.Pipe()
 		if perr != nil {
-			return ioFail(s, perr), nil
+			return ioFail(s, perr)
 		}
 		cmd.Stdout = pw
 		if err = cmd.Start(); err != nil {
 			_ = pr.Close()
 			_ = pw.Close()
-			return ioFail(s, err), nil
+			return ioFail(s, err)
 		}
 		_ = pw.Close()
 		f = pr
@@ -1519,12 +1523,20 @@ func nativeFileToString(s *State, args []Value) ([]Value, error) {
 	}
 	lf, ok := s.asLuaFile(args[0])
 	if !ok {
-		return []Value{StringValue(s.intern.Intern(s.FormatValue(args[0])))}, nil
+		ls, err := s.TryIntern(s.FormatValue(args[0]))
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(ls)}, nil
 	}
 	if lf.closed {
 		return []Value{StringValue(s.intern.Intern("file (closed)"))}, nil
 	}
-	return []Value{StringValue(s.intern.Intern(fmt.Sprintf("file (%p)", lf)))}, nil
+	ls, err := s.TryIntern(fmt.Sprintf("file (%p)", lf))
+	if err != nil {
+		return nil, err
+	}
+	return []Value{StringValue(ls)}, nil
 }
 
 func nativeFileClose(s *State, args []Value) ([]Value, error) {
@@ -1558,7 +1570,7 @@ func nativeFileClose(s *State, args []Value) ([]Value, error) {
 		return execResult(s, err), nil
 	}
 	if err != nil {
-		return ioFail(s, err), nil
+		return ioFail(s, err)
 	}
 	return []Value{TrueValue()}, nil
 }
@@ -1593,7 +1605,7 @@ func nativeFileFlush(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("attempt to use a closed file")
 	}
 	if err := lf.flushWriter(); err != nil {
-		return ioFail(s, err), nil
+		return ioFail(s, err)
 	}
 	if lf.r != nil {
 		// Synchronize the underlying fd offset with the logical reader position
@@ -1648,7 +1660,7 @@ func nativeFileSetvbuf(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	if err := lf.flushWriter(); err != nil {
-		return ioFail(s, err), nil
+		return ioFail(s, err)
 	}
 	const maxSetVBufSize = int64(1 << 28)
 	oldSz := int64(0)
@@ -1723,7 +1735,7 @@ func nativeFileSeek(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("attempt to use a closed file")
 	}
 	if err := lf.flushWriter(); err != nil {
-		return ioFail(s, err), nil
+		return ioFail(s, err)
 	}
 	whence := io.SeekCurrent
 	offset := int64(0)
@@ -1758,7 +1770,7 @@ func nativeFileSeek(s *State, args []Value) ([]Value, error) {
 	}
 	pos, err := lf.f.Seek(seekOffset, whence)
 	if err != nil {
-		return ioFail(s, err), nil
+		return ioFail(s, err)
 	}
 	// Only discard buffered input after the underlying seek succeeds; reuse the
 	// existing bufio.Reader buffer so repeated seek/read cycles do not re-charge memLimit.
@@ -2272,7 +2284,7 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 	}
 	if lf.w != nil && lf.w.Buffered() > 0 {
 		if err := lf.flushWriter(); err != nil {
-			return ioFail(s, err), nil
+			return ioFail(s, err)
 		}
 	}
 	if lf.r == nil {
@@ -2293,7 +2305,7 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 		v, _, err := readOneItem(s, lf, StringValue(s.intern.Intern("l")))
 		if err != nil {
 			if re, ok := err.(ioReadErr); ok {
-				return ioFail(s, re.err), nil
+				return ioFail(s, re.err)
 			}
 			return nil, err
 		}
@@ -2303,7 +2315,7 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 		v, _, err := readOneItem(s, lf, fmts[0])
 		if err != nil {
 			if re, ok := err.(ioReadErr); ok {
-				return ioFail(s, re.err), nil
+				return ioFail(s, re.err)
 			}
 			return nil, err
 		}
@@ -2348,7 +2360,7 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 		v, ok, err := readOneItem(s, lf, f)
 		if err != nil {
 			if re, ok := err.(ioReadErr); ok {
-				return ioFail(s, re.err), nil
+				return ioFail(s, re.err)
 			}
 			return nil, err
 		}
@@ -2388,13 +2400,21 @@ func nativeFileWrite(s *State, args []Value) ([]Value, error) {
 			if err != nil {
 				written := max(int64(0), totalBytes-int64(lf.w.Buffered()))
 				lf.w.Reset(lf.f)
-				return append(ioFail(s, err), IntValue(written)), nil
+				res, ferr := ioFail(s, err)
+				if ferr != nil {
+					return nil, ferr
+				}
+				return append(res, IntValue(written)), nil
 			}
 			if lf.bufMode == bufModeLine && strings.ContainsRune(chunk, '\n') {
 				if err := lf.w.Flush(); err != nil {
 					written := max(int64(0), totalBytes-int64(lf.w.Buffered()))
 					lf.w.Reset(lf.f)
-					return append(ioFail(s, err), IntValue(written)), nil
+					res, ferr := ioFail(s, err)
+				if ferr != nil {
+					return nil, ferr
+				}
+				return append(res, IntValue(written)), nil
 				}
 			}
 			return nil, nil
@@ -2402,7 +2422,11 @@ func nativeFileWrite(s *State, args []Value) ([]Value, error) {
 		n, err := lf.f.WriteString(chunk)
 		totalBytes += int64(n)
 		if err != nil {
-			return append(ioFail(s, err), IntValue(totalBytes)), nil
+			res, ferr := ioFail(s, err)
+			if ferr != nil {
+				return nil, ferr
+			}
+			return append(res, IntValue(totalBytes)), nil
 		}
 		return nil, nil
 	}
@@ -3042,7 +3066,7 @@ func nativeOSRemove(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	if err := os.Remove(fname); err != nil {
-		return ioFail(s, err), nil
+		return ioFail(s, err)
 	}
 	return []Value{TrueValue()}, nil
 }
@@ -3057,7 +3081,7 @@ func nativeOSRename(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	if err := os.Rename(oldName, newName); err != nil {
-		return ioFail(s, err), nil
+		return ioFail(s, err)
 	}
 	return []Value{TrueValue()}, nil
 }

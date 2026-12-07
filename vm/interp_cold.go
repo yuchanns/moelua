@@ -284,13 +284,10 @@ func (s *State) rawRuntimeErrorToValue(th *Thread, err error) Value {
 			}
 		}
 	}
-	if s.memLimit > 0 {
-		if ls, ierr := s.TryIntern(msg); ierr == nil {
-			return StringValue(ls)
-		}
-		return StringValue(s.intern.Intern("not enough memory"))
+	if ls, ierr := s.TryIntern(msg); ierr == nil {
+		return StringValue(ls)
 	}
-	return StringValue(s.intern.Intern(msg))
+	return StringValue(s.intern.Intern("not enough memory"))
 }
 
 func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
@@ -3072,8 +3069,10 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_TBC:
 		if err := th.markTBC(s, ev.base+int(a)); err != nil {
-			if name, ok := findLocalName(ev.bp.proto, int(a)+1, pc); ok {
-				return coldContinue, pc, fmt.Errorf("variable '%s' got a non-closable value", name)
+			if !isMemError(err) {
+				if name, ok := findLocalName(ev.bp.proto, int(a)+1, pc); ok {
+					return coldContinue, pc, fmt.Errorf("variable '%s' got a non-closable value", name)
+				}
 			}
 			return coldContinue, pc, err
 		}
@@ -3085,6 +3084,11 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		regs[a+2] = tmp
 		if !tmp.IsFalsy() {
 			if err := th.markTBC(s, ev.base+int(a)+2); err != nil {
+				if !isMemError(err) {
+					if name, ok := findLocalName(ev.bp.proto, int(a)+3, pc); ok {
+						return coldContinue, pc, fmt.Errorf("variable '%s' got a non-closable value", name)
+					}
+				}
 				return coldContinue, pc, err
 			}
 		}
