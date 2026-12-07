@@ -148,6 +148,17 @@ func (s *State) OpenLibs(mask LibMask) {
 	}
 }
 
+// OpenSelectedLibs opens loadMask standard libraries immediately and registers preloadMask
+// standard libraries lazily in package.preload (matching luaL_openselectedlibs).
+func (s *State) OpenSelectedLibs(loadMask, preloadMask LibMask) error {
+	s.OpenLibs(loadMask)
+	if err := s.ConsumeMemErr(); err != nil {
+		return err
+	}
+	s.PreloadLibs(preloadMask &^ loadMask)
+	return s.ConsumeMemErr()
+}
+
 func (s *State) pinRuntime(v Value) int {
 	if !v.IsGCObject() {
 		return 0

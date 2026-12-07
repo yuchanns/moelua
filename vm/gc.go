@@ -687,6 +687,7 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	s.markValue(c, th.lastErrNative)
 	s.markValue(c, th.yieldNativeFn)
 	s.markValue(c, th.hook)
+	s.markValue(c, th.curNativeFn)
 	for _, yv := range th.yieldValsSlice(a) {
 		s.markValue(c, yv)
 	}
@@ -1595,6 +1596,152 @@ func (s *State) CloseWithError() error {
 		s.memCtrl = false
 	}
 	return closeErr
+}
+
+// GCMode selects the Lua 5.5 garbage collection mode (matching LUA_GCINC / LUA_GCGEN).
+type GCMode uint8
+
+const (
+	GCIncremental GCMode = iota
+	GCGenerational
+)
+
+// GCParam identifies a Lua 5.5 garbage collector tuning parameter (matching LUA_GCP*).
+type GCParam uint8
+
+const (
+	GCMinorMul GCParam = iota
+	GCMajorMinor
+	GCMinorMajor
+	GCPause
+	GCStepMul
+	GCStepSize
+)
+
+func gcParamToArena(p GCParam) (int, bool) {
+	switch p {
+	case GCMinorMul:
+		return arena.ParamMinorMul, true
+	case GCMajorMinor:
+		return arena.ParamMajorMinor, true
+	case GCMinorMajor:
+		return arena.ParamMinorMajor, true
+	case GCPause:
+		return arena.ParamPause, true
+	case GCStepMul:
+		return arena.ParamStepMul, true
+	case GCStepSize:
+		return arena.ParamStepSize, true
+	default:
+		return -1, false
+	}
+}
+
+// GCCollect performs a full garbage-collection cycle (matching lua_gc LUA_GCCOLLECT).
+func (s *State) GCCollect() error {
+	if s.collector == nil || s.collector.InFinalizer() {
+		return nil
+	}
+	s.CollectFull()
+	return s.abortErr
+}
+
+// GCStop stops automatic garbage collection (matching lua_gc LUA_GCSTOP).
+func (s *State) GCStop() {
+	if s.collector != nil && !s.collector.InFinalizer() {
+		s.collector.Stop()
+	}
+}
+
+// GCRestart restarts automatic garbage collection (matching lua_gc LUA_GCRESTART).
+func (s *State) GCRestart() {
+	if s.collector != nil && !s.collector.InFinalizer() {
+		s.collector.Restart()
+	}
+}
+
+// GCCount returns current VM memory usage split into KiB and remainder bytes (0..1023),
+// matching lua_gc LUA_GCCOUNT and LUA_GCCOUNTB.
+func (s *State) GCCount() (kb int, remBytes int) {
+	n := s.MemoryUsage()
+	return int(n >> 10), int(n & 1023)
+}
+
+// GCStep performs an incremental garbage-collection step of stepBytes bytes (0 = default step),
+// returning true if a collection cycle finished (matching lua_gc LUA_GCSTEP).
+func (s *State) GCStep(stepBytes int64) (bool, error) {
+	if s.collector == nil || s.collector.InFinalizer() {
+		return false, nil
+	}
+	if stepBytes < 0 {
+		stepBytes = 0
+	}
+	finished := s.collector.StepBytes(stepBytes)
+	if err := s.collector.CancelErr(); err != nil {
+		s.abortErr = err
+		return false, err
+	}
+	if s.abortErr != nil {
+		return false, s.abortErr
+	}
+	return finished, nil
+}
+
+// GCIsRunning reports whether automatic garbage collection is active (matching lua_gc LUA_GCISRUNNING).
+func (s *State) GCIsRunning() bool {
+	return s.collector != nil && s.collector.IsRunning()
+}
+
+// GCMode returns the current garbage collection mode (incremental or generational).
+func (s *State) GCMode() GCMode {
+	if s.collector != nil && s.collector.Mode() != arena.ModeIncremental {
+		return GCGenerational
+	}
+	return GCIncremental
+}
+
+// SetGCMode switches the garbage collection mode and returns the previous mode
+// (matching lua_gc LUA_GCINC / LUA_GCGEN).
+func (s *State) SetGCMode(mode GCMode) GCMode {
+	prev := s.GCMode()
+	if s.collector == nil || s.collector.InFinalizer() {
+		return prev
+	}
+	if mode == GCGenerational {
+		s.collector.SetMode(arena.ModeGenMinor)
+	} else {
+		s.collector.SetMode(arena.ModeIncremental)
+	}
+	return prev
+}
+
+// GCParam returns the current value of GC parameter param, or -1 if invalid
+// (matching lua_gc LUA_GCPARAM with val < 0).
+func (s *State) GCParam(param GCParam) int {
+	if s.collector == nil {
+		return -1
+	}
+	idx, ok := gcParamToArena(param)
+	if !ok {
+		return -1
+	}
+	return int(s.collector.SetParam(idx, 0, false))
+}
+
+// SetGCParam sets GC parameter param to val (when val >= 0) and returns its previous value,
+// or -1 if param is invalid or called inside a finalizer (matching lua_gc LUA_GCPARAM).
+func (s *State) SetGCParam(param GCParam, val int) int {
+	if s.collector == nil || s.collector.InFinalizer() {
+		return -1
+	}
+	idx, ok := gcParamToArena(param)
+	if !ok {
+		return -1
+	}
+	if val >= 0 {
+		return int(s.collector.SetParam(idx, uint64(val), true))
+	}
+	return int(s.collector.SetParam(idx, 0, false))
 }
 
 var gcParamNames = map[string]int{

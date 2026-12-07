@@ -105,6 +105,7 @@ func (s *State) ensureNativeContFrame(th *Thread, extra1, extra2 Value, args []V
 		base:      th.top,
 		funcIdx:   th.top,
 		nresults:  -1,
+		nativeFn:  th.curNativeFn,
 		contFlags: contFlagEphemeral,
 		dirty:     true,
 	}
@@ -583,7 +584,10 @@ func (s *State) finishNativeContReturn(th *Thread, entryDepth int) (bool, error)
 		err error
 	)
 	if cont != nil {
+		prevNative := th.curNativeFn
+		th.curNativeFn = nativeFn
 		res, err = cont(s, status, ctx, contArgs)
+		th.curNativeFn = prevNative
 	} else {
 		res = contArgs
 	}

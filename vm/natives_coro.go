@@ -43,6 +43,101 @@ func (s *State) NewThread(fn Value) (*Thread, error) {
 	return co, nil
 }
 
+// NewEmptyThread creates a new empty coroutine thread with status ThreadOK and empty stack
+// (matching lua_newthread).
+func (s *State) NewEmptyThread() (*Thread, error) {
+	if err := s.checkPreallocMem(threadInitMemBytes(128, defaultFrameCap)); err != nil {
+		return nil, err
+	}
+	co, err := s.newThread(128, defaultFrameCap)
+	if err != nil {
+		return nil, s.memError()
+	}
+	co.top = 0
+	co.status = ThreadOK
+	return co, nil
+}
+
+// SetThreadEntry prepares a fresh or reset Thread (status == ThreadOK, nframe == 0) to run fn
+// on its next Resume call.
+func (s *State) SetThreadEntry(co *Thread, fn Value) error {
+	if co == nil {
+		return fmt.Errorf("cannot prepare nil thread")
+	}
+	if !s.ownsThread(co) {
+		return fmt.Errorf("cannot prepare thread belonging to another State")
+	}
+	if !fn.IsFunction() {
+		return fmt.Errorf("function expected, got %s", s.objTypeName(fn))
+	}
+	if co.status != ThreadOK || co.nframe != 0 {
+		return fmt.Errorf("cannot set entry on non-idle thread")
+	}
+	if err := s.ensureStackWithRoots(co, 8, fn, nil); err != nil {
+		return err
+	}
+	co.stackSlice(s.arena)[0] = fn
+	co.top = 1
+	return nil
+}
+
+// ResetThread closes all pending <close> variables and open upvalues on co, clears its stack
+// and frames, and resets co to reusable status ThreadOK (matching PUC-Rio lua_closethread).
+// If co had a previous uncaught error or a <close> metamethod raises an error, that error is
+// returned while co is still reset cleanly.
+func (s *State) ResetThread(co *Thread) error {
+	if co == nil {
+		return fmt.Errorf("cannot reset nil thread")
+	}
+	if !s.ownsThread(co) {
+		return fmt.Errorf("cannot reset thread belonging to another State")
+	}
+	switch co.StatusString(s) {
+	case "normal":
+		return fmt.Errorf("cannot close a normal coroutine")
+	case "running":
+		if s.isMainThread(co) {
+			return fmt.Errorf("cannot close main thread")
+		}
+		return fmt.Errorf("cannot close a running coroutine from Go")
+	default:
+		if s.nCcalls == 0 {
+			s.abortErr = nil
+		}
+		co.closing = true
+		co.hookYielded = false
+		co.yieldedNative = false
+		co.yieldNativeFn = NilValue()
+		co.abortNativeConts(s, 0)
+		co.nny++
+		hasInitErr := co.status == ThreadDead && !co.errObj.IsNil()
+		initIsMem := co.lastErrKind == ErrMem
+		errVal := co.errObj
+		errVal, hasErr, _, resIsMem := co.closeAllSyncAtFrame(s, 0, 0, errVal, hasInitErr, initIsMem)
+		co.nny--
+		co.closing = false
+		co.clearDeadRefs(s)
+		co.status = ThreadOK
+		co.errObj = NilValue()
+		co.lastErrKind = ErrOK
+		co.lastErrNative = NilValue()
+		if uerr := s.abortErr; uerr != nil {
+			if s.nCcalls == 0 {
+				s.abortErr = nil
+			}
+			return uerr
+		}
+		if hasErr {
+			kind := ErrRun
+			if resIsMem {
+				kind = ErrMem
+			}
+			return s.materializeLuaError(&LuaError{Val: errVal, Kind: kind, isMemErr: resIsMem})
+		}
+		return nil
+	}
+}
+
 // Resume resumes co with args. It returns (results, yielded, err):
 //   - yielded == true, err == nil: co suspended via coroutine.yield(results...)
 //   - yielded == false, err == nil: co returned normally with results

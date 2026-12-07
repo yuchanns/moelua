@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -1302,6 +1304,10 @@ func (s *State) NativeValue(nf *NativeFunc) Value {
 }
 
 func (s *State) allocArenaNative(nf *NativeFunc) (Value, error) {
+	return s.allocArenaNativeWithUpvals(nf, nf.upvals)
+}
+
+func (s *State) allocArenaNativeWithUpvals(nf *NativeFunc, upvals []Value) (Value, error) {
 	ref, err := s.collector.Alloc(int(unsafe.Sizeof(ArenaNative{})), gcKindNative)
 	if err != nil {
 		return NilValue(), err
@@ -1309,20 +1315,30 @@ func (s *State) allocArenaNative(nf *NativeFunc) (Value, error) {
 	an := arena.AsSmall[ArenaNative](s.arena, ref)
 	an.self = ref
 	an.goRef = s.goRefs.Alloc(nf)
-	an.numUpvals = nf.NumUpvals
+	numUp := nf.NumUpvals
+	if len(upvals) > int(numUp) {
+		numUp = uint8(len(upvals))
+	}
+	an.numUpvals = numUp
 	an.intrinsic = nf.Intrinsic
 	if nf.Collectable {
 		an.hdr.Flags |= natFlagCollectable
 	}
-	if len(nf.upvals) > 0 {
-		uref, uerr := s.arena.Alloc(len(nf.upvals) * int(unsafe.Sizeof(Value{})))
+	if len(upvals) > 0 {
+		uref, uerr := s.arena.Alloc(len(upvals) * int(unsafe.Sizeof(Value{})))
 		if uerr != nil {
 			return NilValue(), uerr
 		}
 		s.collector.AddDebt(int64(s.arena.SlotSize(uref)))
-		copy(arena.SliceFast[Value](s.arena, uref, 0, len(nf.upvals)), nf.upvals)
+		dst := arena.SliceFast[Value](s.arena, uref, 0, len(upvals))
+		for i, v := range upvals {
+			if v.IsNone() {
+				v = NilValue()
+			}
+			dst[i] = v
+		}
 		an.upvalsRef = uref
-		an.nUpvals = uint16(len(nf.upvals))
+		an.nUpvals = uint16(len(upvals))
 	}
 	return ArenaNativeValue(an), nil
 }
@@ -2077,9 +2093,12 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 			}
 		} else if th.hookMask == 0 || th.inHook || th.suppressHook {
 			prevCB := th.inCCallback
+			prevNative := th.curNativeFn
 			th.inCCallback = true
+			th.curNativeFn = fn
 			th.nativeArgsDepth++
 			res, err = nf.callMulti(s, stack[base+1:base+1+len(args)])
+			th.curNativeFn = prevNative
 			res = th.finishNativeArgs(s, res)
 			th.inCCallback = prevCB
 			if th.nativeTBCLen > 0 {
@@ -2642,6 +2661,8 @@ func (s *State) getTM(mt *Table, tm TM) Value {
 
 func (s *State) getMetatableOf(v Value) *Table {
 	switch {
+	case v.IsNone():
+		return nil
 	case v.IsTable():
 		return s.asTable(v).Metatable(s)
 	case v.IsUserdata():
@@ -2661,6 +2682,9 @@ func (s *State) getMetatableOf(v Value) *Table {
 }
 
 func (s *State) setMetatableOf(v Value, mt *Table) {
+	if v.IsNone() {
+		return
+	}
 	var mtRef arena.ObjRef
 	if mt != nil {
 		mtRef = mt.self
@@ -2849,45 +2873,750 @@ func (s *State) tableSetStr(tblVal Value, keyStr *LuaString, val Value) error {
 			return s.ConsumeMemErr()
 		}
 	}
-	cur := tblVal
-	key := StringValue(keyStr)
-	for loop := range 2000 {
-		var tm Value
-		if cur.IsTable() {
-			t := s.asTable(cur)
-			if loop > 0 {
-				if err := s.ensureLookupKeyHash(t, key); err != nil {
-					return err
-				}
-				if !t.RawGet(s, key).IsNil() {
-					if err := t.RawSet(s, key, val); err != nil {
-						return err
-					}
-					return s.ConsumeMemErr()
-				}
-			}
-			tm = s.getTM(t.Metatable(s), TMNewIndex)
-			if tm.IsNil() {
-				if err := t.RawSet(s, key, val); err != nil {
-					return err
-				}
-				return s.ConsumeMemErr()
-			}
-		} else {
-			tm = s.getTMByObj(cur, TMNewIndex)
-			if tm.IsNil() {
-				return fmt.Errorf("attempt to index a %s value", cur.TypeName())
-			}
-		}
-		if tm.IsFunction() {
-			_, err := s.Call(tm, cur, key, val)
-			return err
-		}
-		cur = tm
-	}
-	return fmt.Errorf("'__newindex' chain too long; possible loop")
+	return s.tableSetLoop(tblVal, StringValue(keyStr), val)
 }
 
 func (s *State) getTMByObj(v Value, tm TM) Value {
 	return s.getTM(s.getMetatableOf(v), tm)
+}
+
+// ArithOp identifies a Lua 5.5 arithmetic or bitwise operation (matching lua.h LUA_OP*).
+type ArithOp uint8
+
+const (
+	OpAdd ArithOp = iota
+	OpSub
+	OpMul
+	OpMod
+	OpPow
+	OpDiv
+	OpIDiv
+	OpBAnd
+	OpBOr
+	OpBXor
+	OpShl
+	OpShr
+	OpUnm
+	OpBNot
+)
+
+var arithOpTM = [14]TM{
+	OpAdd:  TMAdd,
+	OpSub:  TMSub,
+	OpMul:  TMMul,
+	OpMod:  TMMod,
+	OpPow:  TMPow,
+	OpDiv:  TMDiv,
+	OpIDiv: TMIDiv,
+	OpBAnd: TMBand,
+	OpBOr:  TMBor,
+	OpBXor: TMBxor,
+	OpShl:  TMShl,
+	OpShr:  TMShr,
+	OpUnm:  TMUnm,
+	OpBNot: TMBnot,
+}
+
+// Arith performs a Lua 5.5 arithmetic or bitwise operation honoring metamethods
+// (matching PUC-Rio lua_arith / luaO_arith). For unary OpUnm and OpBNot, b is ignored.
+func (s *State) Arith(op ArithOp, a, b Value) (Value, error) {
+	if int(op) >= len(arithOpTM) {
+		return NilValue(), fmt.Errorf("invalid arithmetic operation")
+	}
+	if op == OpUnm || op == OpBNot {
+		b = a
+	}
+	switch op {
+	case OpBAnd, OpBOr, OpBXor, OpShl, OpShr, OpBNot:
+		if i1, ok1 := a.ToInt(); ok1 {
+			if i2, ok2 := b.ToInt(); ok2 {
+				switch op {
+				case OpBAnd:
+					return IntValue(i1 & i2), nil
+				case OpBOr:
+					return IntValue(i1 | i2), nil
+				case OpBXor:
+					return IntValue(i1 ^ i2), nil
+				case OpShl:
+					return IntValue(ShiftLeft(i1, i2)), nil
+				case OpShr:
+					return IntValue(ShiftRight(i1, i2)), nil
+				case OpBNot:
+					return IntValue(^i1), nil
+				}
+			}
+		}
+	case OpDiv, OpPow:
+		if f1, ok1 := a.ToFloat(); ok1 {
+			if f2, ok2 := b.ToFloat(); ok2 {
+				if op == OpDiv {
+					return FloatValue(f1 / f2), nil
+				}
+				return FloatValue(math.Pow(f1, f2)), nil
+			}
+		}
+	default:
+		if BothInt(a, b) {
+			i1, i2 := a.Int(), b.Int()
+			switch op {
+			case OpAdd:
+				return IntValue(i1 + i2), nil
+			case OpSub:
+				return IntValue(i1 - i2), nil
+			case OpMul:
+				return IntValue(i1 * i2), nil
+			case OpMod:
+				r, err := IntMod(i1, i2)
+				if err != nil {
+					return NilValue(), err
+				}
+				return IntValue(r), nil
+			case OpIDiv:
+				r, err := IntDiv(i1, i2)
+				if err != nil {
+					return NilValue(), err
+				}
+				return IntValue(r), nil
+			case OpUnm:
+				return IntValue(-i1), nil
+			}
+		} else if f1, ok1 := a.ToFloat(); ok1 {
+			if f2, ok2 := b.ToFloat(); ok2 {
+				switch op {
+				case OpAdd:
+					return FloatValue(f1 + f2), nil
+				case OpSub:
+					return FloatValue(f1 - f2), nil
+				case OpMul:
+					return FloatValue(f1 * f2), nil
+				case OpMod:
+					return FloatValue(FloatMod(f1, f2)), nil
+				case OpIDiv:
+					return FloatValue(math.Floor(f1 / f2)), nil
+				case OpUnm:
+					return FloatValue(-f1), nil
+				}
+			}
+		}
+	}
+
+	tmEvent := arithOpTM[op]
+	tm := s.getTMByObj(a, tmEvent)
+	if tm.IsNil() {
+		tm = s.getTMByObj(b, tmEvent)
+	}
+	if !tm.IsNil() {
+		return s.Call1(tm, a, b)
+	}
+	switch op {
+	case OpBAnd, OpBOr, OpBXor, OpShl, OpShr, OpBNot:
+		if !a.IsNumber() {
+			return NilValue(), fmt.Errorf("attempt to perform bitwise operation on a %s value", s.objTypeName(a))
+		}
+		if op != OpBNot && !b.IsNumber() {
+			return NilValue(), fmt.Errorf("attempt to perform bitwise operation on a %s value", s.objTypeName(b))
+		}
+		return NilValue(), fmt.Errorf("number has no integer representation")
+	default:
+		bad := a
+		if a.IsNumber() {
+			bad = b
+		}
+		return NilValue(), fmt.Errorf("attempt to perform arithmetic on a %s value", s.objTypeName(bad))
+	}
+}
+
+// CompareOp identifies a Lua 5.5 comparison operation (matching lua.h LUA_OP*).
+type CompareOp uint8
+
+const (
+	CmpEQ CompareOp = iota
+	CmpLT
+	CmpLE
+)
+
+// Compare compares two Lua values honoring metamethods (matching PUC-Rio lua_compare).
+// If either operand is NoneValue(), Compare returns (false, nil).
+func (s *State) Compare(op CompareOp, a, b Value) (bool, error) {
+	if a.IsNone() || b.IsNone() {
+		return false, nil
+	}
+	switch op {
+	case CmpEQ:
+		return s.equalValues(a, b)
+	case CmpLT:
+		return s.lessThan(a, b)
+	case CmpLE:
+		return s.lessOrEqual(a, b)
+	default:
+		return false, fmt.Errorf("invalid compare operation")
+	}
+}
+
+// Concat concatenates vals right-to-left honoring __concat metamethods (matching lua_concat).
+// Zero values return ""; a single value is returned untouched without string conversion.
+func (s *State) Concat(vals ...Value) (Value, error) {
+	n := len(vals)
+	if n == 0 {
+		ls, err := s.TryIntern("")
+		if err != nil {
+			return NilValue(), err
+		}
+		return StringValue(ls), nil
+	}
+	if n == 1 {
+		return vals[0], nil
+	}
+	allSimple := true
+	totalLen := 0
+	var numStrs []string
+	for _, v := range vals {
+		if v.IsString() {
+			totalLen += int(s.asString(v).Len)
+		} else if v.IsNumber() {
+			ns := s.FormatValue(v)
+			totalLen += len(ns)
+			numStrs = append(numStrs, ns)
+		} else {
+			allSimple = false
+			break
+		}
+	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	for _, v := range vals {
+		s.PinTemp(v)
+	}
+	cancelFn := s.nativeCancelFunc()
+	if allSimple {
+		if totalLen > (1<<30) || s.memCtrl {
+			if err := s.checkMem(int64(totalLen) + 48); err != nil {
+				return NilValue(), err
+			}
+		}
+		var sb strings.Builder
+		if cancelFn == nil {
+			sb.Grow(totalLen)
+		} else {
+			if totalLen > strCloneCancelChunk {
+				if err := cancelFn(); err != nil {
+					return NilValue(), err
+				}
+			}
+			sb.Grow(min(totalLen, strCloneCancelChunk))
+		}
+		copyWork := 0
+		ni := 0
+		for _, v := range vals {
+			var part string
+			if v.IsString() {
+				part = s.strOf(v)
+			} else {
+				part = numStrs[ni]
+				ni++
+			}
+			if err := writeStringWithCancel(&sb, part, cancelFn, &copyWork); err != nil {
+				return NilValue(), err
+			}
+		}
+		ls, err := s.TryIntern(sb.String())
+		if err != nil {
+			return NilValue(), err
+		}
+		return StringValue(ls), nil
+	}
+
+	work := make([]Value, n)
+	copy(work, vals)
+	for i := n - 1; i > 0; i-- {
+		lhs, rhs := work[i-1], work[i]
+		if (lhs.IsString() || lhs.IsNumber()) && (rhs.IsString() || rhs.IsNumber()) {
+			lstr, rstr := s.FormatValue(lhs), s.FormatValue(rhs)
+			pairLen := len(lstr) + len(rstr)
+			if s.memCtrl {
+				if err := s.checkMem(int64(pairLen) + 48); err != nil {
+					return NilValue(), err
+				}
+			}
+			var joined string
+			if cancelFn != nil && pairLen > strCloneCancelChunk {
+				var sb strings.Builder
+				w := 0
+				if err := writeStringWithCancel(&sb, lstr, cancelFn, &w); err != nil {
+					return NilValue(), err
+				}
+				if err := writeStringWithCancel(&sb, rstr, cancelFn, &w); err != nil {
+					return NilValue(), err
+				}
+				joined = sb.String()
+			} else {
+				joined = lstr + rstr
+			}
+			ls, err := s.TryIntern(joined)
+			if err != nil {
+				return NilValue(), err
+			}
+			work[i-1] = StringValue(ls)
+			s.PinTemp(work[i-1])
+			continue
+		}
+		tm := s.getTMByObj(lhs, TMConcat)
+		if tm.IsNil() {
+			tm = s.getTMByObj(rhs, TMConcat)
+		}
+		if tm.IsNil() {
+			bad := lhs
+			if lhs.IsString() || lhs.IsNumber() {
+				bad = rhs
+			}
+			return NilValue(), fmt.Errorf("attempt to concatenate a %s value", s.objTypeName(bad))
+		}
+		res, err := s.Call1(tm, lhs, rhs)
+		if err != nil {
+			return NilValue(), err
+		}
+		work[i-1] = res
+		s.PinTemp(res)
+	}
+	return work[0], nil
+}
+
+// ValueLen evaluates the Lua length operator #v honoring __len metamethods (matching lua_len).
+// Unlike TableLen (luaL_len), ValueLen returns any Value produced by __len.
+func (s *State) ValueLen(v Value) (Value, error) {
+	if v.IsString() {
+		return IntValue(int64(s.asString(v).Len)), nil
+	}
+	if v.IsTable() {
+		t := s.asTable(v)
+		if t.hasMeta() {
+			if tm := s.getTM(t.Metatable(s), TMLen); !tm.IsNil() {
+				return s.Call1(tm, v, v)
+			}
+		}
+		return IntValue(t.Len(s)), nil
+	}
+	if tm := s.getTMByObj(v, TMLen); !tm.IsNil() {
+		return s.Call1(tm, v, v)
+	}
+	return NilValue(), fmt.Errorf("attempt to get length of a %s value", s.objTypeName(v))
+}
+
+// RawLen returns the raw length of v without metamethods (matching lua_rawlen):
+// byte length for strings, border length for tables, byte length for byte-block userdata,
+// and 0 for all other values.
+func (s *State) RawLen(v Value) int64 {
+	if v.IsString() {
+		return int64(s.asString(v).Len)
+	}
+	if v.IsTable() {
+		return s.asTable(v).Len(s)
+	}
+	if v.IsUserdata() {
+		return int64(s.UserdataBytesLen(s.asUserdata(v)))
+	}
+	return 0
+}
+
+// StringToNumber parses str as a Lua 5.5 numeral (matching lua_stringtonumber).
+func (s *State) StringToNumber(str string) (Value, bool, error) {
+	iv, fv, isInt, ok, err := s.strToNum(str)
+	if err != nil {
+		return NilValue(), false, err
+	}
+	if !ok {
+		return NilValue(), false, nil
+	}
+	if isInt {
+		return IntValue(iv), true, nil
+	}
+	return FloatValue(fv), true, nil
+}
+
+// FormatNumber converts a numeric Value to its Lua 5.5 string form (matching lua_numbertocstring).
+func (s *State) FormatNumber(v Value) (string, bool) {
+	if v.IsInt() {
+		return strconv.FormatInt(v.Int(), 10), true
+	}
+	if v.IsFloat() {
+		return FormatFloat(v.Float()), true
+	}
+	return "", false
+}
+
+// CoerceString returns the cloned Go string for a string or number Value (matching lua_tolstring
+// without mutating stack slots).
+func (s *State) CoerceString(v Value) (string, bool) {
+	if v.IsString() {
+		return strings.Clone(s.strOf(v)), true
+	}
+	return s.FormatNumber(v)
+}
+
+func appendLuaUTF8(dst []byte, x uint32) []byte {
+	if x > 0x7FFFFFFF {
+		x &= 0x7FFFFFFF
+	}
+	if x < 0x80 {
+		return append(dst, byte(x))
+	}
+	var buf [8]byte
+	n := 1
+	mfb := uint32(0x3f)
+	for {
+		buf[len(buf)-n] = byte(0x80 | (x & 0x3f))
+		n++
+		x >>= 6
+		mfb >>= 1
+		if x <= mfb {
+			break
+		}
+	}
+	buf[len(buf)-n] = byte((^mfb << 1) | x)
+	return append(dst, buf[len(buf)-n:]...)
+}
+
+func fstringAsInt64(arg any) int64 {
+	switch v := arg.(type) {
+	case int:
+		return int64(v)
+	case int8:
+		return int64(v)
+	case int16:
+		return int64(v)
+	case int32:
+		return int64(v)
+	case int64:
+		return v
+	case uint:
+		return int64(v)
+	case uint8:
+		return int64(v)
+	case uint16:
+		return int64(v)
+	case uint32:
+		return int64(v)
+	case uint64:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case float32:
+		return int64(v)
+	case Value:
+		if i, ok := v.ToInt(); ok {
+			return i
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+func fstringAsFloat64(arg any) float64 {
+	switch v := arg.(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case int32:
+		return float64(v)
+	case uint:
+		return float64(v)
+	case uint64:
+		return float64(v)
+	case uint32:
+		return float64(v)
+	case Value:
+		if f, ok := v.ToFloat(); ok {
+			return f
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+// PushFString formats a string following PUC-Rio Lua 5.5 lua_pushfstring specifiers
+// (%%, %s, %f, %I, %p, %d, %c, %U) and returns it as a State-owned Lua string Value.
+func (s *State) PushFString(format string, args ...any) (Value, error) {
+	var sb strings.Builder
+	argIdx := 0
+	nextArg := func() (any, bool) {
+		if argIdx >= len(args) {
+			return nil, false
+		}
+		a := args[argIdx]
+		argIdx++
+		return a, true
+	}
+	var utf8Buf [8]byte
+	for i := 0; i < len(format); {
+		pct := strings.IndexByte(format[i:], '%')
+		if pct < 0 {
+			sb.WriteString(format[i:])
+			break
+		}
+		sb.WriteString(format[i : i+pct])
+		i += pct
+		if i+1 >= len(format) {
+			sb.WriteByte('%')
+			break
+		}
+		spec := format[i+1]
+		i += 2
+		switch spec {
+		case '%':
+			sb.WriteByte('%')
+		case 's':
+			a, ok := nextArg()
+			if !ok || a == nil {
+				sb.WriteString("(null)")
+				continue
+			}
+			switch v := a.(type) {
+			case string:
+				sb.WriteString(v)
+			case []byte:
+				if v == nil {
+					sb.WriteString("(null)")
+				} else {
+					sb.Write(v)
+				}
+			case Value:
+				if v.IsString() {
+					sb.WriteString(s.strOf(v))
+				} else if v.IsNumber() {
+					sb.WriteString(s.FormatValue(v))
+				} else {
+					sb.WriteString(s.FormatValue(v))
+				}
+			case fmt.Stringer:
+				sb.WriteString(v.String())
+			default:
+				sb.WriteString(fmt.Sprint(v))
+			}
+		case 'c':
+			a, _ := nextArg()
+			sb.WriteByte(byte(fstringAsInt64(a)))
+		case 'd', 'I':
+			a, _ := nextArg()
+			sb.WriteString(strconv.FormatInt(fstringAsInt64(a), 10))
+		case 'f':
+			a, _ := nextArg()
+			sb.WriteString(FormatFloat(fstringAsFloat64(a)))
+		case 'p':
+			a, ok := nextArg()
+			if !ok || a == nil {
+				sb.WriteString("0x0")
+				continue
+			}
+			switch v := a.(type) {
+			case uintptr:
+				fmt.Fprintf(&sb, "0x%x", v)
+			case unsafe.Pointer:
+				fmt.Fprintf(&sb, "0x%x", uintptr(v))
+			case Value:
+				fmt.Fprintf(&sb, "0x%x", s.ToPointer(v))
+			default:
+				fmt.Fprintf(&sb, "%p", v)
+			}
+		case 'U':
+			a, _ := nextArg()
+			b := appendLuaUTF8(utf8Buf[:0], uint32(fstringAsInt64(a)))
+			sb.Write(b)
+		default:
+			sb.WriteByte('%')
+			sb.WriteByte(spec)
+		}
+		if s.memCtrl && sb.Len() > 1024 {
+			if err := s.checkMem(int64(sb.Len()) + 48); err != nil {
+				return NilValue(), err
+			}
+		}
+	}
+	ls, err := s.TryIntern(sb.String())
+	if err != nil {
+		return NilValue(), err
+	}
+	return StringValue(ls), nil
+}
+
+// TryNewClosure allocates a Go/C closure capturing upvals (up to 255, matching lua_pushcclosure).
+func (s *State) TryNewClosure(nf *NativeFunc, upvals ...Value) (Value, error) {
+	if nf == nil {
+		return NilValue(), nil
+	}
+	if len(upvals) > 255 {
+		return NilValue(), fmt.Errorf("too many upvalues")
+	}
+	if nf.staticIdx != 0 && len(upvals) == 0 {
+		return staticNativeValue(nf.staticIdx), nil
+	}
+	if s.memCtrl {
+		mark := s.PinTempMark()
+		for _, uv := range upvals {
+			s.PinTemp(uv)
+		}
+		err := s.checkMem(int64(unsafe.Sizeof(ArenaNative{})) + int64(len(upvals))*16)
+		s.UnpinTemp(mark)
+		if err != nil {
+			return NilValue(), err
+		}
+	}
+	return s.allocArenaNativeWithUpvals(nf, upvals)
+}
+
+// ClosureUpvalue returns the 1-based upvalue idx of a Lua or Go closure.
+func (s *State) ClosureUpvalue(fn Value, idx int) (Value, bool) {
+	if idx < 1 {
+		return NilValue(), false
+	}
+	if fn.IsDynNative() {
+		return s.nativeUpvalGet(fn, idx-1)
+	}
+	if fn.IsClosure() {
+		cl := s.asClosure(fn)
+		if idx > s.closureUpvalCount(cl) {
+			return NilValue(), false
+		}
+		return s.closureUpval(cl, idx-1).Get(s), true
+	}
+	return NilValue(), false
+}
+
+// SetClosureUpvalue updates the 1-based upvalue idx of a Lua or Go closure with GC write barriers.
+func (s *State) SetClosureUpvalue(fn Value, idx int, val Value) bool {
+	if idx < 1 {
+		return false
+	}
+	if val.IsNone() {
+		val = NilValue()
+	}
+	if fn.IsDynNative() {
+		return s.nativeUpvalSet(fn, idx-1, val)
+	}
+	if fn.IsClosure() {
+		cl := s.asClosure(fn)
+		if idx > s.closureUpvalCount(cl) {
+			return false
+		}
+		s.closureUpval(cl, idx-1).Set(s, val)
+		s.protoEpoch++
+		return true
+	}
+	return false
+}
+
+// CurrentNativeFunc returns the currently executing Go/C native closure on the active thread,
+// or NilValue() if no native closure is currently running.
+func (s *State) CurrentNativeFunc() Value {
+	if th := s.cur(); th != nil {
+		return th.curNativeFn
+	}
+	return NilValue()
+}
+
+// CurrentUpvalue returns the 1-based upvalue idx of the currently executing Go/C closure
+// (matching lua_upvalueindex).
+func (s *State) CurrentUpvalue(idx int) (Value, bool) {
+	return s.ClosureUpvalue(s.CurrentNativeFunc(), idx)
+}
+
+// SetCurrentUpvalue updates the 1-based upvalue idx of the currently executing Go/C closure.
+func (s *State) SetCurrentUpvalue(idx int, val Value) bool {
+	return s.SetClosureUpvalue(s.CurrentNativeFunc(), idx, val)
+}
+
+// MainThread returns this State's main execution thread (registry[LUA_RIDX_MAINTHREAD]).
+func (s *State) MainThread() *Thread { return s.mainThread() }
+
+// CurrentThread returns the currently active execution thread on this State.
+func (s *State) CurrentThread() *Thread { return s.cur() }
+
+// OwnsThread reports whether th is a live Thread belonging to this State.
+func (s *State) OwnsThread(th *Thread) bool { return s.ownsThread(th) }
+
+// OwnsTable reports whether t is a live Table belonging to this State.
+func (s *State) OwnsTable(t *Table) bool {
+	return t != nil && t.self != arena.NullRef && s.arena != nil &&
+		s.arena.IsLive(t.self) && s.arena.Header(t.self).Kind == gcKindTable &&
+		arena.AsSmall[Table](s.arena, t.self) == t
+}
+
+// Owns reports whether v is a valid Value usable in this State (scalar, frozen template string,
+// or live Arena object with matching kind).
+func (s *State) Owns(v Value) bool {
+	if v.IsNone() || v.tag == tagDeadKey {
+		return false
+	}
+	if !v.IsGCObject() {
+		if v.tag == tagFrozenString {
+			fa := s.intern.frozenArena()
+			return fa != nil && fa.IsLive(v.Ref())
+		}
+		return true
+	}
+	if s.arena == nil || !s.arena.IsLive(v.Ref()) {
+		return false
+	}
+	kind := s.arena.Header(v.Ref()).Kind
+	switch v.tag {
+	case tagString:
+		return kind == gcKindShortStr || kind == gcKindLongStr
+	case tagTable:
+		return kind == gcKindTable
+	case tagClosure:
+		return kind == gcKindClosure
+	case tagNative:
+		return kind == gcKindNative
+	case tagUserdata:
+		return kind == gcKindUserdata
+	case tagThread:
+		return kind == gcKindThread
+	default:
+		return false
+	}
+}
+
+// ToPointer returns a unique opaque pointer-like address for collectable objects,
+// light userdata, and native functions, and 0 for nil/boolean/number/none (matching lua_topointer).
+func (s *State) ToPointer(v Value) uintptr {
+	return s.valueAddr(v)
+}
+
+// CheckStack ensures th (or the active thread when th is nil) can accommodate at least extra
+// additional stack slots without exceeding VM stack limits (matching lua_checkstack).
+func (s *State) CheckStack(th *Thread, extra int) bool {
+	if th == nil {
+		th = s.cur()
+	}
+	if th == nil || extra < 0 {
+		return false
+	}
+	need := th.top + extra
+	if need < th.top || need+stackSlack > maxStackSlots {
+		return false
+	}
+	return th.ensureStack(s, need) == nil
+}
+
+// CallInThread invokes fn(args...) on the specified thread th (which must belong to this State).
+func (s *State) CallInThread(th *Thread, fn Value, args ...Value) ([]Value, error) {
+	if th == nil {
+		th = s.cur()
+	}
+	if !s.ownsThread(th) {
+		return nil, fmt.Errorf("cannot call on thread belonging to another State")
+	}
+	if th == s.cur() {
+		return s.callOnThread(th, fn, args)
+	}
+	prev := s.cur()
+	s.setCur(th)
+	defer s.setCur(prev)
+	return s.callOnThread(th, fn, args)
 }

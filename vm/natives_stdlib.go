@@ -1,7 +1,9 @@
 package vm
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 
@@ -1088,6 +1090,68 @@ func nativeStringDump(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	return []Value{StringValue(ls)}, nil
+}
+
+type cancelMemWriter struct {
+	w         io.Writer
+	written   int64
+	work      int
+	checkSize func(int64) error
+	cancelFn  func() error
+}
+
+func (cw *cancelMemWriter) Write(p []byte) (int, error) {
+	cw.written += int64(len(p))
+	if cw.checkSize != nil {
+		if err := cw.checkSize(cw.written); err != nil {
+			return 0, err
+		}
+	}
+	if cw.cancelFn != nil {
+		cw.work += len(p)
+		if cw.work >= 4096 {
+			cw.work = 0
+			if err := cw.cancelFn(); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return cw.w.Write(p)
+}
+
+// Dump serializes a Lua closure into a Lua 5.5.1 binary chunk (matching lua_dump).
+func (s *State) Dump(fn Value, strip bool) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := s.DumpTo(fn, &buf, strip); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// DumpTo streams a Lua closure as a Lua 5.5.1 binary chunk into w (matching lua_dump).
+func (s *State) DumpTo(fn Value, w io.Writer, strip bool) error {
+	if !fn.IsClosure() {
+		return fmt.Errorf("Lua function expected, got %s", s.objTypeName(fn))
+	}
+	if w == nil {
+		return fmt.Errorf("nil writer")
+	}
+	if err := s.checkPreCancel(); err != nil {
+		return err
+	}
+	p := s.boundProtoOf(s.asClosure(fn)).proto
+	var checkSize func(int64) error
+	if s.memCtrl {
+		est := estimateDumpBytes(p, strip)
+		if err := s.checkMem(est + 48); err != nil {
+			return err
+		}
+		checkSize = func(n int64) error {
+			return s.checkMem(n + 48)
+		}
+	}
+	cw := &cancelMemWriter{w: w, checkSize: checkSize, cancelFn: s.nativeCancelFunc()}
+	return bytecode.DumpTo(cw, p, strip)
 }
 
 // Unused math import guard if needed

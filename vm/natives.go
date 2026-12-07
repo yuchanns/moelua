@@ -196,9 +196,35 @@ func (s *State) errorWhere(level int) string {
 	}
 	line := getFuncLine(p, pc)
 	if line > 0 {
-		return fmt.Sprintf("%s:%d: ", shortSrc(p.Source), line)
+		src := p.Source
+		if p.NoSource {
+			src = "=?"
+		}
+		return fmt.Sprintf("%s:%d: ", shortSrc(src), line)
 	}
 	return ""
+}
+
+// Where returns the Lua source location prefix ("shortsrc:line: ") for the caller at level
+// (matching PUC-Rio luaL_where).
+func (s *State) Where(level int) string {
+	return s.errorWhere(level)
+}
+
+// FormatArgError formats a PUC-Rio Lua 5.5 argument error message (matching luaL_argerror)
+// without a leading file:line prefix.
+func (s *State) FormatArgError(arg int, extramsg string) string {
+	th := s.cur()
+	if th == nil || (th.nframe == 0 && th.curNativeFn.IsNil()) {
+		return fmt.Sprintf("bad argument #%d (%s)", arg, extramsg)
+	}
+	name := "?"
+	if th.curNativeFn.IsNative() {
+		if nf := s.asNative(th.curNativeFn); nf != nil && nf.Name != "" {
+			name = nf.Name
+		}
+	}
+	return s.badArgErr(arg, name, extramsg).Error()
 }
 
 func nativeError(s *State, args []Value) ([]Value, error) {
@@ -1198,32 +1224,7 @@ func (s *State) tableSetInt(v Value, idx int64, val Value) error {
 			return s.ConsumeMemErr()
 		}
 	}
-	cur := v
-	key := IntValue(idx)
-	for loop := 0; loop < 2000; loop++ {
-		var tm Value
-		if cur.IsTable() {
-			t := s.asTable(cur)
-			if loop > 0 && !t.RawGet(s, key).IsNil() {
-				return t.RawSet(s, key, val)
-			}
-			tm = s.getTM(t.Metatable(s), TMNewIndex)
-			if tm.IsNil() {
-				return t.RawSet(s, key, val)
-			}
-		} else {
-			tm = s.getTMByObj(cur, TMNewIndex)
-			if tm.IsNil() {
-				return fmt.Errorf("attempt to index a %s value", cur.TypeName())
-			}
-		}
-		if tm.IsFunction() {
-			_, err := s.Call(tm, cur, key, val)
-			return err
-		}
-		cur = tm
-	}
-	return fmt.Errorf("'__newindex' chain too long; possible loop")
+	return s.tableSetLoop(v, IntValue(idx), val)
 }
 
 func nativeTableInsert(s *State, args []Value) ([]Value, error) {

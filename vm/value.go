@@ -588,6 +588,9 @@ func (v Value) TypeName() string {
 // RawEqualScalar compares two Values without dereferencing Arena long strings.
 // For dynamic long strings, use (*State).RawEqual.
 func RawEqual(a, b Value) bool {
+	if a.IsNone() || b.IsNone() {
+		return false
+	}
 	if a.tag == b.tag {
 		if a.IsFloat() {
 			return a.Float() == b.Float()
@@ -607,6 +610,9 @@ func RawEqual(a, b Value) bool {
 // (exact int/float cross-equality, NaN != NaN, and content equality for long strings,
 // including frozen template long strings vs dynamic long strings).
 func (s *State) RawEqual(a, b Value) bool {
+	if a.IsNone() || b.IsNone() {
+		return false
+	}
 	if a.tag == b.tag {
 		if a.IsFloat() {
 			return a.Float() == b.Float()

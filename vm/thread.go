@@ -251,6 +251,7 @@ type Thread struct {
 	nativeTBCCap int32
 	pcallDepth   uint16    // number of active protected frames on th
 	lastErrKind  ErrorKind // error kind from last uncaught error on this thread
+	curNativeFn  Value     // currently executing native closure on th (for CurrentUpvalue / DebugInfo)
 }
 
 // Hook mask bits matching Lua 5.5 lua.h.
@@ -1173,6 +1174,7 @@ func (th *Thread) clearDeadRefs(s *State) {
 	th.highStack = 0
 	th.highFrames = 0
 	th.pcallDepth = 0
+	th.curNativeFn = NilValue()
 	if th.openUpvalsRef != arena.NullRef {
 		a.Free(th.openUpvalsRef)
 		th.openUpvalsRef = arena.NullRef

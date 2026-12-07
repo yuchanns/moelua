@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/yuchanns/moelua/bytecode"
@@ -1634,4 +1635,540 @@ func nativeDebugDebug(s *State, _ []Value) ([]Value, error) {
 			}
 		}
 	}
+}
+
+// DebugInfo holds structured Lua 5.5 activation-record or function introspection metadata
+// (matching PUC-Rio lua_Debug). Returned by value to avoid heap allocations when ActiveLines
+// is not requested.
+type DebugInfo struct {
+	Name            string
+	NameWhat        string
+	What            string
+	Source          string
+	ShortSrc        string
+	CurrentLine     int
+	LineDefined     int
+	LastLineDefined int
+	NumUpvalues     int
+	NumParams       int
+	IsVararg        bool
+	IsTailCall      bool
+	ExtraArgs       int
+	FirstTransfer   int
+	NumTransfer     int
+	Func            Value
+	ActiveLines     []int
+}
+
+func (s *State) threadHasVirtualLevel0(th *Thread) (isVirtNative bool, isVirtYield bool) {
+	if th == nil {
+		return false, false
+	}
+	if th == s.cur() {
+		if !th.curNativeFn.IsNil() {
+			if th.nframe == 0 || th.framesSlice(s.arena)[th.nframe-1].kind != frameNative {
+				return true, false
+			}
+		}
+		return false, false
+	}
+	if th.status == ThreadSuspended && !th.hookYielded && th.yieldedNative {
+		return false, true
+	}
+	return false, false
+}
+
+// StackDepth returns the number of active stack levels on th (or the active thread when th is nil).
+func (s *State) StackDepth(th *Thread) int {
+	if th == nil {
+		th = s.cur()
+	}
+	if th == nil {
+		return 0
+	}
+	depth := th.nframe
+	vn, vy := s.threadHasVirtualLevel0(th)
+	if vn || vy {
+		depth++
+	}
+	return depth
+}
+
+// HasStack reports whether an activation record exists at level on th (matching lua_getstack).
+func (s *State) HasStack(th *Thread, level int) bool {
+	if level < 0 {
+		return false
+	}
+	return level < s.StackDepth(th)
+}
+
+func (s *State) resolveHostLevel(th *Thread, level int) (cfIdx int, virtNative bool, virtYield bool, ok bool) {
+	if th == nil || level < 0 {
+		return -1, false, false, false
+	}
+	vn, vy := s.threadHasVirtualLevel0(th)
+	target := level
+	if vn || vy {
+		if level == 0 {
+			return -1, vn, vy, true
+		}
+		target = level - 1
+	}
+	if target < 0 || target >= th.nframe {
+		return -1, false, false, false
+	}
+	return th.nframe - 1 - target, false, false, true
+}
+
+func (s *State) fillDebugInfoFromC(flags uint8, cfunc Value, cname, namewhat string, ftransfer, ntransfer int) DebugInfo {
+	var info DebugInfo
+	if flags&infoFlagS != 0 {
+		info.What = "C"
+		info.Source = "=[C]"
+		info.ShortSrc = "[C]"
+		info.LineDefined = -1
+		info.LastLineDefined = -1
+	}
+	if flags&infoFlagL != 0 {
+		info.CurrentLine = -1
+	}
+	if flags&infoFlagN != 0 {
+		info.Name = cname
+		info.NameWhat = namewhat
+	}
+	if flags&infoFlagU != 0 {
+		info.NumUpvalues = s.nativeUpvalueCountVal(cfunc)
+		info.NumParams = 0
+		info.IsVararg = true
+	}
+	if flags&infoFlagT != 0 {
+		info.IsTailCall = false
+		info.ExtraArgs = 0
+	}
+	if flags&infoFlagR != 0 {
+		info.FirstTransfer = ftransfer
+		info.NumTransfer = ntransfer
+	}
+	if flags&infoFlagF != 0 {
+		info.Func = cfunc
+	}
+	return info
+}
+
+func (s *State) fillDebugInfoFromLua(flags uint8, th *Thread, cf *callFrame, cfIdx int, fn Value) (DebugInfo, error) {
+	var info DebugInfo
+	p := s.boundProtoOf(s.asClosure(fn)).proto
+	if flags&infoFlagS != 0 {
+		src := p.Source
+		if p.NoSource {
+			src = "=?"
+		}
+		info.Source = src
+		info.ShortSrc = shortSrc(src)
+		info.LineDefined = p.LineDefined
+		info.LastLineDefined = p.LastLineDefined
+		if p.LineDefined == 0 {
+			info.What = "main"
+		} else {
+			info.What = "Lua"
+		}
+	}
+	if flags&infoFlagL != 0 {
+		line := -1
+		if cf != nil {
+			pc := cf.pc
+			if !cf.atCurrentPC && pc > 0 {
+				pc--
+			}
+			line = getFuncLine(p, pc)
+		}
+		info.CurrentLine = line
+	}
+	if flags&infoFlagU != 0 {
+		info.NumUpvalues = len(p.Upvalues)
+		info.NumParams = int(p.NumParams)
+		info.IsVararg = p.IsVararg()
+	}
+	if flags&infoFlagT != 0 {
+		if cf != nil {
+			info.IsTailCall = cf.isTailCall
+			info.ExtraArgs = int(cf.extraArgs)
+		}
+	}
+	if flags&infoFlagN != 0 {
+		if cf != nil && cfIdx >= 0 {
+			info.Name, info.NameWhat = s.funcNameFromCall(th, cfIdx)
+		}
+	}
+	if flags&infoFlagR != 0 {
+		if cf != nil {
+			info.FirstTransfer = int(cf.ftransfer)
+			info.NumTransfer = int(cf.ntransfer)
+		}
+	}
+	if flags&infoFlagF != 0 {
+		info.Func = fn
+	}
+	if flags&infoFlagActL != 0 {
+		startPC := 0
+		if len(p.Code) > 0 && p.Code[0].Op() == bytecode.OP_VARARGPREP {
+			startPC = 1
+		}
+		seen := make(map[int]struct{}, 16)
+		var lines []int
+		cancelFn := s.nativeCancelFunc()
+		for pc := startPC; pc < len(p.LineInfo); pc++ {
+			if cancelFn != nil && pc > startPC && ((pc-startPC)&1023) == 0 {
+				if cerr := cancelFn(); cerr != nil {
+					return DebugInfo{}, cerr
+				}
+			}
+			ln := getFuncLine(p, pc)
+			if ln > 0 {
+				if _, dup := seen[ln]; !dup {
+					seen[ln] = struct{}{}
+					lines = append(lines, ln)
+				}
+			}
+		}
+		slices.Sort(lines)
+		info.ActiveLines = lines
+	}
+	return info, nil
+}
+
+// GetStackInfo inspects the activation record at level on th (or the active thread when th is nil),
+// filling only the fields requested in what (matching lua_getstack + lua_getinfo).
+func (s *State) GetStackInfo(th *Thread, level int, what string) (DebugInfo, bool, error) {
+	if th == nil {
+		th = s.cur()
+	}
+	flags := defaultGetInfoFlags
+	if what != "" {
+		var err error
+		flags, err = parseGetInfoWhat(what, s.nativeCancelFunc())
+		if err != nil {
+			return DebugInfo{}, false, err
+		}
+	}
+	cfIdx, virtNative, virtYield, ok := s.resolveHostLevel(th, level)
+	if !ok {
+		return DebugInfo{}, false, nil
+	}
+	frames := th.framesSlice(s.arena)
+	if virtNative {
+		cfunc := th.curNativeFn
+		cname, namewhat := "", ""
+		if flags&infoFlagN != 0 && th.nframe > 0 && frames[th.nframe-1].kind == frameLua {
+			cname, namewhat = s.funcNameFromCallerFrame(&frames[th.nframe-1])
+		}
+		return s.fillDebugInfoFromC(flags, cfunc, cname, namewhat, 0, 0), true, nil
+	}
+	if virtYield {
+		cfunc := th.yieldNativeFn
+		if cfunc.IsNil() {
+			cfunc = staticNativeValue(stdBuiltinCoroYield.staticIdx)
+		}
+		cname, namewhat := "yield", "field"
+		if flags&infoFlagN != 0 && th.nframe > 0 && frames[th.nframe-1].kind == frameLua {
+			if n, nw := s.funcNameFromCallerFrame(&frames[th.nframe-1]); nw != "" {
+				cname, namewhat = n, nw
+			}
+		}
+		return s.fillDebugInfoFromC(flags, cfunc, cname, namewhat, 0, 0), true, nil
+	}
+	cf := &frames[cfIdx]
+	if cf.kind != frameLua {
+		cfunc := cf.nativeFn
+		cname, namewhat := "", ""
+		if flags&infoFlagN != 0 {
+			if !cf.topProtected && cfIdx > 0 && frames[cfIdx-1].kind == frameLua {
+				cname, namewhat = s.funcNameFromCall(th, cfIdx)
+			}
+			if namewhat == "" && cname == "" && !cf.topProtected {
+				if cf.kind == framePCall {
+					cname = "pcall"
+					namewhat = "global"
+				} else if cf.kind == frameXPCall {
+					cname = "xpcall"
+					namewhat = "global"
+				}
+			}
+		}
+		if flags&infoFlagF != 0 && cfunc.IsNil() {
+			if cf.kind == framePCall {
+				cfunc = s.GetGlobal("pcall")
+			} else if cf.kind == frameXPCall {
+				cfunc = s.GetGlobal("xpcall")
+			}
+		}
+		return s.fillDebugInfoFromC(flags, cfunc, cname, namewhat, int(cf.ftransfer), int(cf.ntransfer)), true, nil
+	}
+	cl := s.frameClosure(cf)
+	if cl == nil {
+		return DebugInfo{}, false, nil
+	}
+	info, err := s.fillDebugInfoFromLua(flags, th, cf, cfIdx, ClosureValue(cl))
+	if err != nil {
+		return DebugInfo{}, false, err
+	}
+	return info, true, nil
+}
+
+// GetFuncInfo inspects function fn without a stack frame (matching lua_getinfo with ">").
+func (s *State) GetFuncInfo(fn Value, what string) (DebugInfo, error) {
+	if !fn.IsFunction() {
+		return DebugInfo{}, fmt.Errorf("function expected, got %s", s.objTypeName(fn))
+	}
+	w := strings.TrimPrefix(what, ">")
+	flags := defaultGetInfoFlags
+	if w != "" {
+		var err error
+		flags, err = parseGetInfoWhat(w, s.nativeCancelFunc())
+		if err != nil {
+			return DebugInfo{}, err
+		}
+	}
+	if fn.IsClosure() {
+		return s.fillDebugInfoFromLua(flags, nil, nil, -1, fn)
+	}
+	return s.fillDebugInfoFromC(flags, fn, "", "", 0, 0), nil
+}
+
+// GetLocal returns the name and value of local variable idx (1-based; negative for hidden varargs)
+// at stack level on th (matching lua_getlocal).
+func (s *State) GetLocal(th *Thread, level, idx int) (string, Value, bool) {
+	if th == nil {
+		th = s.cur()
+	}
+	cfIdx, virtNative, virtYield, ok := s.resolveHostLevel(th, level)
+	if !ok || virtNative || virtYield {
+		return "", NilValue(), false
+	}
+	cf := &th.framesSlice(s.arena)[cfIdx]
+	stack := th.stackSlice(s.arena)
+	if cf.kind != frameLua {
+		maxSlot := int(cf.ntransfer)
+		if end := int(cf.ftransfer) + int(cf.ntransfer) - 1; end > maxSlot {
+			maxSlot = end
+		}
+		if idx < 1 || idx > maxSlot || cf.base+idx-1 >= len(stack) {
+			return "", NilValue(), false
+		}
+		return "(C temporary)", stack[cf.base+idx-1], true
+	}
+	cl := s.frameClosure(cf)
+	if cl == nil {
+		return "", NilValue(), false
+	}
+	p := s.boundProtoOf(cl).proto
+	if idx < 0 {
+		if p.Flag&bytecode.PFVarargHidden == 0 || idx == math.MinInt {
+			return "", NilValue(), false
+		}
+		vi := -idx
+		if vi >= 1 && vi <= cf.nextraargs {
+			return "(vararg)", stack[cf.base-cf.nextraargs+vi-1], true
+		}
+		return "", NilValue(), false
+	}
+	if idx == 0 {
+		return "", NilValue(), false
+	}
+	pc := cf.pc
+	if !cf.atCurrentPC && pc > 0 {
+		pc--
+	}
+	if idx > frameLocalLimit(s, th, cfIdx) {
+		return "", NilValue(), false
+	}
+	val := th.localSlotValue(s, cf.base+idx-1)
+	if name, found := findLocalName(p, idx, pc); found {
+		return name, val, true
+	}
+	return "(temporary)", val, true
+}
+
+// GetFuncParam returns the name of the 1-based parameter idx of Lua closure fn
+// (matching lua_getlocal(L, NULL, idx)).
+func (s *State) GetFuncParam(fn Value, idx int) (string, bool) {
+	if !fn.IsClosure() {
+		return "", false
+	}
+	p := s.boundProtoOf(s.asClosure(fn)).proto
+	if idx < 1 || idx > int(p.NumParams) {
+		return "", false
+	}
+	return findLocalName(p, idx, 0)
+}
+
+// SetLocal assigns val to local variable idx (1-based; negative for hidden varargs)
+// at stack level on th and returns its name (matching lua_setlocal).
+func (s *State) SetLocal(th *Thread, level, idx int, val Value) (string, bool) {
+	if th == nil {
+		th = s.cur()
+	}
+	if val.IsNone() {
+		val = NilValue()
+	}
+	cfIdx, virtNative, virtYield, ok := s.resolveHostLevel(th, level)
+	if !ok || virtNative || virtYield {
+		return "", false
+	}
+	cf := &th.framesSlice(s.arena)[cfIdx]
+	stack := th.stackSlice(s.arena)
+	if cf.kind != frameLua {
+		maxSlot := int(cf.ntransfer)
+		if end := int(cf.ftransfer) + int(cf.ntransfer) - 1; end > maxSlot {
+			maxSlot = end
+		}
+		if idx < 1 || idx > maxSlot || cf.base+idx-1 >= len(stack) {
+			return "", false
+		}
+		stack[cf.base+idx-1] = val
+		return "(C temporary)", true
+	}
+	cl := s.frameClosure(cf)
+	if cl == nil {
+		return "", false
+	}
+	p := s.boundProtoOf(cl).proto
+	if idx < 0 {
+		if p.Flag&bytecode.PFVarargHidden == 0 || idx == math.MinInt {
+			return "", false
+		}
+		vi := -idx
+		if vi >= 1 && vi <= cf.nextraargs {
+			stack[cf.base-cf.nextraargs+vi-1] = val
+			return "(vararg)", true
+		}
+		return "", false
+	}
+	if idx < 1 || idx > frameLocalLimit(s, th, cfIdx) {
+		return "", false
+	}
+	th.setLocalSlotValue(s, cf.base+idx-1, val)
+	pc := cf.pc
+	if !cf.atCurrentPC && pc > 0 {
+		pc--
+	}
+	if name, found := findLocalName(p, idx, pc); found {
+		return name, true
+	}
+	return "(temporary)", true
+}
+
+// GetUpvalue returns the name and value of 1-based upvalue idx on fn (matching lua_getupvalue).
+func (s *State) GetUpvalue(fn Value, idx int) (string, Value, bool) {
+	if idx < 1 || !fn.IsFunction() {
+		return "", NilValue(), false
+	}
+	if fn.IsNative() {
+		if idx > s.nativeUpvalueCountVal(fn) {
+			return "", NilValue(), false
+		}
+		val, _ := s.nativeUpvalGet(fn, idx-1)
+		return "", val, true
+	}
+	cl := s.asClosure(fn)
+	if idx > s.closureUpvalCount(cl) {
+		return "", NilValue(), false
+	}
+	p := s.boundProtoOf(cl).proto
+	name := "(no name)"
+	if idx-1 < len(p.Upvalues) {
+		ud := p.Upvalues[idx-1]
+		if ud.Name != "" || ud.EmptyName {
+			name = ud.Name
+		}
+	}
+	return name, s.closureUpval(cl, idx-1).Get(s), true
+}
+
+// SetUpvalue updates 1-based upvalue idx on fn with GC write barriers and returns its name
+// (matching lua_setupvalue).
+func (s *State) SetUpvalue(fn Value, idx int, val Value) (string, bool) {
+	if idx < 1 || !fn.IsFunction() {
+		return "", false
+	}
+	if val.IsNone() {
+		val = NilValue()
+	}
+	if fn.IsNative() {
+		if idx > s.nativeUpvalueCountVal(fn) {
+			return "", false
+		}
+		s.nativeUpvalSet(fn, idx-1, val)
+		return "", true
+	}
+	cl := s.asClosure(fn)
+	if idx > s.closureUpvalCount(cl) {
+		return "", false
+	}
+	s.closureUpval(cl, idx-1).Set(s, val)
+	s.protoEpoch++
+	p := s.boundProtoOf(cl).proto
+	name := "(no name)"
+	if idx-1 < len(p.Upvalues) {
+		ud := p.Upvalues[idx-1]
+		if ud.Name != "" || ud.EmptyName {
+			name = ud.Name
+		}
+	}
+	return name, true
+}
+
+// UpvalueID returns a unique identifier for 1-based upvalue idx of fn (matching lua_upvalueid).
+func (s *State) UpvalueID(fn Value, idx int) (uintptr, bool) {
+	if idx < 1 || !fn.IsFunction() {
+		return 0, false
+	}
+	if fn.IsNative() {
+		if idx > s.nativeUpvalueCountVal(fn) {
+			return 0, false
+		}
+		return uintptr(s.nativeUpvalID(fn, idx-1)), true
+	}
+	cl := s.asClosure(fn)
+	if idx > s.closureUpvalCount(cl) {
+		return 0, false
+	}
+	return uintptr(s.closureUpval(cl, idx-1).tokenID(s)), true
+}
+
+// UpvalueJoin makes the idx1-th upvalue of Lua closure fn1 refer to the idx2-th upvalue of fn2
+// (matching lua_upvaluejoin).
+func (s *State) UpvalueJoin(fn1 Value, idx1 int, fn2 Value, idx2 int) error {
+	if !fn1.IsClosure() {
+		return fmt.Errorf("bad argument #1 to 'upvaluejoin' (Lua function expected)")
+	}
+	if !fn2.IsClosure() {
+		return fmt.Errorf("bad argument #3 to 'upvaluejoin' (Lua function expected)")
+	}
+	c1, c2 := s.asClosure(fn1), s.asClosure(fn2)
+	if idx1 < 1 || idx1 > s.closureUpvalCount(c1) {
+		return fmt.Errorf("bad argument #2 to 'upvaluejoin' (invalid upvalue index)")
+	}
+	if idx2 < 1 || idx2 > s.closureUpvalCount(c2) {
+		return fmt.Errorf("bad argument #4 to 'upvaluejoin' (invalid upvalue index)")
+	}
+	s.setClosureUpval(c1, idx1-1, s.closureUpval(c2, idx2-1))
+	s.protoEpoch++
+	return nil
+}
+
+// HostHook returns the active Go-level hook function (nil if none or if a Lua hook is installed),
+// hook mask, and base instruction count on th (matching lua_gethook / lua_gethookmask / lua_gethookcount).
+func (s *State) HostHook(th *Thread) (HostHookFunc, HookMask, int) {
+	if th == nil {
+		th = s.cur()
+	}
+	if th == nil {
+		return nil, 0, 0
+	}
+	var fn HostHookFunc
+	if th.hostHookRef != arena.NullGoHandle && s.goRefs != nil {
+		fn, _ = s.goRefs.GetAs[HostHookFunc](th.hostHookRef)
+	}
+	return fn, th.hookMask, th.baseHookCount
 }

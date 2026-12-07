@@ -882,6 +882,180 @@ func (s *State) LoadChunkReader(r io.Reader, chunkName string) (Value, error) {
 	return s.loadChunkReader(r, chunkName, "bt", NilValue(), false, true)
 }
 
+func (s *State) wrapLoadError(err error, fname string) error {
+	if err == nil || isUncatchableErr(err) || errors.Is(err, errCoroCloseSelf) {
+		return err
+	}
+	var le *LuaError
+	if errors.As(err, &le) {
+		if !le.isMemErr && (le.Kind == ErrOK || le.Kind == ErrRun) {
+			le.Kind = ErrSyntax
+		}
+		return s.materializeLuaError(le)
+	}
+	var fre loadFileReadErr
+	if errors.As(err, &fre) {
+		target := "stdin"
+		if fname != "" {
+			target = fname
+		}
+		msg := fmt.Sprintf("cannot read %s: %s", target, fre.err.Error())
+		return &LuaError{
+			Val:    s.internErrStr(msg),
+			Kind:   ErrFile,
+			Cause:  fre.err,
+			msg:    msg,
+			hasMsg: true,
+		}
+	}
+	msg := err.Error()
+	return &LuaError{
+		Val:    s.internErrStr(msg),
+		Kind:   ErrSyntax,
+		Cause:  err,
+		msg:    msg,
+		hasMsg: true,
+	}
+}
+
+// LoadReaderWithMode loads a Lua chunk from r honoring mode ("b", "t", or "bt"; empty defaults to "bt")
+// without stripping BOM or shebang headers (matching lua_load).
+func (s *State) LoadReaderWithMode(r io.Reader, chunkName, mode string) (Value, error) {
+	if r == nil {
+		msg := fmt.Sprintf("cannot read %s: nil reader", chunkName)
+		return NilValue(), &LuaError{Val: s.internErrStr(msg), Kind: ErrFile, msg: msg, hasMsg: true}
+	}
+	if mode == "" {
+		mode = "bt"
+	}
+	fn, err := s.loadChunkReader(r, chunkName, mode, NilValue(), false, false)
+	if err != nil {
+		return NilValue(), s.wrapLoadError(err, "")
+	}
+	return fn, nil
+}
+
+// LoadBytesWithMode loads a Lua chunk from data honoring mode ("b", "t", or "bt"; empty defaults to "bt")
+// without stripping BOM or shebang headers (matching luaL_loadbufferx).
+func (s *State) LoadBytesWithMode(data []byte, chunkName, mode string) (Value, error) {
+	if mode == "" {
+		mode = "bt"
+	}
+	fn, err := s.loadChunkBytes(data, chunkName, mode, NilValue(), false)
+	if err != nil {
+		return NilValue(), s.wrapLoadError(err, "")
+	}
+	return fn, nil
+}
+
+// LoadFileWithMode loads a Lua chunk from filename (or stdin when filename is "") honoring mode
+// ("b", "t", or "bt"; empty defaults to "bt") and stripping UTF-8 BOM and initial '#' shebang
+// lines (matching luaL_loadfilex). Returns a *LuaError with Kind == ErrFile on open/read failure
+// or Kind == ErrSyntax on syntax/binary/mode failure.
+func (s *State) LoadFileWithMode(filename, mode string) (Value, error) {
+	if mode == "" {
+		mode = "bt"
+	}
+	chunkName := "=stdin"
+	var r io.Reader
+	if filename == "" {
+		r = s.StdinReader()
+	} else {
+		chunkName = "@" + filename
+		f, err := os.Open(filename)
+		if err != nil {
+			msg := fmt.Sprintf("cannot open %s", formatOSErr(err))
+			return NilValue(), &LuaError{
+				Val:    s.internErrStr(msg),
+				Kind:   ErrFile,
+				Cause:  err,
+				msg:    msg,
+				hasMsg: true,
+			}
+		}
+		defer f.Close()
+		r = fileErrReader{r: f}
+	}
+	fn, err := s.loadChunkReader(r, chunkName, mode, NilValue(), false, true)
+	if err != nil {
+		return NilValue(), s.wrapLoadError(err, filename)
+	}
+	return fn, nil
+}
+
+// FileResult converts a Go file/OS error into the Lua 5.5 (true) or (nil, msg, errno) return tuple
+// (matching PUC-Rio luaL_fileresult).
+func (s *State) FileResult(err error, fname string) []Value {
+	if err == nil {
+		return []Value{TrueValue()}
+	}
+	var msg string
+	if fname != "" {
+		var pe *os.PathError
+		if errors.As(err, &pe) {
+			msg = fmt.Sprintf("%s: %s", fname, pe.Err.Error())
+		} else {
+			msg = fmt.Sprintf("%s: %s", fname, err.Error())
+		}
+	} else {
+		msg = formatOSErr(err)
+	}
+	var code int64
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		code = int64(errno)
+	}
+	return []Value{NilValue(), s.internErrStr(msg), IntValue(code)}
+}
+
+// ExecResult converts a Go process execution error into the Lua 5.5 (true/nil, "exit"/"signal", code)
+// return tuple (matching PUC-Rio luaL_execresult).
+func (s *State) ExecResult(err error) []Value {
+	return execResult(s, err)
+}
+
+// GSub replaces every literal occurrence of pat in src with rep and returns the resulting
+// Lua string Value (matching PUC-Rio luaL_gsub).
+func (s *State) GSub(src, pat, rep string) (Value, error) {
+	if pat == "" {
+		ls, err := s.TryIntern(src)
+		if err != nil {
+			return NilValue(), err
+		}
+		return StringValue(ls), nil
+	}
+	cancelFn := s.nativeCancelFunc()
+	var sb strings.Builder
+	work := 0
+	rem := src
+	for {
+		idx := strings.Index(rem, pat)
+		if idx < 0 {
+			if err := writeStringWithCancel(&sb, rem, cancelFn, &work); err != nil {
+				return NilValue(), err
+			}
+			break
+		}
+		if err := writeStringWithCancel(&sb, rem[:idx], cancelFn, &work); err != nil {
+			return NilValue(), err
+		}
+		if err := writeStringWithCancel(&sb, rep, cancelFn, &work); err != nil {
+			return NilValue(), err
+		}
+		if s.memCtrl && sb.Len() > 1024 {
+			if err := s.checkMem(int64(sb.Len()) + 48); err != nil {
+				return NilValue(), err
+			}
+		}
+		rem = rem[idx+len(pat):]
+	}
+	ls, err := s.TryIntern(sb.String())
+	if err != nil {
+		return NilValue(), err
+	}
+	return StringValue(ls), nil
+}
+
 func stripBOMAndShebang(data []byte) []byte {
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	if len(data) > 0 && data[0] == '#' {

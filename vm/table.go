@@ -1914,3 +1914,129 @@ func (t *Table) arrAt(a *arena.Arena, idx int) Value {
 	}
 	return t.arrValSlice(a)[idx]
 }
+
+// tableSetLoop walks the __newindex metamethod chain starting from obj[key] = val.
+func (s *State) tableSetLoop(obj, key, val Value) error {
+	cur := obj
+	for loop := range 2000 {
+		var tm Value
+		if cur.IsTable() {
+			t := s.asTable(cur)
+			if loop > 0 {
+				if err := s.ensureLookupKeyHash(t, key); err != nil {
+					return err
+				}
+				if !t.RawGet(s, key).IsNil() {
+					if err := t.RawSet(s, key, val); err != nil {
+						return err
+					}
+					return s.ConsumeMemErr()
+				}
+			}
+			tm = s.getTM(t.Metatable(s), TMNewIndex)
+			if tm.IsNil() {
+				if err := t.RawSet(s, key, val); err != nil {
+					return err
+				}
+				return s.ConsumeMemErr()
+			}
+		} else {
+			tm = s.getTMByObj(cur, TMNewIndex)
+			if tm.IsNil() {
+				return fmt.Errorf("attempt to index a %s value", s.objTypeName(cur))
+			}
+		}
+		if tm.IsFunction() {
+			_, err := s.Call(tm, cur, key, val)
+			return err
+		}
+		cur = tm
+	}
+	return fmt.Errorf("'__newindex' chain too long; possible loop")
+}
+
+// TableGet evaluates obj[key] honoring __index metamethods (matching lua_gettable).
+func (s *State) TableGet(obj, key Value) (Value, error) {
+	if key.IsNone() {
+		key = NilValue()
+	}
+	if obj.IsTable() {
+		t := s.asTable(obj)
+		if err := s.ensureLookupKeyHash(t, key); err != nil {
+			return NilValue(), err
+		}
+		v := t.RawGet(s, key)
+		if !v.IsNil() || !t.hasMeta() {
+			return v, nil
+		}
+	}
+	return s.finishGet(obj, key)
+}
+
+// TableSet assigns obj[key] = val honoring __newindex metamethods (matching lua_settable).
+func (s *State) TableSet(obj, key, val Value) error {
+	if key.IsNone() {
+		key = NilValue()
+	}
+	if val.IsNone() {
+		val = NilValue()
+	}
+	if obj.IsTable() {
+		t := s.asTable(obj)
+		if err := s.ensureLookupKeyHash(t, key); err != nil {
+			return err
+		}
+		if !t.RawGet(s, key).IsNil() || !t.hasMeta() || s.getTM(t.Metatable(s), TMNewIndex).IsNil() {
+			if err := t.RawSet(s, key, val); err != nil {
+				return err
+			}
+			return s.ConsumeMemErr()
+		}
+	}
+	return s.tableSetLoop(obj, key, val)
+}
+
+// TableField evaluates obj[key] for string key honoring __index metamethods (matching lua_getfield).
+func (s *State) TableField(obj Value, key string) (Value, error) {
+	if obj.IsTable() {
+		t := s.asTable(obj)
+		v := t.RawGetGoString(s, key)
+		if !v.IsNil() || !t.hasMeta() {
+			return v, nil
+		}
+	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(obj)
+	ls, err := s.TryIntern(key)
+	if err != nil {
+		return NilValue(), err
+	}
+	s.PinTemp(StringValue(ls))
+	return s.tableGetStrAny(obj, ls)
+}
+
+// TableSetField assigns obj[key] = val for string key honoring __newindex metamethods (matching lua_setfield).
+func (s *State) TableSetField(obj Value, key string, val Value) error {
+	if val.IsNone() {
+		val = NilValue()
+	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(obj)
+	s.PinTemp(val)
+	ls, err := s.TryIntern(key)
+	if err != nil {
+		return err
+	}
+	s.PinTemp(StringValue(ls))
+	return s.tableSetStr(obj, ls, val)
+}
+
+// TableSetInt assigns obj[idx] = val honoring __newindex metamethods (matching lua_seti).
+func (s *State) TableSetInt(obj Value, idx int64, val Value) error {
+	if val.IsNone() {
+		val = NilValue()
+	}
+	return s.tableSetInt(obj, idx, val)
+}

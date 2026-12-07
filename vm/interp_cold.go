@@ -281,7 +281,11 @@ func (s *State) rawRuntimeErrorToValue(th *Thread, err error) Value {
 				line := getFuncLine(p, pc)
 				var prefix string
 				if line > 0 {
-					prefix = fmt.Sprintf("%s:%d: ", shortSrc(p.Source), line)
+					src := p.Source
+					if p.NoSource {
+						src = "=?"
+					}
+					prefix = fmt.Sprintf("%s:%d: ", shortSrc(src), line)
 				} else {
 					// Stripped function with no debug line info (errors.lua:309: "?:?: ...")
 					src := "?"
@@ -1488,7 +1492,10 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 		}
 		if nf.FastFn != nil && !pushedFrame {
 			th.nativeArgsDepth++
+			prevNative := th.curNativeFn
+			th.curNativeFn = fn
 			rv, err := nf.FastFn(s, args)
+			th.curNativeFn = prevNative
 			th.finishNativeArgs(s, nil)
 			if err == nil && th.nativeTBCLen == 0 && (th.hookMask == 0 || th.hookMask&HookMaskRet == 0 || th.inHook || th.suppressHook) {
 				liveTop := funcIdx + 1
@@ -1666,7 +1673,10 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 			return false, nil
 		}
 		th.nativeArgsDepth++
+		prevNative := th.curNativeFn
+		th.curNativeFn = fn
 		res, err := nf.callMulti(s, args)
+		th.curNativeFn = prevNative
 		res = th.finishNativeArgs(s, res)
 		if err != nil {
 			if err == errYieldSentinel || errors.Is(err, errYieldSentinel) {
@@ -1959,7 +1969,10 @@ func (s *State) callNativeHooked(th *Thread, fn Value, funcIdx, nargs int, extra
 	// Re-slice arguments after any call hook in case the hook grew stackRef or modified locals via debug.setlocal.
 	args := th.stackSlice(s.arena)[funcIdx+1 : funcIdx+1+nargs]
 	th.nativeArgsDepth++
+	prevNative := th.curNativeFn
+	th.curNativeFn = fn
 	res, err := nf.callMulti(s, args)
+	th.curNativeFn = prevNative
 	res = th.finishNativeArgs(s, res)
 	if err != nil && IsYieldError(err) {
 		if pushedFrame {
@@ -3868,7 +3881,10 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		args := make([]Value, nargs)
 		copy(args, th.stackSlice(s.arena)[srcStart+1:srcStart+1+nargs])
+		prevNative := th.curNativeFn
+		th.curNativeFn = fn
 		res, err := nf.callMulti(s, args)
+		th.curNativeFn = prevNative
 		if err != nil {
 			if errors.Is(err, errYieldSentinel) {
 				keptCont := false
@@ -4480,15 +4496,23 @@ func varInfo(p *bytecode.Proto, pc, reg int) string {
 
 // objTypeName returns Lua 5.5's human-readable type name, honoring mt.__name and "light userdata" (errors.lua:268-280).
 func (s *State) objTypeName(v Value) string {
-	if v.IsLightUD() {
-		return "light userdata"
+	if v.IsNone() {
+		return "no value"
 	}
 	if mt := s.getMetatableOf(v); mt != nil {
 		if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
 			return s.strOf(nm)
 		}
 	}
+	if v.IsLightUD() {
+		return "light userdata"
+	}
 	return v.TypeName()
+}
+
+// ObjTypeName returns the Lua diagnostic type name for v (honoring __name and "light userdata").
+func (s *State) ObjTypeName(v Value) string {
+	return strings.Clone(s.objTypeName(v))
 }
 
 func (s *State) mmBinError(p *bytecode.Proto, pc int, tm TM, p1, p2 Value, r1, r2 int) error {
@@ -4554,10 +4578,41 @@ func (s *State) lessThan(a, b Value) (bool, error) {
 		tm = s.getTMByObj(b, TMLt)
 	}
 	if tm.IsNil() {
-		if a.TypeName() == b.TypeName() {
-			return false, fmt.Errorf("attempt to compare two %s values", a.TypeName())
+		return false, s.compareError(a, b)
+	}
+	res, err := s.Call(tm, a, b)
+	if err != nil {
+		return false, err
+	}
+	return len(res) > 0 && !res[0].IsFalsy(), nil
+}
+
+func (s *State) lessOrEqual(a, b Value) (bool, error) {
+	if a.IsString() && b.IsString() {
+		cmp, err := s.compareStrings(s.asString(a), s.asString(b))
+		if err != nil {
+			return false, err
 		}
-		return false, fmt.Errorf("attempt to compare %s with %s", a.TypeName(), b.TypeName())
+		return cmp <= 0, nil
+	}
+	if BothInt(a, b) {
+		return a.Int() <= b.Int(), nil
+	}
+	if BothFloat(a, b) {
+		return a.Float() <= b.Float(), nil
+	}
+	if a.IsInt() && b.IsFloat() {
+		return LEIntFloat(a.Int(), b.Float()), nil
+	}
+	if a.IsFloat() && b.IsInt() {
+		return LEFloatInt(a.Float(), b.Int()), nil
+	}
+	tm := s.getTMByObj(a, TMLe)
+	if tm.IsNil() {
+		tm = s.getTMByObj(b, TMLe)
+	}
+	if tm.IsNil() {
+		return false, s.compareError(a, b)
 	}
 	res, err := s.Call(tm, a, b)
 	if err != nil {

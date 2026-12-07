@@ -167,10 +167,13 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		}
 		savedTop := th.top
 		savedNFrame := th.nframe
+		savedNative := th.curNativeFn
 		s.nCcalls++
 		th.inHook = true
+		th.curNativeFn = NilValue()
 		defer func() {
 			th.top = savedTop
+			th.curNativeFn = savedNative
 			th.inHook = false
 			s.nCcalls--
 		}()
