@@ -167,6 +167,15 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		}
 		savedTop := th.top
 		savedNFrame := th.nframe
+		if th.nframe > 0 {
+			frames := th.framesSlice(s.arena)
+			cf := &frames[th.nframe-1]
+			if cf.kind == frameLua {
+				if end := cf.base + int(s.boundProtoOf(s.frameClosure(cf)).maxStack); th.top < end {
+					th.top = end
+				}
+			}
+		}
 		s.nCcalls++
 		th.inHook = true
 		defer func() {

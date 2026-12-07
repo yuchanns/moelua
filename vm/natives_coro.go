@@ -32,7 +32,7 @@ func (s *State) NewThread(fn Value) (*Thread, error) {
 	if !fn.IsFunction() {
 		return nil, fmt.Errorf("bad argument #1 to 'NewThread' (function expected)")
 	}
-	if err := s.checkPreallocMemWithRoots(threadInitMemBytes(128, defaultFrameCap), fn, NilValue(), NilValue()); err != nil {
+	if err := s.checkMemWithRoots(threadInitMemBytes(128, defaultFrameCap), fn, NilValue(), NilValue()); err != nil {
 		return nil, err
 	}
 	co, err := s.newThread(128, defaultFrameCap)
@@ -133,7 +133,7 @@ func nativeCoroCreate(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'create' (function expected, got %s)", got)
 	}
-	if err := s.checkPreallocMemWithRoots(threadInitMemBytes(128, defaultFrameCap), args[0], NilValue(), NilValue()); err != nil {
+	if err := s.checkMemWithRoots(threadInitMemBytes(128, defaultFrameCap), args[0], NilValue(), NilValue()); err != nil {
 		return nil, err
 	}
 	co, err := s.newThread(128, defaultFrameCap)
@@ -795,7 +795,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'wrap' (function expected, got %s)", got)
 	}
-	if err := s.checkPreallocMemWithRoots(s.coroWrapPreallocBytes(), args[0], NilValue(), NilValue()); err != nil {
+	if err := s.checkMemWithRoots(s.coroWrapPreallocBytes(), args[0], NilValue(), NilValue()); err != nil {
 		return nil, err
 	}
 	co, err := s.newThread(128, defaultFrameCap)

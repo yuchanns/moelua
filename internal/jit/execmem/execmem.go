@@ -25,8 +25,6 @@ var ErrInvalidSize = errors.New("jit: invalid executable allocation size")
 // ErrAlreadySealed is returned when Seal is called more than once or after Free.
 var ErrAlreadySealed = errors.New("jit: region already sealed or freed")
 
-const maxRegionBytes = 64 << 20 // 64 MiB hard cap per single executable mapping
-
 type regionHandle struct {
 	mem  []byte
 	addr uintptr
@@ -63,11 +61,11 @@ func Alloc(minBytes int) (*Region, error) {
 	if !Supported() {
 		return nil, ErrUnsupported
 	}
-	if minBytes <= 0 || minBytes > maxRegionBytes {
+	if minBytes <= 0 {
 		return nil, ErrInvalidSize
 	}
 	size := roundUpPage(minBytes)
-	if size <= 0 || size > maxRegionBytes {
+	if size <= 0 || size < minBytes {
 		return nil, ErrInvalidSize
 	}
 	mem, addr, err := allocRW(size)

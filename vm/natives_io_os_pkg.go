@@ -2570,7 +2570,10 @@ func nativeIOLines(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
+	mark := s.PinTempMark()
+	s.PinTemp(ud)
 	res, err := makeLinesIter(s, ud, args[1:], true)
+	s.UnpinTemp(mark)
 	if err != nil {
 		freed := lf.memBytes()
 		_ = lf.closeFile()
@@ -3300,6 +3303,9 @@ func nativeSearcherLua(s *State, args []Value) ([]Value, error) {
 	if ierr != nil {
 		return nil, ierr
 	}
+	mark := s.PinTempMark()
+	s.PinTemp(StringValue(fnameLS))
+	defer s.UnpinTemp(mark)
 	res, err := nativeLoadFile(s, []Value{StringValue(fnameLS)})
 	if err != nil {
 		return nil, err
@@ -3423,12 +3429,14 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 	stSlice[baseTop] = loadedVal
 	stSlice[baseTop+1] = NilValue()
 	stSlice[baseTop+2] = NilValue()
-	th.top = baseTop + 3
+	stSlice[baseTop+3] = StringValue(key)
+	th.top = baseTop + 4
 	defer func() {
 		stSlice := th.stackSlice(s.arena)
 		stSlice[baseTop] = NilValue()
 		stSlice[baseTop+1] = NilValue()
 		stSlice[baseTop+2] = NilValue()
+		stSlice[baseTop+3] = NilValue()
 		th.top = savedTop
 	}()
 	existing, err := s.tableGetStrAny(loadedVal, key)
@@ -3551,9 +3559,12 @@ func (s *State) checkedReplaceSize(src, oldStr, newStr string) (int64, error) {
 	}
 	diff := int64(len(newStr)) - int64(len(oldStr))
 	if diff > 0 && cnt > (math.MaxInt64-baseLen)/diff {
-		return 0, s.memError()
+		return 0, fmt.Errorf("resulting string too large")
 	}
 	outLen := baseLen + cnt*diff
+	if outLen >= math.MaxInt64-int64(luaStringHeaderSize) {
+		return 0, fmt.Errorf("resulting string too large")
+	}
 	if s.memLimit > 0 {
 		if err := s.checkMem(outLen + 48); err != nil {
 			return 0, err
@@ -3961,7 +3972,10 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 			}
 			return false, errors.New(msg)
 		}
+		mark := s.PinTempMark()
+		s.PinTemp(fn)
 		candStr, ierr := s.TryIntern(cand)
+		s.UnpinTemp(mark)
 		if ierr != nil {
 			return false, ierr
 		}

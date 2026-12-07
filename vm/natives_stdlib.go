@@ -229,7 +229,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 			pinIDs = append(pinIDs, s.Ref(patVal))
 		}
 	}
-	if err := s.checkPreallocMem(s.gmatchPreallocBytes()); err != nil {
+	if err := s.checkMem(s.gmatchPreallocBytes()); err != nil {
 		return nil, err
 	}
 	it := luastdlib.GMatchWithCancel(str, pat, initPos, s.dynamicNativeCancelFunc())
@@ -404,8 +404,11 @@ func nativeStringPack(s *State, args []Value) ([]Value, error) {
 	if err := s.preCoercePackArgs(fmtStr, pargs); err != nil {
 		return nil, err
 	}
-	checkSize := func(n int64) error {
-		return s.checkMem(n + 48)
+	var checkSize func(int64) error
+	if s.memLimit > 0 {
+		checkSize = func(n int64) error {
+			return s.checkMem(n + 48)
+		}
 	}
 	var res string
 	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {

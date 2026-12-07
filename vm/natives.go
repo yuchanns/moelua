@@ -1121,6 +1121,9 @@ func nativeTableCreate(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	t := s.NewTable(int(nseq), int(nrec))
+	if err := s.ConsumeMemErr(); err != nil {
+		return nil, err
+	}
 	if t == nil {
 		return nil, s.memError()
 	}
@@ -1702,11 +1705,20 @@ func nativeTableMove(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeTablePack(s *State, args []Value) ([]Value, error) {
-	if err := s.checkPreallocMem(tablePreallocBytes(int64(len(args)), 1)); err != nil {
+	if err := s.checkMem(tablePreallocBytes(int64(len(args)), 1)); err != nil {
 		return nil, err
 	}
 	cancelFn := s.nativeCancelFunc()
 	t := s.NewTable(len(args), 1)
+	if err := s.ConsumeMemErr(); err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, s.memError()
+	}
+	mark := s.PinTempMark()
+	s.PinTemp(TableValue(t))
+	defer s.UnpinTemp(mark)
 	for i, a := range args {
 		if cancelFn != nil && ((i+1)&1023) == 0 {
 			if err := cancelFn(); err != nil {
@@ -2630,7 +2642,6 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 	if n <= 0 {
 		return []Value{StringValue(s.intern.Intern(""))}, nil
 	}
-	const maxRepSize = 1 << 30 // 1 GiB guard matching checkMem hardSingleAllocLimit
 	l := int64(len(str))
 	ls := int64(len(sep))
 	if l == 0 && ls == 0 {
@@ -2638,16 +2649,19 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 	}
 	cancelFn := s.nativeCancelFunc()
 	if l+ls > 0 {
-		if n > maxRepSize || (l > 0 && n > maxRepSize/l) || (ls > 0 && n-1 > maxRepSize/ls) || n*l+(n-1)*ls > maxRepSize {
+		if l > math.MaxInt64-ls || (l+ls) > math.MaxInt64/n {
 			return nil, fmt.Errorf("resulting string too large")
 		}
 		totalBytes := n*l + (n-1)*ls
-		if cancelFn != nil {
-			if s.memLimit > 0 {
-				if err := s.checkMem(totalBytes + 48); err != nil {
-					return nil, err
-				}
+		if totalBytes >= math.MaxInt64-int64(luaStringHeaderSize) {
+			return nil, fmt.Errorf("resulting string too large")
+		}
+		if s.memLimit > 0 {
+			if err := s.checkMem(totalBytes + int64(luaStringHeaderSize)); err != nil {
+				return nil, err
 			}
+		}
+		if cancelFn != nil {
 			const repPollBytes = 262144
 			if totalBytes <= repPollBytes {
 				if s.ctx != nil {
@@ -2733,11 +2747,6 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 				return nil, err
 			}
 			return []Value{StringValue(interned)}, nil
-		}
-		if s.memLimit > 0 {
-			if err := s.checkMem(totalBytes + 48); err != nil {
-				return nil, err
-			}
 		}
 	}
 	var out string

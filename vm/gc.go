@@ -67,8 +67,28 @@ func (s *State) gcIsOpenUpval(ref arena.ObjRef) bool {
 }
 
 func (s *State) gcMarkLeaf(c *arena.Collector, ref arena.ObjRef) bool {
-	kind := s.arena.Header(ref).Kind
-	return kind == gcKindShortStr || kind == gcKindLongStr
+	switch s.arena.Header(ref).Kind {
+	case gcKindShortStr, gcKindLongStr:
+		return true
+	case gcKindUpvalue:
+		// Match PUC-Rio lgc.c:reallymarkobject (347-355): mark an upvalue's content immediately
+		// (both open and closed), while keeping open upvalues gray for gcRemarkUpvals.
+		// This prevents UAF when an open upvalue on an unreachable thread is resurrected during
+		// ephemeron convergence or finalizer marking after gcRemarkUpvals has already run.
+		uv := arena.AsSmall[Upvalue](s.arena, ref)
+		if uv.ownerRef == arena.NullRef {
+			s.markValue(c, uv.closed)
+		} else {
+			th := arena.AsSmall[Thread](s.arena, uv.ownerRef)
+			stack := th.stackSlice(s.arena)
+			if int(uv.stackIdx) < len(stack) {
+				s.markValue(c, stack[uv.stackIdx])
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
@@ -673,7 +693,7 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	stack := th.stackSlice(a)
 	lim := th.top
 	inAtomic := c.State() == arena.GCSAtomic
-	if !inAtomic || s.preserveFramesInGC {
+	if !inAtomic || s.preserveFramesInGC || th.hookYielded || th.inHook {
 		if maxFrameEnd > lim {
 			lim = maxFrameEnd
 		}
@@ -695,13 +715,33 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 			maxOpenUpvalIdx = idx
 		}
 	}
+	maxTBCIdx := -1
+	for _, rawIdx := range th.tbcSlice(a) {
+		idx := int(rawIdx)
+		if idx >= 0 && idx < len(stack) {
+			s.markValue(c, stack[idx])
+			if idx > maxTBCIdx {
+				maxTBCIdx = idx
+			}
+		}
+	}
+	clearLim := lim
+	if maxOpenUpvalIdx+1 > clearLim {
+		clearLim = maxOpenUpvalIdx + 1
+	}
+	if maxTBCIdx+1 > clearLim {
+		clearLim = maxTBCIdx + 1
+	}
+	if clearLim > len(stack) {
+		clearLim = len(stack)
+	}
 
 	if inAtomic {
 		if th.nframe < len(frames) {
 			clear(frames[th.nframe:])
 		}
-		if lim < len(stack) {
-			fillNil(stack[lim:])
+		if clearLim < len(stack) {
+			fillNil(stack[clearLim:])
 		}
 		// Always reclaim dead-coroutine stacks/frames (even during emergency GC),
 		// and shrink oversized live-thread stacks/frames on non-emergency cycles

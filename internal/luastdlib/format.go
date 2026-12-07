@@ -690,10 +690,17 @@ func FormatWithLimits(fmtStr string, args []FormatArg, checkSize func(int64) err
 func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) error, cancelFn func() error) (string, error) {
 	var b strings.Builder
 	checkGrow := func(add int) error {
-		if checkSize == nil || add <= 0 {
+		if add <= 0 {
 			return nil
 		}
-		return checkSize(int64(b.Len()) + int64(add))
+		next := int64(b.Len()) + int64(add)
+		if next < 0 {
+			return errors.New("resulting string too large")
+		}
+		if checkSize == nil {
+			return nil
+		}
+		return checkSize(next)
 	}
 	argIdx := 0
 	i := 0

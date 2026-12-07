@@ -2,6 +2,7 @@ package execmem
 
 import (
 	"errors"
+	"math"
 	"runtime"
 	"testing"
 )
@@ -20,8 +21,8 @@ func TestAllocSealFree(t *testing.T) {
 	if _, err := Alloc(-16); !errors.Is(err, ErrInvalidSize) {
 		t.Fatalf("Alloc(-16) = %v, want ErrInvalidSize", err)
 	}
-	if _, err := Alloc(maxRegionBytes + 1); !errors.Is(err, ErrInvalidSize) {
-		t.Fatalf("Alloc(huge) = %v, want ErrInvalidSize", err)
+	if _, err := Alloc(math.MaxInt); !errors.Is(err, ErrInvalidSize) {
+		t.Fatalf("Alloc(math.MaxInt) = %v, want ErrInvalidSize", err)
 	}
 
 	r, err := Alloc(64)

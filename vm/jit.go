@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"os"
 	"runtime"
 	"slices"
 	"sync"
@@ -20,6 +21,21 @@ const (
 	// Functions containing backward branches or numeric/generic loops compile on first entry.
 	jitCompileThreshold = 4
 )
+
+func estimateJITCodeBytes(p *bytecode.Proto) int64 {
+	ps := int64(os.Getpagesize())
+	if ps < 4096 {
+		ps = 4096
+	}
+	codeEst := ps
+	if p != nil {
+		if raw := int64(len(p.Code)) * 32; raw > codeEst {
+			codeEst = ((raw + ps - 1) / ps) * ps
+		}
+		codeEst += int64(len(p.Code)) * 8
+	}
+	return codeEst
+}
 
 var (
 	jitProbeOnce sync.Once
@@ -115,6 +131,13 @@ func (f *jitFunc) hasDeps() bool {
 	return len(f.depShapes) > 0 || len(f.depCallees) > 0
 }
 
+func (f *jitFunc) memBytes() int64 {
+	if f == nil || f.code == nil || f.code.region == nil {
+		return 0
+	}
+	return int64(f.code.region.Size()) + int64(len(f.pcEntries)*8)
+}
+
 func (f *jitFunc) free() {
 	if f == nil {
 		return
@@ -136,10 +159,19 @@ type jitState struct {
 	enabled       bool
 	disableSIMD   bool       // optional toggle for scalar-vs-SIMD A/B benchmarking
 	tier2DepCount int        // number of live Tier-2 jitFuncs with Shape/Callee GC dependencies
+	liveFuncs     int        // number of compiled jitFuncs currently held by this State
+	codeBytes     int64      // total RX region + pcEntries bytes accounted to this State
 	entries       []uintptr  // indexed by protoIdx: 0=cold, 1=skip, >=4096=pcEntries[0]
 	pcTables      []uintptr  // indexed by protoIdx: &funcs[i].pcEntries[0] (0 if uncompiled)
 	hotness       []uint16   // indexed by protoIdx: call count for loop-free functions & Tier-2 feedback trigger
 	funcs         []*jitFunc // indexed by protoIdx
+}
+
+func (j *jitState) trackedBytes() int64 {
+	if j == nil || j.codeBytes <= 0 {
+		return 0
+	}
+	return j.codeBytes
 }
 
 func (j *jitState) ensureIdx(idx uint32) {
@@ -173,6 +205,16 @@ func (j *jitState) invalidateProto(idx uint32) {
 	if f := j.funcs[idx]; f != nil {
 		if f.hasDeps() && j.tier2DepCount > 0 {
 			j.tier2DepCount--
+		}
+		if b := f.memBytes(); b > 0 {
+			if j.codeBytes > b {
+				j.codeBytes -= b
+			} else {
+				j.codeBytes = 0
+			}
+		}
+		if j.liveFuncs > 0 {
+			j.liveFuncs--
 		}
 		f.free()
 		j.funcs[idx] = nil
@@ -235,7 +277,7 @@ func (j *jitState) invalidateCallersOf(calleeIdx uint32) {
 	}
 }
 
-func (j *jitState) close() {
+func (j *jitState) releaseCode() {
 	if j == nil {
 		return
 	}
@@ -246,10 +288,19 @@ func (j *jitState) close() {
 		}
 	}
 	j.tier2DepCount = 0
+	j.liveFuncs = 0
+	j.codeBytes = 0
 	j.entries = nil
 	j.pcTables = nil
 	j.hotness = nil
 	j.funcs = nil
+}
+
+func (j *jitState) close() {
+	if j == nil {
+		return
+	}
+	j.releaseCode()
 	j.enabled = false
 }
 
@@ -260,6 +311,7 @@ func (s *State) SetJITEnabled(enabled bool) {
 	if !enabled {
 		if s.jit != nil {
 			s.jit.enabled = false
+			s.jit.releaseCode()
 		}
 		return
 	}

@@ -2037,14 +2037,17 @@ func (c *x64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.MOVQStoreImm32(amd64.BaseDisp(amd64.RCX, jitCFNResults), int32(cArg-1))
 	c.a.MOVQStoreImm32(amd64.BaseDisp(amd64.RCX, jitCFOldPC), -1)
 
-	// Fill missing params with nil if nargs < numParams (clobbers RAX, RDX, RCX)
+	// Clear [newBase + min(nargs, numParams) .. newBase + maxStack) to nil (clobbers RAX, RDX, RCX)
 	c.a.MOVZXBL(amd64.RAX, amd64.BaseDisp(amd64.R8, jitBPNumParams))
 	c.a.MOVImm32(amd64.RDX, uint32(nargs))
+	c.a.CMPQ(amd64.RDX, amd64.RAX)
+	c.a.CMOVQ(amd64.G, amd64.RDX, amd64.RAX) // RDX = min(nargs, numParams)
+	c.a.MOVZXBL(amd64.RAX, amd64.BaseDisp(amd64.R8, jitBPMaxStack))
 	lParamsDone := c.a.NewLabel()
 	c.a.CMPQ(amd64.RDX, amd64.RAX)
 	c.a.JCC(amd64.GE, lParamsDone)
-	c.a.SUBQ(amd64.RAX, amd64.RDX) // count = nparams - nargs (> 0)
-	c.a.ADDQ(amd64.RDX, amd64.RDI) // newBase + nargs
+	c.a.SUBQ(amd64.RAX, amd64.RDX) // count = maxStack - clearFrom (> 0)
+	c.a.ADDQ(amd64.RDX, amd64.RDI) // newBase + clearFrom
 	c.a.SHLQImm(amd64.RDX, 4)
 	c.a.ADDQMem(amd64.RDX, amd64.BaseDisp(x64Ctx, jitCtxStack))
 	lNilLoop := c.a.NewLabel()
@@ -2072,6 +2075,7 @@ func (c *x64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.Bind(lHFOK)
 	c.a.MOVZXBL(amd64.RAX, amd64.BaseDisp(amd64.R8, jitBPMaxStack))
 	c.a.ADDQ(amd64.RAX, amd64.RDI) // frameEnd
+	c.a.MOVQStore(amd64.BaseDisp(amd64.R9, jitThTop), amd64.RAX)
 	lHSOK := c.a.NewLabel()
 	c.a.CMPQMem(amd64.RAX, amd64.BaseDisp(amd64.R9, jitThHighStack))
 	c.a.JCC(amd64.LE, lHSOK)
@@ -2239,13 +2243,20 @@ func (c *x64Baseline) emitTailCall(ipc int, w bytecode.Instruction) {
 	c.a.SUBQImm(amd64.RCX, 1)
 	c.a.JCC(amd64.NE, lCopy)
 
-	// Fill [newBase+nargs .. newBase+maxStack) with nil
+	// Fill [newBase+min(nargs, numParams) .. newBase+maxStack) with nil
+	c.a.MOVZXBL(amd64.RAX, amd64.BaseDisp(amd64.R8, jitBPNumParams))
+	c.a.MOVImm32(amd64.RCX, uint32(nargs))
+	c.a.CMPQ(amd64.RCX, amd64.RAX)
+	c.a.CMOVQ(amd64.L, amd64.RAX, amd64.RCX) // RAX = min(nargs, numParams)
 	c.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(amd64.R8, jitBPMaxStack))
-	c.a.MOVImm32(amd64.RAX, uint32(nargs))
 	lNilDone := c.a.NewLabel()
 	c.a.CMPQ(amd64.RAX, amd64.RCX)
 	c.a.JCC(amd64.GE, lNilDone)
 	c.a.SUBQ(amd64.RCX, amd64.RAX)
+	c.a.MOVQ(amd64.RDX, amd64.RDI)
+	c.a.ADDQ(amd64.RDX, amd64.RAX)
+	c.a.SHLQImm(amd64.RDX, 4)
+	c.a.ADDQMem(amd64.RDX, amd64.BaseDisp(x64Ctx, jitCtxStack))
 	lNil := c.a.NewLabel()
 	c.a.Bind(lNil)
 	c.a.MOVQStoreImm32(amd64.BaseDisp(amd64.RDX, 0), 0)
@@ -2392,10 +2403,11 @@ func (c *x64Baseline) emitReturn(ipc int, w bytecode.Instruction) {
 	c.a.JMP(c.cold(ipc))
 }
 
-// emitReturnRestoreCaller restores caller frame (inputs: RSI=frames, R9=newNFrame > entryDepth)
+// emitReturnRestoreCaller restores caller frame (inputs: RSI=frames, RCX=nres, R9=newNFrame > entryDepth)
 // and tail-jumps directly to caller's native pcEntries[callerPC], or exits jitExitReload.
 func (c *x64Baseline) emitReturnRestoreCaller() {
 	c.a.Bind(c.retRestore)
+	c.a.MOVQ(amd64.R10, amd64.RCX) // preserve nres in R10
 	c.a.LEAQ(amd64.RAX, amd64.BaseDisp(amd64.R9, -1)) // callerCI
 	c.a.IMULQImm(amd64.RCX, amd64.RAX, jitCFSize)
 	c.a.ADDQ(amd64.RCX, amd64.RSI) // RCX = callerCF
@@ -2447,6 +2459,14 @@ func (c *x64Baseline) emitReturnRestoreCaller() {
 	c.a.MOVQLoad(amd64.RDX, amd64.BaseDisp(amd64.R9, jitBPIC))
 	c.a.MOVQStore(amd64.BaseDisp(x64Ctx, jitCtxIC), amd64.RDX)
 	c.a.Bind(lSameBP)
+	lKeepTop := c.a.NewLabel()
+	c.a.CMPQImm(amd64.R10, 0)
+	c.a.JCC(amd64.L, lKeepTop)
+	c.a.MOVZXBL(amd64.RDX, amd64.BaseDisp(amd64.R9, jitBPMaxStack))
+	c.a.ADDQMem(amd64.RDX, amd64.BaseDisp(amd64.RCX, jitCFBase))
+	c.a.MOVQLoad(amd64.RDI, amd64.BaseDisp(x64Ctx, jitCtxTh))
+	c.a.MOVQStore(amd64.BaseDisp(amd64.RDI, jitThTop), amd64.RDX)
+	c.a.Bind(lKeepTop)
 
 	c.a.MOVQLoad(amd64.RAX, amd64.BaseDisp(amd64.RCX, jitCFPC))
 	c.a.MOVQLoad(amd64.R11, amd64.Indexed(amd64.R11, amd64.RAX, 8, 0))

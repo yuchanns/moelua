@@ -40,6 +40,12 @@ func (s *State) catchSlow(th *Thread, ev *frameEnv, pushed bool, err error) (boo
 // Outlined out of (*State).run so reloadFrame stays a single fast branch.
 //
 //go:noinline
+func (s *State) restoreCallerTop(th *Thread, frames []callFrame) {
+	if cf := &frames[th.nframe-1]; cf.kind == frameLua && cf.finish == finishNone {
+		th.top = cf.base + int(s.boundProtoOf(s.frameClosure(cf)).maxStack)
+	}
+}
+
 func (s *State) prepareLuaFrame(th *Thread, entryDepth int) (bool, error) {
 	for th.nframe > entryDepth {
 		cf := &th.framesSlice(s.arena)[th.nframe-1]
@@ -3682,6 +3688,13 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, err
 		}
 		th.nframe--
+		if nres >= 0 && th.nframe > entryDepth {
+			if callerCF := &th.framesSlice(s.arena)[th.nframe-1]; callerCF.kind == frameLua && callerCF.finish == finishNone {
+				if end := callerCF.base + int(s.boundProtoOf(s.frameClosure(callerCF)).maxStack); th.top < end {
+					th.top = end
+				}
+			}
+		}
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(th.top)
 			if s.abortErr != nil {
@@ -3774,6 +3787,13 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				fillNil(st[funcIdx+cp : funcIdx+nres])
 			}
 			th.top = funcIdx + nres
+			if th.nframe > entryDepth {
+				if callerCF := &th.framesSlice(s.arena)[th.nframe-1]; callerCF.kind == frameLua && callerCF.finish == finishNone {
+					if end := callerCF.base + int(s.boundProtoOf(s.frameClosure(callerCF)).maxStack); th.top < end {
+						th.top = end
+					}
+				}
+			}
 		}
 		if th.nframe <= entryDepth {
 			return coldReturn, 0, nil
@@ -3808,6 +3828,11 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			if s.memExceeded {
 				s.memExceeded = false
 				return coldContinue, pc, s.memError()
+			}
+		}
+		if w.VB() == 0 {
+			if end := ev.base + int(ev.bp.maxStack); th.top < end {
+				th.top = end
 			}
 		}
 		return coldContinue, pc, nil
@@ -3845,7 +3870,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		nextra := nactual - nparams
 		if p.Flag&bytecode.PFVarargTable != 0 {
-			if err := s.checkPreallocMem(tablePreallocBytes(int64(nextra), 1)); err != nil {
+			if err := s.checkMem(tablePreallocBytes(int64(nextra), 1)); err != nil {
 				return coldContinue, pc, err
 			}
 			vt := s.NewTable(nextra, 1)

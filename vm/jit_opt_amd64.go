@@ -576,7 +576,7 @@ func (e *x64OptEmit) emitLoadUpvalPre(uvIdx int, bitsReg, tagReg amd64.Reg, fail
 	e.a.MOVLLoad(bitsReg, amd64.BaseDisp(x64Ctx, jitCtxThSelf))
 	e.a.CMPL(tagReg, bitsReg)
 	e.a.JCC(amd64.NE, fail)
-	e.a.MOVQLoad(bitsReg, amd64.BaseDisp(amd64.RDX, jitUvStackIdx))
+	e.a.MOVSLQ(bitsReg, amd64.BaseDisp(amd64.RDX, jitUvStackIdx))
 	e.a.SHLQImm(bitsReg, 4)
 	e.a.MOVQLoad(amd64.RDX, amd64.BaseDisp(x64Ctx, jitCtxStack))
 	e.a.ADDQ(amd64.RDX, bitsReg)
