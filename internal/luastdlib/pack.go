@@ -385,10 +385,10 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 		}
 		pos = nextPos
 		if size > packMaxSize-nToAlign || size+nToAlign > packMaxSize-totalSize {
-			return "", errors.New("result too long")
+			return "", ErrResultTooLong
 		}
 		nextTotal := totalSize + nToAlign + size
-		if checkSize != nil && nextTotal > totalSize {
+		if nextTotal > totalSize && checkSize != nil {
 			if err := checkSize(int64(nextTotal)); err != nil {
 				return "", err
 			}
@@ -490,9 +490,9 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 				return "", fmt.Errorf("bad argument #%d to 'pack' (string length does not fit in given size)", argNum)
 			}
 			if slen > packMaxSize-totalSize {
-				return "", errors.New("result too long")
+				return "", ErrResultTooLong
 			}
-			if checkSize != nil && slen > 0 {
+			if slen > 0 && checkSize != nil {
 				if err := checkSize(int64(totalSize + slen)); err != nil {
 					return "", err
 				}
@@ -511,7 +511,7 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 			}
 			slen := uint64(len(s)) + 1
 			if slen > packMaxSize-totalSize {
-				return "", errors.New("result too long")
+				return "", ErrResultTooLong
 			}
 			if checkSize != nil {
 				if err := checkSize(int64(totalSize + slen)); err != nil {

@@ -2,6 +2,7 @@ package arena_test
 
 import (
 	"errors"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -1505,4 +1506,32 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 		}
 		c.FreeAll()
 	})
+}
+
+func TestCollectorSubDebtSignedCredit(t *testing.T) {
+	a := arena.New()
+	defer a.Close()
+	c := arena.NewCollector(a, arena.Callbacks{})
+	c.Full(false)
+
+	// SubDebt past 0 must retain signed credit (matching PUC-Rio lmem.c:154,187),
+	// so subsequent AddDebt smaller than the credit does not prematurely trigger NeedsStep.
+	c.SubDebt(100_000)
+	c.AddDebt(80_000)
+	if c.NeedsStep() {
+		t.Fatalf("expected signed credit from SubDebt to offset AddDebt without triggering NeedsStep")
+	}
+	c.AddDebt(100_000)
+	if !c.NeedsStep() {
+		t.Fatalf("expected NeedsStep once net debt crosses debtThresh")
+	}
+
+	// Guard against int64 underflow wraparound.
+	c.Full(false)
+	c.SubDebt(math.MaxInt64)
+	c.SubDebt(math.MaxInt64)
+	if c.NeedsStep() {
+		t.Fatalf("SubDebt underflow wrapped into positive debt")
+	}
+	c.FreeAll()
 }

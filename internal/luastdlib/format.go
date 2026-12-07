@@ -695,7 +695,7 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 		}
 		next := int64(b.Len()) + int64(add)
 		if next < 0 {
-			return errors.New("resulting string too large")
+			return ErrStringTooLarge
 		}
 		if checkSize == nil {
 			return nil

@@ -573,7 +573,7 @@ func (s *State) RawEqual(a, b Value) bool {
 			if sa.IsShort() || sb.IsShort() {
 				return false
 			}
-			return sa.Len == sb.Len && sa.Str() == sb.Str()
+			return sa.ByteLen() == sb.ByteLen() && sa.Str() == sb.Str()
 		}
 		return false
 	}
@@ -582,7 +582,7 @@ func (s *State) RawEqual(a, b Value) bool {
 		if sa.IsShort() || sb.IsShort() {
 			return false
 		}
-		return sa.Len == sb.Len && sa.Str() == sb.Str()
+		return sa.ByteLen() == sb.ByteLen() && sa.Str() == sb.Str()
 	}
 	if a.IsInt() && b.IsFloat() {
 		return eqIntFloat(a.Int(), b.Float())

@@ -187,9 +187,6 @@ func (a *Arena) SetLimit(limit int64) {
 	a.limit = limit
 }
 
-// Limit returns the configured hard byte cap (0 if unlimited).
-func (a *Arena) Limit() int64 { return a.limit }
-
 // AllocBytes returns the exact number of live bytes currently allocated in the Arena.
 func (a *Arena) AllocBytes() int64 { return a.allocBytes }
 
@@ -213,19 +210,6 @@ func (a *Arena) BackingBytes() int64 {
 		total += int64(len(a.largeSpans[i]))
 	}
 	return total
-}
-
-// CanAlloc reports whether allocating size bytes would stay within the configured limit
-// and single-allocation bounds without mutating Arena state.
-func (a *Arena) CanAlloc(size int) bool {
-	if size <= 0 || size > math.MaxInt-(Align-1) {
-		return false
-	}
-	_, need := SizeClassFor(size)
-	if a.limit > 0 && (int64(need) > a.limit || a.allocBytes > a.limit-int64(need)) {
-		return false
-	}
-	return true
 }
 
 func (a *Arena) ensureInit() {
@@ -406,12 +390,21 @@ func (a *Arena) linkAvail(pid uint32) {
 	}
 	cls := meta.class
 	head := a.classAvail[cls]
-	meta.prevAvail = 0
-	meta.nextAvail = head
-	if head != 0 {
-		a.pageMeta[head].prevAvail = pid
+	if head == 0 {
+		meta.prevAvail = 0
+		meta.nextAvail = 0
+		a.classAvail[cls] = pid
+	} else {
+		// Keep the active head page sticky so freeing a slot in a previously full page
+		// does not preempt a newly opened page and trigger open/reclaim ping-pong.
+		next := a.pageMeta[head].nextAvail
+		meta.prevAvail = head
+		meta.nextAvail = next
+		a.pageMeta[head].nextAvail = pid
+		if next != 0 {
+			a.pageMeta[next].prevAvail = pid
+		}
 	}
-	a.classAvail[cls] = pid
 	meta.inAvail = true
 }
 

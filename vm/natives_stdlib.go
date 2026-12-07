@@ -308,12 +308,9 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	var count int
 	replaced := false
 	cancelFn := s.nativeCancelFunc()
-	var checkSize func(int64) error
-	if s.memLimit > 0 {
-		checkSize = func(n int64) error {
-			return s.checkMem(stringAllocBytes(n))
-		}
-	}
+	bufMem := s.beginTempMem()
+	defer bufMem.release()
+	checkSize := bufMem.limitFunc(stringAllocOverhead)
 	switch {
 	case repl.IsString() || repl.IsNumber():
 		outStr, count, err = luastdlib.GSubStringWithLimits(str, pat, s.FormatValue(repl), maxRepl, cancelFn, checkSize)
@@ -371,6 +368,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
+	bufMem.release()
 	if !replaced && args[0].IsString() {
 		return []Value{args[0], IntValue(int64(count))}, nil
 	}
@@ -649,13 +647,11 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 	if err := s.preCoerceFormatArgs(fmtStr, fargs); err != nil {
 		return nil, err
 	}
-	var checkSize func(int64) error
-	if s.memLimit > 0 {
-		checkSize = func(n int64) error {
-			return s.checkMem(stringAllocBytes(n))
-		}
-	}
+	bufMem := s.beginTempMem()
+	defer bufMem.release()
+	checkSize := bufMem.limitFunc(stringAllocOverhead)
 	res, err := luastdlib.FormatWithControls(fmtStr, fargs, checkSize, s.nativeCancelFunc())
+	bufMem.release()
 	if err != nil {
 		return nil, err
 	}

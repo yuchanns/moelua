@@ -373,7 +373,7 @@ func (s *State) packWithCancel(fmtStr string, checkSize func(int64) error, cance
 			return "", errors.New("result too long")
 		}
 		nextTotal := totalSize + nToAlign + size
-		if checkSize != nil && nextTotal > totalSize {
+		if nextTotal > totalSize && checkSize != nil {
 			if err := checkSize(int64(nextTotal)); err != nil {
 				return "", err
 			}

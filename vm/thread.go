@@ -453,50 +453,7 @@ func (th *Thread) ensureFrameCap(s *State, need, limit int) error {
 	if need <= th.framesCap {
 		return nil
 	}
-	if need > limit {
-		return fmt.Errorf("stack overflow")
-	}
-	newCap := th.framesCap * 2
-	if newCap < defaultFrameCap {
-		newCap = defaultFrameCap
-	}
-	for newCap < need {
-		newCap *= 2
-	}
-	if newCap > limit {
-		newCap = limit
-	}
-	if s.memLimit > 0 {
-		var oldBytes int64
-		if th.framesRef != arena.NullRef {
-			oldBytes = int64(s.arena.SlotSize(th.framesRef))
-		}
-		delta := arenaRoundedBytes(newCap*int(unsafe.Sizeof(callFrame{}))) - oldBytes
-		if delta < 0 {
-			delta = 0
-		}
-		if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
-			return err
-		}
-		if need <= th.framesCap {
-			return nil
-		}
-	}
-	oldRef := th.framesRef
-	oldCap := th.framesCap
-	newRef, err := s.arena.AllocZeroed(newCap * int(unsafe.Sizeof(callFrame{})))
-	if err != nil {
-		return s.memError()
-	}
-	s.collector.AddDebt(int64(s.arena.SlotSize(newRef)))
-	nf := arena.SliceFast[callFrame](s.arena, newRef, 0, newCap)
-	if oldRef != arena.NullRef && oldCap > 0 {
-		copy(nf, arena.SliceFast[callFrame](s.arena, oldRef, 0, oldCap))
-		s.arena.Free(oldRef)
-	}
-	th.framesRef = newRef
-	th.framesCap = newCap
-	return nil
+	return th.growFrames(s, need, limit, true)
 }
 
 func (th *Thread) ensureStack(s *State, need int) error {
@@ -507,39 +464,114 @@ func (th *Thread) ensureStack(s *State, need int) error {
 	if th.inErrHandler {
 		limit = maxStackSlots + 8192
 	}
-	if need < 0 || need+stackSlack > limit {
-		return fmt.Errorf("stack overflow")
+	return th.growStack(s, need, limit, true)
+}
+
+// errNoGrow reports a growth refused in no-GC mode; callers only test for nil.
+var errNoGrow = errors.New("cannot grow without GC")
+
+// growCap doubles cur (starting at minCap) until it holds need, capped at limit.
+func growCap(cur, minCap, need, limit int) int {
+	n := max(cur*2, minCap)
+	for n < need {
+		n *= 2
 	}
-	newSize := th.stackLen * 2
-	if newSize < 128 {
-		newSize = 128
+	return min(n, limit)
+}
+
+// growFrames reallocates th.frames to hold at least need frames. With allowGC
+// it mirrors luaE_extendCI(L, 1): a memory-limit shortfall runs emergency GC and
+// raises the memory error. Without it, it mirrors luaE_extendCI(L, 0) (ldo.c:231-234):
+// it never collects, retries at the exact size, and fails with errNoGrow.
+func (th *Thread) growFrames(s *State, need, limit int, allowGC bool) error {
+	if need <= th.framesCap {
+		return nil
 	}
-	for newSize < need+stackSlack {
-		newSize *= 2
+	if need > limit {
+		if allowGC {
+			return fmt.Errorf("stack overflow")
+		}
+		return errNoGrow
 	}
-	if newSize > limit {
-		newSize = limit
-	}
+	const frameSize = int(unsafe.Sizeof(callFrame{}))
+	newCap := growCap(th.framesCap, defaultFrameCap, need, limit)
 	if s.memLimit > 0 {
-		delta := arenaRoundedBytes(newSize * int(unsafe.Sizeof(Value{})))
-		if th.nativeArgsDepth == 0 && th.stackRef != arena.NullRef {
-			delta -= int64(s.arena.SlotSize(th.stackRef))
-			if delta < 0 {
-				delta = 0
+		var oldBytes int64
+		if th.framesRef != arena.NullRef {
+			oldBytes = int64(s.arena.SlotSize(th.framesRef))
+		}
+		if allowGC {
+			delta := max(arenaRoundedBytes(newCap*frameSize)-oldBytes, 0)
+			if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
+				return err
 			}
+			if need <= th.framesCap {
+				return nil
+			}
+		} else if !s.fitsNoGC(&newCap, need, frameSize, oldBytes) {
+			return errNoGrow
 		}
-		if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
-			return err
+	}
+	newRef, err := s.arena.AllocZeroed(newCap * frameSize)
+	if err != nil {
+		if allowGC {
+			return s.memError()
 		}
-		if need+stackSlack <= th.stackLen {
-			return nil
+		return errNoGrow
+	}
+	s.collector.AddDebt(int64(s.arena.SlotSize(newRef)))
+	nf := arena.SliceFast[callFrame](s.arena, newRef, 0, newCap)
+	if oldRef := th.framesRef; oldRef != arena.NullRef && th.framesCap > 0 {
+		copy(nf, arena.SliceFast[callFrame](s.arena, oldRef, 0, th.framesCap))
+		s.freeArenaAux(oldRef)
+	}
+	th.framesRef = newRef
+	th.framesCap = newCap
+	th.noteFrame(need)
+	return nil
+}
+
+// growStack reallocates th.stack so need+stackSlack slots fit, up to limit slots.
+// allowGC selects luaD_growstack(L, n, 1) vs (L, n, 0) semantics (ldo.c:238,338),
+// as in growFrames.
+func (th *Thread) growStack(s *State, need, limit int, allowGC bool) error {
+	minSize := need + stackSlack
+	if minSize <= th.stackLen {
+		return nil
+	}
+	if need < 0 || minSize > limit || th.stackLen > limit {
+		if allowGC {
+			return fmt.Errorf("stack overflow")
+		}
+		return errNoGrow
+	}
+	const valueSize = int(unsafe.Sizeof(Value{}))
+	newSize := growCap(th.stackLen, 128, minSize, limit)
+	if s.memLimit > 0 {
+		var oldBytes int64
+		if th.nativeArgsDepth == 0 && th.stackRef != arena.NullRef {
+			oldBytes = int64(s.arena.SlotSize(th.stackRef))
+		}
+		if allowGC {
+			delta := max(arenaRoundedBytes(newSize*valueSize)-oldBytes, 0)
+			if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
+				return err
+			}
+			if minSize <= th.stackLen {
+				return nil
+			}
+		} else if !s.fitsNoGC(&newSize, minSize, valueSize, oldBytes) {
+			return errNoGrow
 		}
 	}
 	oldRef := th.stackRef
 	oldLen := th.stackLen
-	newRef, err := s.arena.Alloc(newSize * int(unsafe.Sizeof(Value{})))
+	newRef, err := s.arena.Alloc(newSize * valueSize)
 	if err != nil {
-		return s.memError()
+		if allowGC {
+			return s.memError()
+		}
+		return errNoGrow
 	}
 	s.collector.AddDebt(int64(s.arena.SlotSize(newRef)))
 	ns := arena.SliceFast[Value](s.arena, newRef, 0, newSize)
@@ -553,12 +585,28 @@ func (th *Thread) ensureStack(s *State, need int) error {
 	th.stackGen++
 	if oldRef != arena.NullRef {
 		if th.nativeArgsDepth == 0 {
-			s.arena.Free(oldRef)
+			s.freeArenaAux(oldRef)
 		} else {
 			s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
 		}
 	}
 	return nil
+}
+
+// fitsNoGC reports whether growing an arena block of oldBytes to *n elements of
+// elemSize fits the memory limit without collecting, shrinking *n to need first
+// if the doubled size does not fit.
+func (s *State) fitsNoGC(n *int, need, elemSize int, oldBytes int64) bool {
+	fits := func(k int) bool {
+		return s.MemoryUsage()+max(arenaRoundedBytes(k*elemSize)-oldBytes, 0) <= s.memLimit
+	}
+	if fits(*n) {
+		return true
+	}
+	if need < *n {
+		*n = need
+	}
+	return fits(*n)
 }
 
 // finishNativeArgs decrements nativeArgsDepth after a borrowed-stack native call.

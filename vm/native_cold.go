@@ -114,7 +114,7 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 				return pc, false, false, nil
 			}
 		} else if rb.IsString() {
-			regs[a].SetInt(int64(s.asString(rb).Len))
+			regs[a].SetInt(int64(s.asString(rb).ByteLen()))
 			return pc, false, false, nil
 		}
 		goto cold

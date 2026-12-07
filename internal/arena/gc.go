@@ -171,6 +171,11 @@ type Callbacks struct {
 	// MarkFinalized cleared).
 	RunFinalizer func(c *Collector, ref ObjRef)
 
+	// CanRunFinalizer optionally checks whether the VM has enough C/Lua stack headroom
+	// to run a __gc finalizer right now (matching lgc.c:1296 luaD_checkminstack).
+	// Returning false defers finalization without popping c.tobefnz.
+	CanRunFinalizer func() bool
+
 	// CheckSizes optionally shrinks internal tables (e.g. string intern table) at GCSswpend
 	// when not in emergency mode.
 	CheckSizes func(c *Collector)
@@ -343,9 +348,6 @@ func (c *Collector) IsWhite(ref ObjRef) bool {
 // MinorCycles returns the total number of generational minor collections completed.
 func (c *Collector) MinorCycles() uint64 { return c.minorCycles }
 
-// MajorCycles returns the total number of full/incremental atomic cycles completed.
-func (c *Collector) MajorCycles() uint64 { return c.majorCycles }
-
 // MarkedBytes returns bytes marked in the last/current cycle (or added old bytes in minor mode).
 func (c *Collector) MarkedBytes() int64 { return c.gcMarked }
 
@@ -383,8 +385,49 @@ func (c *Collector) SetParam(idx int, val uint64, update bool) uint64 {
 
 // AddDebt records bytes of allocation/growth debt toward the next automatic GC step.
 func (c *Collector) AddDebt(bytes int64) {
-	if bytes > 0 {
+	if bytes <= 0 {
+		return
+	}
+	if c.debt > math.MaxInt64-bytes {
+		c.debt = math.MaxInt64
+	} else {
 		c.debt += bytes
+	}
+}
+
+// SubDebt offsets allocation debt when mutator operations free replaced backing buffers
+// (matching PUC-Rio lmem.c:154,187 signed GCdebt net delta accounting).
+func (c *Collector) SubDebt(bytes int64) {
+	if bytes <= 0 {
+		return
+	}
+	if c.debt < math.MinInt64+bytes {
+		c.debt = math.MinInt64
+	} else {
+		c.debt -= bytes
+	}
+}
+
+// TrimWorklists shrinks oversized idle GC worklist backing slices to bound Go-heap retention.
+func (c *Collector) TrimWorklists() {
+	const maxIdleCap = 256
+	if len(c.gray) == 0 && cap(c.gray) > maxIdleCap {
+		c.gray = nil
+	}
+	if len(c.grayAgain) == 0 && cap(c.grayAgain) > maxIdleCap {
+		c.grayAgain = nil
+	}
+	if len(c.weak) == 0 && cap(c.weak) > maxIdleCap {
+		c.weak = nil
+	}
+	if len(c.allWeak) == 0 && cap(c.allWeak) > maxIdleCap {
+		c.allWeak = nil
+	}
+	if len(c.ephemeron) == 0 && cap(c.ephemeron) > maxIdleCap {
+		c.ephemeron = nil
+	}
+	if len(c.ephemeronClear) == 0 && cap(c.ephemeronClear) > maxIdleCap {
+		c.ephemeronClear = nil
 	}
 }
 
@@ -1089,6 +1132,12 @@ func (c *Collector) popFinalizer() ObjRef {
 }
 
 func (c *Collector) runOneFinalizer() bool {
+	if c.tobefnz == NullRef {
+		return false
+	}
+	if c.cb.CanRunFinalizer != nil && !c.cb.CanRunFinalizer() {
+		return false
+	}
 	ref := c.popFinalizer()
 	if ref == NullRef {
 		return false
@@ -1458,8 +1507,12 @@ func (c *Collector) singleStep(fast bool) int64 {
 					return 0
 				}
 			}
-			c.runOneFinalizer()
-			res = cwuFin
+			if !c.runOneFinalizer() {
+				c.state = GCSPause
+				res = stepRes2Pause
+			} else {
+				res = cwuFin
+			}
 		} else {
 			c.state = GCSPause
 			res = stepRes2Pause

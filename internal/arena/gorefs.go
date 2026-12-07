@@ -190,6 +190,51 @@ func (g *GoRefs) CloneWith(cloneVal func(any) any) *GoRefs {
 	}
 }
 
+// SlotCount returns the current length of the handle table (excluding the sentinel slot 0).
+func (g *GoRefs) SlotCount() int {
+	if g == nil || len(g.slots) <= 1 {
+		return 0
+	}
+	return len(g.slots) - 1
+}
+
+// Trim shrinks trailing freed slots and reallocates the backing slice when mostly empty,
+// preserving all active GoHandle indices and generations.
+func (g *GoRefs) Trim() {
+	if g == nil || len(g.slots) <= 64 {
+		return
+	}
+	lastLive := 0
+	for i := len(g.slots) - 1; i >= 1; i-- {
+		if g.slots[i].live {
+			lastLive = i
+			break
+		}
+	}
+	newLen := lastLive + 1
+	if newLen < 1 {
+		newLen = 1
+	}
+	if newLen == len(g.slots) && cap(g.slots) <= len(g.slots)*2 {
+		return
+	}
+	if newLen*4 >= cap(g.slots) && cap(g.slots) <= 1024 {
+		return
+	}
+	newCap := max(newLen, 16)
+	shrunk := make([]goRefSlot, newLen, newCap)
+	copy(shrunk, g.slots[:newLen])
+	var freeHead uint32
+	for i := newLen - 1; i >= 1; i-- {
+		if !shrunk[i].live {
+			shrunk[i].nextFree = freeHead
+			freeHead = uint32(i)
+		}
+	}
+	g.slots = shrunk
+	g.freeHead = freeHead
+}
+
 // ClearAll releases every pinned Go value immediately (used on State.Close),
 // advancing generations on all previously allocated slots so old handles remain invalid
 // if the GoRefs instance is ever queried again.

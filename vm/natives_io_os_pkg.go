@@ -126,6 +126,25 @@ func (lf *luaFile) reader() *bufio.Reader {
 	return lf.r
 }
 
+func (s *State) ensureFileReader(lf *luaFile) (*bufio.Reader, error) {
+	if lf.r != nil {
+		return lf.r, nil
+	}
+	if s.memLimit > 0 {
+		if err := s.checkMem(4096); err != nil {
+			return nil, err
+		}
+	}
+	r := bufio.NewReader(lf.f)
+	lf.r = r
+	sz := int64(r.Size())
+	s.extraMemBytes += sz
+	if s.collector != nil {
+		s.collector.AddDebt(sz)
+	}
+	return r, nil
+}
+
 func (lf *luaFile) flushWriter() error {
 	if lf.inner != nil {
 		lf.inner.mu.Lock()
@@ -534,25 +553,9 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 		return NilValue(), err
 	}
 	isBin := len(b0) == 1 && b0[0] == 0x1b
-	var streamTempBytes int64
-	defer func() {
-		s.tempBytes -= streamTempBytes
-	}()
-	var checkMem func(int64) error
-	if s.memLimit > 0 {
-		checkMem = func(n int64) error {
-			if n <= streamTempBytes {
-				return nil
-			}
-			delta := n - streamTempBytes
-			if merr := s.checkMem(delta); merr != nil {
-				return merr
-			}
-			streamTempBytes = n
-			s.tempBytes += delta
-			return nil
-		}
-	}
+	tm := s.beginTempMem()
+	defer tm.release()
+	checkMem := tm.limitFunc(0)
 	cancelFn := s.nativeCancelFunc()
 	if isBin {
 		allowBin, cerr := containsByteWithCancel(mode, 'b', cancelFn)
@@ -566,8 +569,7 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 		if uerr != nil {
 			return NilValue(), uerr
 		}
-		s.tempBytes -= streamTempBytes
-		streamTempBytes = 0
+		tm.release()
 		cl, lerr := s.Load(p)
 		if lerr != nil {
 			return NilValue(), lerr
@@ -613,8 +615,7 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 			return NilValue(), err
 		}
 	}
-	s.tempBytes -= streamTempBytes
-	streamTempBytes = 0
+	tm.release()
 	cl, lerr := s.Load(p)
 	if lerr != nil {
 		return NilValue(), lerr
@@ -631,16 +632,15 @@ func (s *State) readBoundedStream(r io.Reader) ([]byte, error) {
 	var buf bytes.Buffer
 	var readBytes int64
 	var reads int64
-	defer func() {
-		s.tempBytes -= readBytes
-	}()
+	tm := s.beginTempMem()
+	defer tm.release()
 	cancelFn := s.nativeCancelFunc()
 	var tmp [4096]byte
 	for {
 		n, err := r.Read(tmp[:])
 		reads++
 		if n > 0 {
-			if merr := s.checkMem(int64(n)); merr != nil {
+			if merr := tm.reserve(readBytes+int64(n), 0); merr != nil {
 				return nil, merr
 			}
 			if readBytes+int64(n) > (1 << 30) {
@@ -649,7 +649,6 @@ func (s *State) readBoundedStream(r io.Reader) ([]byte, error) {
 			prevStride := readBytes / 4096
 			buf.Write(tmp[:n])
 			readBytes += int64(n)
-			s.tempBytes += int64(n)
 			if cancelFn != nil && (readBytes/4096 > prevStride || (reads&63) == 0) {
 				if cerr := cancelFn(); cerr != nil {
 					return nil, cerr
@@ -763,24 +762,11 @@ func (s *State) CompileString(name, src string) (*bytecode.Proto, error) {
 	if err := s.checkPreCancel(); err != nil {
 		return nil, err
 	}
-	var compileTempBytes int64
-	defer func() {
-		s.tempBytes -= compileTempBytes
-	}()
+	tm := s.beginTempMem()
+	defer tm.release()
 	var opts []compiler.Option
-	if s.memLimit > 0 {
-		opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
-			if n <= compileTempBytes {
-				return nil
-			}
-			delta := n - compileTempBytes
-			if merr := s.checkMem(delta); merr != nil {
-				return merr
-			}
-			compileTempBytes = n
-			s.tempBytes += delta
-			return nil
-		}))
+	if f := tm.limitFunc(0); f != nil {
+		opts = append(opts, compiler.WithMemoryCheck(f))
 	}
 	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
 		opts = append(opts, compiler.WithCancel(cancelFn))
@@ -797,24 +783,11 @@ func (s *State) CompileReader(name string, r io.Reader) (*bytecode.Proto, error)
 	if err := s.checkPreCancel(); err != nil {
 		return nil, err
 	}
-	var compileTempBytes int64
-	defer func() {
-		s.tempBytes -= compileTempBytes
-	}()
+	tm := s.beginTempMem()
+	defer tm.release()
 	var opts []compiler.Option
-	if s.memLimit > 0 {
-		opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
-			if n <= compileTempBytes {
-				return nil
-			}
-			delta := n - compileTempBytes
-			if merr := s.checkMem(delta); merr != nil {
-				return merr
-			}
-			compileTempBytes = n
-			s.tempBytes += delta
-			return nil
-		}))
+	if f := tm.limitFunc(0); f != nil {
+		opts = append(opts, compiler.WithMemoryCheck(f))
 	}
 	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
 		opts = append(opts, compiler.WithCancel(cancelFn))
@@ -1785,7 +1758,11 @@ func nativeFileSeek(s *State, args []Value) ([]Value, error) {
 // without being redirected when Lua code calls io.input(file)).
 func (s *State) ReadStdinLine() (string, error) {
 	if lf, ok := s.asLuaFile(s.stdinInput); ok && !lf.closed && lf.f != nil {
-		return lf.reader().ReadString('\n')
+		r, err := s.ensureFileReader(lf)
+		if err != nil {
+			return "", err
+		}
+		return r.ReadString('\n')
 	}
 	return "", io.EOF
 }
@@ -1795,7 +1772,10 @@ func (s *State) ReadStdinLine() (string, error) {
 // `io.read` calls without draining all of stdin into memory up front.
 func (s *State) StdinReader() io.Reader {
 	if lf, ok := s.asLuaFile(s.stdinInput); ok && !lf.closed && lf.f != nil {
-		return lf.reader()
+		if r, err := s.ensureFileReader(lf); err == nil {
+			return r
+		}
+		return lf.f
 	}
 	return bytes.NewReader(nil)
 }
@@ -1805,25 +1785,24 @@ func (s *State) StdinReader() io.Reader {
 // `-e` / `LUA_INIT` stdin reads instead of bypassing them.
 func (s *State) ReadAllStdin() ([]byte, error) {
 	if lf, ok := s.asLuaFile(s.stdinInput); ok && !lf.closed && lf.f != nil {
-		if s.memLimit <= 0 {
-			return io.ReadAll(lf.reader())
+		r, err := s.ensureFileReader(lf)
+		if err != nil {
+			return nil, err
 		}
-		r := lf.reader()
+		if s.memLimit <= 0 {
+			return io.ReadAll(r)
+		}
 		var buf bytes.Buffer
-		var readBytes int64
-		defer func() {
-			s.tempBytes -= readBytes
-		}()
+		tm := s.beginTempMem()
+		defer tm.release()
 		var tmp [4096]byte
 		for {
 			n, err := r.Read(tmp[:])
 			if n > 0 {
-				if merr := s.checkMem(int64(n)); merr != nil {
+				if merr := tm.reserve(int64(buf.Len()+n), 0); merr != nil {
 					return nil, merr
 				}
 				buf.Write(tmp[:n])
-				readBytes += int64(n)
-				s.tempBytes += int64(n)
 			}
 			if err == io.EOF {
 				return buf.Bytes(), nil
@@ -1947,7 +1926,10 @@ func readBoundedAll(s *State, r *bufio.Reader) (string, error) {
 }
 
 func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
-	r := lf.reader()
+	r, rerr := s.ensureFileReader(lf)
+	if rerr != nil {
+		return NilValue(), false, rerr
+	}
 	if fmtArg.IsNumber() {
 		n, ok := fmtArg.ToInt()
 		if !ok {
@@ -2006,10 +1988,8 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 			return StringValue(ls), true, nil
 		}
 		var out bytes.Buffer
-		var readBytes int64
-		defer func() {
-			s.tempBytes -= readBytes
-		}()
+		tm := s.beginTempMem()
+		defer tm.release()
 		var chunk [32768]byte
 		rem := n
 		cancelFn := s.nativeCancelFunc()
@@ -2022,12 +2002,10 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 			want := min(rem, int64(len(chunk)))
 			got, err := r.Read(chunk[:want])
 			if got > 0 {
-				if merr := s.checkMem(int64(got)); merr != nil {
+				if merr := tm.reserve(int64(out.Len()+got), 0); merr != nil {
 					return NilValue(), false, merr
 				}
 				out.Write(chunk[:got])
-				readBytes += int64(got)
-				s.tempBytes += int64(got)
 				rem -= int64(got)
 			}
 			if err != nil {
@@ -2049,8 +2027,7 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 		if out.Len() == 0 {
 			return NilValue(), false, nil
 		}
-		s.tempBytes -= readBytes
-		readBytes = 0
+		tm.release()
 		ls, ierr := s.TryIntern(out.String())
 		if ierr != nil {
 			return NilValue(), false, ierr
@@ -2287,18 +2264,8 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 			return ioFail(s, err)
 		}
 	}
-	if lf.r == nil {
-		if s.memLimit > 0 {
-			if err := s.checkMem(4096); err != nil {
-				return nil, err
-			}
-		}
-		lf.r = bufio.NewReader(lf.f)
-		if !lf.isStd {
-			rsz := int64(lf.r.Size())
-			s.extraMemBytes += rsz
-			s.collector.AddDebt(rsz)
-		}
+	if _, err := s.ensureFileReader(lf); err != nil {
+		return nil, err
 	}
 	fmts := args[1:]
 	if len(fmts) == 0 {
@@ -3457,6 +3424,13 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 	th.stackSlice(s.arena)[baseTop+1] = sv
 	cancelFn := s.nativeCancelFunc()
 	var errs strings.Builder
+	errMem := s.beginTempMem()
+	defer errMem.release()
+	syncErrBuf := func() {
+		if s.memLimit > 0 {
+			errMem.track(int64(errs.Len()))
+		}
+	}
 	errWork := 0
 	hasErrPrefix := false
 	ensureErrPrefix := func() error {
@@ -3474,6 +3448,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 		}
 		errs.WriteString("' not found:")
 		hasErrPrefix = true
+		syncErrBuf()
 		return nil
 	}
 	var loader, extra Value
@@ -3490,6 +3465,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 			}
 			return nil, errors.New(errs.String())
 		}
+		syncErrBuf()
 		res, err := s.Call(searcher, StringValue(key))
 		if err != nil {
 			return nil, err
@@ -3509,7 +3485,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 			}
 			smsg := s.FormatValue(res[0])
 			if s.memLimit > 0 {
-				if merr := s.checkMem(int64(errs.Len()) + int64(len(smsg)) + 64); merr != nil {
+				if merr := errMem.check(int64(errs.Len())+int64(len(smsg)), 64); merr != nil {
 					return nil, merr
 				}
 			}
@@ -3517,8 +3493,11 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 			if cerr := writeStringWithCancel(&errs, smsg, cancelFn, &errWork); cerr != nil {
 				return nil, cerr
 			}
+			syncErrBuf()
 		}
 	}
+	errMem.release()
+	errs.Reset()
 	stSlice = th.stackSlice(s.arena)
 	stSlice[baseTop+1] = loader
 	stSlice[baseTop+2] = extra
@@ -3559,11 +3538,11 @@ func (s *State) checkedReplaceSize(src, oldStr, newStr string) (int64, error) {
 	}
 	diff := int64(len(newStr)) - int64(len(oldStr))
 	if diff > 0 && cnt > (math.MaxInt64-baseLen)/diff {
-		return 0, fmt.Errorf("resulting string too large")
+		return 0, luastdlib.ErrStringTooLarge
 	}
 	outLen := baseLen + cnt*diff
 	if outLen >= math.MaxInt64-int64(luaStringHeaderSize) {
-		return 0, fmt.Errorf("resulting string too large")
+		return 0, luastdlib.ErrStringTooLarge
 	}
 	if s.memLimit > 0 {
 		if err := s.checkMem(stringAllocBytes(outLen)); err != nil {

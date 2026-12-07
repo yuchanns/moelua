@@ -2957,6 +2957,10 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_LEN:
 		rb := regs[uint8(w>>bytecode.PosB)]
+		if rb.IsString() {
+			regs[a].SetInt(int64(s.asString(rb).ByteLen()))
+			return coldContinue, pc, nil
+		}
 		tm := s.getTMByObj(rb, TMLen)
 		if tm.IsNil() {
 			if rb.IsTable() {

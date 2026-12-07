@@ -218,6 +218,9 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			_ = lf.flushWriter()
 			b.subExtraMem(int64(lf.w.Size()))
 		}
+		if lf.r != nil {
+			b.subExtraMem(int64(lf.r.Size()))
+		}
 		b.goRefs.Free(u.dataRef)
 		u.dataRef = arena.NullGoHandle
 		return ref
@@ -250,6 +253,9 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 				if x.w != nil {
 					_ = x.flushWriter()
 					b.subExtraMem(int64(x.w.Size()))
+				}
+				if x.r != nil {
+					b.subExtraMem(int64(x.r.Size()))
 				}
 				return &luaFile{f: x.f, isStd: true}
 			}
@@ -364,6 +370,11 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 			var ic []ICEntry
 			if ap.icRef != arena.NullRef && ap.nIC > 0 {
 				ic = arena.SliceFast[ICEntry](a, ap.icRef, 0, int(ap.nIC))
+				for j := range ic {
+					if ic[j].polyRef != arena.NullRef {
+						a.Free(ic[j].polyRef)
+					}
+				}
 				clear(ic)
 			}
 			var sub []arena.ObjRef
