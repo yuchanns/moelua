@@ -3,6 +3,7 @@ package vm
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
@@ -213,8 +214,8 @@ func arenaAllocSize(n int64) int64 {
 func (t *Table) consumeArrHint(s *State) {
 	if t.arrHint > 0 {
 		s.subExtraMem(int64(t.arrHint) * 8)
-		t.arrHint = 0
 	}
+	t.arrHint = 0
 }
 
 // tablePreallocBytes returns the exact backing-store bytes allocated by NewTable(nseq, nrec).
@@ -521,15 +522,20 @@ func (t *Table) markProto(_ *State) {
 	}
 }
 
-func (t *Table) initHash(s *State, n int) bool {
-	sz := 4
-	for sz < n*2 {
-		sz <<= 1
+func (t *Table) initHashCap(s *State, sz int) bool {
+	if sz < 4 {
+		sz = 4
+	}
+	nref, err := s.arena.AllocZeroed(sz * int(unsafe.Sizeof(hashNode{})))
+	if err != nil {
+		s.memExceeded = true
+		return false
 	}
 	var h *tableHash
 	if t.hashRef == arena.NullRef {
-		href, err := s.arena.AllocZeroed(int(unsafe.Sizeof(tableHash{})))
-		if err != nil {
+		href, herr := s.arena.AllocZeroed(int(unsafe.Sizeof(tableHash{})))
+		if herr != nil {
+			s.arena.Free(nref)
 			s.memExceeded = true
 			return false
 		}
@@ -540,13 +546,7 @@ func (t *Table) initHash(s *State, n int) bool {
 		h = arena.AsSmall[tableHash](s.arena, t.hashRef)
 		if h.nodesRef != arena.NullRef {
 			s.arena.Free(h.nodesRef)
-			h.nodesRef = arena.NullRef
 		}
-	}
-	nref, err := s.arena.AllocZeroed(sz * int(unsafe.Sizeof(hashNode{})))
-	if err != nil {
-		s.memExceeded = true
-		return false
 	}
 	s.collector.AddDebt(int64(s.arena.SlotSize(nref)))
 	h.nodesRef = nref
@@ -554,74 +554,537 @@ func (t *Table) initHash(s *State, n int) bool {
 	h.count = 0
 	h.live = 0
 	h.dictGen++
+	t.hdr.Flags &^= tblFlagHasDeadKeys
 	s.trackHashedTable(t.self)
 	return true
 }
 
-func (t *Table) checkHashMem(s *State, key, val Value) error {
-	if s == nil || s.memLimit <= 0 {
-		return nil
+func (t *Table) initHash(s *State, n int) bool {
+	sz := 4
+	for sz < n*2 {
+		sz <<= 1
 	}
+	return t.initHashCap(s, sz)
+}
+
+const (
+	maxArrBits = 28
+	maxArrSize = 1 << maxArrBits
+)
+
+type tableCounters struct {
+	nums    [maxArrBits + 1]uint32
+	total   uint32
+	na      uint32
+	deleted bool
+}
+
+func ceilLog2(x uint32) int {
+	if x <= 1 {
+		return 0
+	}
+	return bits.Len32(x - 1)
+}
+
+func (ct *tableCounters) countInt(k int64) {
+	if k >= 1 && k <= maxArrSize {
+		ct.nums[ceilLog2(uint32(k))]++
+		ct.na++
+	}
+}
+
+func (t *Table) numUseArray(s *State, ct *tableCounters) {
+	asize := t.arrLen
+	if asize == 0 {
+		return
+	}
+	if OptimizeEnabled && t.arrKind != arrGeneric {
+		// Specialized homogeneous arrays (arrInt/arrFloat/arrBool) contain zero nils in [0..arrLen-1].
+		i := uint32(1)
+		for lg, ttlg := 0, uint32(1); lg <= maxArrBits; lg, ttlg = lg+1, ttlg<<1 {
+			lim := ttlg
+			if lim > asize {
+				lim = asize
+				if i > lim {
+					break
+				}
+			}
+			ct.nums[lg] += lim - i + 1
+			i = lim + 1
+		}
+		ct.total += asize
+		ct.na += asize
+		return
+	}
+	var ause uint32
+	i := uint32(1)
+	arr := t.arrValSlice(s.arena)
+	for lg, ttlg := 0, uint32(1); lg <= maxArrBits; lg, ttlg = lg+1, ttlg<<1 {
+		lim := ttlg
+		if lim > asize {
+			lim = asize
+			if i > lim {
+				break
+			}
+		}
+		var lc uint32
+		for ; i <= lim; i++ {
+			if !arr[i-1].IsNil() {
+				lc++
+			}
+		}
+		ct.nums[lg] += lc
+		ause += lc
+	}
+	ct.total += ause
+	ct.na += ause
+}
+
+func (t *Table) numUseHash(s *State, ct *tableCounters) {
 	if t.hashRef == arena.NullRef {
-		return s.checkMemWithRoots(32+arenaAllocSize(hashCapFor(4)*40), TableValue(t), key, val)
+		return
 	}
 	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
 	if h.nodesRef == arena.NullRef {
-		return s.checkMemWithRoots(arenaAllocSize(hashCapFor(4)*40), TableValue(t), key, val)
+		return
 	}
-	curLen := int(h.mask) + 1
-	curCnt := int(h.count)
-	if (curCnt+1)*10 >= curLen*7 {
-		growSz := max(curLen*2, 4)
-		if int(h.live)*4 < curLen && curLen >= 8 {
-			growSz = curLen
-		}
-		if growSz > curLen {
-			delta := arenaAllocSize(int64(growSz)*40) - int64(s.arena.SlotSize(h.nodesRef))
-			if delta > 0 {
-				return s.checkMemWithRoots(delta, TableValue(t), key, val)
+	nodes := h.nodesSlice(s.arena)
+	var total uint32
+	for i := range nodes {
+		nd := &nodes[i]
+		switch nd.state {
+		case nodeLive:
+			if !nd.val.IsNil() {
+				total++
+				if nd.key.IsInt() {
+					ct.countInt(nd.key.Int())
+				}
 			}
+		case nodeDead:
+			ct.deleted = true
 		}
 	}
-	return nil
+	ct.total += total
 }
 
-func (t *Table) growHash(s *State) bool {
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
-	oldRef := h.nodesRef
-	oldLen := int(h.mask) + 1
-	if oldRef == arena.NullRef {
-		oldLen = 0
-	}
-	newSz := oldLen * 2
-	if newSz < 4 {
-		newSz = 4
-	}
-	if int(h.live)*4 < oldLen && oldLen >= 8 {
-		newSz = oldLen
-	}
-	newRef, err := s.arena.AllocZeroed(newSz * int(unsafe.Sizeof(hashNode{})))
-	if err != nil {
-		s.memExceeded = true
-		return false
-	}
-	s.collector.AddDebt(int64(s.arena.SlotSize(newRef)))
-	h.nodesRef = newRef
-	h.mask = uint32(newSz - 1)
-	h.count = 0
-	h.live = 0
-	h.dictGen++
-	if oldRef != arena.NullRef {
-		old := arena.SliceFast[hashNode](s.arena, oldRef, 0, oldLen)
-		for i := range old {
-			nd := &old[i]
-			if nd.state == nodeLive && !nd.val.IsNil() {
-				t.hashPutNoGrow(s, nd.key, nd.val)
+// computeSizes mirrors PUC-Rio Lua 5.5.1 ltable.c computesizes using arrayXhash(twotoi, a):
+// twotoi <= a * 3 (>= 1/3 non-nil occupancy).
+func (ct *tableCounters) computeSizes() uint32 {
+	var a uint32
+	var na uint32
+	var optimal uint32
+	for i, twotoi := 0, uint32(1); i <= maxArrBits && uint64(twotoi) <= uint64(ct.na)*3; i, twotoi = i+1, twotoi<<1 {
+		nums := ct.nums[i]
+		if nums > 0 {
+			a += nums
+			if uint64(twotoi) <= uint64(a)*3 {
+				optimal = twotoi
+				na = a
 			}
 		}
-		s.arena.Free(oldRef)
+	}
+	ct.na = na
+	return optimal
+}
+
+func hashCapForLive(live uint32, deleted bool) int {
+	if live == 0 {
+		return 0
+	}
+	need := uint64(live)
+	if deleted {
+		// Align with ltable.c:784-788: give hash 25% extra room when tombstones existed
+		// so insertion-deletion-insertion workloads avoid immediate thrashing.
+		need += need >> 2
+	}
+	sz := uint64(4)
+	for need*10 >= sz*7 {
+		if sz >= (1 << 26) {
+			return 1 << 26
+		}
+		sz <<= 1
+	}
+	return int(sz)
+}
+
+func readArrElem(a *arena.Arena, ref arena.ObjRef, kind arrKind, idx int) Value {
+	if OptimizeEnabled {
+		switch kind {
+		case arrInt:
+			return IntValue(*(*int64)(unsafe.Add(a.PtrFast(ref), uintptr(idx)*8)))
+		case arrFloat:
+			return FloatValue(*(*float64)(unsafe.Add(a.PtrFast(ref), uintptr(idx)*8)))
+		case arrBool:
+			return BoolValue(*(*bool)(unsafe.Add(a.PtrFast(ref), uintptr(idx))))
+		case arrGeneric:
+			return *(*Value)(unsafe.Add(a.PtrFast(ref), uintptr(idx)*unsafe.Sizeof(Value{})))
+		default:
+			return NilValue()
+		}
+	}
+	return *(*Value)(unsafe.Add(a.PtrFast(ref), uintptr(idx)*unsafe.Sizeof(Value{})))
+}
+
+func (t *Table) putGenericArrAt(a *arena.Arena, idx uint32, val Value) {
+	arr := arena.SliceFast[Value](a, t.arrRef, 0, int(t.arrCap))
+	if idx >= t.arrLen {
+		if idx > t.arrLen {
+			fillNil(arr[t.arrLen:idx])
+		}
+		t.arrLen = idx + 1
+	}
+	arr[idx] = val
+}
+
+// rehash mirrors PUC-Rio ltable.c rehash: recomputes optimal array size (> 50% non-nil
+// occupancy) and hash capacity (shrinking when live entries dropped), migrates entries
+// across array/shape/hash atomically, and inserts the new non-nil (key, val) entry.
+func (t *Table) rehash(s *State, key, val Value) bool {
+	var ct tableCounters
+	ct.total = 1 // extra key being inserted
+	if key.IsInt() {
+		ct.countInt(key.Int())
+	}
+	t.numUseHash(s, &ct)
+
+	var newArrCap uint32
+	recomputeArr := ct.na > 0
+	if recomputeArr {
+		t.numUseArray(s, &ct)
+		newArrCap = ct.computeSizes()
+	} else {
+		newArrCap = t.arrCap
+	}
+
+	needHash := ct.total - ct.na
+	demoteShape := false
+	if needHash > 0 && OptimizeEnabled && t.shapeRef != arena.NullRef {
+		demoteShape = true
+		slots := t.slotsSlice(s.arena)
+		for i := range slots {
+			if !slots[i].IsNil() {
+				needHash++
+			}
+		}
+	}
+	newHashCap := hashCapForLive(needHash, ct.deleted)
+	return t.resizeTable(s, recomputeArr, newArrCap, newHashCap, demoteShape, key, val)
+}
+
+func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHashCap int, demoteShape bool, key, val Value) bool {
+	oldArrRef := t.arrRef
+	oldArrKind := t.arrKind
+	oldArrLen := t.arrLen
+	oldArrCap := t.arrCap
+	oldHashRef := t.hashRef
+	var oldNodesRef arena.ObjRef
+	var oldHashLen int
+	if oldHashRef != arena.NullRef {
+		h := arena.AsSmall[tableHash](s.arena, oldHashRef)
+		oldNodesRef = h.nodesRef
+		if oldNodesRef != arena.NullRef {
+			oldHashLen = int(h.mask) + 1
+		}
+	}
+
+	keyInArr := false
+	var keyArrIdx uint32
+	if recomputeArr && newArrCap > 0 && key.IsInt() {
+		ki := key.Int()
+		if ki >= 1 && uint64(ki) <= uint64(newArrCap) {
+			keyInArr = true
+			keyArrIdx = uint32(ki - 1)
+		}
+	}
+	hashHasArrKeys := false
+	if recomputeArr && newArrCap > 0 && oldNodesRef != arena.NullRef {
+		nodes := arena.SliceFast[hashNode](s.arena, oldNodesRef, 0, oldHashLen)
+		for idx := range nodes {
+			nd := &nodes[idx]
+			if nd.state == nodeLive && !nd.val.IsNil() && nd.key.IsInt() {
+				ki := nd.key.Int()
+				if ki >= 1 && uint64(ki) <= uint64(newArrCap) {
+					hashHasArrKeys = true
+					break
+				}
+			}
+		}
+	}
+	hasIncomingArrKeys := keyInArr || hashHasArrKeys
+
+	const (
+		arrActionKeep = iota
+		arrActionFree
+		arrActionAlloc
+	)
+	arrAction := arrActionKeep
+	newArrKind := oldArrKind
+	var arrElemSize int64
+	if recomputeArr {
+		if newArrCap == 0 {
+			if oldArrRef != arena.NullRef || t.arrHint > 0 {
+				arrAction = arrActionFree
+			}
+			newArrKind = arrEmpty
+		} else {
+			isTyped := OptimizeEnabled && (oldArrKind == arrInt || oldArrKind == arrFloat || oldArrKind == arrBool)
+			canKeepTyped := isTyped && !hasIncomingArrKeys && newArrCap >= oldArrLen
+			if oldArrRef != arena.NullRef && newArrCap == oldArrCap && (!isTyped || canKeepTyped) {
+				arrAction = arrActionKeep
+				newArrKind = oldArrKind
+			} else {
+				arrAction = arrActionAlloc
+				if canKeepTyped {
+					newArrKind = oldArrKind
+					switch oldArrKind {
+					case arrInt, arrFloat:
+						arrElemSize = 8
+					case arrBool:
+						arrElemSize = 1
+					}
+				} else {
+					newArrKind = arrGeneric
+					arrElemSize = 16
+				}
+			}
+		}
+	}
+
+	if s.memLimit > 0 {
+		var newBytes, oldBytes int64
+		switch arrAction {
+		case arrActionAlloc:
+			newBytes += arenaAllocSize(int64(newArrCap) * arrElemSize)
+			if oldArrRef != arena.NullRef {
+				oldBytes += int64(s.arena.SlotSize(oldArrRef))
+			} else if t.arrHint > 0 {
+				oldBytes += int64(t.arrHint) * 8
+			}
+		case arrActionFree:
+			if oldArrRef != arena.NullRef {
+				oldBytes += int64(s.arena.SlotSize(oldArrRef))
+			} else if t.arrHint > 0 {
+				oldBytes += int64(t.arrHint) * 8
+			}
+		}
+		if newHashCap > 0 {
+			if oldHashRef == arena.NullRef {
+				newBytes += arenaAllocSize(int64(unsafe.Sizeof(tableHash{})))
+			}
+			newBytes += arenaAllocSize(int64(newHashCap) * int64(unsafe.Sizeof(hashNode{})))
+		}
+		if oldNodesRef != arena.NullRef {
+			oldBytes += int64(s.arena.SlotSize(oldNodesRef))
+		}
+		if demoteShape && t.slotsRef != arena.NullRef {
+			oldBytes += int64(s.arena.SlotSize(t.slotsRef))
+		}
+		if delta := newBytes - oldBytes; delta > 0 {
+			if err := s.checkMemWithRoots(delta, TableValue(t), key, val); err != nil {
+				s.memExceeded = true
+				return false
+			}
+		}
+	}
+
+	// Atomically allocate all required new buffers before mutating t.
+	var newNodesRef arena.ObjRef
+	if newHashCap > 0 {
+		var err error
+		newNodesRef, err = s.arena.AllocZeroed(newHashCap * int(unsafe.Sizeof(hashNode{})))
+		if err != nil {
+			s.memExceeded = true
+			return false
+		}
+		s.collector.AddDebt(int64(s.arena.SlotSize(newNodesRef)))
+	}
+	var newArrRef arena.ObjRef
+	if arrAction == arrActionAlloc {
+		var err error
+		newArrRef, err = s.allocArrBuf(int(arrElemSize), int(newArrCap))
+		if err != nil {
+			if newNodesRef != arena.NullRef {
+				s.arena.Free(newNodesRef)
+			}
+			s.memExceeded = true
+			return false
+		}
+	}
+	var newHashHdrRef arena.ObjRef
+	if newHashCap > 0 && oldHashRef == arena.NullRef {
+		var err error
+		newHashHdrRef, err = s.arena.AllocZeroed(int(unsafe.Sizeof(tableHash{})))
+		if err != nil {
+			if newArrRef != arena.NullRef {
+				s.arena.Free(newArrRef)
+			}
+			if newNodesRef != arena.NullRef {
+				s.arena.Free(newNodesRef)
+			}
+			s.memExceeded = true
+			return false
+		}
+		s.collector.AddDebt(int64(s.arena.SlotSize(newHashHdrRef)))
+	}
+
+	// Point of no return: install new hash buffer (keeping oldNodesRef until migrated).
+	if newHashHdrRef != arena.NullRef {
+		t.hashRef = newHashHdrRef
+		s.trackHashedTable(t.self)
+	}
+	if t.hashRef != arena.NullRef {
+		h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+		h.nodesRef = newNodesRef
+		if newHashCap > 0 {
+			h.mask = uint32(newHashCap - 1)
+		} else {
+			h.mask = 0
+		}
+		h.count = 0
+		h.live = 0
+		h.dictGen++
+		t.hdr.Flags &^= tblFlagHasDeadKeys
+	}
+
+	// Update/migrate array part.
+	switch arrAction {
+	case arrActionFree:
+		if oldArrRef != arena.NullRef {
+			for j := uint32(0); j < oldArrLen; j++ {
+				if v := readArrElem(s.arena, oldArrRef, oldArrKind, int(j)); !v.IsNil() {
+					t.hashPutNoGrow(s, IntValue(int64(j)+1), v)
+				}
+			}
+			s.arena.Free(oldArrRef)
+		}
+		t.consumeArrHint(s)
+		t.arrRef = arena.NullRef
+		t.arrLen = 0
+		t.arrCap = 0
+		t.arrKind = arrEmpty
+	case arrActionAlloc:
+		t.consumeArrHint(s)
+		if newArrKind != arrGeneric {
+			switch newArrKind {
+			case arrInt:
+				copy(arena.SliceFast[int64](s.arena, newArrRef, 0, int(newArrCap)),
+					arena.SliceFast[int64](s.arena, oldArrRef, 0, int(oldArrLen)))
+			case arrFloat:
+				copy(arena.SliceFast[float64](s.arena, newArrRef, 0, int(newArrCap)),
+					arena.SliceFast[float64](s.arena, oldArrRef, 0, int(oldArrLen)))
+			case arrBool:
+				copy(arena.SliceFast[bool](s.arena, newArrRef, 0, int(newArrCap)),
+					arena.SliceFast[bool](s.arena, oldArrRef, 0, int(oldArrLen)))
+			}
+			if oldArrRef != arena.NullRef {
+				s.arena.Free(oldArrRef)
+			}
+			t.arrRef = newArrRef
+			t.arrCap = newArrCap
+			t.arrKind = newArrKind
+		} else {
+			newArr := arena.SliceFast[Value](s.arena, newArrRef, 0, int(newArrCap))
+			common := min(oldArrLen, newArrCap)
+			if common > 0 {
+				if !OptimizeEnabled || oldArrKind == arrGeneric {
+					copy(newArr[:common], arena.SliceFast[Value](s.arena, oldArrRef, 0, int(common)))
+				} else {
+					for j := uint32(0); j < common; j++ {
+						newArr[j] = readArrElem(s.arena, oldArrRef, oldArrKind, int(j))
+					}
+				}
+			}
+			for j := common; j < oldArrLen; j++ {
+				if v := readArrElem(s.arena, oldArrRef, oldArrKind, int(j)); !v.IsNil() {
+					t.hashPutNoGrow(s, IntValue(int64(j)+1), v)
+				}
+			}
+			curLen := common
+			for curLen > 0 && newArr[curLen-1].IsNil() {
+				curLen--
+			}
+			if oldArrRef != arena.NullRef {
+				s.arena.Free(oldArrRef)
+			}
+			t.arrRef = newArrRef
+			t.arrLen = curLen
+			t.arrCap = newArrCap
+			t.arrKind = arrGeneric
+		}
+	}
+
+	// Demote shape slots into hash when needed.
+	if demoteShape {
+		sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
+		var keysBuf [maxShapeProps]Value
+		keys := sh.FillKeys(s.arena, keysBuf[:0])
+		slots := t.slotsSlice(s.arena)
+		for idx, kv := range keys {
+			if idx < len(slots) && !slots[idx].IsNil() {
+				t.hashPutNoGrow(s, kv, slots[idx])
+			}
+		}
+		t.shapeRef = arena.NullRef
+		if t.slotsRef != arena.NullRef {
+			s.arena.Free(t.slotsRef)
+			t.slotsRef = arena.NullRef
+		}
+		t.slotsLen = 0
+		t.slotsCap = 0
+		t.inlineSlots[0] = NilValue()
+		t.inlineSlots[1] = NilValue()
+	}
+
+	// Reinsert surviving old hash entries into new array/hash parts, then free old nodes.
+	if oldNodesRef != arena.NullRef {
+		oldNodes := arena.SliceFast[hashNode](s.arena, oldNodesRef, 0, oldHashLen)
+		for idx := range oldNodes {
+			nd := &oldNodes[idx]
+			if nd.state != nodeLive || nd.val.IsNil() {
+				continue
+			}
+			if recomputeArr && newArrCap > 0 && nd.key.IsInt() {
+				ki := nd.key.Int()
+				if ki >= 1 && uint64(ki) <= uint64(newArrCap) {
+					t.putGenericArrAt(s.arena, uint32(ki-1), nd.val)
+					continue
+				}
+			}
+			t.hashPutNoGrow(s, nd.key, nd.val)
+		}
+		s.arena.Free(oldNodesRef)
+	}
+
+	// Insert the extra (key, val) entry.
+	if keyInArr {
+		t.putGenericArrAt(s.arena, keyArrIdx, val)
+		s.tableBarrier(t, val)
+	} else {
+		t.hashPutNoGrow(s, key, val)
 	}
 	return true
+}
+
+func hashShouldRehash(h *tableHash) bool {
+	capN := int(h.mask) + 1
+	if int(h.count+1)*10 >= capN*7 {
+		return true
+	}
+	// Shrink/clean oversized sparse hash tables once >= 25% of capacity is tombstones
+	// and live occupancy drops below 25%. Strictly O(1) amortized (requires >= cap/4
+	// deletes since the last rehash) and guaranteed to shrink capacity by >= 2x.
+	return capN >= 16 && int(h.count-h.live)*4 >= capN && int(h.live+1)*4 < capN
+}
+
+func (t *Table) insertNewKey(s *State, key, val Value) bool {
+	if t.hashRef != arena.NullRef {
+		h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+		if h.nodesRef != arena.NullRef && !hashShouldRehash(h) {
+			t.hashPutNoGrow(s, key, val)
+			return true
+		}
+	}
+	return t.rehash(s, key, val)
 }
 
 func hashValue(s *State, v Value) uint32 {
@@ -774,26 +1237,16 @@ func (t *Table) hashSetChecked(s *State, key, val Value) (int, error) {
 		}
 		return slot, nil
 	}
-	if err := t.checkHashMem(s, key, val); err != nil {
-		return -1, err
-	}
-	if t.hashRef == arena.NullRef {
-		if !t.initHash(s, 4) {
-			return -1, s.memError()
-		}
-	} else {
+	if t.hashRef != arena.NullRef {
 		h := arena.AsSmall[tableHash](s.arena, t.hashRef)
-		if h.nodesRef == arena.NullRef {
-			if !t.initHash(s, 4) {
-				return -1, s.memError()
-			}
-		} else if int(h.count+1)*10 >= (int(h.mask)+1)*7 {
-			if !t.growHash(s) {
-				return -1, s.memError()
-			}
+		if h.nodesRef != arena.NullRef && !hashShouldRehash(h) {
+			return t.hashPutNoGrow(s, key, val), nil
 		}
 	}
-	return t.hashPutNoGrow(s, key, val), nil
+	if !t.rehash(s, key, val) {
+		return -1, s.memError()
+	}
+	return 0, nil
 }
 
 // demoteToDict converts a Shape-mode table into a dict-mode hash table.
@@ -804,13 +1257,17 @@ func (t *Table) demoteToDict(s *State, key, val Value) bool {
 	sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
 	var keysBuf [maxShapeProps]Value
 	keys := sh.FillKeys(s.arena, keysBuf[:0])
-	n := len(keys)
-	if n < 4 {
-		n = 4
+	slots := t.slotsSlice(s.arena)
+	var live uint32
+	for i := range slots {
+		if !slots[i].IsNil() {
+			live++
+		}
 	}
+	sz := hashCapForLive(live+1, false)
 	if s.memLimit > 0 {
 		hashBytes := arenaAllocSize(int64(unsafe.Sizeof(tableHash{}))) +
-			arenaAllocSize(hashCapFor(int64(n))*int64(unsafe.Sizeof(hashNode{})))
+			arenaAllocSize(int64(sz)*int64(unsafe.Sizeof(hashNode{})))
 		var oldSlotBytes int64
 		if t.slotsRef != arena.NullRef {
 			oldSlotBytes = int64(s.arena.SlotSize(t.slotsRef))
@@ -823,10 +1280,10 @@ func (t *Table) demoteToDict(s *State, key, val Value) bool {
 			}
 		}
 	}
-	if !t.initHash(s, n) {
+	if !t.initHashCap(s, sz) {
 		return false
 	}
-	slots := t.slotsSlice(s.arena)
+	slots = t.slotsSlice(s.arena)
 	for i, kv := range keys {
 		if i < len(slots) && !slots[i].IsNil() {
 			t.hashPutNoGrow(s, kv, slots[i])
@@ -1059,19 +1516,6 @@ func (t *Table) promoteArrToGeneric(s *State, val Value) bool {
 	return true
 }
 
-func (t *Table) checkGenericArrGrowth(s *State, idx int64, val Value) bool {
-	if s.memLimit > 0 && int(idx)+1 > int(t.arrCap) {
-		nc := nextCap(int(t.arrCap), int(idx)+1)
-		if delta := t.arrGrowthDelta(s, nc, 16); delta > 0 {
-			if err := s.checkMemWithRoots(delta, TableValue(t), val, NilValue()); err != nil {
-				s.memExceeded = true
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func nextCap(cur, need int) int {
 	c := cur * 2
 	if c < 8 {
@@ -1083,38 +1527,57 @@ func nextCap(cur, need int) int {
 	return c
 }
 
-func (t *Table) hashDeleteInt(s *State, k int64) {
-	if t.hashRef == arena.NullRef {
-		return
-	}
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
-	if h.live == 0 {
-		return
-	}
-	if slot, ok := t.hashFindSlot(s, IntValue(k)); ok {
-		h.markDead(s.arena, slot)
-	}
-}
-
 func (t *Table) migrateHashIntRange(s *State, oldLen, newLen int, skipIdx int64) {
 	if t.hashRef == arena.NullRef {
 		return
 	}
 	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
-	if h.live == 0 {
+	if h.live == 0 || h.nodesRef == arena.NullRef {
 		return
 	}
 	arr := t.arrValSlice(s.arena)
-	for k := oldLen + 1; k <= newLen; k++ {
-		if slot, ok := t.hashFindSlot(s, IntValue(int64(k))); ok {
-			nd := &h.nodesSlice(s.arena)[slot]
-			oldVal := nd.val
-			h.markDead(s.arena, slot)
-			if int64(k-1) != skipIdx {
-				arr[k-1] = oldVal
+	nodes := h.nodesSlice(s.arena)
+	if newLen-oldLen <= len(nodes) {
+		for k := oldLen + 1; k <= newLen; k++ {
+			if slot, ok := t.hashFindSlot(s, IntValue(int64(k))); ok {
+				nd := &nodes[slot]
+				oldVal := nd.val
+				h.markDead(s.arena, slot)
+				if int64(k-1) != skipIdx {
+					arr[k-1] = oldVal
+				}
+			}
+		}
+		return
+	}
+	for slot := range nodes {
+		nd := &nodes[slot]
+		if nd.state == nodeLive && nd.key.IsInt() {
+			k := nd.key.Int()
+			if k > int64(oldLen) && k <= int64(newLen) {
+				oldVal := nd.val
+				h.markDead(s.arena, slot)
+				if k-1 != skipIdx {
+					arr[k-1] = oldVal
+				}
 			}
 		}
 	}
+}
+
+func (t *Table) writeGenericInCap(s *State, idx int64, val Value) {
+	oldLen := int(t.arrLen)
+	newLen := int(idx) + 1
+	t.arrLen = uint32(newLen)
+	arr := t.arrValSlice(s.arena)
+	if newLen > oldLen+1 {
+		fillNil(arr[oldLen : newLen-1])
+	}
+	if t.hashRef != arena.NullRef {
+		t.migrateHashIntRange(s, oldLen, newLen, idx)
+	}
+	arr[idx] = val
+	s.tableBarrier(t, val)
 }
 
 // RawSetInt sets integer key i -> val.
@@ -1141,7 +1604,10 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 			idx := i - 1
 			switch t.arrKind {
 			case arrEmpty:
-				if !val.IsNil() && idx == 0 {
+				if val.IsNil() {
+					return
+				}
+				if idx == 0 {
 					c := max(int(t.arrHint), 8)
 					hintCredit := int64(t.arrHint) * 8
 					if val.IsInt() {
@@ -1164,7 +1630,6 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrLen = 1
 						t.arrCap = uint32(c)
 						t.arrKind = arrInt
-						t.hashDeleteInt(s, 1)
 						return
 					}
 					if val.IsFloat() {
@@ -1187,7 +1652,6 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrLen = 1
 						t.arrCap = uint32(c)
 						t.arrKind = arrFloat
-						t.hashDeleteInt(s, 1)
 						return
 					}
 					if val.IsBool() {
@@ -1210,7 +1674,6 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrLen = 1
 						t.arrCap = uint32(c)
 						t.arrKind = arrBool
-						t.hashDeleteInt(s, 1)
 						return
 					}
 					if s.memLimit > 0 {
@@ -1234,22 +1697,20 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					t.arrCap = uint32(c)
 					t.arrKind = arrGeneric
 					s.tableBarrier(t, val)
-					t.hashDeleteInt(s, 1)
 					return
 				}
-				if !val.IsNil() && idx < max(int64(t.arrHint), 16) {
-					c := max(int(t.arrHint), int(idx)+1)
-					nc := nextCap(c/2, c)
+				if t.arrHint > 0 && idx < int64(t.arrHint) {
+					c := int(t.arrHint)
 					hintCredit := int64(t.arrHint) * 8
 					if s.memLimit > 0 {
-						if need := arenaAllocSize(int64(nc)*16) - hintCredit; need > 0 {
+						if need := arenaAllocSize(int64(c)*16) - hintCredit; need > 0 {
 							if err := s.checkMemWithRoots(need, TableValue(t), val, NilValue()); err != nil {
 								s.memExceeded = true
 								return
 							}
 						}
 					}
-					aref, err := s.allocArrBuf(16, nc)
+					aref, err := s.allocArrBuf(16, c)
 					if err != nil {
 						s.memExceeded = true
 						return
@@ -1259,7 +1720,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					fillNil(arr)
 					t.arrRef = aref
 					t.arrLen = uint32(idx + 1)
-					t.arrCap = uint32(nc)
+					t.arrCap = uint32(c)
 					t.arrKind = arrGeneric
 					t.migrateHashIntRange(s, 0, int(idx)+1, idx)
 					arr[idx] = val
@@ -1273,6 +1734,13 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrIntSlice(s.arena)[idx] = val.Int()
 						return
 					}
+					if val.IsNil() && idx == n-1 {
+						if int64(-t.arrHint) < n {
+							t.arrHint = -int32(n)
+						}
+						t.arrLen = uint32(n - 1)
+						return
+					}
 					if !t.promoteArrToGeneric(s, val) {
 						return
 					}
@@ -1280,8 +1748,16 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					s.tableBarrier(t, val)
 					return
 				}
+				if val.IsNil() {
+					return
+				}
 				if idx == n && val.IsInt() {
-					if uint32(n) == t.arrCap {
+					if uint32(n) < t.arrCap {
+						t.arrLen = uint32(n + 1)
+						t.arrIntSlice(s.arena)[idx] = val.Int()
+						return
+					}
+					if t.hashRef == arena.NullRef {
 						nc := nextCap(int(t.arrCap), int(n)+1)
 						if s.memLimit > 0 {
 							if delta := t.arrGrowthDelta(s, nc, 8); delta > 0 {
@@ -1305,18 +1781,13 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrRef = newRef
 						t.arrLen = uint32(n + 1)
 						t.arrCap = uint32(nc)
-					} else {
-						t.arrLen = uint32(n + 1)
-						t.arrIntSlice(s.arena)[idx] = val.Int()
-					}
-					t.hashDeleteInt(s, i)
-					return
-				}
-				if !val.IsNil() && idx < n*2 && idx < 1<<24 {
-					if !t.promoteArrToGeneric(s, val) || !t.checkGenericArrGrowth(s, idx, val) {
 						return
 					}
-					t.setArrGeneric(s, idx, val)
+				} else if idx < int64(t.arrCap) {
+					if !t.promoteArrToGeneric(s, val) {
+						return
+					}
+					t.writeGenericInCap(s, idx, val)
 					return
 				}
 			case arrFloat:
@@ -1326,6 +1797,13 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrFloatSlice(s.arena)[idx] = val.Float()
 						return
 					}
+					if val.IsNil() && idx == n-1 {
+						if int64(-t.arrHint) < n {
+							t.arrHint = -int32(n)
+						}
+						t.arrLen = uint32(n - 1)
+						return
+					}
 					if !t.promoteArrToGeneric(s, val) {
 						return
 					}
@@ -1333,8 +1811,16 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					s.tableBarrier(t, val)
 					return
 				}
+				if val.IsNil() {
+					return
+				}
 				if idx == n && val.IsFloat() {
-					if uint32(n) == t.arrCap {
+					if uint32(n) < t.arrCap {
+						t.arrLen = uint32(n + 1)
+						t.arrFloatSlice(s.arena)[idx] = val.Float()
+						return
+					}
+					if t.hashRef == arena.NullRef {
 						nc := nextCap(int(t.arrCap), int(n)+1)
 						if s.memLimit > 0 {
 							if delta := t.arrGrowthDelta(s, nc, 8); delta > 0 {
@@ -1358,18 +1844,13 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrRef = newRef
 						t.arrLen = uint32(n + 1)
 						t.arrCap = uint32(nc)
-					} else {
-						t.arrLen = uint32(n + 1)
-						t.arrFloatSlice(s.arena)[idx] = val.Float()
-					}
-					t.hashDeleteInt(s, i)
-					return
-				}
-				if !val.IsNil() && idx < n*2 && idx < 1<<24 {
-					if !t.promoteArrToGeneric(s, val) || !t.checkGenericArrGrowth(s, idx, val) {
 						return
 					}
-					t.setArrGeneric(s, idx, val)
+				} else if idx < int64(t.arrCap) {
+					if !t.promoteArrToGeneric(s, val) {
+						return
+					}
+					t.writeGenericInCap(s, idx, val)
 					return
 				}
 			case arrBool:
@@ -1379,6 +1860,13 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrBoolSlice(s.arena)[idx] = val.IsTrue()
 						return
 					}
+					if val.IsNil() && idx == n-1 {
+						if int64(-t.arrHint) < n {
+							t.arrHint = -int32(n)
+						}
+						t.arrLen = uint32(n - 1)
+						return
+					}
 					if !t.promoteArrToGeneric(s, val) {
 						return
 					}
@@ -1386,8 +1874,16 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					s.tableBarrier(t, val)
 					return
 				}
+				if val.IsNil() {
+					return
+				}
 				if idx == n && val.IsBool() {
-					if uint32(n) == t.arrCap {
+					if uint32(n) < t.arrCap {
+						t.arrLen = uint32(n + 1)
+						t.arrBoolSlice(s.arena)[idx] = val.IsTrue()
+						return
+					}
+					if t.hashRef == arena.NullRef {
 						nc := nextCap(int(t.arrCap), int(n)+1)
 						if s.memLimit > 0 {
 							if delta := t.arrGrowthDelta(s, nc, 1); delta > 0 {
@@ -1411,18 +1907,13 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrRef = newRef
 						t.arrLen = uint32(n + 1)
 						t.arrCap = uint32(nc)
-					} else {
-						t.arrLen = uint32(n + 1)
-						t.arrBoolSlice(s.arena)[idx] = val.IsTrue()
-					}
-					t.hashDeleteInt(s, i)
-					return
-				}
-				if !val.IsNil() && idx < n*2 && idx < 1<<24 {
-					if !t.promoteArrToGeneric(s, val) || !t.checkGenericArrGrowth(s, idx, val) {
 						return
 					}
-					t.setArrGeneric(s, idx, val)
+				} else if idx < int64(t.arrCap) {
+					if !t.promoteArrToGeneric(s, val) {
+						return
+					}
+					t.writeGenericInCap(s, idx, val)
 					return
 				}
 			case arrGeneric:
@@ -1432,84 +1923,46 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					s.tableBarrier(t, val)
 					return
 				}
-				if !val.IsNil() && (idx == n || (idx < max(n*2, 16) && idx < 1<<24)) {
-					if !t.checkGenericArrGrowth(s, idx, val) {
-						return
-					}
-					t.setArrGeneric(s, idx, val)
+				if val.IsNil() {
+					return
+				}
+				if idx < int64(t.arrCap) {
+					t.writeGenericInCap(s, idx, val)
 					return
 				}
 			}
 		}
-		if t.shapeRef != arena.NullRef {
-			if val.IsNil() {
-				return
-			}
-			if !t.demoteToDict(s, IntValue(i), val) {
-				return
-			}
-		}
-		if _, err := t.hashSetChecked(s, IntValue(i), val); err != nil {
-			s.memExceeded = true
+		if val.IsNil() {
 			return
 		}
+		t.insertNewKey(s, IntValue(i), val)
 		return
 	}
 
 	// Faithful mode (Gate 1).
 	if i >= 1 {
 		idx := i - 1
-		n := int64(t.arrLen)
-		if idx < n {
+		if idx < int64(t.arrLen) {
 			t.arrValSlice(s.arena)[idx] = val
 			s.tableBarrier(t, val)
 			return
 		}
-		if !val.IsNil() && (idx == n || (idx < max(n*2, 16) && idx < 1<<24)) {
-			if !t.checkGenericArrGrowth(s, idx, val) {
-				return
-			}
-			t.setArrGeneric(s, idx, val)
+		if val.IsNil() {
+			return
+		}
+		if idx < int64(t.arrCap) {
+			t.writeGenericInCap(s, idx, val)
+			return
+		}
+		if idx == 0 {
+			t.rehash(s, IntValue(i), val)
 			return
 		}
 	}
-	if _, err := t.hashSetChecked(s, IntValue(i), val); err != nil {
-		s.memExceeded = true
+	if val.IsNil() {
 		return
 	}
-}
-
-func (t *Table) setArrGeneric(s *State, idx int64, val Value) {
-	oldLen := int(t.arrLen)
-	newLen := int(idx) + 1
-	if newLen > int(t.arrCap) {
-		nc := nextCap(int(t.arrCap), newLen)
-		newRef, err := s.allocArrBuf(16, nc)
-		if err != nil {
-			s.memExceeded = true
-			return
-		}
-		grown := arena.SliceFast[Value](s.arena, newRef, 0, nc)
-		if oldLen > 0 {
-			copy(grown, t.arrValSlice(s.arena))
-		}
-		if t.arrRef != arena.NullRef {
-			s.arena.Free(t.arrRef)
-		}
-		t.arrRef = newRef
-		t.arrCap = uint32(nc)
-		t.arrKind = arrGeneric
-	}
-	t.arrLen = uint32(newLen)
-	arr := t.arrValSlice(s.arena)
-	if newLen > oldLen+1 {
-		fillNil(arr[oldLen : newLen-1])
-	}
-	if t.hashRef != arena.NullRef {
-		t.migrateHashIntRange(s, oldLen, newLen, idx)
-	}
-	arr[idx] = val
-	s.tableBarrier(t, val)
+	t.insertNewKey(s, IntValue(i), val)
 }
 
 // RawGet looks up any Lua Value key.
@@ -1642,27 +2095,45 @@ func (t *Table) Len(s *State) int64 {
 	return t.hashBorder(s, int64(n))
 }
 
-func (t *Table) hashBorder(s *State, j int64) int64 {
-	i := j
-	j++
-	for !t.RawGetInt(s, j).IsNil() {
+// hashBorder mirrors PUC-Rio Lua 5.5.1 ltable.c hash_search: randomized doubling
+// using the state's hash seed plus O(log N) binary search up to math.MaxInt64.
+func (t *Table) hashBorder(s *State, asize int64) int64 {
+	i := uint64(asize) + 1 // caller ensures t[i] is present
+	seed := s.intern.seed
+	rnd := uint64(seed) | (uint64(seed*0x9e3779b1^uint32(t.self)) << 32)
+	var n int
+	if asize > 0 {
+		n = ceilLog2(uint32(asize))
+	}
+	mask := (uint64(1) << n) - 1
+	incr := (rnd & mask) + 1
+	j := i + 1
+	if incr <= uint64(math.MaxInt64)-i {
+		j = i + incr
+	}
+	rnd >>= n
+	for !t.RawGetInt(s, int64(j)).IsNil() {
 		i = j
-		if j > math.MaxInt64/2 {
-			for j = 1; !t.RawGetInt(s, j).IsNil(); j++ {
+		if j <= uint64(math.MaxInt64)/2-1 {
+			j = j*2 + (rnd & 1)
+			rnd >>= 1
+		} else {
+			j = uint64(math.MaxInt64)
+			if t.RawGetInt(s, int64(j)).IsNil() {
+				break
 			}
-			return j - 1
+			return int64(j)
 		}
-		j *= 2
 	}
 	for j-i > 1 {
 		m := i + (j-i)/2
-		if t.RawGetInt(s, m).IsNil() {
+		if t.RawGetInt(s, int64(m)).IsNil() {
 			j = m
 		} else {
 			i = m
 		}
 	}
-	return i
+	return int64(i)
 }
 
 // hashFindSlotForNext finds key in t.hash.nodes including dead/tombstoned keys (needed by Lua's next()).
@@ -1704,7 +2175,11 @@ func (t *Table) Next(s *State, key Value) (Value, Value, error) {
 		found := false
 		if key.IsInt() {
 			i := key.Int()
-			if i >= 1 && i <= int64(arrLen) {
+			nextArrBound := int64(arrLen)
+			if t.arrRef != arena.NullRef && t.arrHint < 0 && int64(-t.arrHint) > nextArrBound {
+				nextArrBound = int64(-t.arrHint)
+			}
+			if i >= 1 && i <= nextArrBound {
 				startPhase = 0
 				startIdx = int(i)
 				found = true
