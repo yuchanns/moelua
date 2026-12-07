@@ -26,8 +26,8 @@ func (s *State) runAsm(th *Thread, entryDepth int) error {
 	ctx.entryDepth = int64(entryDepth)
 	ctx.th = uintptr(unsafe.Pointer(th))
 	ctx.thSelf = uint32(th.self)
-	ctx.sqrtIdx = staticMathSqrtIdx.Load()
-	ctx.absIdx = staticMathAbsIdx.Load()
+	ctx.sqrtIdx = staticMathSqrtIdx
+	ctx.absIdx = staticMathAbsIdx
 
 	var regs *[256]Value
 	var pc int

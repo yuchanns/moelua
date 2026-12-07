@@ -167,7 +167,7 @@ func TestPhase4GenerationalAndIncrementalGCStress(t *testing.T) {
 				t.Fatal(err)
 			}
 			res, err := s.Call(cl)
-			if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+			if err != nil || len(res) != 1 || s.StringOf(s.AsString(res[0])) != "ok" {
 				t.Fatalf("mode=%s failed: res=%v err=%v", mode, res, err)
 			}
 		})
@@ -284,7 +284,7 @@ func TestPhase4InlineCacheSweepAndShapeReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := s.Call(cl)
-	if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+	if err != nil || len(res) != 1 || s.StringOf(s.AsString(res[0])) != "ok" {
 		t.Fatalf("IC sweep & shape reuse failed: res=%v err=%v", res, err)
 	}
 }
@@ -339,7 +339,7 @@ func TestPhase4CloneSnapshotStateIsolation(t *testing.T) {
 				return
 			}
 			res, err := s.Call(cl)
-			if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+			if err != nil || len(res) != 1 || s.StringOf(s.AsString(res[0])) != "ok" {
 				errs <- fmt.Errorf("worker %d call: res=%v err=%v", id, res, err)
 				return
 			}
@@ -468,7 +468,7 @@ func TestPhase4LoadChunkICMemoryPreflightAccountsArenaRounding(t *testing.T) {
 	}
 	sb.WriteString("return n\n")
 
-	p, err := s.compilerFn("=ic_preflight", sb.String())
+	p, err := s.compileFunc()("=ic_preflight", sb.String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestPhase4FreshStateCompactedFootprint(t *testing.T) {
 
 	// Verify frozen string arena is also compacted and shared read-only.
 	tmpl := getStdTemplate(LibAll)
-	if fb := tmpl.strArena.BackingBytes(); fb <= 0 || fb > 32*1024 {
+	if fb := tmpl.shared.frozenArena.BackingBytes(); fb <= 0 || fb > 32*1024 {
 		t.Fatalf("frozen stdlib strArena BackingBytes = %d, want (0, 32768]", fb)
 	}
 

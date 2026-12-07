@@ -66,12 +66,13 @@ const (
 )
 
 // NativeFunc represents a direct-Value Go builtin or host function descriptor.
-// Static stdlib builtins live in the process-wide immutable staticNatives table;
+// Static stdlib builtins are registered once at package init (staticIdx != 0);
 // dynamic host/C closures are bridged per-State via ArenaNative + GoRefs.
 type NativeFunc struct {
 	Name        string
 	Fn          func(s *State, args []Value) ([]Value, error)
 	FastFn      func(s *State, args []Value) (Value, error) // optional zero-alloc single-return fast path
+	staticIdx   uint32                                      // non-zero exclusively for init-registered stdlib builtins
 	Intrinsic   uint8
 	NumUpvals   uint8   // logical C closure upvalue count (e.g. string.gmatch = 3)
 	Collectable bool    // true for dynamic C closures (coroutine.wrap, gmatch, io.lines, utf8.codes)
@@ -106,11 +107,10 @@ const (
 	_ = uint(unsafe.Sizeof(Upvalue{}) - 48)
 )
 
-var globalUpvalTokenID atomic.Uint64
-
-func (u *Upvalue) tokenID() uint64 {
+func (u *Upvalue) tokenID(s *State) uint64 {
 	if u.id == 0 {
-		u.id = globalUpvalTokenID.Add(1)
+		s.nextUpvalToken++
+		u.id = s.nextUpvalToken
 	}
 	return u.id
 }
@@ -217,7 +217,8 @@ func (an *ArenaNative) upvalID(s *State, idx int) uint64 {
 	}
 	ids := arena.SliceFast[uint64](s.arena, an.upvalIDsRef, 0, total)
 	if ids[idx] == 0 {
-		ids[idx] = globalUpvalTokenID.Add(1)
+		s.nextUpvalToken++
+		ids[idx] = s.nextUpvalToken
 	}
 	return ids[idx]
 }
@@ -252,23 +253,69 @@ type deferredStackFree struct {
 	len   int
 }
 
+// AllocHook intercepts managed VM allocations and returns false to reject them (ErrMem).
+type AllocHook func(oldBytes, newBytes int64) bool
+
+// WarnHook receives Lua warning messages emitted via warn() or Warning() (matching lua_WarnFunction).
+type WarnHook func(msg string, toCont bool)
+
+// PanicFunc is invoked when an unprotected runtime error occurs (matching lua_atpanic).
+type PanicFunc func(s *State, err error)
+
+type extStrEntry struct {
+	str     string
+	release func()
+	charged int64
+}
+
+type pinnedSlot struct {
+	val      Value
+	gen      uint32
+	nextFree uint32
+	live     bool
+}
+
+// stateExt holds rarely-used per-State fields allocated lazily on first use so idle States
+// stay compact with minimal Go GC scan area.
+type stateExt struct {
+	out              io.Writer
+	errOut           io.Writer
+	compilerFn       CompileFunc
+	compilerReaderFn func(name string, r io.Reader, opts ...compiler.Option) (*bytecode.Proto, error)
+	host             any
+	extra            any
+	allocHook        AllocHook
+	warnHook         WarnHook
+	atPanic          PanicFunc
+	openFiles        []*fileInner
+	immUpvalTokens   map[uint32][]uint64
+	extStrs          []extStrEntry
+	extStrFree       []uint32
+	pinned           []pinnedSlot
+	pinnedFree       uint32
+	pinnedLive       int
+	inAllocHook      bool
+	outSet           bool
+	errOutSet        bool
+	compilerSet      bool
+}
+
 // State is a single-goroutine Lua 5.5.1 execution state (multiple States share immutable Protos
 // and frozen stdlib strings, while each State owns an independent noscan Arena & Lua 5.5 Collector).
+// Pointer-bearing fields are grouped at the start of the struct to minimize Go GC ptrdata.
 type State struct {
-	// Per-State noscan Arena, true PUC-Rio Lua 5.5.1 Collector, and generational GoRefs bridge.
+	// --- Pointer-bearing fields ---
 	arena     *arena.Arena
-	collector *arena.Collector
-	goRefs    *arena.GoRefs
+	collector *arena.Collector // points to &s.collectorVal while open; nil after Close
+	goRefs    *arena.GoRefs    // points to &s.goRefsVal while open; nil after Close
+	ext       *stateExt        // lazily allocated rare/host fields
+	jit       *jitState        // nil unless opted in via SetJITEnabled
+	ctx       context.Context
+	abortErr  error // pending uncatchable abort error (ctx / instruction limit)
+	intrFlag  *atomic.Bool
+	startTime time.Time
 
-	mainThreadRef arena.ObjRef
-	curRef        arena.ObjRef // currently executing Thread (mainThread or resumed coroutine)
-	registryRef   arena.ObjRef
-
-	intern     stringInterner
-	shapes     shapeRegistry
-	protoEpoch uint64
-
-	// Live boundProto table indexed by 1-based ArenaProto.protoIdx (cleared on ArenaProto sweep).
+	// Live boundProto table indexed by 1-based ArenaProto.protoIdx (lazy nil until first Load).
 	protos       []*boundProto
 	freeProtoIDs []uint32
 
@@ -276,79 +323,121 @@ type State struct {
 	hashedTables       []arena.ObjRef
 	twups              []arena.ObjRef
 	deferredStackFrees []deferredStackFree
-	hasDeadHashKeys    bool
-	preserveFramesInGC bool
-	lastResumeErrIsMem bool
-	gcSavedTop         int
+	tempRootsOverflow  []arena.ObjRef
 
-	// Host-pinned references (analog of luaL_ref) & transient GC roots.
-	pinnedRefs     map[int]Value
-	nextRefID      int
+	intern       stringInterner
+	shapes       shapeRegistry
+	goRefsVal    arena.GoRefs
+	collectorVal arena.Collector // last pointer-bearing field: its noscan tail merges into State's noscan tail
+
+	// --- Pure noscan scalars below (invisible to Go GC) ---
+	stdinInput    Value
+	defaultInput  Value
+	defaultOutput Value
+
+	// Lua 5.5 xoshiro256** PRNG state.
+	rng [4]uint64
+
+	// Inline transient GC root stack (zero self-pointer; overflows into tempRootsOverflow).
+	tempRootsBuf [8]arena.ObjRef
+
+	protoEpoch     uint64
+	nextUpvalToken uint64
+
+	// Non-Arena Go-side memory accounting & per-State soft/hard memory limit (0 = unlimited).
+	extraMemBytes int64
+	tempBytes     int64
+	memLimit      int64
+	insnLimit     int64
+	insnCount     int64
+
+	nCcalls      int
+	gcSavedTop   int
+	fsSearchers  int
+	tempRootsLen int
+
+	typeMetaRefs   [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
+	mainThreadRef  arena.ObjRef
+	curRef         arena.ObjRef // currently executing Thread (mainThread or resumed coroutine)
+	registryRef    arena.ObjRef
 	pinnedShapeRef arena.ObjRef
-	tempRoots      []arena.ObjRef
-	tempRootsBuf   [8]arena.ObjRef
-
-	out       io.Writer
-	errOut    io.Writer
-	warnOn    bool
-	startTime time.Time
-	nCcalls   int
-
-	compilerFn       CompileFunc
-	compilerReaderFn func(name string, r io.Reader, opts ...compiler.Option) (*bytecode.Proto, error)
-
-	// Cached immutable stdlib builtin identities for TFORCALL / pcall / debug fast paths.
-	builtinNext           *NativeFunc
-	builtinIPairsIter     *NativeFunc
-	builtinDebugGetInfo   *NativeFunc
-	builtinDebugTraceback *NativeFunc
-	builtinDebugGetLocal  *NativeFunc
-	builtinDebugSetLocal  *NativeFunc
-	builtinDebugSetHook   *NativeFunc
-	builtinCoroYield      *NativeFunc
-
 	stringMetaRef  arena.ObjRef
 	fileMetaRef    arena.ObjRef
 	pkgRef         arena.ObjRef
 	stdinRef       arena.ObjRef
 	stdoutRef      arena.ObjRef
 	stderrRef      arena.ObjRef
+
 	openedLibs     LibMask
-	pkgAllowOS     bool
-	typeMetaRefs   [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
-	stdinInput     Value
-	defaultInput   Value
-	defaultOutput  Value
-	openFiles      []*fileInner        // open non-std file handles flushed on os.exit / closed LIFO on State.Close
-	immUpvalTokens map[uint32][]uint64 // lazy debug.upvalueid tokens for shared static builtins
+	intrTicks      uint32
+	childExecDepth atomic.Int32 // >0 while os.execute child process is running (ignores CLI SIGINT)
 
-	// Optional back-pointer to the owning high-level host wrapper (e.g. *moelua.State)
-	// so callbacks registered inside a reusable Template resolve the active cloned State.
-	host any
+	memCtrl            bool // single-byte hot flag: memLimit > 0 || allocHook != nil
+	memExceeded        bool
+	warnOn             bool
+	warnCont           bool
+	pkgAllowOS         bool
+	hasDeadHashKeys    bool
+	preserveFramesInGC bool
+	lastResumeErrIsMem bool
+	applyEnvInSetup    bool
+	noEnv              bool
+}
 
-	// Non-Arena Go-side memory accounting & per-State soft/hard memory limit (0 = unlimited).
-	extraMemBytes int64
-	tempBytes     int64
-	memLimit      int64
-	memExceeded   bool
+func (s *State) ensureExt() *stateExt {
+	if s.ext == nil {
+		s.ext = &stateExt{}
+	}
+	return s.ext
+}
 
-	// Optional async interrupt flag, context cancellation, and VM instruction step budget;
-	// zero overhead in fast (*State).run when all are unset!
-	intrFlag        *atomic.Bool
-	intrTicks       uint32
-	ctx             context.Context
-	insnLimit       int64
-	insnCount       int64
-	abortErr        error // pending uncatchable abort error (ctx / instruction limit)
-	fsSearchers     int
-	applyEnvInSetup bool
-	childExecDepth  atomic.Int32 // >0 while os.execute child process is running (ignores CLI SIGINT)
+func (s *State) output() io.Writer {
+	if s.ext != nil && s.ext.outSet {
+		return s.ext.out
+	}
+	return os.Stdout
+}
 
-	// Lua 5.5 xoshiro256** PRNG state.
-	rng [4]uint64
+func (s *State) errOutput() io.Writer {
+	if s.ext != nil && s.ext.errOutSet {
+		return s.ext.errOut
+	}
+	return os.Stderr
+}
 
-	// Optional native JIT state (nil unless opted in via SetJITEnabled / WithJIT).
-	jit *jitState
+func (s *State) compileFunc() CompileFunc {
+	if s.ext != nil && s.ext.compilerSet {
+		return s.ext.compilerFn
+	}
+	return defaultCompileFunc
+}
+
+func (s *State) compileReaderFunc() func(name string, r io.Reader, opts ...compiler.Option) (*bytecode.Proto, error) {
+	if s.ext != nil && s.ext.compilerSet {
+		return s.ext.compilerReaderFn
+	}
+	return defaultCompileReaderFunc
+}
+
+func (s *State) updateMemCtrl() {
+	s.memCtrl = s.memLimit > 0 || (s.ext != nil && s.ext.allocHook != nil)
+}
+
+func (s *State) canGrowCache(delta int64) bool {
+	if s.memLimit > 0 && s.MemoryUsage()+delta > s.memLimit {
+		return false
+	}
+	if s.ext != nil && s.ext.allocHook != nil && !s.ext.inAllocHook {
+		ext := s.ext
+		ext.inAllocHook = true
+		ok := func() bool {
+			defer func() { ext.inAllocHook = false }()
+			old := s.MemoryUsage()
+			return ext.allocHook(old, old+delta)
+		}()
+		return ok
+	}
+	return true
 }
 
 func defaultCompileFunc(name, src string) (*bytecode.Proto, error) {
@@ -363,7 +452,7 @@ func defaultCompileReaderFunc(name string, r io.Reader, opts ...compiler.Option)
 func (s *State) asString(v Value) *LuaString {
 	a := s.arena
 	if v.tag == tagFrozenString {
-		a = s.intern.frozenArena
+		a = s.intern.frozenArena()
 	}
 	return arena.AsFast[LuaString](a, v.Ref())
 }
@@ -517,19 +606,109 @@ func (s *State) AsUserdata(v Value) *Userdata {
 	return s.asUserdata(v)
 }
 
-// NewState creates a new Lua 5.5.1 State with the complete standard library installed,
-// cloned rapidly via Arena.CloneSnapshot() from the process-wide frozen stdlib template.
 // SetHost attaches an opaque host wrapper (such as *moelua.State) to this VM State.
-func (s *State) SetHost(h any) { s.host = h }
+func (s *State) SetHost(h any) {
+	if h == nil && s.ext == nil {
+		return
+	}
+	s.ensureExt().host = h
+}
 
 // Host returns the opaque host wrapper attached via SetHost if present and assignable to T.
 func (s *State) Host[T any]() (T, bool) {
 	var zero T
-	if s == nil {
+	if s == nil || s.ext == nil {
 		return zero, false
 	}
-	v, ok := s.host.(T)
+	v, ok := s.ext.host.(T)
 	return v, ok
+}
+
+// SetExtra stores an arbitrary host-defined per-State extension value (matching lua_getextraspace).
+func (s *State) SetExtra(v any) {
+	if v == nil && s.ext == nil {
+		return
+	}
+	s.ensureExt().extra = v
+}
+
+// Extra returns the per-State host extension value stored via SetExtra, or nil.
+func (s *State) Extra() any {
+	if s.ext == nil {
+		return nil
+	}
+	return s.ext.extra
+}
+
+// SetAllocHook installs or clears an allocation hook (matching lua_setallocf).
+func (s *State) SetAllocHook(fn AllocHook) {
+	if fn == nil {
+		if s.ext != nil {
+			s.ext.allocHook = nil
+		}
+	} else {
+		s.ensureExt().allocHook = fn
+	}
+	s.updateMemCtrl()
+}
+
+// AllocHook returns the currently installed allocation hook, or nil.
+func (s *State) AllocHook() AllocHook {
+	if s.ext == nil {
+		return nil
+	}
+	return s.ext.allocHook
+}
+
+// MemoryLimit returns the configured per-State memory limit in bytes (0 = unlimited).
+func (s *State) MemoryLimit() int64 {
+	return s.memLimit
+}
+
+// SetWarnHook installs or clears a custom Lua warning hook (matching lua_setwarnf).
+func (s *State) SetWarnHook(fn WarnHook) {
+	s.warnCont = false
+	if fn == nil {
+		if s.ext != nil {
+			s.ext.warnHook = nil
+		}
+		return
+	}
+	s.ensureExt().warnHook = fn
+}
+
+// WarnHook returns the currently installed custom warning hook, or nil.
+func (s *State) WarnHook() WarnHook {
+	if s.ext == nil {
+		return nil
+	}
+	return s.ext.warnHook
+}
+
+// SetAtPanic installs a panic callback for unprotected errors and returns the previous callback.
+func (s *State) SetAtPanic(fn PanicFunc) PanicFunc {
+	var prev PanicFunc
+	if s.ext != nil {
+		prev = s.ext.atPanic
+	}
+	if fn != nil || s.ext != nil {
+		s.ensureExt().atPanic = fn
+	}
+	return prev
+}
+
+// AtPanic returns the currently installed unprotected-error panic callback, or nil.
+func (s *State) AtPanic() PanicFunc {
+	if s.ext == nil {
+		return nil
+	}
+	return s.ext.atPanic
+}
+
+// NewStateInto initializes dst in place from the cached standard library template for mask
+// (zero extra State allocation when embedded inside a host wrapper).
+func NewStateInto(dst *State, mask LibMask, noEnv bool) {
+	getStdTemplate(mask).CloneInto(dst, noEnv)
 }
 
 // NewState creates a new Lua 5.5.1 State cloned rapidly from the frozen full-stdlib template.
@@ -588,17 +767,11 @@ func (s *State) IsLive(v Value) bool {
 func newBootstrapStateWithLibs(mask LibMask) *State {
 	a := arena.New()
 	s := &State{
-		arena:            a,
-		goRefs:           arena.NewGoRefs(),
-		intern:           newBootstrapStringInterner(),
-		protos:           []*boundProto{nil},
-		nextRefID:        1,
-		out:              os.Stdout,
-		errOut:           os.Stderr,
-		startTime:        time.Now(),
-		compilerFn:       defaultCompileFunc,
-		compilerReaderFn: defaultCompileReaderFunc,
+		arena:     a,
+		intern:    newBootstrapStringInterner(),
+		startTime: time.Now(),
 	}
+	s.goRefs = &s.goRefsVal
 	s.initCollector()
 	s.seedRNG(makeRandomSeed(s), 0)
 	s.shapes.init(s)
@@ -635,6 +808,7 @@ func (s *State) SetMemoryLimit(limit int64) {
 	}
 	s.memLimit = limit
 	s.memExceeded = false
+	s.updateMemCtrl()
 }
 
 // MemoryUsage returns the current VM-accounted memory usage in bytes.
@@ -656,6 +830,7 @@ func (s *State) MemoryUsage() int64 {
 func (s *State) memError() *LuaError {
 	return &LuaError{
 		Val:      StringValue(s.intern.Intern("not enough memory")),
+		Kind:     ErrMem,
 		msg:      "not enough memory",
 		hasMsg:   true,
 		isMemErr: true,
@@ -688,23 +863,49 @@ func (s *State) ConsumeMemErr() error {
 	return nil
 }
 
-// checkMem verifies that allocating delta bytes stays within hard safety bounds and s.memLimit.
-// On limit pressure it runs an emergency GC cycle (without invoking __gc finalizers,
-// matching PUC-Rio Lua's emergency collector).
+// checkMem verifies that allocating delta bytes stays within hard safety bounds, s.memLimit,
+// and any installed AllocHook. On pressure or hook rejection it runs one emergency GC cycle
+// (without invoking __gc finalizers, matching PUC-Rio Lua's emergency collector) and retries.
 func (s *State) checkMem(delta int64) error {
 	const hardSingleAllocLimit = 1 << 30 // 1 GiB single allocation guard against Go OOM fatal
 	if delta < 0 || delta > hardSingleAllocLimit {
 		return s.memError()
 	}
+	emergencyRan := false
 	if s.memLimit > 0 && s.MemoryUsage()+delta > s.memLimit {
 		if delta > s.memLimit {
 			return s.memError()
 		}
 		s.collectEmergency()
+		emergencyRan = true
 		if s.abortErr != nil {
 			return s.abortErr
 		}
 		if s.MemoryUsage()+delta > s.memLimit {
+			return s.memError()
+		}
+	}
+	if s.ext != nil && s.ext.allocHook != nil && !s.ext.inAllocHook {
+		ext := s.ext
+		callHook := func() bool {
+			ext.inAllocHook = true
+			defer func() { ext.inAllocHook = false }()
+			old := s.MemoryUsage()
+			return ext.allocHook(old, old+delta)
+		}
+		if !callHook() {
+			if !emergencyRan {
+				s.collectEmergency()
+				if s.abortErr != nil {
+					return s.abortErr
+				}
+				if s.memLimit > 0 && s.MemoryUsage()+delta > s.memLimit {
+					return s.memError()
+				}
+				if callHook() {
+					return nil
+				}
+			}
 			return s.memError()
 		}
 	}
@@ -714,30 +915,16 @@ func (s *State) checkMem(delta int64) error {
 // checkMemWithRoots behaves like checkMem, temporarily rooting up to three live Values
 // across emergency GC when allocation pressure triggers a collection.
 func (s *State) checkMemWithRoots(delta int64, r1, r2, r3 Value) error {
-	if s.memLimit > 0 && s.MemoryUsage()+delta > s.memLimit {
-		if delta > s.memLimit {
+	if s.memCtrl {
+		if s.memLimit > 0 && delta > s.memLimit {
 			return s.memError()
 		}
-		var id1, id2, id3 int
-		if isGCRootable(r1) {
-			id1 = s.Ref(r1)
-		}
-		if isGCRootable(r2) {
-			id2 = s.Ref(r2)
-		}
-		if isGCRootable(r3) {
-			id3 = s.Ref(r3)
-		}
+		mark := s.PinTempMark()
+		s.PinTemp(r1)
+		s.PinTemp(r2)
+		s.PinTemp(r3)
 		err := s.checkMem(delta)
-		if id1 != 0 {
-			s.Unref(id1)
-		}
-		if id2 != 0 {
-			s.Unref(id2)
-		}
-		if id3 != 0 {
-			s.Unref(id3)
-		}
+		s.UnpinTemp(mark)
 		return err
 	}
 	return s.checkMem(delta)
@@ -748,50 +935,38 @@ func isGCRootable(v Value) bool {
 }
 
 // ensureStackWithRoots grows th.stack to hold need slots while rooting extra and args
-// across any emergency GC triggered when s.memLimit > 0. Zero overhead when stack fits.
+// across any emergency GC triggered when s.memCtrl is active. Zero overhead when stack fits.
 func (s *State) ensureStackWithRoots(th *Thread, need int, extra Value, args []Value) error {
 	if need+stackSlack <= th.stackLen {
 		return nil
 	}
-	if s.memLimit > 0 {
-		var ids []int
-		if isGCRootable(extra) {
-			ids = append(ids, s.Ref(extra))
-		}
+	if s.memCtrl {
+		mark := s.PinTempMark()
+		s.PinTemp(extra)
 		for _, a := range args {
-			if isGCRootable(a) {
-				ids = append(ids, s.Ref(a))
-			}
+			s.PinTemp(a)
 		}
 		err := th.ensureStack(s, need)
-		for _, id := range ids {
-			s.Unref(id)
-		}
+		s.UnpinTemp(mark)
 		return err
 	}
 	return th.ensureStack(s, need)
 }
 
 // ensureFrameCapWithRoots grows th.frames to hold need entries while rooting extra and args
-// across any emergency GC triggered when s.memLimit > 0. Zero overhead when frames fit.
+// across any emergency GC triggered when s.memCtrl is active. Zero overhead when frames fit.
 func (s *State) ensureFrameCapWithRoots(th *Thread, need, limit int, extra Value, args []Value) error {
 	if need <= th.framesCap {
 		return nil
 	}
-	if s.memLimit > 0 {
-		var ids []int
-		if isGCRootable(extra) {
-			ids = append(ids, s.Ref(extra))
-		}
+	if s.memCtrl {
+		mark := s.PinTempMark()
+		s.PinTemp(extra)
 		for _, a := range args {
-			if isGCRootable(a) {
-				ids = append(ids, s.Ref(a))
-			}
+			s.PinTemp(a)
 		}
 		err := th.ensureFrameCap(s, need, limit)
-		for _, id := range ids {
-			s.Unref(id)
-		}
+		s.UnpinTemp(mark)
 		return err
 	}
 	return th.ensureFrameCap(s, need, limit)
@@ -799,21 +974,34 @@ func (s *State) ensureFrameCapWithRoots(th *Thread, need, limit int, extra Value
 
 // SetCompiler registers a source-to-bytecode compiler for load()/loadfile()/dofile()/require().
 func (s *State) SetCompiler(fn CompileFunc) {
-	s.compilerFn = fn
-	s.compilerReaderFn = nil
+	ext := s.ensureExt()
+	ext.compilerFn = fn
+	ext.compilerReaderFn = nil
+	ext.compilerSet = true
 }
 
 // SetOutput redirects print() output (useful for differential testing and benchmarks).
-func (s *State) SetOutput(w io.Writer) { s.out = w }
+func (s *State) SetOutput(w io.Writer) {
+	ext := s.ensureExt()
+	ext.out = w
+	ext.outSet = true
+}
 
 // SetErrOutput redirects warn() output.
-func (s *State) SetErrOutput(w io.Writer) { s.errOut = w }
+func (s *State) SetErrOutput(w io.Writer) {
+	ext := s.ensureExt()
+	ext.errOut = w
+	ext.errOutSet = true
+}
 
 // SetWarnings enables or disables Lua warning emission (equivalent to warn("@on") / lua -W).
-func (s *State) SetWarnings(on bool) { s.warnOn = on }
+func (s *State) SetWarnings(on bool) {
+	s.warnOn = on
+	s.warnCont = false
+}
 
 // EmitWarning emits a Lua warning if warnings are currently enabled (matching lua_warning).
-func (s *State) EmitWarning(msg string) { s.emitWarning(msg) }
+func (s *State) EmitWarning(msg string) { s.Warning(msg, false) }
 
 // SetGCGenerational switches this State's GC mode to generational (matching lua.c startup).
 func (s *State) SetGCGenerational() {
@@ -980,6 +1168,14 @@ func (s *State) SetUserdataData(u *Userdata, data any) {
 	if u == nil || s.goRefs == nil {
 		return
 	}
+	if u.hdr.Flags&udFlagBytes != 0 {
+		if u.bytesRef != arena.NullRef {
+			s.arena.Free(u.bytesRef)
+			u.bytesRef = arena.NullRef
+		}
+		u.bytesLen = 0
+		u.hdr.Flags &^= udFlagBytes
+	}
 	if u.dataRef != arena.NullGoHandle {
 		s.goRefs.Free(u.dataRef)
 		u.dataRef = arena.NullGoHandle
@@ -987,6 +1183,29 @@ func (s *State) SetUserdataData(u *Userdata, data any) {
 	if data != nil {
 		u.dataRef = s.goRefs.Alloc(data)
 	}
+}
+
+// UserdataBytes returns the raw Arena byte-block slice stored on a byte-block userdata
+// created by TryNewUserdataBytes, with zero heap allocation.
+func (s *State) UserdataBytes(u *Userdata) ([]byte, bool) {
+	if s == nil || u == nil || u.hdr.Flags&udFlagBytes == 0 {
+		return nil, false
+	}
+	if u.bytesLen == 0 {
+		return []byte{}, true
+	}
+	if u.bytesRef == arena.NullRef {
+		return nil, false
+	}
+	return s.arena.Bytes(u.bytesRef, int(u.bytesLen)), true
+}
+
+// UserdataBytesLen returns the byte length of a byte-block userdata, or 0 for non-byte userdata.
+func (s *State) UserdataBytesLen(u *Userdata) int {
+	if u == nil || u.hdr.Flags&udFlagBytes == 0 {
+		return 0
+	}
+	return int(u.bytesLen)
 }
 
 // UserdataMeta returns the metatable Table of userdata u, or nil.
@@ -1009,6 +1228,9 @@ func (s *State) UserdataUValues(u *Userdata) []Value {
 func (s *State) SetUserdataUValue(u *Userdata, idx int, v Value) {
 	if u == nil || idx < 0 || idx >= int(u.nUValues) {
 		return
+	}
+	if v.IsNone() {
+		v = NilValue()
 	}
 	u.uvalsSlice(s.arena)[idx] = v
 	if v.IsGCObject() && u.hdr.IsBlack() {
@@ -1048,17 +1270,14 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 }
 
 // NativeValue wraps a Go *NativeFunc as a Lua Value owned by this State.
-// Stdlib static builtins use the immutable process-wide static table; all other
-// native callbacks allocate a per-State ArenaNative bridged via GoRefs.
+// Stdlib static builtins use the immutable init-populated static table (zero locks);
+// all dynamic host callbacks allocate a per-State ArenaNative bridged via GoRefs.
 func (s *State) NativeValue(nf *NativeFunc) Value {
 	if nf == nil {
 		return NilValue()
 	}
-	staticNativeMu.Lock()
-	idx, ok := staticNativeBy[nf]
-	staticNativeMu.Unlock()
-	if ok {
-		return staticNativeValue(idx)
+	if nf.staticIdx != 0 {
+		return staticNativeValue(nf.staticIdx)
 	}
 	v, err := s.allocArenaNative(nf)
 	if err != nil {
@@ -1066,11 +1285,6 @@ func (s *State) NativeValue(nf *NativeFunc) Value {
 		return NilValue()
 	}
 	return v
-}
-
-// allocStaticNative registers a process-wide immutable stdlib builtin and returns its Value.
-func (s *State) allocStaticNative(nf *NativeFunc) Value {
-	return staticNativeValue(registerStaticNative(nf))
 }
 
 func (s *State) allocArenaNative(nf *NativeFunc) (Value, error) {
@@ -1125,7 +1339,7 @@ func (s *State) FormatError(err error) string {
 			if le.hasMsg {
 				return le.msg
 			}
-			return strings.Clone(s.asString(v).Str())
+			return strings.Clone(s.strOf(v))
 		}
 		if v.IsNumber() {
 			return s.FormatValue(v)
@@ -1133,7 +1347,7 @@ func (s *State) FormatError(err error) string {
 		if tm := s.getTMByObj(v, TMToString); !tm.IsNil() {
 			res, terr := s.Call(tm, v)
 			if terr == nil && len(res) > 0 && res[0].IsString() {
-				return strings.Clone(s.asString(res[0]).Str())
+				return strings.Clone(s.strOf(res[0]))
 			}
 		}
 		return fmt.Sprintf("error object is a %s value", v.TypeName())
@@ -1188,12 +1402,13 @@ func (s *State) PreloadTable() *Table {
 // Intern interns a Go string into this State's string table.
 func (s *State) Intern(str string) *LuaString { return s.intern.Intern(str) }
 
-// LookupString looks up str without populating the short-string intern cache.
+// LookupString looks up an existing short string without populating the short-string intern cache.
+// For long strings (> 40 bytes), use Table.RawGetGoString / Table.RawDeleteGoString for zero-alloc lookups.
 func (s *State) LookupString(str string) (*LuaString, bool) {
 	if len(str) <= maxShortStringLen {
 		return s.intern.lookupExistingShort(str)
 	}
-	return newTransientLongString(str), true
+	return nil, false
 }
 
 // SetGlobal installs a global variable in the current global environment table.
@@ -1204,17 +1419,13 @@ func (s *State) SetGlobal(name string, v Value) {
 }
 
 // GetGlobal retrieves a global variable from the current global environment table
-// without interning unseen short names.
+// without interning unseen short names or allocating long strings.
 func (s *State) GetGlobal(name string) Value {
 	env := s.GlobalEnv()
 	if env == nil {
 		return NilValue()
 	}
-	ls, ok := s.LookupString(name)
-	if !ok {
-		return NilValue()
-	}
-	return env.RawGetStr(s, ls)
+	return env.RawGetGoString(s, name)
 }
 
 func (s *State) allocProtoSlot(bp *boundProto) uint32 {
@@ -1448,7 +1659,7 @@ func (s *State) allocClosure(ap *ArenaProto, bp *boundProto, nUpvals int) (*Clos
 
 // Load instantiates an immutable verified *bytecode.Proto as a top-level Closure with _ENV as upvalue 0.
 func (s *State) Load(p *bytecode.Proto) (*Closure, error) {
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		chunkBytes := loadPreflightBytes(p, OptimizeEnabled)
 		if err := s.checkMem(chunkBytes); err != nil {
 			return nil, err
@@ -2353,7 +2564,7 @@ func (s *State) getTM(mt *Table, tm TM) Value {
 	if tm < 6 && (mt.tmFlags&(1<<tm)) != 0 {
 		return NilValue()
 	}
-	v := mt.RawGetStr(s, s.intern.tms[tm])
+	v := mt.RawGetStr(s, s.intern.tm(tm))
 	if v.IsNil() && tm < 6 {
 		mt.tmFlags |= 1 << tm
 	}
@@ -2431,26 +2642,14 @@ func (s *State) TableGetInt(v Value, i int64) (Value, error) { return s.tableGet
 // GetGlobalMM retrieves a global from registry[LUA_RIDX_GLOBALS], honoring `__index`
 // metamethods (matching PUC-Rio `lua_getglobal`).
 func (s *State) GetGlobalMM(name string) (Value, error) {
-	return s.tableGetStrAny(s.globalEnvValue(), s.intern.Intern(name))
-}
-
-// TryIntern interns or wraps str as a *LuaString after checking newly allocated string
-// storage against the State's memory limit.
-func (s *State) TryIntern(str string) (*LuaString, error) {
-	if ls, ok := s.intern.lookupExistingShort(str); ok {
-		return ls, nil
+	ls, err := s.TryIntern(name)
+	if err != nil {
+		return NilValue(), err
 	}
-	if s.memLimit > 0 {
-		need := int64(len(str)) + int64(luaStringHeaderSize)
-		if len(str) > 0 && s.MemoryUsage()+need > s.memLimit {
-			// Guard against str aliasing an unrooted Arena slot that emergency GC might sweep.
-			str = strings.Clone(str)
-		}
-		if err := s.checkMem(need); err != nil {
-			return nil, err
-		}
-	}
-	return s.intern.Intern(str), nil
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(StringValue(ls))
+	return s.tableGetStrAny(s.globalEnvValue(), ls)
 }
 
 // TryAllocNative checks a dynamically allocated native closure against the State's memory
@@ -2459,7 +2658,7 @@ func (s *State) TryAllocNative(nf *NativeFunc) (Value, error) {
 	if nf == nil {
 		return NilValue(), nil
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		if err := s.checkMem(int64(unsafe.Sizeof(ArenaNative{})) + int64(len(nf.upvals))*16); err != nil {
 			return NilValue(), err
 		}
@@ -2473,7 +2672,7 @@ func (s *State) TryNewUserdata(data any, nUValues int) (Value, error) {
 	if nUValues < 0 {
 		nUValues = 0
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		if err := s.checkMem(int64(unsafe.Sizeof(Userdata{})) + int64(nUValues)*16); err != nil {
 			return NilValue(), err
 		}
@@ -2500,10 +2699,72 @@ func (s *State) TryNewUserdata(data any, nUValues int) (Value, error) {
 	return UserdataValue(u), nil
 }
 
+// TryNewUserdataBytes allocates a full noscan Lua userdata backed by a zeroed contiguous
+// Arena byte block of length size without allocating a GoRefs entry.
+func (s *State) TryNewUserdataBytes(size, nUValues int) (Value, []byte, error) {
+	if size < 0 {
+		size = 0
+	}
+	if nUValues < 0 {
+		nUValues = 0
+	}
+	if s.memCtrl {
+		need := int64(unsafe.Sizeof(Userdata{})) + int64(nUValues)*16
+		if size > 0 {
+			need += arenaAllocSize(int64(size))
+		}
+		if err := s.checkMem(need); err != nil {
+			return NilValue(), nil, err
+		}
+	}
+	ref, err := s.collector.Alloc(int(unsafe.Sizeof(Userdata{})), gcKindUserdata)
+	if err != nil {
+		return NilValue(), nil, s.memError()
+	}
+	u := arena.AsSmall[Userdata](s.arena, ref)
+	u.self = ref
+	u.hdr.Flags |= udFlagBytes
+	var buf []byte
+	if size > 0 {
+		bref, berr := s.arena.AllocZeroed(size)
+		if berr != nil {
+			return NilValue(), nil, s.memError()
+		}
+		s.collector.AddDebt(int64(s.arena.SlotSize(bref)))
+		u.bytesRef = bref
+		u.bytesLen = uint32(size)
+		buf = s.arena.Bytes(bref, size)
+	} else {
+		buf = []byte{}
+	}
+	if nUValues > 0 {
+		uref, uerr := s.arena.Alloc(nUValues * int(unsafe.Sizeof(Value{})))
+		if uerr != nil {
+			return NilValue(), nil, s.memError()
+		}
+		s.collector.AddDebt(int64(s.arena.SlotSize(uref)))
+		fillNil(arena.SliceFast[Value](s.arena, uref, 0, nUValues))
+		u.uvalsRef = uref
+		u.nUValues = uint32(nUValues)
+	}
+	return UserdataValue(u), buf, nil
+}
+
 // SetGlobalMM assigns a global in registry[LUA_RIDX_GLOBALS], honoring `__newindex`
 // metamethods (matching PUC-Rio `lua_setglobal`).
 func (s *State) SetGlobalMM(name string, val Value) error {
-	return s.tableSetStr(s.globalEnvValue(), s.intern.Intern(name), val)
+	if val.IsNone() {
+		val = NilValue()
+	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(val)
+	ls, err := s.TryIntern(name)
+	if err != nil {
+		return err
+	}
+	s.PinTemp(StringValue(ls))
+	return s.tableSetStr(s.globalEnvValue(), ls, val)
 }
 
 // tableSetStr assigns keyStr = val on a Lua table honoring `__newindex` metamethods

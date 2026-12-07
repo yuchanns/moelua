@@ -15,7 +15,7 @@ func (s *State) checkStringArg(args []Value, idx int, fnName string) (string, er
 	}
 	v := args[idx]
 	if v.IsString() {
-		return s.asString(v).Str(), nil
+		return s.strOf(v), nil
 	}
 	if v.IsNumber() {
 		return s.FormatValue(v), nil
@@ -50,12 +50,12 @@ func (s *State) capturesToValuesRooted(caps []luastdlib.CaptureVal, srcLen int, 
 	if total == 0 {
 		return nil, nil
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		if err := s.checkMem(int64(total) * 16); err != nil {
 			return nil, err
 		}
 	}
-	if s.memLimit > 0 && len(caps) > 1 {
+	if s.memCtrl && len(caps) > 1 {
 		th := s.cur()
 		savedTop := th.top
 		baseTop := savedTop
@@ -210,8 +210,8 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 			return nil, ierr
 		}
 		strVal = StringValue(ls)
-		str = ls.Str()
-		if s.memLimit > 0 {
+		str = s.StringOf(ls)
+		if s.memCtrl {
 			pinIDs = append(pinIDs, s.Ref(strVal))
 		}
 	}
@@ -224,8 +224,8 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 			return nil, ierr
 		}
 		patVal = StringValue(ls)
-		pat = ls.Str()
-		if s.memLimit > 0 {
+		pat = s.StringOf(ls)
+		if s.memCtrl {
 			pinIDs = append(pinIDs, s.Ref(patVal))
 		}
 	}
@@ -309,7 +309,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	replaced := false
 	cancelFn := s.nativeCancelFunc()
 	var checkSize func(int64) error
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		checkSize = func(n int64) error {
 			return s.checkMem(n + 48)
 		}
@@ -394,7 +394,7 @@ func nativeStringPack(s *State, args []Value) ([]Value, error) {
 		case a.IsFloat():
 			pargs[i] = luastdlib.PackFloatVal(a.Float())
 		case a.IsString():
-			pargs[i] = luastdlib.PackStringVal(s.asString(a).Str())
+			pargs[i] = luastdlib.PackStringVal(s.strOf(a))
 		default:
 			// Preserve an invalid PackKind so PackWithLimits rejects unsupported values iff consumed,
 			// without rejecting unused trailing arguments.
@@ -459,7 +459,7 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 		if count > 1_000_000 {
 			return fmt.Errorf("too many results to unpack")
 		}
-		if s.memLimit > 0 {
+		if s.memCtrl {
 			checkNow := (count & 63) == 0
 			if pv.Kind == luastdlib.PackString {
 				if _, exists := s.intern.lookupExistingShort(pv.Str); !exists {
@@ -478,7 +478,7 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		if err := s.checkMem((count+1)*16 + strBytes); err != nil {
 			return nil, err
 		}
@@ -486,7 +486,7 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 	// Pass 2: fill a single exact-sized []Value slice (rooting on the active thread stack
 	// when strings are interned under a memory limit so emergency GC recounts earlier strings).
 	nOut := int(count) + 1
-	if s.memLimit > 0 && strBytes > 0 {
+	if s.memCtrl && strBytes > 0 {
 		th := s.cur()
 		savedTop := th.top
 		baseTop := savedTop
@@ -638,7 +638,7 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 			fa.ToString = lazyToStr
 			fargs[i] = fa
 		case a.IsString():
-			fargs[i] = luastdlib.FormatArg{Kind: luastdlib.ArgString, Str: s.asString(a).Str(), Ptr: s.valueAddr(a), ToString: lazyToStr}
+			fargs[i] = luastdlib.FormatArg{Kind: luastdlib.ArgString, Str: s.strOf(a), Ptr: s.valueAddr(a), ToString: lazyToStr}
 		default:
 			fargs[i] = luastdlib.FormatArg{Kind: luastdlib.ArgPointer, Ptr: s.valueAddr(a), ToString: lazyToStr}
 		}
@@ -647,7 +647,7 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	var checkSize func(int64) error
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		checkSize = func(n int64) error {
 			return s.checkMem(n + 48)
 		}
@@ -666,7 +666,7 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 // --- utf8 library ---
 
 func nativeUTF8Char(s *State, args []Value) ([]Value, error) {
-	if s.memLimit > 0 && len(args) > 0 {
+	if s.memCtrl && len(args) > 0 {
 		// Check budget before allocating the transient []int64 and encoded UTF-8 buffer.
 		if err := s.checkMem(int64(len(args))*9 + 48); err != nil {
 			return nil, err
@@ -742,7 +742,7 @@ func nativeUTF8Codepoint(s *State, args []Value) ([]Value, error) {
 				return cerr
 			}
 		}
-		if s.memLimit > 0 && count&63 == 0 {
+		if s.memCtrl && count&63 == 0 {
 			if err := s.checkMem(count * 16); err != nil {
 				return err
 			}
@@ -754,7 +754,7 @@ func nativeUTF8Codepoint(s *State, args []Value) ([]Value, error) {
 	if count == 0 {
 		return nil, nil
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		if err := s.checkMem(count * 16); err != nil {
 			return nil, err
 		}
@@ -814,14 +814,14 @@ func nativeUTF8Len(s *State, args []Value) ([]Value, error) {
 }
 
 var (
-	utf8CodesStrictIter = &NativeFunc{
+	utf8CodesStrictIter = initStaticNative(&NativeFunc{
 		Name: "utf8_codes_iter",
 		Fn:   makeUTF8CodesIterFn(false),
-	}
-	utf8CodesLaxIter = &NativeFunc{
+	})
+	utf8CodesLaxIter = initStaticNative(&NativeFunc{
 		Name: "utf8_codes_iter",
 		Fn:   makeUTF8CodesIterFn(true),
-	}
+	})
 )
 
 func makeUTF8CodesIterFn(lax bool) func(*State, []Value) ([]Value, error) {
@@ -1070,7 +1070,7 @@ func nativeStringDump(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	var checkSize func(int64) error
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		est := estimateDumpBytes(p, strip)
 		if err := s.checkMem(est + 48); err != nil {
 			return nil, err

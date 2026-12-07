@@ -129,8 +129,8 @@ func (s *State) runJIT(th *Thread, entryDepth int) error {
 	ctx.th = uintptr(unsafe.Pointer(th))
 	ctx.thSelf = uint32(th.self)
 	ctx.epilogue = trampEpilogue
-	ctx.sqrtIdx = staticMathSqrtIdx.Load()
-	ctx.absIdx = staticMathAbsIdx.Load()
+	ctx.sqrtIdx = staticMathSqrtIdx
+	ctx.absIdx = staticMathAbsIdx
 
 	var regs *[256]Value
 	var pc int

@@ -327,7 +327,7 @@ func (th *Thread) setYieldVals(s *State, vals []Value) error {
 	}
 	if len(vals) > int(th.yieldValsCap) {
 		newCap := max(int(th.yieldValsCap)*2, len(vals), 4)
-		if s.memLimit > 0 {
+		if s.memCtrl {
 			var oldBytes int64
 			if th.yieldValsRef != arena.NullRef {
 				oldBytes = int64(s.arena.SlotSize(th.yieldValsRef))
@@ -452,7 +452,7 @@ func (th *Thread) ensureFrameCap(s *State, need, limit int) error {
 	if newCap > limit {
 		newCap = limit
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		var oldBytes int64
 		if th.framesRef != arena.NullRef {
 			oldBytes = int64(s.arena.SlotSize(th.framesRef))
@@ -506,7 +506,7 @@ func (th *Thread) ensureStack(s *State, need int) error {
 	if newSize > limit {
 		newSize = limit
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		delta := arenaRoundedBytes(newSize * int(unsafe.Sizeof(Value{})))
 		if th.nativeArgsDepth == 0 && th.stackRef != arena.NullRef {
 			delta -= int64(s.arena.SlotSize(th.stackRef))

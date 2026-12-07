@@ -3,8 +3,8 @@ package vm
 import (
 	"hash/maphash"
 	"io"
+	"math/rand/v2"
 	"strings"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
@@ -13,11 +13,24 @@ import (
 const maxShortStringLen = 40
 
 const (
-	strFlagFixed uint8 = 1 << 0 // frozen process-wide stdlib string (immutable, never swept)
+	strFlagFixed       uint8 = 1 << 0 // frozen process-wide stdlib string (immutable, never swept)
+	strFlagExternal    uint8 = 1 << 1 // external string stored in State.ext.extStrs (ID = 1-based slot)
+	strFlagExtReadOnly uint8 = 1 << 2 // read-only external Go string
+	strFlagExtOwned    uint8 = 1 << 3 // external bytes accounted in State.extraMemBytes
 )
 
+// MakeSeed generates a randomized per-State string hash seed using Go's per-M
+// lock-free ChaCha8 PRNG (matching luaL_makeseed without global lock contention).
+func MakeSeed() uint32 {
+	s := uint32(rand.Uint64())
+	if s == 0 {
+		s = 0x9e3779b9
+	}
+	return s
+}
+
 // globalStrSeed is initialized once per process from crypto/random maphash.MakeSeed()
-// so both short and lazy long strings resist HashDoS while remaining cross-State shareable.
+// so frozen stdlib strings resist HashDoS while remaining cross-State shareable.
 var globalStrSeed = initGlobalStrSeed()
 
 func initGlobalStrSeed() uint32 {
@@ -52,14 +65,43 @@ const (
 	_ = uint(unsafe.Sizeof(LuaString{}) - 32)
 )
 
-// Str returns a zero-copy string view of ls's inline Arena payload bytes.
-// Valid while ls remains live in its owning State's Arena; host callers retaining
-// a Go string beyond Lua GC or State.Close must copy via strings.Clone.
-func (ls *LuaString) Str() string {
+// inlineStr returns a zero-copy string view of ls's inline Arena payload bytes.
+// Only valid for non-external strings (short strings and ordinary inline long strings).
+func (ls *LuaString) inlineStr() string {
 	if ls == nil || ls.Len == 0 {
 		return ""
 	}
 	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(ls), luaStringHeaderSize)), ls.Len)
+}
+
+// StringOf returns a zero-copy string view of ls owned by s (handling both inline Arena
+// strings and per-State external strings without global state or locks).
+// Host callers retaining the string beyond Lua GC or State.Close must copy via strings.Clone.
+func (s *State) StringOf(ls *LuaString) string {
+	if ls == nil || ls.Len == 0 {
+		return ""
+	}
+	if ls.hdr.Flags&strFlagExternal != 0 {
+		return s.externalStrOf(ls)
+	}
+	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(ls), luaStringHeaderSize)), ls.Len)
+}
+
+//go:noinline
+func (s *State) externalStrOf(ls *LuaString) string {
+	if s == nil || s.ext == nil {
+		return ""
+	}
+	idx := int(ls.ID)
+	if idx <= 0 || idx >= len(s.ext.extStrs) {
+		return ""
+	}
+	return s.ext.extStrs[idx].str
+}
+
+// strOf returns a zero-copy string view of string Value v owned by s.
+func (s *State) strOf(v Value) string {
+	return s.StringOf(s.asString(v))
 }
 
 // IsShort reports whether ls is an interned short string (Len <= 40).
@@ -72,16 +114,9 @@ func (ls *LuaString) IsFixed() bool {
 	return ls != nil && ls.hdr.Flags&strFlagFixed != 0
 }
 
-// newTransientLongString wraps str in a standalone noscan byte buffer for non-mutating
-// read-only table lookups (State.LookupString) without touching State.arena.
-func newTransientLongString(str string) *LuaString {
-	buf := make([]byte, luaStringHeaderSize+len(str))
-	ls := (*LuaString)(unsafe.Pointer(unsafe.SliceData(buf)))
-	ls.hdr.Kind = gcKindLongStr
-	ls.hdr.Flags = strFlagFixed
-	ls.Len = uint32(len(str))
-	copy(buf[luaStringHeaderSize:], str)
-	return ls
+// IsExternal reports whether ls is backed by per-State external storage.
+func (ls *LuaString) IsExternal() bool {
+	return ls != nil && ls.hdr.Flags&strFlagExternal != 0
 }
 
 // Metamethod tag indices matching PUC-Rio Lua 5.5.1 ltm.h.
@@ -212,7 +247,7 @@ func (s *State) joinStringsWithCancel(parts ...string) (string, error) {
 	for _, p := range parts {
 		total += int64(len(p))
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		if err := s.checkMem(total + 48); err != nil {
 			return "", err
 		}
@@ -373,7 +408,7 @@ func (s *State) compareStrings(a, b *LuaString) (int, error) {
 	if a == b {
 		return 0, nil
 	}
-	sa, sb := a.Str(), b.Str()
+	sa, sb := s.StringOf(a), s.StringOf(b)
 	n := min(len(sa), len(sb))
 	cancelFn := s.nativeCancelFunc()
 	if cancelFn == nil || n <= strCmpCancelChunk {
@@ -421,10 +456,11 @@ func (s *State) stringsEqual(a, b *LuaString) (bool, error) {
 	if a.Len != b.Len {
 		return false, nil
 	}
-	if ha, hb := atomic.LoadUint32(&a.Hash), atomic.LoadUint32(&b.Hash); ha != 0 && hb != 0 && ha != hb {
+	if (a.IsFixed() == b.IsFixed() || s.intern.seed == s.intern.frozenSeed()) &&
+		a.Hash != 0 && b.Hash != 0 && a.Hash != b.Hash {
 		return false, nil
 	}
-	sa, sb := a.Str(), b.Str()
+	sa, sb := s.StringOf(a), s.StringOf(b)
 	cancelFn := s.nativeCancelFunc()
 	if cancelFn == nil || len(sa) <= strCmpCancelChunk {
 		return sa == sb, nil
@@ -493,27 +529,48 @@ const (
 	minStrBuckets = 32
 )
 
-type stringInterner struct {
-	seed   uint32
-	nextID uint64
-
-	// Immutable process-wide frozen stdlib short strings (shared read-only across States).
+// tmplShared holds immutable process-wide or template-wide frozen string assets
+// shared read-only across all cloned States via a single 8-byte pointer.
+type tmplShared struct {
 	frozenArena   *arena.Arena
 	frozenBuckets []arena.ObjRef
+	tms           [tmCount]*LuaString
 	frozenMask    uint32
+	frozenSeed    uint32
+}
 
-	// Per-State unified noscan Arena + Collector and PUC-Rio lstring.c short-string hash table.
-	// During bootstrap (bootstrapping == true), strings are allocated into bootstrapArena and
-	// frozen into stdTemplate.strArena so cloned States share all stdlib strings read-only.
-	arena         *arena.Arena
-	collector     *arena.Collector
-	bootstrapping bool
-	bootArena     *arena.Arena
+type stringInterner struct {
+	// Pointer-bearing fields grouped first.
+	shared    *tmplShared
+	arena     *arena.Arena
+	collector *arena.Collector
+	bootArena *arena.Arena
+	buckets   []arena.ObjRef // noscan []uint32; power-of-2 length
+
+	// Pure noscan scalars below.
+	nextID        uint64
+	seed          uint32
 	bootAll       arena.ObjRef
-	buckets       []arena.ObjRef // noscan []uint32; power-of-2 length
-	nuse          int32          // count of live dynamic short strings in buckets
+	nuse          int32 // count of live dynamic short strings in buckets
+	bootstrapping bool
+}
 
-	tms [tmCount]*LuaString
+func (si *stringInterner) frozenArena() *arena.Arena {
+	if si.shared != nil {
+		return si.shared.frozenArena
+	}
+	return si.bootArena
+}
+
+func (si *stringInterner) frozenSeed() uint32 {
+	if si.shared != nil {
+		return si.shared.frozenSeed
+	}
+	return si.seed
+}
+
+func (si *stringInterner) tm(tag TM) *LuaString {
+	return si.shared.tms[tag]
 }
 
 var fixedErrMsgs = [...]string{
@@ -524,15 +581,19 @@ var fixedErrMsgs = [...]string{
 
 func newBootstrapStringInterner() stringInterner {
 	boot := arena.New()
+	shared := &tmplShared{
+		frozenArena: boot,
+		frozenSeed:  globalStrSeed,
+	}
 	si := stringInterner{
+		shared:        shared,
 		seed:          globalStrSeed,
 		nextID:        1,
-		frozenArena:   boot,
 		bootstrapping: true,
 		bootArena:     boot,
 	}
 	for i := range tmCount {
-		si.tms[i] = si.Intern(tmNames[i])
+		shared.tms[i] = si.Intern(tmNames[i])
 	}
 	for _, msg := range fixedErrMsgs {
 		si.Intern(msg)
@@ -568,14 +629,18 @@ func (si *stringInterner) resizeBuckets(newSize int) {
 }
 
 // FreezeBootstrap marks all strings allocated during bootstrap as immutable fixed
-// stdlib strings and returns the read-only frozen arena + bucket table for stdTemplate.
-func (si *stringInterner) FreezeBootstrap() (*arena.Arena, []arena.ObjRef, uint32) {
+// stdlib strings, precomputes hashes on all frozen long strings so strArena stays
+// 100% read-only across cores, compacts the arena, and returns the immutable *tmplShared.
+func (si *stringInterner) FreezeBootstrap() *tmplShared {
 	if si.bootArena == nil {
-		return nil, nil, 0
+		return si.shared
 	}
 	for ref := si.bootAll; ref != arena.NullRef; {
 		ls := arena.AsFast[LuaString](si.bootArena, ref)
 		ls.hdr.Flags |= strFlagFixed
+		if !ls.IsShort() && ls.Hash == 0 {
+			ls.Hash = hashString(ls.inlineStr(), si.seed)
+		}
 		ref = ls.hdr.Next
 	}
 	if len(si.buckets) == 0 {
@@ -588,7 +653,20 @@ func (si *stringInterner) FreezeBootstrap() (*arena.Arena, []arena.ObjRef, uint3
 	if want > len(si.buckets) {
 		si.resizeBuckets(want)
 	}
-	return si.bootArena, si.buckets, uint32(len(si.buckets) - 1)
+	si.bootArena.CompactSnapshot()
+	shared := &tmplShared{
+		frozenArena:   si.bootArena,
+		frozenBuckets: si.buckets,
+		frozenMask:    uint32(len(si.buckets) - 1),
+		frozenSeed:    si.seed,
+	}
+	for i := range tmCount {
+		if si.shared != nil && si.shared.tms[i] != nil {
+			shared.tms[i] = arena.AsFast[LuaString](si.bootArena, si.shared.tms[i].self)
+		}
+	}
+	si.shared = shared
+	return shared
 }
 
 func (si *stringInterner) unlinkBucket(target arena.ObjRef, hash uint32) {
@@ -634,47 +712,94 @@ func (si *stringInterner) Close() {
 	si.nuse = 0
 	si.arena = nil
 	si.collector = nil
+	si.bootArena = nil
 }
 
-// hash returns the cached hash, computing it lazily for long strings (len > 40)
-// using the process-global randomized seed. Short strings have immutable precomputed
-// hashes; long strings use atomic load/store so concurrent reads never race.
-func (ls *LuaString) hash() uint32 {
+// hash returns the cached hash of ls in s, computing it lazily for per-State dynamic
+// long strings using s.intern.seed without atomics. Immutable frozen long strings return
+// their precomputed hash when s.intern.seed == frozenSeed, or compute on the fly without
+// mutating frozen memory when s uses a custom seed.
+func (ls *LuaString) hash(s *State) uint32 {
 	if ls.IsShort() {
 		return ls.Hash
 	}
-	if h := atomic.LoadUint32(&ls.Hash); h != 0 {
+	if ls.IsFixed() {
+		if ls.Hash != 0 && (s == nil || s.intern.seed == s.intern.frozenSeed()) {
+			return ls.Hash
+		}
+		seed := globalStrSeed
+		if s != nil {
+			seed = s.intern.seed
+		}
+		h := hashString(ls.inlineStr(), seed)
+		if s != nil && s.intern.bootstrapping {
+			ls.Hash = h
+		}
 		return h
 	}
-	h := hashString(ls.Str(), globalStrSeed)
-	atomic.StoreUint32(&ls.Hash, h)
+	if ls.Hash != 0 {
+		return ls.Hash
+	}
+	seed := globalStrSeed
+	if s != nil {
+		seed = s.intern.seed
+	}
+	h := hashString(s.StringOf(ls), seed)
+	ls.Hash = h
 	return h
 }
 
-func (ls *LuaString) hashWithCancel(cancelFn func() error) (uint32, error) {
+func (ls *LuaString) hashWithCancel(s *State, cancelFn func() error) (uint32, error) {
 	if ls.IsShort() {
 		return ls.Hash, nil
 	}
-	if h := atomic.LoadUint32(&ls.Hash); h != 0 {
+	if ls.IsFixed() {
+		if ls.Hash != 0 && (s == nil || s.intern.seed == s.intern.frozenSeed()) {
+			return ls.Hash, nil
+		}
+		seed := globalStrSeed
+		if s != nil {
+			seed = s.intern.seed
+		}
+		h, err := hashStringWithCancel(ls.inlineStr(), seed, cancelFn)
+		if err != nil {
+			return 0, err
+		}
+		if s != nil && s.intern.bootstrapping {
+			ls.Hash = h
+		}
 		return h, nil
 	}
-	h, err := hashStringWithCancel(ls.Str(), globalStrSeed, cancelFn)
+	if ls.Hash != 0 {
+		return ls.Hash, nil
+	}
+	seed := globalStrSeed
+	if s != nil {
+		seed = s.intern.seed
+	}
+	h, err := hashStringWithCancel(s.StringOf(ls), seed, cancelFn)
 	if err != nil {
 		return 0, err
 	}
-	atomic.StoreUint32(&ls.Hash, h)
+	ls.Hash = h
 	return h, nil
 }
 
 func (s *State) ensureStrKeyHash(ls *LuaString) error {
-	if s == nil || ls == nil || ls.IsShort() || int(ls.Len) <= strHashCancelChunk || atomic.LoadUint32(&ls.Hash) != 0 {
+	if s == nil || ls == nil || ls.IsShort() || int(ls.Len) <= strHashCancelChunk {
+		return nil
+	}
+	if !ls.IsFixed() && ls.Hash != 0 {
+		return nil
+	}
+	if ls.IsFixed() && s.intern.seed == s.intern.frozenSeed() {
 		return nil
 	}
 	cancelFn := s.nativeCancelFunc()
 	if cancelFn == nil {
 		return nil
 	}
-	_, err := ls.hashWithCancel(cancelFn)
+	_, err := ls.hashWithCancel(s, cancelFn)
 	return err
 }
 
@@ -690,7 +815,7 @@ func (s *State) checkTableLongStrProbe(t *Table, ls *LuaString) error {
 	}
 	nodes := h.nodesSlice(s.arena)
 	mask := h.mask
-	idx := ls.hash() & mask
+	idx := ls.hash(s) & mask
 	for {
 		nd := &nodes[idx]
 		if nd.state == nodeEmpty {
@@ -739,17 +864,17 @@ func (s *State) ensureWriteStrKeyHash(t *Table, ls *LuaString, valNil bool) erro
 	return s.checkTableLongStrProbe(t, ls)
 }
 
-// lookupExistingShort returns an already-interned short *LuaString if present (without allocating).
-func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
-	if len(s) > maxShortStringLen {
-		return nil, false
-	}
+func (si *stringInterner) lookupShortWithHash(s string) (*LuaString, uint32, bool) {
 	h := hashString(s, si.seed)
-	if len(si.frozenBuckets) > 0 {
-		for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
-			ls := arena.AsSmall[LuaString](si.frozenArena, ref)
-			if ls.Hash == h && ls.Len == uint32(len(s)) && ls.Str() == s {
-				return ls, true
+	if sh := si.shared; sh != nil && len(sh.frozenBuckets) > 0 {
+		hf := h
+		if si.seed != sh.frozenSeed {
+			hf = hashString(s, sh.frozenSeed)
+		}
+		for ref := sh.frozenBuckets[hf&sh.frozenMask]; ref != arena.NullRef; {
+			ls := arena.AsSmall[LuaString](sh.frozenArena, ref)
+			if ls.Hash == hf && ls.Len == uint32(len(s)) && ls.inlineStr() == s {
+				return ls, hf, true
 			}
 			ref = ls.HNext
 		}
@@ -759,88 +884,71 @@ func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 		mask := uint32(len(si.buckets) - 1)
 		for ref := si.buckets[h&mask]; ref != arena.NullRef; {
 			ls := arena.AsSmall[LuaString](a, ref)
-			if ls.Hash == h && ls.Len == uint32(len(s)) && ls.Str() == s {
+			if ls.Hash == h && ls.Len == uint32(len(s)) && ls.inlineStr() == s {
 				if !si.bootstrapping && si.collector != nil && ls.hdr.IsDead(si.collector.OtherWhite()) {
 					// Resurrect dead-but-unswept short string during incremental sweep (lstring.c:internshrstr).
 					ls.hdr.SetWhite(si.collector.CurrentWhite())
 					ls.hdr.SetAge(arena.AgeNew)
 				}
-				return ls, true
+				return ls, h, true
 			}
 			ref = ls.HNext
 		}
 	}
-	return nil, false
+	return nil, h, false
 }
 
-// Intern returns a canonical *LuaString for short strings (<= 40 bytes) or allocates a long string
-// with lazy hashing inside the per-State noscan Arena (managed by State.collector).
-func (si *stringInterner) Intern(s string) *LuaString {
-	if len(s) <= maxShortStringLen {
-		h := hashString(s, si.seed)
-		if len(si.frozenBuckets) > 0 {
-			for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
-				ls := arena.AsSmall[LuaString](si.frozenArena, ref)
-				if ls.Hash == h && ls.Len == uint32(len(s)) && ls.Str() == s {
-					return ls
-				}
-				ref = ls.HNext
-			}
-		}
-		a := si.activeArena()
-		if len(si.buckets) > 0 && a != nil {
-			mask := uint32(len(si.buckets) - 1)
-			for ref := si.buckets[h&mask]; ref != arena.NullRef; {
-				ls := arena.AsSmall[LuaString](a, ref)
-				if ls.Hash == h && ls.Len == uint32(len(s)) && ls.Str() == s {
-					if !si.bootstrapping && si.collector != nil && ls.hdr.IsDead(si.collector.OtherWhite()) {
-						// Resurrect dead-but-unswept short string during incremental sweep (lstring.c:internshrstr).
-						ls.hdr.SetWhite(si.collector.CurrentWhite())
-						ls.hdr.SetAge(arena.AgeNew)
-					}
-					return ls
-				}
-				ref = ls.HNext
-			}
-		}
-		total := luaStringHeaderSize + len(s)
-		var (
-			ref arena.ObjRef
-			err error
-		)
-		if si.bootstrapping {
-			ref, err = si.bootArena.AllocGC(total, gcKindShortStr, arena.MarkWhite0)
-		} else {
-			ref, err = si.collector.Alloc(total, gcKindShortStr)
-		}
-		if err != nil {
-			panic(err)
-		}
-		ls := arena.AsSmall[LuaString](a, ref)
-		ls.ID = si.nextID
-		si.nextID++
-		ls.Hash = h
-		ls.Len = uint32(len(s))
-		ls.self = ref
-		if si.bootstrapping {
-			ls.hdr.Flags |= strFlagFixed
-			ls.hdr.Next = si.bootAll
-			si.bootAll = ref
-		}
-		if len(s) > 0 {
-			copy(a.Bytes(ref, total)[luaStringHeaderSize:], s)
-		}
-		if len(si.buckets) == 0 {
-			si.buckets = make([]arena.ObjRef, minStrBuckets)
-		} else if int(si.nuse) >= len(si.buckets) {
-			si.resizeBuckets(len(si.buckets) * 2)
-		}
-		idx := h & uint32(len(si.buckets)-1)
-		ls.HNext = si.buckets[idx]
-		si.buckets[idx] = ref
-		si.nuse++
-		return ls
+// lookupExistingShort returns an already-interned short *LuaString if present (without allocating).
+func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
+	if len(s) > maxShortStringLen {
+		return nil, false
 	}
+	ls, _, ok := si.lookupShortWithHash(s)
+	return ls, ok
+}
+
+func (si *stringInterner) allocShortWithHash(s string, h uint32) *LuaString {
+	a := si.activeArena()
+	total := luaStringHeaderSize + len(s)
+	var (
+		ref arena.ObjRef
+		err error
+	)
+	if si.bootstrapping {
+		ref, err = si.bootArena.AllocGC(total, gcKindShortStr, arena.MarkWhite0)
+	} else {
+		ref, err = si.collector.Alloc(total, gcKindShortStr)
+	}
+	if err != nil {
+		panic(err)
+	}
+	ls := arena.AsSmall[LuaString](a, ref)
+	ls.ID = si.nextID
+	si.nextID++
+	ls.Hash = h
+	ls.Len = uint32(len(s))
+	ls.self = ref
+	if si.bootstrapping {
+		ls.hdr.Flags |= strFlagFixed
+		ls.hdr.Next = si.bootAll
+		si.bootAll = ref
+	}
+	if len(s) > 0 {
+		copy(a.Bytes(ref, total)[luaStringHeaderSize:], s)
+	}
+	if len(si.buckets) == 0 {
+		si.buckets = make([]arena.ObjRef, minStrBuckets)
+	} else if int(si.nuse) >= len(si.buckets) {
+		si.resizeBuckets(len(si.buckets) * 2)
+	}
+	idx := h & uint32(len(si.buckets)-1)
+	ls.HNext = si.buckets[idx]
+	si.buckets[idx] = ref
+	si.nuse++
+	return ls
+}
+
+func (si *stringInterner) allocLongString(s string) (*LuaString, error) {
 	total := luaStringHeaderSize + len(s)
 	a := si.activeArena()
 	var (
@@ -853,7 +961,7 @@ func (si *stringInterner) Intern(s string) *LuaString {
 		ref, err = si.collector.Alloc(total, gcKindLongStr)
 	}
 	if err != nil {
-		return newTransientLongString(s)
+		return nil, err
 	}
 	ls := arena.AsFast[LuaString](a, ref)
 	ls.Len = uint32(len(s))
@@ -866,5 +974,347 @@ func (si *stringInterner) Intern(s string) *LuaString {
 	if len(s) > 0 {
 		copy(a.Bytes(ref, total)[luaStringHeaderSize:], s)
 	}
+	return ls, nil
+}
+
+func (si *stringInterner) allocLongBytes(b []byte) (*LuaString, error) {
+	total := luaStringHeaderSize + len(b)
+	a := si.activeArena()
+	var (
+		ref arena.ObjRef
+		err error
+	)
+	if si.bootstrapping {
+		ref, err = si.bootArena.AllocGC(total, gcKindLongStr, arena.MarkWhite0)
+	} else {
+		ref, err = si.collector.Alloc(total, gcKindLongStr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	ls := arena.AsFast[LuaString](a, ref)
+	ls.Len = uint32(len(b))
+	ls.self = ref
+	if si.bootstrapping {
+		ls.hdr.Flags |= strFlagFixed
+		ls.hdr.Next = si.bootAll
+		si.bootAll = ref
+	}
+	if len(b) > 0 {
+		copy(a.Bytes(ref, total)[luaStringHeaderSize:], b)
+	}
+	return ls, nil
+}
+
+// Intern returns a canonical *LuaString for short strings (<= 40 bytes) or allocates a long string
+// with lazy hashing inside the per-State noscan Arena (managed by State.collector).
+func (si *stringInterner) Intern(s string) *LuaString {
+	if len(s) <= maxShortStringLen {
+		if ls, h, ok := si.lookupShortWithHash(s); ok {
+			return ls
+		} else {
+			return si.allocShortWithHash(s, h)
+		}
+	}
+	ls, err := si.allocLongString(s)
+	if err != nil {
+		panic(err)
+	}
 	return ls
+}
+
+// SetSeed updates this State's per-State string hash seed, rehashing dynamic short strings,
+// invalidating cached dynamic long-string hashes, and rehashing live tables with string keys.
+func (s *State) SetSeed(seed uint32) {
+	if seed == 0 {
+		seed = 0x9e3779b9
+	}
+	if s.intern.seed == seed {
+		return
+	}
+	s.intern.seed = seed
+	if s.intern.bootstrapping && s.intern.shared != nil {
+		s.intern.shared.frozenSeed = seed
+	}
+	// Recompute dynamic short-string hashes and rebucket si.buckets.
+	a := s.intern.activeArena()
+	if len(s.intern.buckets) > 0 && a != nil {
+		nb := make([]arena.ObjRef, len(s.intern.buckets))
+		mask := uint32(len(nb) - 1)
+		for _, head := range s.intern.buckets {
+			for ref := head; ref != arena.NullRef; {
+				ls := arena.AsSmall[LuaString](a, ref)
+				next := ls.HNext
+				h := hashString(ls.inlineStr(), seed)
+				ls.Hash = h
+				idx := h & mask
+				ls.HNext = nb[idx]
+				nb[idx] = ref
+				ref = next
+			}
+		}
+		s.intern.buckets = nb
+	}
+	// Invalidate cached dynamic long-string hashes so they recompute under the new seed.
+	if s.collector != nil && s.arena != nil {
+		s.collector.ForEachAllGC(func(ref arena.ObjRef) {
+			hdr := s.arena.Header(ref)
+			if hdr.Kind == gcKindLongStr && hdr.Flags&strFlagFixed == 0 {
+				arena.AsFast[LuaString](s.arena, ref).Hash = 0
+			}
+		})
+	}
+	// Rehash live tables whose hash parts may contain string keys hashed under the old seed.
+	for _, tref := range s.hashedTables {
+		if tref != arena.NullRef && s.arena.IsLive(tref) && s.arena.Header(tref).Kind == gcKindTable {
+			arena.AsSmall[Table](s.arena, tref).rehashForSeed(s)
+		}
+	}
+}
+
+// TryIntern interns or wraps str as a *LuaString after checking newly allocated string
+// storage against the State's memory limit and AllocHook (single-hash on short-string miss).
+func (s *State) TryIntern(str string) (*LuaString, error) {
+	if len(str) <= maxShortStringLen {
+		ls, h, ok := s.intern.lookupShortWithHash(str)
+		if ok {
+			return ls, nil
+		}
+		if s.memCtrl {
+			need := int64(len(str)) + int64(luaStringHeaderSize)
+			// Guard against str aliasing an unrooted Arena slot that emergency GC might sweep.
+			var buf [maxShortStringLen]byte
+			copy(buf[:], str)
+			safeStr := unsafe.String(&buf[0], len(str))
+			if err := s.checkMem(need); err != nil {
+				return nil, err
+			}
+			// Re-check in case emergency GC altered buckets or resurrected an entry.
+			if ls2, h2, ok2 := s.intern.lookupShortWithHash(safeStr); ok2 {
+				return ls2, nil
+			} else {
+				return s.intern.allocShortWithHash(safeStr, h2), nil
+			}
+		}
+		return s.intern.allocShortWithHash(str, h), nil
+	}
+	if s.memCtrl {
+		need := int64(len(str)) + int64(luaStringHeaderSize)
+		if s.memLimit > 0 && s.MemoryUsage()+need > s.memLimit || (s.ext != nil && s.ext.allocHook != nil) {
+			str = strings.Clone(str)
+		}
+		if err := s.checkMem(need); err != nil {
+			return nil, err
+		}
+	}
+	ls, err := s.intern.allocLongString(str)
+	if err != nil {
+		return nil, s.memError()
+	}
+	return ls, nil
+}
+
+// TryInternBytes interns or wraps b as a *LuaString without allocating a temporary Go string.
+func (s *State) TryInternBytes(b []byte) (*LuaString, error) {
+	if len(b) <= maxShortStringLen {
+		var buf [maxShortStringLen]byte
+		copy(buf[:], b)
+		str := unsafe.String(&buf[0], len(b))
+		ls, h, ok := s.intern.lookupShortWithHash(str)
+		if ok {
+			return ls, nil
+		}
+		if s.memCtrl {
+			need := int64(len(b)) + int64(luaStringHeaderSize)
+			if err := s.checkMem(need); err != nil {
+				return nil, err
+			}
+			if ls2, h2, ok2 := s.intern.lookupShortWithHash(str); ok2 {
+				return ls2, nil
+			} else {
+				return s.intern.allocShortWithHash(str, h2), nil
+			}
+		}
+		return s.intern.allocShortWithHash(str, h), nil
+	}
+	if s.memCtrl {
+		need := int64(len(b)) + int64(luaStringHeaderSize)
+		if err := s.checkMem(need); err != nil {
+			return nil, err
+		}
+	}
+	ls, err := s.intern.allocLongBytes(b)
+	if err != nil {
+		return nil, s.memError()
+	}
+	return ls, nil
+}
+
+// TryExternalString creates a Lua string backed by buf (matching lua_pushexternalstring).
+// Short strings (len <= 40) are interned immediately and release (if non-nil) is invoked
+// exactly once before returning, even on OOM. Long strings (len > 40) reference buf with
+// zero copy inside this State's per-State external string table and invoke release once
+// when swept by GC or when the State closes.
+func (s *State) TryExternalString(buf []byte, release func()) (Value, error) {
+	if len(buf) <= maxShortStringLen {
+		ls, err := s.TryInternBytes(buf)
+		if release != nil {
+			release()
+		}
+		if err != nil {
+			return NilValue(), err
+		}
+		return StringValue(ls), nil
+	}
+	var charged int64
+	if release != nil {
+		charged = int64(len(buf))
+	}
+	need := int64(luaStringHeaderSize) + charged
+	if s.memCtrl {
+		if err := s.checkMem(need); err != nil {
+			if release != nil {
+				release()
+			}
+			return NilValue(), err
+		}
+	}
+	ref, err := s.collector.Alloc(luaStringHeaderSize, gcKindLongStr)
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		return NilValue(), s.memError()
+	}
+	ls := arena.AsSmall[LuaString](s.arena, ref)
+	str := unsafe.String(unsafe.SliceData(buf), len(buf))
+	slot := s.allocExtStr(str, release, charged)
+	ls.ID = uint64(slot)
+	ls.Len = uint32(len(buf))
+	ls.self = ref
+	ls.hdr.Flags |= strFlagExternal
+	if charged > 0 {
+		ls.hdr.Flags |= strFlagExtOwned
+		s.extraMemBytes += charged
+		s.collector.AddDebt(charged)
+	}
+	return StringValue(ls), nil
+}
+
+// TryExternalStringPrecharged transfers ownership of buf (len > 40) whose capacity
+// (precharged bytes) is already accounted in State.extraMemBytes, with zero extra charge
+// and zero release closure allocation (used by Buffer.Result).
+func (s *State) TryExternalStringPrecharged(buf []byte, precharged int64) (Value, error) {
+	if len(buf) <= maxShortStringLen {
+		ls, err := s.TryInternBytes(buf)
+		if err != nil {
+			return NilValue(), err
+		}
+		return StringValue(ls), nil
+	}
+	if s.memCtrl {
+		if err := s.checkMem(int64(luaStringHeaderSize)); err != nil {
+			return NilValue(), err
+		}
+	}
+	ref, err := s.collector.Alloc(luaStringHeaderSize, gcKindLongStr)
+	if err != nil {
+		return NilValue(), s.memError()
+	}
+	ls := arena.AsSmall[LuaString](s.arena, ref)
+	str := unsafe.String(unsafe.SliceData(buf), len(buf))
+	slot := s.allocExtStr(str, nil, precharged)
+	ls.ID = uint64(slot)
+	ls.Len = uint32(len(buf))
+	ls.self = ref
+	ls.hdr.Flags |= strFlagExternal
+	if precharged > 0 {
+		ls.hdr.Flags |= strFlagExtOwned
+		s.collector.AddDebt(precharged)
+	}
+	return StringValue(ls), nil
+}
+
+// TryExternalStringReadOnly creates a Lua string backed by an immutable Go string.
+// Short strings (len <= 40) are interned immediately and release (if non-nil) is invoked
+// exactly once before returning. Long strings (len > 40) reference str with zero copy.
+func (s *State) TryExternalStringReadOnly(str string, release func()) (Value, error) {
+	if len(str) <= maxShortStringLen {
+		ls, err := s.TryIntern(str)
+		if release != nil {
+			release()
+		}
+		if err != nil {
+			return NilValue(), err
+		}
+		return StringValue(ls), nil
+	}
+	var charged int64
+	if release != nil {
+		charged = int64(len(str))
+	}
+	need := int64(luaStringHeaderSize) + charged
+	if s.memCtrl {
+		if err := s.checkMem(need); err != nil {
+			if release != nil {
+				release()
+			}
+			return NilValue(), err
+		}
+	}
+	ref, err := s.collector.Alloc(luaStringHeaderSize, gcKindLongStr)
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		return NilValue(), s.memError()
+	}
+	ls := arena.AsSmall[LuaString](s.arena, ref)
+	slot := s.allocExtStr(str, release, charged)
+	ls.ID = uint64(slot)
+	ls.Len = uint32(len(str))
+	ls.self = ref
+	ls.hdr.Flags |= strFlagExternal | strFlagExtReadOnly
+	if charged > 0 {
+		ls.hdr.Flags |= strFlagExtOwned
+		s.extraMemBytes += charged
+		s.collector.AddDebt(charged)
+	}
+	return StringValue(ls), nil
+}
+
+func (s *State) allocExtStr(str string, release func(), charged int64) uint32 {
+	ext := s.ensureExt()
+	if len(ext.extStrs) == 0 {
+		ext.extStrs = make([]extStrEntry, 1, 8) // slot 0 unused sentinel
+	}
+	if n := len(ext.extStrFree); n > 0 {
+		slot := ext.extStrFree[n-1]
+		ext.extStrFree = ext.extStrFree[:n-1]
+		ext.extStrs[slot] = extStrEntry{str: str, release: release, charged: charged}
+		return slot
+	}
+	slot := uint32(len(ext.extStrs))
+	ext.extStrs = append(ext.extStrs, extStrEntry{str: str, release: release, charged: charged})
+	return slot
+}
+
+func (s *State) freeExternalString(ls *LuaString) {
+	if s == nil || s.ext == nil || ls == nil {
+		return
+	}
+	slot := uint32(ls.ID)
+	if slot == 0 || int(slot) >= len(s.ext.extStrs) {
+		return
+	}
+	entry := s.ext.extStrs[slot]
+	s.ext.extStrs[slot] = extStrEntry{}
+	ls.ID = 0
+	s.ext.extStrFree = append(s.ext.extStrFree, slot)
+	if entry.charged > 0 {
+		s.subExtraMem(entry.charged)
+	}
+	if entry.release != nil {
+		entry.release()
+	}
 }

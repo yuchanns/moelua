@@ -39,7 +39,8 @@ func (g *gcClient) CheckSizes(c *arena.Collector)                      { (*State
 func (g *gcClient) CancelCheck() error                                 { return (*State)(g).gcCancelCheck() }
 
 func (s *State) initCollector() {
-	s.collector = arena.NewCollectorClient(s.arena, (*gcClient)(s))
+	s.collectorVal.InitClient(s.arena, (*gcClient)(s))
+	s.collector = &s.collectorVal
 	s.intern.arena = s.arena
 	s.intern.collector = s.collector
 }
@@ -132,6 +133,9 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		if u.gcRefsRef != arena.NullRef {
 			total += int64(a.SlotSize(u.gcRefsRef))
 		}
+		if u.bytesRef != arena.NullRef {
+			total += int64(a.SlotSize(u.bytesRef))
+		}
 		return total
 	case gcKindThread:
 		th := arena.AsSmall[Thread](a, ref)
@@ -217,12 +221,24 @@ func (s *State) gcMarkRoots(c *arena.Collector) {
 	if s.curRef != arena.NullRef && s.curRef != s.mainThreadRef {
 		c.MarkObject(s.curRef)
 	}
-	for _, v := range s.pinnedRefs {
-		s.markValue(c, v)
+	if s.ext != nil && s.ext.pinnedLive > 0 {
+		for i := 1; i < len(s.ext.pinned); i++ {
+			if slot := &s.ext.pinned[i]; slot.live {
+				s.markValue(c, slot.val)
+			}
+		}
 	}
-	for _, ref := range s.tempRoots {
-		if ref != arena.NullRef {
-			c.MarkObject(ref)
+	if s.tempRootsLen > 0 {
+		n := min(s.tempRootsLen, len(s.tempRootsBuf))
+		for i := range n {
+			if ref := s.tempRootsBuf[i]; ref != arena.NullRef {
+				c.MarkObject(ref)
+			}
+		}
+		for _, ref := range s.tempRootsOverflow {
+			if ref != arena.NullRef {
+				c.MarkObject(ref)
+			}
 		}
 	}
 }
@@ -257,11 +273,11 @@ func (s *State) weakModeOf(t *Table) (weakK, weakV bool) {
 		return false, false
 	}
 	mt := arena.AsSmall[Table](s.arena, t.metaRef)
-	mv := mt.RawGetStr(s, s.intern.tms[TMMode])
+	mv := mt.RawGetStr(s, s.intern.tm(TMMode))
 	if !mv.IsString() {
 		return false, false
 	}
-	ms := s.asString(mv).Str()
+	ms := s.strOf(mv)
 	cancelFn := s.nativeCancelFunc()
 	if nul, err := indexByteWithCancel(ms, 0, cancelFn); err != nil {
 		return false, false
@@ -1069,6 +1085,10 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		s.intern.unlinkBucket(ref, ls.Hash)
 		a.Free(ref)
 	case gcKindLongStr:
+		ls := arena.AsFast[LuaString](a, ref)
+		if ls.hdr.Flags&strFlagExternal != 0 {
+			s.freeExternalString(ls)
+		}
 		a.Free(ref)
 	case gcKindTable:
 		t := arena.AsSmall[Table](a, ref)
@@ -1131,14 +1151,19 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		if u.gcRefsRef != arena.NullRef {
 			a.Free(u.gcRefsRef)
 		}
+		if u.bytesRef != arena.NullRef {
+			a.Free(u.bytesRef)
+		}
 		if u.dataRef != arena.NullGoHandle && s.goRefs != nil {
-			if lf, ok := s.goRefs.GetAs[*luaFile](u.dataRef); ok && lf != nil && !lf.closed {
-				if !lf.isStd {
-					if freed := lf.memBytes(); freed > 0 {
-						s.subExtraMem(freed)
+			if u.hdr.Flags&udFlagFile != 0 {
+				if lf, ok := s.goRefs.GetAs[*luaFile](u.dataRef); ok && lf != nil && !lf.closed {
+					if !lf.isStd {
+						if freed := lf.memBytes(); freed > 0 {
+							s.subExtraMem(freed)
+						}
+					} else if lf.w != nil {
+						s.subExtraMem(int64(lf.w.Size()))
 					}
-				} else if lf.w != nil {
-					s.subExtraMem(int64(lf.w.Size()))
 				}
 			}
 			s.goRefs.Free(u.dataRef)
@@ -1146,6 +1171,14 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		a.Free(ref)
 	case gcKindThread:
 		th := arena.AsSmall[Thread](a, ref)
+		if th.uncaughtErrRef != arena.NullGoHandle && s.goRefs != nil {
+			s.goRefs.Free(th.uncaughtErrRef)
+			th.uncaughtErrRef = arena.NullGoHandle
+		}
+		if th.hostHookRef != arena.NullGoHandle && s.goRefs != nil {
+			s.goRefs.Free(th.hostHookRef)
+			th.hostHookRef = arena.NullGoHandle
+		}
 		if th.stackRef != arena.NullRef {
 			a.Free(th.stackRef)
 		}
@@ -1163,13 +1196,6 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		}
 		if th.syncCloseRef != arena.NullRef {
 			a.Free(th.syncCloseRef)
-		}
-		if th.uncaughtErrRef != arena.NullGoHandle && s.goRefs != nil {
-			s.goRefs.Free(th.uncaughtErrRef)
-		}
-		if th.hostHookRef != arena.NullGoHandle && s.goRefs != nil {
-			s.goRefs.Free(th.hostHookRef)
-			th.hostHookRef = arena.NullGoHandle
 		}
 		if len(s.deferredStackFrees) > 0 {
 			keep := s.deferredStackFrees[:0]
@@ -1242,7 +1268,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 	if mt == nil {
 		return
 	}
-	tm := mt.RawGetStr(s, s.intern.tms[TMGC])
+	tm := mt.RawGetStr(s, s.intern.tm(TMGC))
 	if tm.IsNil() {
 		return
 	}
@@ -1270,7 +1296,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 		var le *LuaError
 		if errors.As(err, &le) {
 			if le.Val.IsString() {
-				if werr := s.emitWarningParts("error in __gc (", s.asString(le.Val).Str(), ")"); werr != nil {
+				if werr := s.emitWarningParts("error in __gc (", s.strOf(le.Val), ")"); werr != nil {
 					s.abortErr = werr
 					return
 				}
@@ -1335,7 +1361,7 @@ func (s *State) registerFinalizable(ref arena.ObjRef, mt *Table) {
 	if ref == arena.NullRef || mt == nil || s.collector == nil || s.collector.IsClosing() {
 		return
 	}
-	if mt.RawGetStr(s, s.intern.tms[TMGC]).IsNil() {
+	if mt.RawGetStr(s, s.intern.tm(TMGC)).IsNil() {
 		return
 	}
 	s.collector.RegisterFinalizer(ref)
@@ -1345,34 +1371,89 @@ func (s *State) registerWeakCandidate(t, mt *Table) {
 	if mt == nil {
 		return
 	}
-	if !mt.RawGetStr(s, s.intern.tms[TMMode]).IsNil() {
+	if !mt.RawGetStr(s, s.intern.tm(TMMode)).IsNil() {
 		t.hdr.Flags |= tblFlagGCWeakCand
 	}
 }
 
-// Ref pins a Lua Value so Lua's Arena GC keeps it reachable from the Go host (like luaL_ref).
-func (s *State) Ref(v Value) int {
-	if s.pinnedRefs == nil {
-		s.pinnedRefs = make(map[int]Value)
+// Pin anchors v as a live GC root in a flat noscan generational slot table and returns (slot, gen).
+func (s *State) Pin(v Value) (slot, gen uint32) {
+	if v.IsNone() {
+		v = NilValue()
 	}
-	if s.nextRefID <= 0 {
-		s.nextRefID = 1
+	ext := s.ensureExt()
+	if len(ext.pinned) == 0 {
+		ext.pinned = make([]pinnedSlot, 1, 8) // slot 0 unused sentinel
 	}
-	id := s.nextRefID
-	s.nextRefID++
-	s.pinnedRefs[id] = v
-	return id
+	if ext.pinnedFree != 0 {
+		idx := ext.pinnedFree
+		ps := &ext.pinned[idx]
+		ext.pinnedFree = ps.nextFree
+		ps.nextFree = 0
+		ps.val = v
+		ps.live = true
+		ext.pinnedLive++
+		return idx, ps.gen
+	}
+	idx := uint32(len(ext.pinned))
+	ext.pinned = append(ext.pinned, pinnedSlot{val: v, gen: 1, live: true})
+	ext.pinnedLive++
+	return idx, 1
 }
 
-// Unref releases a host-pinned reference.
+// Unpin releases a slot pinned via Pin. Idempotent and safe against stale generations.
+func (s *State) Unpin(slot, gen uint32) {
+	if s.ext == nil || slot == 0 || int(slot) >= len(s.ext.pinned) {
+		return
+	}
+	ps := &s.ext.pinned[slot]
+	if !ps.live || ps.gen != gen {
+		return
+	}
+	ps.val = NilValue()
+	ps.live = false
+	ps.gen++
+	if ps.gen == 0 {
+		ps.gen = 1
+	}
+	ps.nextFree = s.ext.pinnedFree
+	s.ext.pinnedFree = slot
+	s.ext.pinnedLive--
+}
+
+func (s *State) pinnedCount() int {
+	if s.ext == nil {
+		return 0
+	}
+	return s.ext.pinnedLive
+}
+
+// Ref pins a Lua Value so Lua's Arena GC keeps it reachable from the Go host (like luaL_ref).
+func (s *State) Ref(v Value) int {
+	slot, gen := s.Pin(v)
+	return int(slot) | int(gen&0x7F)<<24
+}
+
+// Unref releases a host-pinned reference created by Ref.
 func (s *State) Unref(id int) {
-	delete(s.pinnedRefs, id)
+	if id <= 0 || s.ext == nil {
+		return
+	}
+	slot := uint32(id) & 0x00FFFFFF
+	if slot == 0 || int(slot) >= len(s.ext.pinned) {
+		return
+	}
+	ps := &s.ext.pinned[slot]
+	if !ps.live || (ps.gen&0x7F) != (uint32(id)>>24)&0x7F {
+		return
+	}
+	s.Unpin(slot, ps.gen)
 }
 
 // PinTempMark returns the current depth of the transient GC root stack.
 // Pair with UnpinTemp(mark) to release any roots pushed via PinTemp.
 func (s *State) PinTempMark() int {
-	return len(s.tempRoots)
+	return s.tempRootsLen
 }
 
 // PinTemp pushes a GC-managed Value onto the linear transient root stack so an emergency
@@ -1386,22 +1467,29 @@ func (s *State) PinTemp(v Value) {
 	if ref == arena.NullRef {
 		return
 	}
-	if s.tempRoots == nil {
-		s.tempRoots = s.tempRootsBuf[:0]
+	if s.tempRootsLen < len(s.tempRootsBuf) {
+		s.tempRootsBuf[s.tempRootsLen] = ref
+	} else {
+		s.tempRootsOverflow = append(s.tempRootsOverflow, ref)
 	}
-	s.tempRoots = append(s.tempRoots, ref)
+	s.tempRootsLen++
 }
 
 // UnpinTemp restores the transient GC root stack to mark.
 func (s *State) UnpinTemp(mark int) {
-	if mark < 0 || mark >= len(s.tempRoots) {
+	if mark < 0 || mark >= s.tempRootsLen {
 		return
 	}
-	if mark == 0 && cap(s.tempRoots) > 64 {
-		s.tempRoots = s.tempRootsBuf[:0]
-		return
+	if mark <= len(s.tempRootsBuf) {
+		if cap(s.tempRootsOverflow) > 64 {
+			s.tempRootsOverflow = nil
+		} else {
+			s.tempRootsOverflow = s.tempRootsOverflow[:0]
+		}
+	} else {
+		s.tempRootsOverflow = s.tempRootsOverflow[:mark-len(s.tempRootsBuf)]
 	}
-	s.tempRoots = s.tempRoots[:mark]
+	s.tempRootsLen = mark
 }
 
 // CollectFull executes a complete PUC-Rio Lua 5.5.1 GC cycle (exact lgc.c atomic() 6-step order)
@@ -1438,39 +1526,55 @@ func (s *State) collectEmergency() {
 // __gc finalizers in strict LIFO order regardless of reachability (matching lua_close),
 // flushes/closes all open files, clears GoRefs, and releases all Arena pages back to Go.
 func (s *State) Close() {
+	_ = s.CloseWithError()
+}
+
+// CloseWithError closes the State like Close and returns the last error (if any) from
+// flushing/closing open file handles or main-thread <close> variables. Idempotent.
+func (s *State) CloseWithError() error {
 	if s.collector == nil {
-		s.closeOpenFiles()
-		return
+		return s.closeOpenFilesWithErr()
 	}
+	var closeErr error
 	wasInFin := s.collector.InFinalizer()
 	if !s.collector.IsClosing() {
 		if mt := s.mainThread(); mt != nil {
 			mt.nframe = 0
 			mt.nny++
-			_, _, _ = mt.closeAllSync(s, 0, NilValue(), false)
+			errVal, _, raised := mt.closeAllSync(s, 0, NilValue(), false)
 			mt.nny--
+			if raised {
+				closeErr = s.materializeLuaError(&LuaError{Val: errVal, Kind: ErrRun})
+			}
 		}
 	}
 	s.collector.FreeAll()
-	s.closeOpenFiles()
+	if ferr := s.closeOpenFilesWithErr(); ferr != nil && closeErr == nil {
+		closeErr = ferr
+	}
 	if !wasInFin {
 		s.closeJIT()
-		s.pinnedRefs = nil
-		s.tempRoots = nil
+		s.tempRootsLen = 0
+		s.tempRootsOverflow = nil
 		s.hashedTables = nil
 		s.twups = nil
 		s.deferredStackFrees = nil
 		s.protos = nil
 		s.freeProtoIDs = nil
-		if s.goRefs != nil {
-			s.goRefs.ClearAll()
-		}
+		s.goRefsVal.Clear()
+		s.goRefs = nil
+		s.collectorVal.ReleaseWorklists()
+		s.collector = nil
 		s.intern.Close()
+		s.shapes.Close()
 		if s.arena != nil {
 			s.arena.Close()
+			s.arena = nil
 		}
-		s.collector = nil
+		s.ext = nil
+		s.memCtrl = false
 	}
+	return closeErr
 }
 
 var gcParamNames = map[string]int{
@@ -1488,7 +1592,7 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		if !args[0].IsString() {
 			return nil, fmt.Errorf("bad argument #1 to 'collectgarbage' (string expected, got %s)", s.objTypeName(args[0]))
 		}
-		opt = s.asString(args[0]).Str()
+		opt = s.strOf(args[0])
 	}
 	inFin := s.collector.InFinalizer()
 	switch opt {
@@ -1581,7 +1685,7 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			}
 			return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (string expected, got %s)", got)
 		}
-		name := s.asString(args[1]).Str()
+		name := s.strOf(args[1])
 		idx, ok := gcParamNames[name]
 		if !ok {
 			return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (invalid option '%s')", name)

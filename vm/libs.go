@@ -162,7 +162,7 @@ func (s *State) unpinRuntime(id int) {
 }
 
 func (s *State) newLibTable(nseq, nrec int) *Table {
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		t, err := s.TryNewTable(nseq, nrec)
 		if err != nil {
 			s.memExceeded = true
@@ -216,35 +216,12 @@ func (s *State) lookupLoadedLib(name string) Value {
 	if reg == nil {
 		return NilValue()
 	}
-	loadedKey, ok := s.LookupString("_LOADED")
-	if !ok {
-		return NilValue()
-	}
-	lv := reg.RawGetStr(s, loadedKey)
+	lv := reg.RawGetGoString(s, "_LOADED")
 	if !lv.IsTable() {
 		return NilValue()
 	}
-	nameKey, ok := s.LookupString(name)
-	if !ok {
-		return NilValue()
-	}
-	return s.asTable(lv).RawGetStr(s, nameKey)
+	return s.asTable(lv).RawGetGoString(s, name)
 }
-
-var (
-	stdPreloadBase        = &NativeFunc{Name: "luaopen_base", Fn: nativePreloadBase}
-	stdPreloadBaseFull    = &NativeFunc{Name: "luaopen_base", Fn: nativePreloadBaseFull}
-	stdPreloadPackage     = &NativeFunc{Name: "luaopen_package", Fn: nativePreloadPackage}
-	stdPreloadPackageSafe = &NativeFunc{Name: "luaopen_package", Fn: nativePreloadPackageSafe}
-	stdPreloadCoroutine   = &NativeFunc{Name: "luaopen_coroutine", Fn: nativePreloadCoroutine}
-	stdPreloadString      = &NativeFunc{Name: "luaopen_string", Fn: nativePreloadString}
-	stdPreloadUTF8        = &NativeFunc{Name: "luaopen_utf8", Fn: nativePreloadUTF8}
-	stdPreloadTable       = &NativeFunc{Name: "luaopen_table", Fn: nativePreloadTable}
-	stdPreloadMath        = &NativeFunc{Name: "luaopen_math", Fn: nativePreloadMath}
-	stdPreloadIO          = &NativeFunc{Name: "luaopen_io", Fn: nativePreloadIO}
-	stdPreloadOS          = &NativeFunc{Name: "luaopen_os", Fn: nativePreloadOS}
-	stdPreloadDebug       = &NativeFunc{Name: "luaopen_debug", Fn: nativePreloadDebug}
-)
 
 func nativePreloadBase(s *State, _ []Value) ([]Value, error) {
 	if s.openedLibs&LibBase == 0 {
@@ -386,7 +363,7 @@ func (s *State) PreloadLibs(mask LibMask) {
 		return
 	}
 	set := func(name string, nf *NativeFunc) {
-		preload.RawSetStr(s, s.intern.Intern(name), s.allocStaticNative(nf))
+		preload.RawSetStr(s, s.intern.Intern(name), staticNativeValue(nf.staticIdx))
 	}
 	if toPreload&LibBase != 0 {
 		if mask&LibBaseFile != 0 {
@@ -429,6 +406,9 @@ func (s *State) PreloadLibs(mask LibMask) {
 }
 
 func (s *State) isNoEnv() bool {
+	if s.noEnv {
+		return true
+	}
 	reg := s.registry()
 	if reg == nil {
 		return false
@@ -546,36 +526,35 @@ func (s *State) initBaseLib() {
 	s.SetGlobal("_G", TableValue(env))
 	s.SetGlobal("_VERSION", StringValue(s.intern.Intern("Lua 5.5")))
 
-	s.registerFunc(env, "print", intrNone, nativePrint)
-	s.registerFunc(env, "assert", intrNone, nativeAssert)
-	s.registerFunc(env, "error", intrNone, nativeError)
-	s.registerFunc(env, "pcall", intrPCall, nativePCall)
-	s.registerFunc(env, "xpcall", intrXPCall, nativeXPCall)
-	s.registerFunc(env, "type", intrType, nativeType)
-	s.registerFunc(env, "tostring", intrNone, nativeToString)
-	s.registerFunc(env, "tonumber", intrNone, nativeToNumber)
-	s.registerFunc(env, "select", intrSelect, nativeSelect)
-	s.registerFunc(env, "rawget", intrRawGet, nativeRawGet)
-	s.registerFunc(env, "rawset", intrRawSet, nativeRawSet)
-	s.registerFunc(env, "rawequal", intrNone, nativeRawEqual)
-	s.registerFunc(env, "rawlen", intrRawLen, nativeRawLen)
-	s.registerFunc(env, "setmetatable", intrNone, nativeSetMetatable)
-	s.registerFunc(env, "getmetatable", intrNone, nativeGetMetatable)
-	s.registerFunc(env, "collectgarbage", intrNone, nativeCollectGarbage)
+	s.registerStdFunc(env, stdBuiltinPrint)
+	s.registerStdFunc(env, stdBuiltinAssert)
+	s.registerStdFunc(env, stdBuiltinError)
+	s.registerStdFunc(env, stdBuiltinPCall)
+	s.registerStdFunc(env, stdBuiltinXPCall)
+	s.registerStdFunc(env, stdBuiltinType)
+	s.registerStdFunc(env, stdBuiltinToString)
+	s.registerStdFunc(env, stdBuiltinToNumber)
+	s.registerStdFunc(env, stdBuiltinSelect)
+	s.registerStdFunc(env, stdBuiltinRawGet)
+	s.registerStdFunc(env, stdBuiltinRawSet)
+	s.registerStdFunc(env, stdBuiltinRawEqual)
+	s.registerStdFunc(env, stdBuiltinRawLen)
+	s.registerStdFunc(env, stdBuiltinSetMetatable)
+	s.registerStdFunc(env, stdBuiltinGetMetatable)
+	s.registerStdFunc(env, stdBuiltinCollectGarbage)
 
-	s.builtinNext = s.registerFunc(env, "next", intrNext, nativeNext)
-	s.builtinIPairsIter = lookupStaticNative(registerStaticNative(&NativeFunc{Name: "ipairs_iter", Fn: nativeIPairsIter, Intrinsic: intrIPairsIter}))
-	s.registerFunc(env, "pairs", intrPairs, nativePairs)
-	s.registerFunc(env, "ipairs", intrNone, nativeIPairs)
+	s.registerStdFunc(env, stdBuiltinNext)
+	s.registerStdFunc(env, stdBuiltinPairs)
+	s.registerStdFunc(env, stdBuiltinIPairs)
 
-	s.registerFunc(env, "warn", intrNone, nativeWarn)
-	s.registerFunc(env, "load", intrNone, nativeLoad)
+	s.registerStdFunc(env, stdBuiltinWarn)
+	s.registerStdFunc(env, stdBuiltinLoad)
 }
 
 func (s *State) initBaseFileLib() {
 	env := s.GlobalEnv()
-	s.registerFunc(env, "loadfile", intrNone, nativeLoadFile)
-	s.registerFunc(env, "dofile", intrDoFile, nativeDoFile)
+	s.registerStdFunc(env, stdBuiltinLoadFile)
+	s.registerStdFunc(env, stdBuiltinDoFile)
 }
 
 func (s *State) initMathLib() *Table {
@@ -589,31 +568,31 @@ func (s *State) initMathLib() *Table {
 	mathTbl.RawSetStr(s, s.intern.Intern("huge"), FloatValue(math.Inf(1)))
 	mathTbl.RawSetStr(s, s.intern.Intern("maxinteger"), IntValue(math.MaxInt64))
 	mathTbl.RawSetStr(s, s.intern.Intern("mininteger"), IntValue(math.MinInt64))
-	s.registerFunc(mathTbl, "floor", intrMathFloor, nativeMathFloor)
-	s.registerFunc(mathTbl, "ceil", intrMathCeil, nativeMathCeil)
-	s.registerFunc(mathTbl, "abs", intrMathAbs, nativeMathAbs)
-	s.registerFunc(mathTbl, "sqrt", intrMathSqrt, nativeMathSqrt)
-	s.registerFunc(mathTbl, "sin", intrMathSin, nativeMathSin)
-	s.registerFunc(mathTbl, "cos", intrMathCos, nativeMathCos)
-	s.registerFunc(mathTbl, "tan", intrNone, nativeMathUnaryFloat(math.Tan))
-	s.registerFunc(mathTbl, "asin", intrNone, nativeMathUnaryFloat(math.Asin))
-	s.registerFunc(mathTbl, "acos", intrNone, nativeMathUnaryFloat(math.Acos))
-	s.registerFunc(mathTbl, "atan", intrNone, nativeMathAtan)
-	s.registerFunc(mathTbl, "deg", intrNone, nativeMathUnaryFloat(func(x float64) float64 { return x * (180.0 / math.Pi) }))
-	s.registerFunc(mathTbl, "rad", intrNone, nativeMathUnaryFloat(func(x float64) float64 { return x * (math.Pi / 180.0) }))
-	s.registerFunc(mathTbl, "exp", intrNone, nativeMathUnaryFloat(math.Exp))
-	s.registerFunc(mathTbl, "log", intrNone, nativeMathLog)
-	s.registerFunc(mathTbl, "fmod", intrNone, nativeMathFmod)
-	s.registerFunc(mathTbl, "modf", intrNone, nativeMathModf)
-	s.registerFunc(mathTbl, "frexp", intrNone, nativeMathFrexp)
-	s.registerFunc(mathTbl, "ldexp", intrNone, nativeMathLdexp)
-	s.registerFunc(mathTbl, "min", intrMathMin, nativeMathMin)
-	s.registerFunc(mathTbl, "max", intrMathMax, nativeMathMax)
-	s.registerFunc(mathTbl, "tointeger", intrNone, nativeMathToInteger)
-	s.registerFunc(mathTbl, "type", intrNone, nativeMathType)
-	s.registerFunc(mathTbl, "ult", intrNone, nativeMathUlt)
-	s.registerFunc(mathTbl, "random", intrNone, nativeMathRandom)
-	s.registerFunc(mathTbl, "randomseed", intrNone, nativeMathRandomSeed)
+	s.registerStdFunc(mathTbl, stdBuiltinMathFloor)
+	s.registerStdFunc(mathTbl, stdBuiltinMathCeil)
+	s.registerStdFunc(mathTbl, stdBuiltinMathAbs)
+	s.registerStdFunc(mathTbl, stdBuiltinMathSqrt)
+	s.registerStdFunc(mathTbl, stdBuiltinMathSin)
+	s.registerStdFunc(mathTbl, stdBuiltinMathCos)
+	s.registerStdFunc(mathTbl, stdBuiltinMathTan)
+	s.registerStdFunc(mathTbl, stdBuiltinMathAsin)
+	s.registerStdFunc(mathTbl, stdBuiltinMathAcos)
+	s.registerStdFunc(mathTbl, stdBuiltinMathAtan)
+	s.registerStdFunc(mathTbl, stdBuiltinMathDeg)
+	s.registerStdFunc(mathTbl, stdBuiltinMathRad)
+	s.registerStdFunc(mathTbl, stdBuiltinMathExp)
+	s.registerStdFunc(mathTbl, stdBuiltinMathLog)
+	s.registerStdFunc(mathTbl, stdBuiltinMathFmod)
+	s.registerStdFunc(mathTbl, stdBuiltinMathModf)
+	s.registerStdFunc(mathTbl, stdBuiltinMathFrexp)
+	s.registerStdFunc(mathTbl, stdBuiltinMathLdexp)
+	s.registerStdFunc(mathTbl, stdBuiltinMathMin)
+	s.registerStdFunc(mathTbl, stdBuiltinMathMax)
+	s.registerStdFunc(mathTbl, stdBuiltinMathToInteger)
+	s.registerStdFunc(mathTbl, stdBuiltinMathType)
+	s.registerStdFunc(mathTbl, stdBuiltinMathUlt)
+	s.registerStdFunc(mathTbl, stdBuiltinMathRandom)
+	s.registerStdFunc(mathTbl, stdBuiltinMathRandomSeed)
 	return mathTbl
 }
 
@@ -624,14 +603,14 @@ func (s *State) initTableLib() *Table {
 	}
 	pin := s.pinRuntime(TableValue(tableTbl))
 	defer s.unpinRuntime(pin)
-	s.registerFunc(tableTbl, "create", intrNone, nativeTableCreate)
-	s.registerFunc(tableTbl, "insert", intrTableInsert, nativeTableInsert)
-	s.registerFunc(tableTbl, "remove", intrTableRemove, nativeTableRemove)
-	s.registerFunc(tableTbl, "concat", intrNone, nativeTableConcat)
-	s.registerFunc(tableTbl, "move", intrNone, nativeTableMove)
-	s.registerFunc(tableTbl, "pack", intrNone, nativeTablePack)
-	s.registerFunc(tableTbl, "unpack", intrNone, nativeTableUnpack)
-	s.registerFunc(tableTbl, "sort", intrNone, nativeTableSort)
+	s.registerStdFunc(tableTbl, stdBuiltinTableCreate)
+	s.registerStdFunc(tableTbl, stdBuiltinTableInsert)
+	s.registerStdFunc(tableTbl, stdBuiltinTableRemove)
+	s.registerStdFunc(tableTbl, stdBuiltinTableConcat)
+	s.registerStdFunc(tableTbl, stdBuiltinTableMove)
+	s.registerStdFunc(tableTbl, stdBuiltinTablePack)
+	s.registerStdFunc(tableTbl, stdBuiltinTableUnpack)
+	s.registerStdFunc(tableTbl, stdBuiltinTableSort)
 	return tableTbl
 }
 
@@ -643,23 +622,23 @@ func (s *State) initStringLib() *Table {
 	pinStr := s.pinRuntime(TableValue(strTbl))
 	defer s.unpinRuntime(pinStr)
 
-	s.registerFunc(strTbl, "len", intrStringLen, nativeStringLen)
-	s.registerFunc(strTbl, "byte", intrStringByte, nativeStringByte)
-	s.registerFunc(strTbl, "char", intrNone, nativeStringChar)
-	s.registerFunc(strTbl, "sub", intrNone, nativeStringSub)
-	s.registerFunc(strTbl, "rep", intrNone, nativeStringRep)
-	s.registerFunc(strTbl, "reverse", intrNone, nativeStringReverse)
-	s.registerFunc(strTbl, "lower", intrNone, nativeStringLower)
-	s.registerFunc(strTbl, "upper", intrNone, nativeStringUpper)
-	s.registerFunc(strTbl, "format", intrNone, nativeStringFormatStdlib)
-	s.registerFunc(strTbl, "find", intrNone, nativeStringFind)
-	s.registerFunc(strTbl, "match", intrNone, nativeStringMatch)
-	s.registerFunc(strTbl, "gmatch", intrNone, nativeStringGMatch)
-	s.registerFunc(strTbl, "gsub", intrNone, nativeStringGSub)
-	s.registerFunc(strTbl, "pack", intrNone, nativeStringPack)
-	s.registerFunc(strTbl, "unpack", intrNone, nativeStringUnpack)
-	s.registerFunc(strTbl, "packsize", intrNone, nativeStringPackSize)
-	s.registerFunc(strTbl, "dump", intrNone, nativeStringDump)
+	s.registerStdFunc(strTbl, stdBuiltinStringLen)
+	s.registerStdFunc(strTbl, stdBuiltinStringByte)
+	s.registerStdFunc(strTbl, stdBuiltinStringChar)
+	s.registerStdFunc(strTbl, stdBuiltinStringSub)
+	s.registerStdFunc(strTbl, stdBuiltinStringRep)
+	s.registerStdFunc(strTbl, stdBuiltinStringReverse)
+	s.registerStdFunc(strTbl, stdBuiltinStringLower)
+	s.registerStdFunc(strTbl, stdBuiltinStringUpper)
+	s.registerStdFunc(strTbl, stdBuiltinStringFormat)
+	s.registerStdFunc(strTbl, stdBuiltinStringFind)
+	s.registerStdFunc(strTbl, stdBuiltinStringMatch)
+	s.registerStdFunc(strTbl, stdBuiltinStringGMatch)
+	s.registerStdFunc(strTbl, stdBuiltinStringGSub)
+	s.registerStdFunc(strTbl, stdBuiltinStringPack)
+	s.registerStdFunc(strTbl, stdBuiltinStringUnpack)
+	s.registerStdFunc(strTbl, stdBuiltinStringPackSize)
+	s.registerStdFunc(strTbl, stdBuiltinStringDump)
 	if s.memExceeded {
 		return nil
 	}
@@ -670,7 +649,7 @@ func (s *State) initStringLib() *Table {
 	}
 	pinMeta := s.pinRuntime(TableValue(strMeta))
 	defer s.unpinRuntime(pinMeta)
-	strMeta.RawSetStr(s, s.intern.tms[TMIndex], TableValue(strTbl))
+	strMeta.RawSetStr(s, s.intern.tm(TMIndex), TableValue(strTbl))
 	if s.memExceeded {
 		return nil
 	}
@@ -691,13 +670,11 @@ func (s *State) initUTF8Lib() *Table {
 	pin := s.pinRuntime(TableValue(utf8Tbl))
 	defer s.unpinRuntime(pin)
 	utf8Tbl.RawSetStr(s, s.intern.Intern("charpattern"), StringValue(s.intern.Intern(luastdlib.CharPattern)))
-	s.registerFunc(utf8Tbl, "char", intrNone, nativeUTF8Char)
-	s.registerFunc(utf8Tbl, "codepoint", intrNone, nativeUTF8Codepoint)
-	s.registerFunc(utf8Tbl, "len", intrNone, nativeUTF8Len)
-	s.registerFunc(utf8Tbl, "codes", intrNone, nativeUTF8Codes)
-	s.registerFunc(utf8Tbl, "offset", intrNone, nativeUTF8Offset)
-	registerStaticNative(utf8CodesStrictIter)
-	registerStaticNative(utf8CodesLaxIter)
+	s.registerStdFunc(utf8Tbl, stdBuiltinUTF8Char)
+	s.registerStdFunc(utf8Tbl, stdBuiltinUTF8Codepoint)
+	s.registerStdFunc(utf8Tbl, stdBuiltinUTF8Len)
+	s.registerStdFunc(utf8Tbl, stdBuiltinUTF8Codes)
+	s.registerStdFunc(utf8Tbl, stdBuiltinUTF8Offset)
 	return utf8Tbl
 }
 
@@ -775,7 +752,7 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 		}
 		pinSearchers := s.pinRuntime(TableValue(searchers))
 		defer s.unpinRuntime(pinSearchers)
-		searchers.RawSetInt(s, 1, s.allocStaticNative(&NativeFunc{Name: "searcher_preload", Fn: nativeSearcherPreload}))
+		searchers.RawSetInt(s, 1, staticNativeValue(stdBuiltinSearcherPreload.staticIdx))
 		if !s.memExceeded {
 			pkg.RawSetStr(s, s.intern.Intern("searchers"), TableValue(searchers))
 		}
@@ -791,13 +768,13 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 		if !s.pkgAllowOS {
 			// Append OS searchers after preload (+ any host AddFS searchers already installed).
 			osStartIdx = searchers.Len(s) + 1
-			searchers.RawSetInt(s, osStartIdx, s.allocStaticNative(&NativeFunc{Name: "searcher_lua", Fn: nativeSearcherLua}))
-			searchers.RawSetInt(s, osStartIdx+1, s.allocStaticNative(&NativeFunc{Name: "searcher_c", Fn: nativeSearcherC}))
-			searchers.RawSetInt(s, osStartIdx+2, s.allocStaticNative(&NativeFunc{Name: "searcher_croot", Fn: nativeSearcherCroot}))
+			searchers.RawSetInt(s, osStartIdx, staticNativeValue(stdBuiltinSearcherLua.staticIdx))
+			searchers.RawSetInt(s, osStartIdx+1, staticNativeValue(stdBuiltinSearcherC.staticIdx))
+			searchers.RawSetInt(s, osStartIdx+2, staticNativeValue(stdBuiltinSearcherCRoot.staticIdx))
 			addedOS = true
 		}
-		s.registerFunc(pkg, "searchpath", intrNone, nativePackageSearchPath)
-		s.registerFunc(pkg, "loadlib", intrNone, nativePackageLoadLib)
+		s.registerStdFunc(pkg, stdBuiltinPackageSearchPath)
+		s.registerStdFunc(pkg, stdBuiltinPackageLoadLib)
 		if s.memExceeded {
 			if addedOS {
 				searchers.RawSetInt(s, osStartIdx, NilValue())
@@ -812,7 +789,7 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 	loaded.RawSetStr(s, s.intern.Intern("package"), TableValue(pkg))
 	reg.RawSetStr(s, s.intern.Intern("_LOADED"), TableValue(loaded))
 	reg.RawSetStr(s, s.intern.Intern("_PRELOAD"), TableValue(preload))
-	s.registerFunc(s.GlobalEnv(), "require", intrNone, nativeRequire)
+	s.registerStdFunc(s.GlobalEnv(), stdBuiltinRequire)
 	if setGlobal {
 		s.SetGlobal("package", TableValue(pkg))
 	}

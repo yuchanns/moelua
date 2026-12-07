@@ -12,18 +12,17 @@ func (s *State) initCoroLib() *Table {
 	}
 	pin := s.pinRuntime(TableValue(coro))
 	defer s.unpinRuntime(pin)
-	s.registerFunc(coro, "create", intrNone, nativeCoroCreate)
-	s.registerFunc(coro, "resume", intrNone, nativeCoroResume)
-	yieldFn := s.registerFunc(coro, "yield", intrNone, nativeCoroYield)
-	s.registerFunc(coro, "status", intrNone, nativeCoroStatus)
-	s.registerFunc(coro, "running", intrNone, nativeCoroRunning)
-	s.registerFunc(coro, "isyieldable", intrNone, nativeCoroIsYieldable)
-	s.registerFunc(coro, "wrap", intrNone, nativeCoroWrap)
-	s.registerFunc(coro, "close", intrNone, nativeCoroClose)
+	s.registerStdFunc(coro, stdBuiltinCoroCreate)
+	s.registerStdFunc(coro, stdBuiltinCoroResume)
+	s.registerStdFunc(coro, stdBuiltinCoroYield)
+	s.registerStdFunc(coro, stdBuiltinCoroStatus)
+	s.registerStdFunc(coro, stdBuiltinCoroRunning)
+	s.registerStdFunc(coro, stdBuiltinCoroIsYieldable)
+	s.registerStdFunc(coro, stdBuiltinCoroWrap)
+	s.registerStdFunc(coro, stdBuiltinCoroClose)
 	if s.memExceeded {
 		return nil
 	}
-	s.builtinCoroYield = yieldFn
 	return coro
 }
 
@@ -851,7 +850,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				}
 				if errVal.IsString() {
 					if where := s.errorWhere(1); where != "" {
-						if ls, ierr := s.TryIntern(where + s.asString(errVal).Str()); ierr == nil {
+						if ls, ierr := s.TryIntern(where + s.strOf(errVal)); ierr == nil {
 							errVal = StringValue(ls)
 						} else {
 							return nil, ierr

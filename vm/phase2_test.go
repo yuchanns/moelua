@@ -552,7 +552,7 @@ func TestPhase2FrozenTemplateIsolationAndParallelRace(t *testing.T) {
 					s.Close()
 					return
 				}
-				if len(res) != 2 || res[0].Int() != 30 || s.AsString(res[1]).Str() != "HELLO" {
+				if len(res) != 2 || res[0].Int() != 30 || s.StringOf(s.AsString(res[1])) != "HELLO" {
 					errs <- fmt.Errorf("g=%d unexpected res: %v", id, res)
 					s.Close()
 					return

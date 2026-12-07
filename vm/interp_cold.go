@@ -284,7 +284,7 @@ func (s *State) rawRuntimeErrorToValue(th *Thread, err error) Value {
 			}
 		}
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		if ls, ierr := s.TryIntern(msg); ierr == nil {
 			return StringValue(ls)
 		}
@@ -931,7 +931,7 @@ func (s *State) setFieldSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 						t.tmFlags = 0
 					}
 					if t.isProto() {
-						if key == s.intern.tms[TMIndex] || key == s.intern.tms[TMNewIndex] {
+						if key == s.intern.tm(TMIndex) || key == s.intern.tm(TMNewIndex) {
 							if val.IsTable() {
 								s.asTable(val).markProto(s)
 							}
@@ -967,7 +967,7 @@ func (s *State) setFieldSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 						t.tmFlags = 0
 					}
 					if t.isProto() {
-						if key == s.intern.tms[TMIndex] || key == s.intern.tms[TMNewIndex] {
+						if key == s.intern.tm(TMIndex) || key == s.intern.tm(TMNewIndex) {
 							if val.IsTable() {
 								s.asTable(val).markProto(s)
 							}
@@ -2451,7 +2451,7 @@ func (s *State) strToNumForLoop(v Value) (Value, error) {
 	if !v.IsString() {
 		return v, nil
 	}
-	iv, fv, isInt, ok, err := s.strToNum(s.asString(v).Str())
+	iv, fv, isInt, ok, err := s.strToNum(s.strOf(v))
 	if err != nil {
 		return NilValue(), err
 	}
@@ -4046,7 +4046,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			} else {
 				regs[a] = NilValue()
 			}
-		} else if rc.IsString() && s.asString(rc).Str() == "n" {
+		} else if rc.IsString() && s.strOf(rc) == "n" {
 			regs[a] = IntValue(int64(cf.nextraargs))
 		} else {
 			regs[a] = NilValue()
@@ -4057,7 +4057,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		if !regs[a].IsNil() {
 			bx := w.Bx()
 			if bx > 0 && bx-1 < len(ev.consts) && ev.consts[bx-1].IsString() {
-				return coldContinue, pc, fmt.Errorf("global '%s' already defined", s.asString(ev.consts[bx-1]).Str())
+				return coldContinue, pc, fmt.Errorf("global '%s' already defined", s.strOf(ev.consts[bx-1]))
 			}
 			return coldContinue, pc, fmt.Errorf("global '?' already defined")
 		}
@@ -4086,7 +4086,7 @@ func (s *State) objTypeName(v Value) string {
 	}
 	if mt := s.getMetatableOf(v); mt != nil {
 		if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
-			return s.asString(nm).Str()
+			return s.strOf(nm)
 		}
 	}
 	return v.TypeName()
@@ -4202,7 +4202,7 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 	for i := 0; i < n; i++ {
 		v := st[start+i]
 		if v.IsString() {
-			totalLen += len(s.asString(v).Str())
+			totalLen += len(s.strOf(v))
 		} else if v.IsNumber() {
 			ns := s.FormatValue(v)
 			totalLen += len(ns)
@@ -4213,7 +4213,7 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 		}
 	}
 	if allSimple {
-		if totalLen > (1<<30) || (s.memLimit > 0 && int64(totalLen)+48 > s.memLimit-s.MemoryUsage()) {
+		if totalLen > (1<<30) || s.memCtrl {
 			if err := s.checkMem(int64(totalLen) + 48); err != nil {
 				return false, err
 			}
@@ -4237,7 +4237,7 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 			v := st[start+i]
 			var part string
 			if v.IsString() {
-				part = s.asString(v).Str()
+				part = s.strOf(v)
 			} else {
 				part = numStrs[ni]
 				ni++
@@ -4273,7 +4273,7 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur int) (bool, err
 		if (lhs.IsString() || lhs.IsNumber()) && (rhs.IsString() || rhs.IsNumber()) {
 			ls, rs := s.FormatValue(lhs), s.FormatValue(rhs)
 			totalLen := len(ls) + len(rs)
-			if s.memLimit > 0 {
+			if s.memCtrl {
 				if err := s.checkMem(int64(totalLen) + 48); err != nil {
 					return false, err
 				}

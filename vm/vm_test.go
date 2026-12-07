@@ -2049,7 +2049,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 			t.Fatalf("expected 2 results, got %d", len(res))
 		}
 		got, ok := res[0].ToInt()
-		if !ok || got != 42 || !res[1].IsString() || s.AsString(res[1]).Str() != "ok" {
+		if !ok || got != 42 || !res[1].IsString() || s.StringOf(s.AsString(res[1])) != "ok" {
 			t.Fatalf("aliased native results corrupted: got (%v, %v)", res[0], res[1])
 		}
 	})
@@ -2069,7 +2069,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, ok := res[0].ToInt()
-		if len(res) != 2 || !ok || got != 42 || !res[1].IsString() || s.AsString(res[1]).Str() != "ok" {
+		if len(res) != 2 || !ok || got != 42 || !res[1].IsString() || s.StringOf(s.AsString(res[1])) != "ok" {
 			t.Fatalf("hooked aliased native results corrupted: got %v", res)
 		}
 	})
@@ -3012,7 +3012,7 @@ func TestConcatAndStringOpsAccountMemoryOnce(t *testing.T) {
 	}
 	after := s.MemoryUsage()
 	delta := after - before
-	if len(res) != 1 || len(s.AsString(res[0]).Str()) != 100 {
+	if len(res) != 1 || len(s.StringOf(s.AsString(res[0]))) != 100 {
 		t.Fatalf("unexpected concat result: %v", res)
 	}
 	// 100-byte string header + payload should be accounted once (~148B-176B), never double-counted (~296B+).

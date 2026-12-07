@@ -192,7 +192,7 @@ reloadFrame:
 			goto slowFinish
 
 		case bytecode.OP_NEWTABLE:
-			if OptimizeEnabled && !s.gcNeedsStep() && s.memLimit == 0 && !w.K() && w.VC() == 0 && w.VB() <= 2 {
+			if OptimizeEnabled && !s.gcNeedsStep() && !s.memCtrl && !w.K() && w.VC() == 0 && w.VB() <= 2 {
 				if t := s.newSmallRecordTable(); t != nil {
 					regs[a] = TableValue(t)
 					pc++

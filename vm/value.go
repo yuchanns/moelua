@@ -3,11 +3,8 @@ package vm
 import (
 	"fmt"
 	"math"
-	"reflect"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
@@ -160,112 +157,26 @@ const (
 	gcKindProto    uint8 = 10
 )
 
-type staticNativeKey struct {
-	name      string
-	fnPC      uintptr
-	fastFnPC  uintptr
-	intrinsic uint8
-	numUpvals uint8
-}
-
-func makeStaticNativeKey(nf *NativeFunc) (staticNativeKey, bool) {
-	if nf == nil || nf.Collectable || len(nf.upvals) != 0 {
-		return staticNativeKey{}, false
-	}
-	var fnPC, fastPC uintptr
-	if nf.Fn != nil {
-		fnPC = reflect.ValueOf(nf.Fn).Pointer()
-	}
-	if nf.FastFn != nil {
-		fastPC = reflect.ValueOf(nf.FastFn).Pointer()
-	}
-	return staticNativeKey{
-		name:      nf.Name,
-		fnPC:      fnPC,
-		fastFnPC:  fastPC,
-		intrinsic: nf.Intrinsic,
-		numUpvals: nf.NumUpvals,
-	}, true
-}
-
-// Process-wide immutable registry of non-collectable stdlib builtins (1-based index).
-// Backed by an atomic copy-on-write slice snapshot so concurrent lookupStaticNative calls
-// are lock-free and race-free while deduplicating identical stdlib builtin descriptors.
-var (
-	staticNativeMu    sync.Mutex
-	staticNatives     atomic.Pointer[[]*NativeFunc]
-	staticNativeBy    = map[*NativeFunc]uint32{}
-	staticNativeByKey = map[staticNativeKey]uint32{}
-	staticMathSqrtIdx atomic.Uint32
-	staticMathAbsIdx  atomic.Uint32
+const (
+	udFlagBytes uint8 = 1 << 0 // raw Arena byte-block payload stored at bytesRef[0:bytesLen]
+	udFlagFile  uint8 = 1 << 1 // stdlib *luaFile payload bridged via dataRef
 )
 
-func init() {
-	initSlice := []*NativeFunc{nil} // index 0 is unused sentinel
-	staticNatives.Store(&initSlice)
-}
-
-func registerStaticNative(nf *NativeFunc) uint32 {
-	if nf == nil {
-		return 0
-	}
-	staticNativeMu.Lock()
-	defer staticNativeMu.Unlock()
-	if idx, ok := staticNativeBy[nf]; ok {
-		return idx
-	}
-	key, hasKey := makeStaticNativeKey(nf)
-	if hasKey {
-		if idx, ok := staticNativeByKey[key]; ok {
-			return idx
-		}
-	}
-	cur := *staticNatives.Load()
-	idx := uint32(len(cur))
-	next := make([]*NativeFunc, len(cur)+1)
-	copy(next, cur)
-	next[idx] = nf
-	staticNatives.Store(&next)
-	staticNativeBy[nf] = idx
-	if hasKey {
-		staticNativeByKey[key] = idx
-	}
-	switch nf.Intrinsic {
-	case intrMathSqrt:
-		staticMathSqrtIdx.CompareAndSwap(0, idx)
-	case intrMathAbs:
-		staticMathAbsIdx.CompareAndSwap(0, idx)
-	}
-	return idx
-}
-
-func staticNativeValue(idx uint32) Value {
-	return Value{bits: uint64(idx), tag: tagStaticNative}
-}
-
-func lookupStaticNative(idx uint32) *NativeFunc {
-	if p := staticNatives.Load(); p != nil {
-		list := *p
-		if int(idx) < len(list) {
-			return list[idx]
-		}
-	}
-	return nil
-}
-
 // Userdata is a 48-byte noscan Lua full userdata stored inside State.arena.
-// Its Go host payload is bridged via dataRef in State.goRefs and released automatically
-// when Lua's Arena GC sweeps the userdata.
+// Its Go host payload is bridged via dataRef in State.goRefs (or raw Arena bytes via
+// bytesRef/bytesLen when udFlagBytes is set) and released automatically when Lua's Arena
+// GC sweeps the userdata.
 type Userdata struct {
-	hdr       arena.GCHeader // 8B: Kind=gcKindUserdata
-	dataRef   arena.GoHandle // 8B: GoRefs handle for Go `any` payload (NullGoHandle if nil)
+	hdr       arena.GCHeader // 8B: Kind=gcKindUserdata, Flags=udFlag*
+	dataRef   arena.GoHandle // 8B: GoRefs handle for Go `any` payload (NullGoHandle if nil/bytes)
 	self      arena.ObjRef   // 4B: own ObjRef inside State.arena
 	metaRef   arena.ObjRef   // 4B: metatable Table ObjRef (NullRef if nil)
 	uvalsRef  arena.ObjRef   // 4B: raw Arena []Value for Lua user values (NullRef if nUValues==0)
 	gcRefsRef arena.ObjRef   // 4B: raw Arena []Value for internal GC-traced refs (NullRef if nGCRefs==0)
 	nUValues  uint32         // 4B
 	nGCRefs   uint32         // 4B
-	_         uint64         // 8B pad -> 48B exact
+	bytesRef  arena.ObjRef   // 4B: raw Arena byte-block ObjRef (NullRef unless udFlagBytes)
+	bytesLen  uint32         // 4B: exact length of raw Arena byte-block -> 48B exact
 }
 
 const (
@@ -584,7 +495,7 @@ func (s *State) CoerceFloat(v Value) (float64, bool) {
 		return float64(v.Int()), true
 	}
 	if v.IsString() {
-		if i, f, isInt, ok := luastdlib.StrToNum(s.asString(v).Str()); ok {
+		if i, f, isInt, ok := luastdlib.StrToNum(s.strOf(v)); ok {
 			if isInt {
 				return float64(i), true
 			}
@@ -603,7 +514,7 @@ func (s *State) CoerceInt(v Value) (int64, bool) {
 		return FloatToIntExact(v.Float())
 	}
 	if v.IsString() {
-		if i, f, isInt, ok := luastdlib.StrToNum(s.asString(v).Str()); ok {
+		if i, f, isInt, ok := luastdlib.StrToNum(s.strOf(v)); ok {
 			if isInt {
 				return i, true
 			}
@@ -705,19 +616,27 @@ func (s *State) RawEqual(a, b Value) bool {
 		}
 		if a.IsString() {
 			sa, sb := s.asString(a), s.asString(b)
-			if sa.IsShort() || sb.IsShort() {
+			if sa.IsShort() || sb.IsShort() || sa.Len != sb.Len {
 				return false
 			}
-			return sa.Len == sb.Len && sa.Str() == sb.Str()
+			if (sa.IsFixed() == sb.IsFixed() || s.intern.seed == s.intern.frozenSeed()) &&
+				sa.Hash != 0 && sb.Hash != 0 && sa.Hash != sb.Hash {
+				return false
+			}
+			return s.StringOf(sa) == s.StringOf(sb)
 		}
 		return false
 	}
 	if a.IsString() && b.IsString() {
 		sa, sb := s.asString(a), s.asString(b)
-		if sa.IsShort() || sb.IsShort() {
+		if sa.IsShort() || sb.IsShort() || sa.Len != sb.Len {
 			return false
 		}
-		return sa.Len == sb.Len && sa.Str() == sb.Str()
+		if s.intern.seed == s.intern.frozenSeed() &&
+			sa.Hash != 0 && sb.Hash != 0 && sa.Hash != sb.Hash {
+			return false
+		}
+		return s.StringOf(sa) == s.StringOf(sb)
 	}
 	if a.IsInt() && b.IsFloat() {
 		return eqIntFloat(a.Int(), b.Float())
@@ -954,8 +873,8 @@ func (s *State) valueAddr(v Value) uintptr {
 	case tagStaticNative:
 		return uintptr(unsafe.Pointer(lookupStaticNative(v.staticNativeIdx())))
 	case tagFrozenString:
-		if s.intern.frozenArena != nil {
-			return uintptr(s.intern.frozenArena.PtrFast(v.Ref()))
+		if fa := s.intern.frozenArena(); fa != nil {
+			return uintptr(fa.PtrFast(v.Ref()))
 		}
 		return uintptr(v.bits)
 	case tagString, tagClosure, tagNative, tagTable, tagUserdata, tagThread:
@@ -985,7 +904,7 @@ func (s *State) FormatValue(v Value) string {
 	case v.IsFloat():
 		return FormatFloat(v.Float())
 	case v.IsString():
-		return strings.Clone(s.asString(v).Str())
+		return strings.Clone(s.strOf(v))
 	case v.IsTable():
 		return fmt.Sprintf("table: 0x%x", s.valueAddr(v))
 	case v.IsClosure(), v.IsNative():
