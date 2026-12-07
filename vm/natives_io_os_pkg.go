@@ -3,7 +3,6 @@ package vm
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -425,8 +424,10 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 	var err error
 	if s.compilerReaderFn != nil {
 		// Default compiler: preserve string fast path while honoring memLimit, execution controls,
-		// and exact Lua 5.5 file-header stripping policy (load(str) does NOT strip BOM/#!).
-		opts := []compiler.Option{compiler.SkipFileHeader(stripFileHeader)}
+		// shared VM nesting budget (lparser.c:570), and exact Lua 5.5 file-header stripping policy.
+		nest := s.newParserNesting()
+		defer nest.done()
+		opts := []compiler.Option{compiler.SkipFileHeader(stripFileHeader), compiler.WithNestingLimiter(nest)}
 		if s.memLimit > 0 {
 			opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
 				return s.checkMem(n)
@@ -593,7 +594,9 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	}
 	var p *bytecode.Proto
 	if s.compilerReaderFn != nil {
-		opts := []compiler.Option{compiler.SkipFileHeader(false)}
+		nest := s.newParserNesting()
+		defer nest.done()
+		opts := []compiler.Option{compiler.SkipFileHeader(false), compiler.WithNestingLimiter(nest)}
 		if checkMem != nil {
 			opts = append(opts, compiler.WithMemoryCheck(checkMem))
 		}
@@ -756,6 +759,22 @@ func (s *State) checkPreCancel() error {
 	return nil
 }
 
+// parserNesting charges the parser's nesting levels to the State's nesting count
+// (lparser.c enterlevel -> luaE_incCstack), so load() inside deep native nesting hits
+// the same "C stack overflow" limit as the VM.
+type parserNesting struct {
+	s     *State
+	saved int
+}
+
+func (s *State) newParserNesting() *parserNesting { return &parserNesting{s: s, saved: s.nesting} }
+
+func (n *parserNesting) Enter() error { return n.s.enterNested(n.s.cur()) }
+func (n *parserNesting) Leave()       { n.s.leaveNested() }
+
+// done restores the nesting count, dropping levels an aborted compile left open.
+func (n *parserNesting) done() { n.s.nesting = n.saved }
+
 // CompileString compiles Lua 5.5.1 source text into a verified *bytecode.Proto while
 // honoring the State's memory limit, cancellation context, and instruction budget.
 func (s *State) CompileString(name, src string) (*bytecode.Proto, error) {
@@ -764,7 +783,9 @@ func (s *State) CompileString(name, src string) (*bytecode.Proto, error) {
 	}
 	tm := s.beginTempMem()
 	defer tm.release()
-	var opts []compiler.Option
+	nest := s.newParserNesting()
+	defer nest.done()
+	opts := []compiler.Option{compiler.WithNestingLimiter(nest)}
 	if f := tm.limitFunc(0); f != nil {
 		opts = append(opts, compiler.WithMemoryCheck(f))
 	}
@@ -785,7 +806,9 @@ func (s *State) CompileReader(name string, r io.Reader) (*bytecode.Proto, error)
 	}
 	tm := s.beginTempMem()
 	defer tm.release()
-	var opts []compiler.Option
+	nest := s.newParserNesting()
+	defer nest.done()
+	opts := []compiler.Option{compiler.WithNestingLimiter(nest)}
 	if f := tm.limitFunc(0); f != nil {
 		opts = append(opts, compiler.WithMemoryCheck(f))
 	}
@@ -1364,23 +1387,6 @@ func nativeIOType(s *State, args []Value) ([]Value, error) {
 		return []Value{StringValue(s.intern.Intern("closed file"))}, nil
 	}
 	return []Value{StringValue(s.intern.Intern("file"))}, nil
-}
-
-func shellCommand(ctx context.Context, cmdStr string) *exec.Cmd {
-	var cmd *exec.Cmd
-	if ctx != nil {
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(ctx, "cmd", "/C", cmdStr)
-		} else {
-			cmd = exec.CommandContext(ctx, "/bin/sh", "-c", cmdStr)
-		}
-		configureCancelableCmd(cmd)
-		return cmd
-	}
-	if runtime.GOOS == "windows" {
-		return exec.Command("cmd", "/C", cmdStr)
-	}
-	return exec.Command("/bin/sh", "-c", cmdStr)
 }
 
 func (s *State) inheritedStdStreams(cmd *exec.Cmd) {
@@ -3122,6 +3128,7 @@ func nativeOSExecute(s *State, args []Value) ([]Value, error) {
 			return nil, cerr
 		}
 	}
+	s.flushOpenFiles()
 	cmd := shellCommand(s.ctx, s.FormatValue(args[0]))
 	s.inheritedStdStreams(cmd)
 	s.childExecDepth.Add(1)

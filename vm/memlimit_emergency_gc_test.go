@@ -192,7 +192,7 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 		defer s2.Close()
 		s2.CollectFull()
 		th := s2.mainThread()
-		// Pre-fill initial 4 syncCloseErr slots so the next closeAllSyncWithKind fails pushSyncCloseErr under tight limit.
+		// Pre-fill initial 4 syncCloseErr slots so the next closeAllSync fails pushSyncCloseErr under tight limit.
 		for range 4 {
 			if slot := th.pushSyncCloseErr(s2, NilValue()); slot < 0 {
 				t.Fatalf("pre-fill pushSyncCloseErr failed")

@@ -80,12 +80,20 @@ func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error
 			fs[ev.ci].atCurrentPC = false
 		}
 	}()
+	hookYielded := false
 	if th.hookMask&HookMaskCount != 0 {
 		th.hookCount--
 		if th.hookCount <= 0 {
 			th.hookCount = th.baseHookCount
+			cf := &th.framesSlice(s.arena)[ev.ci]
+			cf.ftransfer = 0
+			cf.ntransfer = 0
 			if err := s.fireHook(th, HookCount, -1); err != nil {
-				return err
+				if errors.Is(err, errYieldSentinel) {
+					hookYielded = true
+				} else {
+					return err
+				}
 			}
 		}
 	}
@@ -106,10 +114,20 @@ func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error
 		}
 		cf.oldPC = pc
 		if fire {
+			cf.ftransfer = 0
+			cf.ntransfer = 0
 			if err := s.fireHook(th, HookLine, line); err != nil {
-				return err
+				if errors.Is(err, errYieldSentinel) {
+					hookYielded = true
+				} else {
+					th.hookYielded = false
+					return err
+				}
 			}
 		}
+	}
+	if hookYielded {
+		return errYieldSentinel
 	}
 	return nil
 }
@@ -119,11 +137,10 @@ func (s *State) fireCallHook(th *Thread, ci, nargs, nparams, entryDepth int) (bo
 	if th.hookMask&HookMaskCall == 0 || th.inHook || th.suppressHook {
 		return false, nil
 	}
-	nt := min(nargs, nparams)
 	cf := &th.framesSlice(s.arena)[ci]
 	cf.dirty = true
 	cf.ftransfer = 1
-	cf.ntransfer = uint16(nt)
+	cf.ntransfer = uint16(nparams)
 	if err := s.fireHook(th, HookCall, -1); err != nil {
 		if s.handleError(th, entryDepth, err) {
 			return true, nil
@@ -141,14 +158,13 @@ func (s *State) fireLuaCallHook(th *Thread, cl *Closure, nargs int) error {
 		return nil
 	}
 	bp := s.boundProtoOf(cl)
-	nt := min(nargs, int(bp.numParams))
-	cf := &th.framesSlice(s.arena)[th.nframe-1]
-	cf.dirty = true
-	cf.ftransfer = 1
-	cf.ntransfer = uint16(nt)
 	if bp.isVararg && len(bp.proto.Code) > 0 && bp.proto.Code[0].Op() == bytecode.OP_VARARGPREP {
 		return nil
 	}
+	cf := &th.framesSlice(s.arena)[th.nframe-1]
+	cf.dirty = true
+	cf.ftransfer = 1
+	cf.ntransfer = uint16(bp.numParams)
 	return s.fireHook(th, HookCall, -1)
 }
 
@@ -157,12 +173,22 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 	if !th.hasHook() || th.inHook || th.suppressHook {
 		return nil
 	}
+	// Clear ftransfer/ntransfer on the hooked frame once this hook finishes so
+	// debug.getinfo(lvl, "r") outside call/return hooks sees (0, 0) (ldebug.c:376-384).
+	hookedFrameIdx := th.nframe - 1
+	defer func() {
+		if hookedFrameIdx >= 0 && hookedFrameIdx < th.nframe {
+			f := &th.framesSlice(s.arena)[hookedFrameIdx]
+			f.ftransfer = 0
+			f.ntransfer = 0
+		}
+	}()
 	if th.hostHookRef != arena.NullGoHandle {
 		hfn, ok := s.goRefs.GetAs[HostHookFunc](th.hostHookRef)
 		if !ok || hfn == nil {
 			return nil
 		}
-		if s.nCcalls >= maxCCalls {
+		if s.nesting >= maxNesting {
 			return &LuaError{Val: StringValue(s.intern.Intern("C stack overflow"))}
 		}
 		savedTop := th.top
@@ -176,19 +202,27 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 				}
 			}
 		}
-		s.nCcalls++
+		s.nesting++
 		th.inHook = true
+		keepInHook := false
 		defer func() {
 			th.top = savedTop
-			th.inHook = false
-			s.nCcalls--
+			if !keepInHook {
+				th.inHook = false
+			}
+			s.nesting--
 		}()
 		err := hfn(s, th, event, line)
 		if th.nframe > savedNFrame {
+			keepInHook = true
 			return errCoroCloseSelf
 		}
 		if err == nil && s.abortErr != nil {
 			err = s.abortErr
+		}
+		if errors.Is(err, errCoroCloseSelf) {
+			keepInHook = true
+			return err
 		}
 		if err == nil {
 			return nil
@@ -225,9 +259,12 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 	}
 	th.inHook = true
 	th.nny++
+	keepInHook := false
 	defer func() {
 		th.nny--
-		th.inHook = false
+		if !keepInHook {
+			th.inHook = false
+		}
 	}()
 	if hookFn.IsClosure() {
 		cl := s.asClosure(hookFn)
@@ -271,9 +308,12 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 				if errors.Is(s.abortErr, errCoroCloseSelf) {
 					s.abortErr = nil
 				}
-				_, _, _ = th.closeAllSync(s, funcIdx, NilValue(), false)
+				// Leave hook TBC vars open (and th.top covering them) and keep th.inHook
+				// set (matching ldo.c:459 + lstate.c:333 where L->allowhook remains 0
+				// during luaE_resetthread) so finishCoroCloseSelf closes hook + outer
+				// TBC vars in one LIFO chain without re-firing hooks inside __close.
+				keepInHook = true
 				th.nframe = entryDepth
-				th.top = savedTop
 				return errCoroCloseSelf
 			}
 			if isUncatchableErr(err) {
@@ -284,21 +324,24 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 				th.top = savedTop
 				return err
 			}
-			ev := s.runtimeErrorToValue(th, err)
-			ev, _, _ = th.closeAllSync(s, funcIdx, ev, true)
+			res := th.closeAllSync(s, funcIdx, closeErr{val: s.runtimeErrorToValue(th, err), kind: errKindOf(err), set: true}, -1)
 			th.nframe = entryDepth
 			th.top = savedTop
 			if errors.Is(s.abortErr, errCoroCloseSelf) {
+				keepInHook = true
 				return errCoroCloseSelf
 			}
 			if isUncatchableErr(s.abortErr) {
 				return s.abortErr
 			}
-			return &LuaError{Val: ev}
+			return &LuaError{Val: res.val, kind: res.kind}
 		}
 		th.top = savedTop
 		return nil
 	}
-	_, err := s.callOnThread(th, hookFn, []Value{StringValue(s.intern.Intern(eventName)), lineVal})
+	_, err := s.callOnThreadWithHookFlag(th, hookFn, []Value{StringValue(s.intern.Intern(eventName)), lineVal}, true)
+	if errors.Is(err, errCoroCloseSelf) || errors.Is(s.abortErr, errCoroCloseSelf) {
+		keepInHook = true
+	}
 	return err
 }

@@ -2544,7 +2544,7 @@ func nativeStringChar(s *State, args []Value) ([]Value, error) {
 func (s *State) badArgErr(argNum int, globalName, detail string) error {
 	name := globalName
 	th := s.cur()
-	if th != nil && !th.inCCallback && th.nframe > 0 {
+	if th != nil && !th.inNativeCallback && th.nframe > 0 {
 		frames := th.framesSlice(s.arena)
 		idx := th.nframe - 1
 		if frames[idx].kind == frameNative {

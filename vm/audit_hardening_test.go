@@ -633,7 +633,7 @@ func TestAuditP1_DebugAndCoroutineParity(t *testing.T) {
 			rClose[0], s.FormatValue(rClose[1]), rClose[2])
 	}
 
-	// 7. coroutine.wrap preserves isMemErr (bypasses outer xpcall message handler without where prefix)
+	// 7. coroutine.wrap preserves LUA_ERRMEM (bypasses outer xpcall message handler without where prefix)
 	s2 := NewState()
 	defer s2.Close()
 	s2.SetMemoryLimit(s2.MemoryUsage() + 256*1024)

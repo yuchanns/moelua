@@ -228,8 +228,18 @@ type LuaError struct {
 	msg       string // pre-formatted Go string cached when escaping to Go host (safe across GC / State.Close)
 	hasMsg    bool
 	xpHandled bool // true once an enclosing xpcall message handler has already run for this error
-	isMemErr  bool // true for LUA_ERRMEM allocation failures (bypass xpcall message handlers per Lua 5.5 §2.3)
+	kind      errKind
 }
+
+// errKind is the lua_pcall status an error produces. Only errKindRun errors invoke
+// xpcall message handlers (Lua 5.5 §2.3, ldo.c:134).
+type errKind uint8
+
+const (
+	errKindRun errKind = iota // LUA_ERRRUN
+	errKindMem                // LUA_ERRMEM: allocation failure
+	errKindErr                // LUA_ERRERR: error in error handling
+)
 
 func (e *LuaError) Error() string {
 	if e.hasMsg {

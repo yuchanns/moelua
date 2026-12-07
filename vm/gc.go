@@ -1293,7 +1293,7 @@ func (s *State) gcCanRunFinalizer() bool {
 	// Match ldo.c:228-240 (luaD_checkminstack): require at least 2 C-stack slots,
 	// 2 available CallInfos, and BASIC_STACK_SIZE (40) free Lua stack slots,
 	// pre-growing without emergency GC or error raising before popping tobefnz.
-	if s.nCcalls >= maxCCalls-2 {
+	if s.nesting >= maxNesting-2 {
 		return false
 	}
 	th := s.cur()
@@ -1562,7 +1562,7 @@ func (s *State) Close() {
 		if mt := s.mainThread(); mt != nil {
 			mt.nframe = 0
 			mt.nny++
-			_, _, _ = mt.closeAllSync(s, 0, NilValue(), false)
+			mt.closeAllSync(s, 0, closeErr{}, -1)
 			mt.nny--
 		}
 	}

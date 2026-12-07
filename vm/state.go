@@ -32,11 +32,11 @@ func isUncatchableErr(err error) bool {
 }
 
 const (
-	initialStackSize    = 512
-	stackSlack          = 264 // >= 256 slots above frame base so *[256]Value window is always in-bounds
-	maxFrames           = 1000000
-	maxCCalls           = 200
-	maxCCallsErrHandler = maxCCalls * 11 / 10 // extra headroom for xpcall error handlers (ldo.c)
+	initialStackSize = 512
+	stackSlack       = 264 // >= 256 slots above frame base so *[256]Value window is always in-bounds
+	maxFrames        = 1000000
+	maxNesting       = 200                  // LUAI_MAXCCALLS (llimits.h)
+	maxNestingErr    = maxNesting * 11 / 10 // error-handling headroom ends here (lstate.c:luaE_checkcstack)
 )
 
 // Intrinsic IDs for direct VM call-site inlining (zero slice/call overhead on hot stdlib).
@@ -300,7 +300,7 @@ type State struct {
 	errOut    io.Writer
 	warnOn    bool
 	startTime time.Time
-	nCcalls   int
+	nesting   int // nested native calls + parser levels (L->nCcalls C-stack part)
 
 	compilerFn       CompileFunc
 	compilerReaderFn func(name string, r io.Reader, opts ...compiler.Option) (*bytecode.Proto, error)
@@ -728,25 +728,34 @@ func (s *State) compactSideTables() {
 
 func (s *State) memError() *LuaError {
 	return &LuaError{
-		Val:      StringValue(s.intern.Intern("not enough memory")),
-		msg:      "not enough memory",
-		hasMsg:   true,
-		isMemErr: true,
+		Val:    StringValue(s.intern.Intern("not enough memory")),
+		msg:    "not enough memory",
+		hasMsg: true,
+		kind:   errKindMem,
 	}
 }
 
-func isMemError(err error) bool {
-	if le, ok := err.(*LuaError); ok && le.isMemErr {
-		return true
+// errKindOf reports the lua_pcall status of err (errKindRun for non-LuaError errors).
+func errKindOf(err error) errKind {
+	if le, ok := err.(*LuaError); ok {
+		return le.kind
 	}
-	var le2 *LuaError
-	return errors.As(err, &le2) && le2.isMemErr
+	var le *LuaError
+	if errors.As(err, &le) {
+		return le.kind
+	}
+	return errKindRun
 }
+
+func isMemError(err error) bool { return errKindOf(err) == errKindMem }
+
+func isErrErr(err error) bool { return errKindOf(err) == errKindErr }
 
 // Package-level sentinel errors matching official PUC-Rio Lua 5.5.1 static error messages.
 var (
 	errTableOverflow = errors.New("table overflow")
 	errBlockTooBig   = errors.New("memory allocation error: block too big")
+	errStackOverflow = errors.New("stack overflow")
 )
 
 // ConsumeMemErr returns and clears a pending deferred memory-limit error (or table overflow /
@@ -754,7 +763,7 @@ var (
 func (s *State) ConsumeMemErr() error {
 	if s.abortErr != nil {
 		err := s.abortErr
-		if s.nCcalls == 0 {
+		if s.nesting == 0 {
 			s.abortErr = nil
 		}
 		s.memExceeded = false
@@ -1651,12 +1660,12 @@ func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Val
 
 func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value, topProtected bool, nativeFn Value) ([]Value, Value, bool, error) {
 	th := s.cur()
-	if s.nCcalls == 0 {
+	if s.nesting == 0 {
 		s.abortErr = nil
 	}
 	if s.abortErr != nil {
 		err := s.abortErr
-		if s.nCcalls == 0 {
+		if s.nesting == 0 {
 			s.abortErr = nil
 		}
 		return nil, NilValue(), false, err
@@ -1671,19 +1680,15 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		s.abortErr = ErrInstructionLimit
 		return nil, NilValue(), false, ErrInstructionLimit
 	}
-	cLimit := maxCCalls
-	if th.inErrHandler {
-		cLimit = maxCCallsErrHandler
+	if s.nesting+s.countProtectedFrames(th) >= maxNestingErr {
+		return nil, StringValue(s.intern.Intern("error in error handling")), false, nil
 	}
-	if s.nCcalls >= cLimit {
-		return nil, StringValue(s.intern.Intern("C stack overflow")), false, nil
-	}
-	s.nCcalls++
+	s.nesting++
 	th.nny++
 	defer func() {
 		th.nny--
-		s.nCcalls--
-		if s.nCcalls == 0 {
+		s.nesting--
+		if s.nesting == 0 {
 			s.abortErr = nil
 		}
 	}()
@@ -1765,7 +1770,7 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		th.closeUpvals(s, base)
 		clearTop()
 	}
-	pushed, err := s.pushProtectedCallMode(th, base, nargs, -1, isXP, entryDepth, topProtected)
+	pushed, err := s.pushProtectedCall(th, base, nargs, -1, entryDepth, protectedCall{xp: isXP, topProtected: topProtected})
 	if err != nil {
 		if errors.Is(err, errCoroCloseSelf) {
 			return nil, NilValue(), false, err
@@ -1845,7 +1850,11 @@ func slicesOverlapValues(a, b []Value) bool {
 }
 
 func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error) {
-	if s.nCcalls == 0 {
+	return s.callOnThreadWithHookFlag(th, fn, args, false)
+}
+
+func (s *State) callOnThreadWithHookFlag(th *Thread, fn Value, args []Value, isHookCall bool) ([]Value, error) {
+	if s.nesting == 0 {
 		s.abortErr = nil
 	}
 	if s.abortErr != nil {
@@ -1861,22 +1870,41 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 		s.abortErr = ErrInstructionLimit
 		return nil, ErrInstructionLimit
 	}
-	cLimit := maxCCalls
-	if th.inErrHandler {
-		cLimit = maxCCallsErrHandler
-	}
-	if s.nCcalls >= cLimit {
-		return nil, s.materializeLuaError(&LuaError{Val: StringValue(s.intern.Intern("C stack overflow"))})
-	}
-	s.nCcalls++
+	s.nesting++
 	th.nny++
 	defer func() {
 		th.nny--
-		s.nCcalls--
-		if s.nCcalls == 0 {
+		s.nesting--
+		if s.nesting == 0 {
 			s.abortErr = nil
 		}
 	}()
+	if cerr := s.checkNesting(s.nesting + s.countProtectedFrames(th)); cerr != nil {
+		if isErrErr(cerr) {
+			if s.nesting == 1 {
+				cerr = s.materializeLuaError(cerr)
+			}
+			return nil, cerr
+		}
+		if outerCatch := s.outerXPCatchIdx(th, th.nframe); outerCatch >= 0 {
+			frames := th.framesSlice(s.arena)
+			errVal, hk, uerr := s.callXPCallHandler(th, outerCatch, frames[outerCatch].errFunc, StringValue(s.intern.Intern("C stack overflow")))
+			if uerr != nil {
+				s.abortErr = uerr
+				return nil, uerr
+			}
+			le := &LuaError{Val: errVal, xpHandled: true, kind: hk}
+			if s.nesting == 1 {
+				_ = s.materializeLuaError(le)
+			}
+			return nil, le
+		}
+		le := &LuaError{Val: StringValue(s.intern.Intern("C stack overflow"))}
+		if s.nesting == 1 {
+			_ = s.materializeLuaError(le)
+		}
+		return nil, le
+	}
 
 	var extraDepth uint8
 	if !fn.IsClosure() && !fn.IsNative() {
@@ -1884,14 +1912,14 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 			tm := s.getTMByObj(fn, TMCall)
 			if tm.IsNil() {
 				le := &LuaError{Val: StringValue(s.intern.Intern(fmt.Sprintf("attempt to call a %s value", fn.TypeName())))}
-				if s.nCcalls == 1 {
+				if s.nesting == 1 {
 					_ = s.materializeLuaError(le)
 				}
 				return nil, le
 			}
 			if depth > 15 {
 				le := &LuaError{Val: StringValue(s.intern.Intern("'__call' chain too long"))}
-				if s.nCcalls == 1 {
+				if s.nesting == 1 {
 					_ = s.materializeLuaError(le)
 				}
 				return nil, le
@@ -1967,17 +1995,68 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 				}
 			}
 		} else if th.hookMask == 0 || th.inHook || th.suppressHook {
-			prevCB := th.inCCallback
-			th.inCCallback = true
+			// Always push frameNative onto th.frames even when hookMask == 0 so
+			// error(msg, level), debug.getinfo, debug.traceback, and xpcall msgh
+			// observe accurate C frames across nested Go->Lua->Go calls (ldo.c:596).
+			frameLimit := maxFrames
+			if th.inErrHandler {
+				frameLimit = maxFrames + 128
+			}
+			if ferr := s.ensureFrameCapWithRoots(th, th.nframe+1, frameLimit, fn, args); ferr != nil {
+				if s.nesting == 1 {
+					ferr = s.materializeLuaError(ferr)
+				}
+				return nil, ferr
+			}
+			savedNFrame := th.nframe
+			th.framesSlice(s.arena)[savedNFrame] = callFrame{
+				kind:      frameNative,
+				base:      base + 1,
+				funcIdx:   base,
+				nativeFn:  fn,
+				extraArgs: extraDepth,
+				isHook:    isHookCall,
+				dirty:     true,
+			}
+			th.nframe = savedNFrame + 1
+			prevCB := th.inNativeCallback
+			th.inNativeCallback = true
 			th.nativeArgsDepth++
 			res, err = nf.callMulti(s, stack[base+1:base+1+len(args)])
 			res = th.finishNativeArgs(s, res)
-			th.inCCallback = prevCB
+			th.inNativeCallback = prevCB
+			if err != nil && !errors.Is(err, errYieldSentinel) && !errors.Is(err, errCoroCloseSelf) && !isUncatchableErr(err) {
+				th.lastErrNative = fn
+				if s.nesting > 1 {
+					var alreadyXP bool
+					if le, ok := err.(*LuaError); ok && le.xpHandled {
+						alreadyXP = true
+					}
+					if !alreadyXP && errKindOf(err) == errKindRun {
+						if outerCatch := s.outerXPCatchIdx(th, savedNFrame); outerCatch >= 0 {
+							frames := th.framesSlice(s.arena)
+							rawVal := s.rawRuntimeErrorToValue(th, err)
+							hv, hk, uerr := s.callXPCallHandler(th, outerCatch, frames[outerCatch].errFunc, rawVal)
+							if uerr != nil {
+								s.abortErr = uerr
+								err = uerr
+							} else {
+								err = &LuaError{Val: hv, xpHandled: true, kind: hk}
+							}
+						} else if _, ok := err.(*LuaError); !ok {
+							// Format plain Go error while frameNative is still on stack so
+							// rawRuntimeErrorToValue inspects the exact caller frame (C vs Lua).
+							err = &LuaError{Val: s.rawRuntimeErrorToValue(th, err)}
+						}
+					}
+				}
+			}
+			th.nframe = savedNFrame
 		} else {
-			prevCB := th.inCCallback
-			th.inCCallback = true
+			prevCB := th.inNativeCallback
+			th.inNativeCallback = true
 			res, _, err = s.callNativeHooked(th, fn, base, len(args), extraDepth, maxFrames+128)
-			th.inCCallback = prevCB
+			th.inNativeCallback = prevCB
 		}
 		if err == nil && len(res) > 0 && slicesOverlapValues(res, th.stackSlice(s.arena)) {
 			cp := make([]Value, len(res))
@@ -2015,16 +2094,16 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 				return nil, s.abortErr
 			}
 		}
-		if s.nCcalls == 1 {
+		if s.nesting == 1 {
 			err = s.materializeLuaError(err)
 		}
 		return res, err
 	}
 
-	prevCB := th.inCCallback
-	th.inCCallback = false
+	prevCB := th.inNativeCallback
+	th.inNativeCallback = false
 	defer func() {
-		th.inCCallback = prevCB
+		th.inNativeCallback = prevCB
 	}()
 
 	cl := s.asClosure(fn)
@@ -2057,7 +2136,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 	if herr := s.fireLuaCallHook(th, cl, len(args)); herr != nil {
 		th.nframe = entryDepth
 		th.top = funcIdx
-		if s.nCcalls == 1 {
+		if s.nesting == 1 {
 			herr = s.materializeLuaError(herr)
 		}
 		return nil, herr
@@ -2098,15 +2177,13 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 			return nil, err
 		}
 		var xpHandled bool
-		isMem := isMemError(err)
 		if le, ok := err.(*LuaError); ok && le.xpHandled {
 			xpHandled = true
 		}
-		ev := s.runtimeErrorToValue(th, err)
-		ev, _, raised := th.closeAllSync(s, funcIdx, ev, true)
-		if raised {
-			xpHandled = false
-			isMem = false
+		xpIdx := s.outerXPCatchIdx(th, entryDepth)
+		res := th.closeAllSync(s, funcIdx, closeErr{val: s.runtimeErrorToValue(th, err), kind: errKindOf(err), set: true}, xpIdx)
+		if res.raised {
+			xpHandled = xpIdx >= 0 && res.kind == errKindRun
 		}
 		if s.abortErr != nil {
 			uerr := s.abortErr
@@ -2120,8 +2197,8 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 		}
 		th.nframe = entryDepth
 		clearTopStack()
-		le := &LuaError{Val: ev, xpHandled: xpHandled, isMemErr: isMem}
-		if s.nCcalls == 1 {
+		le := &LuaError{Val: res.val, xpHandled: xpHandled, kind: res.kind}
+		if s.nesting == 1 {
 			_ = s.materializeLuaError(le)
 		}
 		return nil, le
@@ -2147,14 +2224,15 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error) {
 	// Zero-allocation single-return fast path for direct Lua closure calls with no hooks/interrupts.
 	if fn.IsClosure() && s.abortErr == nil && !s.hasInterruptControl() &&
-		s.nCcalls < maxCCalls && th.hookMask == 0 && !th.inHook && !th.suppressHook {
+		s.nesting+1 < maxNesting && (th.nframe == 0 || s.nesting+1+s.countProtectedFrames(th) < maxNesting) &&
+		th.hookMask == 0 && !th.inHook && !th.suppressHook {
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
 		if !bp.isVararg {
-			s.nCcalls++
+			s.nesting++
 			th.nny++
-			prevCB := th.inCCallback
-			th.inCCallback = false
+			prevCB := th.inNativeCallback
+			th.inNativeCallback = false
 
 			base := th.top
 			if th.nframe > 0 {
@@ -2184,121 +2262,11 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 				frameEnd := argBase + maxStack
 				th.top = frameEnd
 				th.noteStack(max(frameEnd, argBase+len(args)))
-
-				entryDepth := th.nframe
-				frames := th.framesSlice(s.arena)
-				nf := &frames[entryDepth]
-				if nf.dirty {
-					*nf = callFrame{}
-				}
-				nf.clRef = cl.self
-				nf.base = argBase
-				nf.funcIdx = funcIdx
-				nf.pc = 0
-				nf.nresults = 1
-				nf.oldPC = -1
-				nf.isFinalizer = th.nextFrameFinalizer
-				th.nextFrameFinalizer = false
-				th.nframe = entryDepth + 1
-				th.noteFrame(th.nframe)
-
-				err := s.runFast(th, entryDepth)
-				if uerr := th.uncaughtErr(s); uerr != nil {
-					err = uerr
-					th.setUncaughtErr(s, nil)
-				}
-				if err == nil && s.abortErr != nil {
-					err = s.abortErr
-				}
-
-				clearTop := func() {
-					th.top = funcIdx
-					if entryDepth == 0 && th.openUpvalsLen == 0 {
-						st := th.stackSlice(s.arena)
-						if end := min(max(th.highStack, th.top), len(st)); funcIdx < end {
-							fillNil(st[funcIdx:end])
-						}
-						fs := th.framesSlice(s.arena)
-						if hf := min(th.highFrames, len(fs)); hf > 0 {
-							clear(fs[:hf])
-						}
-						th.highStack = funcIdx
-						th.highFrames = 0
-					}
-				}
-
-				var ret Value
-				var retErr error
-				if err != nil {
-					if errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
-						retErr = err
-					} else if isUncatchableErr(err) {
-						s.abortErr = err
-						th.discardTBCAtOrAbove(s, funcIdx)
-						th.closeUpvals(s, funcIdx)
-						th.nframe = entryDepth
-						clearTop()
-						retErr = err
-					} else {
-						var xpHandled bool
-						isMem := isMemError(err)
-						if le, ok := err.(*LuaError); ok && le.xpHandled {
-							xpHandled = true
-						}
-						ev := s.runtimeErrorToValue(th, err)
-						ev, _, raised := th.closeAllSync(s, funcIdx, ev, true)
-						if raised {
-							xpHandled = false
-							isMem = false
-						}
-						if s.abortErr != nil {
-							uerr := s.abortErr
-							if !errors.Is(uerr, errCoroCloseSelf) {
-								th.discardTBCAtOrAbove(s, funcIdx)
-							}
-							th.closeUpvals(s, funcIdx)
-							th.nframe = entryDepth
-							clearTop()
-							retErr = uerr
-						} else {
-							th.nframe = entryDepth
-							clearTop()
-							le := &LuaError{Val: ev, xpHandled: xpHandled, isMemErr: isMem}
-							if s.nCcalls == 1 {
-								_ = s.materializeLuaError(le)
-							}
-							retErr = le
-						}
-					}
-				} else {
-					if s.gcNeedsCheck() {
-						s.gcCheckStep(th.top)
-						if s.abortErr != nil {
-							clearTop()
-							retErr = s.abortErr
-						}
-					}
-					if retErr == nil {
-						if th.top > funcIdx {
-							ret = th.stackSlice(s.arena)[funcIdx]
-						} else {
-							ret = NilValue()
-						}
-						clearTop()
-					}
-				}
-
-				th.inCCallback = prevCB
-				th.nny--
-				s.nCcalls--
-				if s.nCcalls == 0 {
-					s.abortErr = nil
-				}
-				return ret, retErr
+				return s.finishFastCall1(th, cl, funcIdx, argBase, prevCB)
 			}
-			th.inCCallback = prevCB
+			th.inNativeCallback = prevCB
 			th.nny--
-			s.nCcalls--
+			s.nesting--
 		}
 	}
 	res, err := s.callOnThread(th, fn, args)
@@ -2308,18 +2276,132 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 	return res[0], nil
 }
 
+// finishFastCall1 pushes the 1-result Lua callFrame, runs runFast, cleans up on error or
+// completion, and restores C-call/nny/callback state (shared by call1OnThread and call2OnThread).
+func (s *State) finishFastCall1(th *Thread, cl *Closure, funcIdx, argBase int, prevCB bool) (Value, error) {
+	entryDepth := th.nframe
+	frames := th.framesSlice(s.arena)
+	nf := &frames[entryDepth]
+	if nf.dirty {
+		*nf = callFrame{}
+	}
+	nf.clRef = cl.self
+	nf.base = argBase
+	nf.funcIdx = funcIdx
+	nf.pc = 0
+	nf.nresults = 1
+	nf.oldPC = -1
+	nf.isFinalizer = th.nextFrameFinalizer
+	th.nextFrameFinalizer = false
+	th.nframe = entryDepth + 1
+	th.noteFrame(th.nframe)
+
+	err := s.runFast(th, entryDepth)
+	if uerr := th.uncaughtErr(s); uerr != nil {
+		err = uerr
+		th.setUncaughtErr(s, nil)
+	}
+	if err == nil && s.abortErr != nil {
+		err = s.abortErr
+	}
+
+	clearTop := func() {
+		th.top = funcIdx
+		if entryDepth == 0 && th.openUpvalsLen == 0 {
+			st := th.stackSlice(s.arena)
+			if end := min(max(th.highStack, th.top), len(st)); funcIdx < end {
+				fillNil(st[funcIdx:end])
+			}
+			fs := th.framesSlice(s.arena)
+			if hf := min(th.highFrames, len(fs)); hf > 0 {
+				clear(fs[:hf])
+			}
+			th.highStack = funcIdx
+			th.highFrames = 0
+		}
+	}
+
+	var ret Value
+	var retErr error
+	if err != nil {
+		if errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
+			retErr = err
+		} else if isUncatchableErr(err) {
+			s.abortErr = err
+			th.discardTBCAtOrAbove(s, funcIdx)
+			th.closeUpvals(s, funcIdx)
+			th.nframe = entryDepth
+			clearTop()
+			retErr = err
+		} else {
+			var xpHandled bool
+			if le, ok := err.(*LuaError); ok && le.xpHandled {
+				xpHandled = true
+			}
+			xpIdx := s.outerXPCatchIdx(th, entryDepth)
+			res := th.closeAllSync(s, funcIdx, closeErr{val: s.runtimeErrorToValue(th, err), kind: errKindOf(err), set: true}, xpIdx)
+			if res.raised {
+				xpHandled = xpIdx >= 0 && res.kind == errKindRun
+			}
+			if s.abortErr != nil {
+				uerr := s.abortErr
+				if !errors.Is(uerr, errCoroCloseSelf) {
+					th.discardTBCAtOrAbove(s, funcIdx)
+				}
+				th.closeUpvals(s, funcIdx)
+				th.nframe = entryDepth
+				clearTop()
+				retErr = uerr
+			} else {
+				th.nframe = entryDepth
+				clearTop()
+				le := &LuaError{Val: res.val, xpHandled: xpHandled, kind: res.kind}
+				if s.nesting == 1 {
+					_ = s.materializeLuaError(le)
+				}
+				retErr = le
+			}
+		}
+	} else {
+		if s.gcNeedsCheck() {
+			s.gcCheckStep(th.top)
+			if s.abortErr != nil {
+				clearTop()
+				retErr = s.abortErr
+			}
+		}
+		if retErr == nil {
+			if th.top > funcIdx {
+				ret = th.stackSlice(s.arena)[funcIdx]
+			} else {
+				ret = NilValue()
+			}
+			clearTop()
+		}
+	}
+
+	th.inNativeCallback = prevCB
+	th.nny--
+	s.nesting--
+	if s.nesting == 0 {
+		s.abortErr = nil
+	}
+	return ret, retErr
+}
+
 // call2OnThread invokes fn(a, b) and returns its first result with zero Go slice allocations
 // on the hot non-vararg Lua closure path (used by table.sort comparators and 2-arg callbacks).
 func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
 	if fn.IsClosure() && s.abortErr == nil && !s.hasInterruptControl() &&
-		s.nCcalls < maxCCalls && th.hookMask == 0 && !th.inHook && !th.suppressHook {
+		s.nesting+1 < maxNesting && (th.nframe == 0 || s.nesting+1+s.countProtectedFrames(th) < maxNesting) &&
+		th.hookMask == 0 && !th.inHook && !th.suppressHook {
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
 		if !bp.isVararg {
-			s.nCcalls++
+			s.nesting++
 			th.nny++
-			prevCB := th.inCCallback
-			th.inCCallback = false
+			prevCB := th.inNativeCallback
+			th.inNativeCallback = false
 
 			base := th.top
 			if th.nframe > 0 {
@@ -2356,121 +2438,11 @@ func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
 				frameEnd := argBase + maxStack
 				th.top = frameEnd
 				th.noteStack(max(frameEnd, argBase+2))
-
-				entryDepth := th.nframe
-				frames := th.framesSlice(s.arena)
-				nf := &frames[entryDepth]
-				if nf.dirty {
-					*nf = callFrame{}
-				}
-				nf.clRef = cl.self
-				nf.base = argBase
-				nf.funcIdx = funcIdx
-				nf.pc = 0
-				nf.nresults = 1
-				nf.oldPC = -1
-				nf.isFinalizer = th.nextFrameFinalizer
-				th.nextFrameFinalizer = false
-				th.nframe = entryDepth + 1
-				th.noteFrame(th.nframe)
-
-				err := s.runFast(th, entryDepth)
-				if uerr := th.uncaughtErr(s); uerr != nil {
-					err = uerr
-					th.setUncaughtErr(s, nil)
-				}
-				if err == nil && s.abortErr != nil {
-					err = s.abortErr
-				}
-
-				clearTop := func() {
-					th.top = funcIdx
-					if entryDepth == 0 && th.openUpvalsLen == 0 {
-						st := th.stackSlice(s.arena)
-						if end := min(max(th.highStack, th.top), len(st)); funcIdx < end {
-							fillNil(st[funcIdx:end])
-						}
-						fs := th.framesSlice(s.arena)
-						if hf := min(th.highFrames, len(fs)); hf > 0 {
-							clear(fs[:hf])
-						}
-						th.highStack = funcIdx
-						th.highFrames = 0
-					}
-				}
-
-				var ret Value
-				var retErr error
-				if err != nil {
-					if errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
-						retErr = err
-					} else if isUncatchableErr(err) {
-						s.abortErr = err
-						th.discardTBCAtOrAbove(s, funcIdx)
-						th.closeUpvals(s, funcIdx)
-						th.nframe = entryDepth
-						clearTop()
-						retErr = err
-					} else {
-						var xpHandled bool
-						isMem := isMemError(err)
-						if le, ok := err.(*LuaError); ok && le.xpHandled {
-							xpHandled = true
-						}
-						ev := s.runtimeErrorToValue(th, err)
-						ev, _, raised := th.closeAllSync(s, funcIdx, ev, true)
-						if raised {
-							xpHandled = false
-							isMem = false
-						}
-						if s.abortErr != nil {
-							uerr := s.abortErr
-							if !errors.Is(uerr, errCoroCloseSelf) {
-								th.discardTBCAtOrAbove(s, funcIdx)
-							}
-							th.closeUpvals(s, funcIdx)
-							th.nframe = entryDepth
-							clearTop()
-							retErr = uerr
-						} else {
-							th.nframe = entryDepth
-							clearTop()
-							le := &LuaError{Val: ev, xpHandled: xpHandled, isMemErr: isMem}
-							if s.nCcalls == 1 {
-								_ = s.materializeLuaError(le)
-							}
-							retErr = le
-						}
-					}
-				} else {
-					if s.gcNeedsCheck() {
-						s.gcCheckStep(th.top)
-						if s.abortErr != nil {
-							clearTop()
-							retErr = s.abortErr
-						}
-					}
-					if retErr == nil {
-						if th.top > funcIdx {
-							ret = th.stackSlice(s.arena)[funcIdx]
-						} else {
-							ret = NilValue()
-						}
-						clearTop()
-					}
-				}
-
-				th.inCCallback = prevCB
-				th.nny--
-				s.nCcalls--
-				if s.nCcalls == 0 {
-					s.abortErr = nil
-				}
-				return ret, retErr
+				return s.finishFastCall1(th, cl, funcIdx, argBase, prevCB)
 			}
-			th.inCCallback = prevCB
+			th.inNativeCallback = prevCB
 			th.nny--
-			s.nCcalls--
+			s.nesting--
 		}
 	}
 	var args [2]Value

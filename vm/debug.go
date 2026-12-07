@@ -2,6 +2,7 @@ package vm
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -452,7 +453,7 @@ func parseGetInfoWhat(what string, cancelFn func() error) (uint8, error) {
 	return flags, nil
 }
 
-func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, ftransfer, ntransfer int64) (*Table, error) {
+func fillNativeFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, ftransfer, ntransfer int64) (*Table, error) {
 	info, err := s.TryNewTable(0, 10)
 	if err != nil {
 		return nil, err
@@ -534,26 +535,22 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 				if s.builtinDebugGetInfo != nil {
 					cfunc = s.NativeValue(s.builtinDebugGetInfo)
 				}
-				info, err := fillCFrameInfo(s, flags, cfunc, "getinfo", "field", 0, 0)
+				info, err := fillNativeFrameInfo(s, flags, cfunc, "getinfo", "field", 0, 0)
 				if err != nil {
 					return nil, err
 				}
 				return []Value{TableValue(info)}, nil
 			}
-			if th != s.cur() && th.status == ThreadSuspended && !th.hookYielded && lvl == 0 {
-				cfunc := NilValue()
-				if s.builtinCoroYield != nil {
-					cfunc = s.NativeValue(s.builtinCoroYield)
-				}
-				info, err := fillCFrameInfo(s, flags, cfunc, "yield", "field", 0, 0)
+			vfn, vname, vnamewhat, hasVirtual := virtualTopNativeFrame(s, th)
+			if hasVirtual && lvl == 0 {
+				info, err := fillNativeFrameInfo(s, flags, vfn, vname, vnamewhat, 0, 0)
 				if err != nil {
 					return nil, err
 				}
 				return []Value{TableValue(info)}, nil
 			}
 			target := lvl
-			if (th == s.cur() && !s.topFrameIsNative(th, s.builtinDebugGetInfo)) ||
-				(th != s.cur() && th.status == ThreadSuspended && !th.hookYielded) {
+			if (th == s.cur() && !s.topFrameIsNative(th, s.builtinDebugGetInfo)) || hasVirtual {
 				target = lvl - 1
 			}
 			if target < 0 {
@@ -580,7 +577,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			if cf.kind != frameLua {
 				cfunc := cf.nativeFn
 				cname, namewhat := "", ""
-				if !cf.topProtected && cfIdx > 0 && frames[cfIdx-1].kind == frameLua {
+				if !cf.topProtected && (cf.isHook || cf.isFinalizer || (cfIdx > 0 && frames[cfIdx-1].kind == frameLua)) {
 					cname, namewhat = s.funcNameFromCall(th, cfIdx)
 				}
 				if namewhat == "" && cname == "" && !cf.topProtected {
@@ -599,7 +596,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 						cfunc = s.GetGlobal("xpcall")
 					}
 				}
-				info, err := fillCFrameInfo(s, flags, cfunc, cname, namewhat, int64(cf.ftransfer), int64(cf.ntransfer))
+				info, err := fillNativeFrameInfo(s, flags, cfunc, cname, namewhat, int64(cf.ftransfer), int64(cf.ntransfer))
 				if err != nil {
 					return nil, err
 				}
@@ -1042,10 +1039,73 @@ func frameLocalLimit(s *State, th *Thread, cfIdx int) int {
 	return limit
 }
 
+// virtualTopNativeFrame reports whether non-current thread th has a virtual level-0 C frame
+// (either a suspended coroutine yielded from a native/coroutine.yield, or a dead errored
+// coroutine whose uncaught error originated inside a native function whose frame was already popped).
+func virtualTopNativeFrame(s *State, th *Thread) (fn Value, name, namewhat string, ok bool) {
+	if th == nil || th == s.cur() {
+		return NilValue(), "", "", false
+	}
+	if th.status == ThreadSuspended && !th.hookYielded {
+		cfunc := th.yieldNativeFn
+		if !cfunc.IsNative() && s.builtinCoroYield != nil {
+			cfunc = s.NativeValue(s.builtinCoroYield)
+		}
+		cname, nwhat := "yield", "field"
+		if th.nframe > 0 {
+			frames := th.framesSlice(s.arena)
+			if frames[th.nframe-1].kind == frameLua {
+				if fnName, fnWhat := s.funcNameFromCallerFrame(&frames[th.nframe-1]); fnName != "" || fnWhat != "" {
+					cname, nwhat = fnName, fnWhat
+				} else if th.yieldedNative && cfunc.IsNative() {
+					cname, nwhat = "", ""
+				}
+			}
+		}
+		return cfunc, cname, nwhat, true
+	}
+	if th.status == ThreadDead && !th.errObj.IsNil() && th.lastErrNative.IsNative() {
+		frames := th.framesSlice(s.arena)
+		if th.nframe > 0 && frames[th.nframe-1].kind == frameNative && frames[th.nframe-1].nativeFn == th.lastErrNative {
+			return NilValue(), "", "", false
+		}
+		cname, nwhat := "", ""
+		if th.nframe > 0 && frames[th.nframe-1].kind == frameLua {
+			cname, nwhat = s.funcNameFromCallerFrame(&frames[th.nframe-1])
+		}
+		return th.lastErrNative, cname, nwhat, true
+	}
+	return NilValue(), "", "", false
+}
+
+// nativeFrameLocalLimit computes the active "(C temporary)" slot count for a non-Lua frame
+// matching PUC-Rio ldebug.c:208 (limit = (ci == L->ci) ? L->top.p : ci->next->func.p).
+func nativeFrameLocalLimit(s *State, th *Thread, cfIdx int) int {
+	frames := th.framesSlice(s.arena)
+	cf := &frames[cfIdx]
+	var limit int
+	if cfIdx+1 < th.nframe {
+		limit = frames[cfIdx+1].funcIdx - cf.base
+	} else if th != s.cur() && th.status == ThreadSuspended && !th.hookYielded {
+		limit = th.yieldDst - cf.base
+	} else {
+		limit = th.top - cf.base
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	if cf.ntransfer > 0 {
+		if end := int(cf.ftransfer) + int(cf.ntransfer) - 1; end > limit {
+			limit = end
+		}
+	}
+	return limit
+}
+
 func resolveFrameIndex(s *State, th *Thread, lv int, self *NativeFunc) int {
 	target := lv
-	if (th == s.cur() && !s.topFrameIsNative(th, self)) ||
-		(th != s.cur() && th.status == ThreadSuspended && !th.hookYielded) {
+	_, _, _, hasVirtual := virtualTopNativeFrame(s, th)
+	if (th == s.cur() && !s.topFrameIsNative(th, self)) || hasVirtual {
 		target--
 	}
 	if target < 0 {
@@ -1099,6 +1159,11 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(s.intern.Intern("(C temporary)")), args[idx-1]}, nil
 	}
+	if lv == 0 {
+		if _, _, _, hasVirtual := virtualTopNativeFrame(s, th); hasVirtual {
+			return []Value{NilValue()}, nil
+		}
+	}
 	cfIdx := resolveFrameIndex(s, th, int(lv), s.builtinDebugGetLocal)
 	if cfIdx < 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'getlocal' (level out of range)")
@@ -1106,10 +1171,7 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 	cf := &th.framesSlice(s.arena)[cfIdx]
 	stack := th.stackSlice(s.arena)
 	if cf.kind != frameLua {
-		maxSlot := int(cf.ntransfer)
-		if end := int(cf.ftransfer) + int(cf.ntransfer) - 1; end > maxSlot {
-			maxSlot = end
-		}
+		maxSlot := nativeFrameLocalLimit(s, th, cfIdx)
 		if idx < 1 || int(idx) > maxSlot || cf.base+int(idx)-1 >= len(stack) {
 			return []Value{NilValue()}, nil
 		}
@@ -1159,6 +1221,18 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 	if !ok1 || !ok2 {
 		return nil, fmt.Errorf("bad arguments to 'setlocal'")
 	}
+	if lv == 0 && th == s.cur() {
+		if idx < 1 || int(idx) > len(args) {
+			return []Value{NilValue()}, nil
+		}
+		args[idx-1] = rest[2]
+		return []Value{StringValue(s.intern.Intern("(C temporary)"))}, nil
+	}
+	if lv == 0 {
+		if _, _, _, hasVirtual := virtualTopNativeFrame(s, th); hasVirtual {
+			return []Value{NilValue()}, nil
+		}
+	}
 	cfIdx := resolveFrameIndex(s, th, int(lv), s.builtinDebugSetLocal)
 	if cfIdx < 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'setlocal' (level out of range)")
@@ -1166,10 +1240,7 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 	cf := &th.framesSlice(s.arena)[cfIdx]
 	stack := th.stackSlice(s.arena)
 	if cf.kind != frameLua {
-		maxSlot := int64(cf.ntransfer)
-		if end := int64(cf.ftransfer) + int64(cf.ntransfer) - 1; end > maxSlot {
-			maxSlot = end
-		}
+		maxSlot := int64(nativeFrameLocalLimit(s, th, cfIdx))
 		if idx < 1 || idx > maxSlot || cf.base+int(idx)-1 >= len(stack) {
 			return []Value{NilValue()}, nil
 		}
@@ -1426,14 +1497,8 @@ func nativeDebugGetUserValue(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeDebugSetUserValue(s *State, args []Value) ([]Value, error) {
-	if len(args) < 2 || !args[0].IsUserdata() {
-		got := "no value"
-		if len(args) >= 1 {
-			got = s.objTypeName(args[0])
-		}
-		return nil, fmt.Errorf("bad argument #1 to 'setuservalue' (userdata expected, got %s)", got)
-	}
-	u := s.asUserdata(args[0])
+	// Match PUC-Rio ldblib.c:78-86 exact argument validation order:
+	// #3 optinteger -> #1 userdata -> #2 checkany.
 	n := int64(1)
 	if len(args) >= 3 && !args[2].IsNil() {
 		var ok, nonInt bool
@@ -1449,6 +1514,17 @@ func nativeDebugSetUserValue(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("bad argument #3 to 'setuservalue' (number expected, got %s)", s.objTypeName(args[2]))
 		}
 	}
+	if len(args) == 0 || !args[0].IsUserdata() {
+		got := "no value"
+		if len(args) >= 1 {
+			got = s.objTypeName(args[0])
+		}
+		return nil, fmt.Errorf("bad argument #1 to 'setuservalue' (userdata expected, got %s)", got)
+	}
+	if len(args) < 2 {
+		return nil, fmt.Errorf("bad argument #2 to 'setuservalue' (value expected)")
+	}
+	u := s.asUserdata(args[0])
 	if n < 1 || int(n) > s.userdataUValCount(u) {
 		return []Value{NilValue()}, nil
 	}
@@ -1634,25 +1710,57 @@ func nativeDebugGetHook(s *State, args []Value) ([]Value, error) {
 	return []Value{hookVal, StringValue(s.intern.Intern(sb.String())), IntValue(int64(th.baseHookCount))}, nil
 }
 
-// nativeDebugDebug implements Lua 5.5 debug.debug() interactive prompt (main.lua:284).
+// nativeDebugDebug implements Lua 5.5 debug.debug() interactive prompt (main.lua:284),
+// sharing io.stdin's *bufio.Reader (no 64 KiB scanner cap and no stdin buffer theft).
 func nativeDebugDebug(s *State, _ []Value) ([]Value, error) {
-	sc := bufio.NewScanner(os.Stdin)
+	var fallback *bufio.Reader
 	for {
 		_, _ = fmt.Fprint(s.errOut, "lua_debug> ")
-		if !sc.Scan() {
+		var (
+			line string
+			err  error
+		)
+		if lf, ok := s.asLuaFile(s.stdinInput); ok && !lf.closed && lf.f != nil {
+			r, rerr := s.ensureFileReader(lf)
+			if rerr != nil {
+				return nil, rerr
+			}
+			line, err = r.ReadString('\n')
+		} else {
+			if fallback == nil {
+				fallback = bufio.NewReader(os.Stdin)
+			}
+			line, err = fallback.ReadString('\n')
+		}
+		if err != nil && len(line) == 0 {
 			return nil, nil
 		}
-		line := sc.Text()
-		if line == "cont" {
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "cont" {
 			return nil, nil
 		}
-		fn, err := s.LoadTextChunk([]byte(line), "=(debug command)")
+		fn, err := s.LoadTextChunk([]byte(trimmed), "=(debug command)")
 		if err != nil {
+			if errors.Is(err, errCoroCloseSelf) || isUncatchableErr(err) {
+				return nil, err
+			}
 			_, _ = fmt.Fprintf(s.errOut, "%s\n", s.FormatError(err))
 			continue
 		}
-		if _, err := s.Call(fn); err != nil {
-			_, _ = fmt.Fprintf(s.errOut, "%s\n", s.FormatError(err))
+		// Match Lua 5.5 ldblib.c:430-433 (db_debug): execute with lua_pcall(L, 0, 0, 0)
+		// (ef = 0, shielding any enclosing xpcall message handler) and format errors
+		// via luaL_tolstring (honoring __tostring / __name), while propagating uncatchable
+		// interrupts and coroutine self-close.
+		_, errVal, ok, abortErr := s.CallProtected(fn, NilValue())
+		if abortErr != nil {
+			return nil, abortErr
+		}
+		if !ok {
+			msg, serr := s.toStringValue(errVal)
+			if serr != nil {
+				return nil, serr
+			}
+			_, _ = fmt.Fprintf(s.errOut, "%s\n", msg)
 		}
 	}
 }
