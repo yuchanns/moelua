@@ -703,48 +703,54 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 		if lim < len(stack) {
 			fillNil(stack[lim:])
 		}
-		// Shrink oversized stacks and call-frame arrays on threads (matching lgc.c:traversethread,
-		// ldo.c:luaD_shrinkstack, and lstate.c:luaE_shrinkCI).
-		if !c.IsEmergency() {
-			if th.self != s.curRef && th.self != s.mainThreadRef &&
-				th.status == ThreadDead && th.nframe == 0 && th.top == 0 && th.openUpvalsLen == 0 && th.tbcLen == 0 {
-				if th.stackLen > 8 && th.stackRef != arena.NullRef {
-					if sref, err := a.Alloc(16); err == nil {
-						arena.SliceFast[Value](a, sref, 0, 1)[0] = NilValue()
-						a.Free(th.stackRef)
-						th.stackRef = sref
-						th.stackLen = 1
-						th.highStack = 1
-						th.stackGen++
-					}
+		// Always reclaim dead-coroutine stacks/frames (even during emergency GC),
+		// and shrink oversized live-thread stacks/frames on non-emergency cycles
+		// (matching lgc.c:traversethread, ldo.c:luaD_shrinkstack, lstate.c:luaE_shrinkCI).
+		if th.self != s.curRef && th.self != s.mainThreadRef &&
+			th.status == ThreadDead && th.nframe == 0 && th.top == 0 && th.openUpvalsLen == 0 && th.tbcLen == 0 {
+			if th.stackLen > 8 && th.stackRef != arena.NullRef {
+				if sref, err := a.Alloc(16); err == nil {
+					arena.SliceFast[Value](a, sref, 0, 1)[0] = NilValue()
+					a.Free(th.stackRef)
+					th.stackRef = sref
+					th.stackLen = 1
+					th.highStack = 1
+					th.stackGen++
+				} else {
+					a.Free(th.stackRef)
+					th.stackRef = arena.NullRef
+					th.stackLen = 0
+					th.highStack = 0
+					th.stackGen++
 				}
-				if th.framesRef != arena.NullRef {
-					a.Free(th.framesRef)
-					th.framesRef = arena.NullRef
-					th.framesCap = 0
-					th.highFrames = 0
-				}
-				if th.openUpvalsRef != arena.NullRef {
-					a.Free(th.openUpvalsRef)
-					th.openUpvalsRef = arena.NullRef
-					th.openUpvalsCap = 0
-				}
-				if th.tbcRef != arena.NullRef {
-					a.Free(th.tbcRef)
-					th.tbcRef = arena.NullRef
-					th.tbcCap = 0
-				}
-				if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 {
-					a.Free(th.yieldValsRef)
-					th.yieldValsRef = arena.NullRef
-					th.yieldValsCap = 0
-				}
-				if th.syncCloseRef != arena.NullRef && th.syncCloseLen == 0 {
-					a.Free(th.syncCloseRef)
-					th.syncCloseRef = arena.NullRef
-					th.syncCloseCap = 0
-				}
-			} else if !th.inErrHandler {
+			}
+			if th.framesRef != arena.NullRef {
+				a.Free(th.framesRef)
+				th.framesRef = arena.NullRef
+				th.framesCap = 0
+				th.highFrames = 0
+			}
+			if th.openUpvalsRef != arena.NullRef {
+				a.Free(th.openUpvalsRef)
+				th.openUpvalsRef = arena.NullRef
+				th.openUpvalsCap = 0
+			}
+			if th.tbcRef != arena.NullRef {
+				a.Free(th.tbcRef)
+				th.tbcRef = arena.NullRef
+				th.tbcCap = 0
+			}
+			if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 {
+				a.Free(th.yieldValsRef)
+				th.yieldValsRef = arena.NullRef
+				th.yieldValsCap = 0
+			}
+			if th.syncCloseRef != arena.NullRef && th.syncCloseLen == 0 {
+				a.Free(th.syncCloseRef)
+				th.syncCloseRef = arena.NullRef
+				th.syncCloseCap = 0
+			}
+		} else if !c.IsEmergency() && !th.inErrHandler {
 				if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 && th.yieldValsCap > 16 {
 					a.Free(th.yieldValsRef)
 					th.yieldValsRef = arena.NullRef
@@ -807,7 +813,6 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 				}
 			}
 		}
-	}
 	return int64(1 + th.nframe + lim)
 }
 
@@ -1424,6 +1429,7 @@ func (s *State) collectEmergency() {
 	s.preserveFramesInGC = true
 	s.collector.Full(true)
 	s.preserveFramesInGC = prev
+	s.intern.checkSizesEmergency()
 	if err := s.collector.CancelErr(); err != nil && s.abortErr == nil {
 		s.abortErr = err
 	}

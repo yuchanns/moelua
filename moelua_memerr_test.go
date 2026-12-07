@@ -36,6 +36,11 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 
 	fillToMargin := func(t *testing.T, s *moelua.State, margin int64) {
 		t.Helper()
+		// Pre-seed the "_filler" slot and initial short-string bucket table before measuring avail
+		// so setting "_filler" below cannot exceed the tight margin with bucket allocation.
+		if err := s.TrySetGlobal("_filler", moelua.Bool(true)); err != nil {
+			t.Fatalf("pre-seed TrySetGlobal _filler: %v", err)
+		}
 		s.CollectGarbage()
 		avail := limit - s.MemoryUsage() - margin
 		if avail > 64 {

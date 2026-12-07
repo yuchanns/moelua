@@ -625,8 +625,16 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			if p.NoSource {
 				src = "=?"
 			}
-			info.RawSetStr(s, s.intern.Intern("source"), StringValue(s.intern.Intern(src)))
-			info.RawSetStr(s, s.intern.Intern("short_src"), StringValue(s.intern.Intern(shortSrc(src))))
+			srcLS, serr := s.TryIntern(src)
+			if serr != nil {
+				return nil, serr
+			}
+			shortLS, serr := s.TryIntern(shortSrc(src))
+			if serr != nil {
+				return nil, serr
+			}
+			info.RawSetStr(s, s.intern.Intern("source"), StringValue(srcLS))
+			info.RawSetStr(s, s.intern.Intern("short_src"), StringValue(shortLS))
 			info.RawSetStr(s, s.intern.Intern("linedefined"), IntValue(int64(p.LineDefined)))
 			info.RawSetStr(s, s.intern.Intern("lastlinedefined"), IntValue(int64(p.LastLineDefined)))
 			w := "Lua"
@@ -667,7 +675,11 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 				name, namewhat = s.funcNameFromCall(th, cfIdx)
 			}
 			if name != "" || namewhat != "" {
-				info.RawSetStr(s, s.intern.Intern("name"), StringValue(s.intern.Intern(name)))
+				nameLS, nerr := s.TryIntern(name)
+				if nerr != nil {
+					return nil, nerr
+				}
+				info.RawSetStr(s, s.intern.Intern("name"), StringValue(nameLS))
 			}
 			info.RawSetStr(s, s.intern.Intern("namewhat"), StringValue(s.intern.Intern(namewhat)))
 		}
@@ -1285,7 +1297,11 @@ func nativeDebugUpvalueID(s *State, args []Value) ([]Value, error) {
 		if idx < 1 || int(idx) > n {
 			return []Value{NilValue()}, nil
 		}
-		return []Value{LightUDTokenValue(s.nativeUpvalID(args[0], int(idx)-1))}, nil
+		tok, err := s.nativeUpvalID(args[0], int(idx)-1)
+		if err != nil {
+			return nil, err
+		}
+		return []Value{LightUDTokenValue(tok)}, nil
 	}
 	if !args[0].IsClosure() {
 		return nil, fmt.Errorf("bad argument #1 to 'upvalueid' (function expected, got %s)", s.objTypeName(args[0]))

@@ -283,7 +283,11 @@ func (s *State) vmPackArgToInt(v luastdlib.PackValue, argIdx int) (int64, error)
 		}
 		return 0, fmt.Errorf("bad argument #%d to 'pack' (number has no integer representation)", argIdx)
 	case luastdlib.PackString:
-		iv, ok, nonInt, err := s.coerceIntKind(StringValue(s.intern.Intern(v.Str)))
+		ls, ierr := s.TryIntern(v.Str)
+		if ierr != nil {
+			return 0, ierr
+		}
+		iv, ok, nonInt, err := s.coerceIntKind(StringValue(ls))
 		if err != nil {
 			return 0, err
 		}
@@ -306,7 +310,11 @@ func (s *State) vmPackArgToFloat(v luastdlib.PackValue, argIdx int) (float64, er
 	case luastdlib.PackInt:
 		return float64(v.Int), nil
 	case luastdlib.PackString:
-		fv, ok, err := s.coerceFloat(StringValue(s.intern.Intern(v.Str)))
+		ls, ierr := s.TryIntern(v.Str)
+		if ierr != nil {
+			return 0, ierr
+		}
+		fv, ok, err := s.coerceFloat(StringValue(ls))
 		if err != nil {
 			return 0, err
 		}
