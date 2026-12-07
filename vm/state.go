@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -337,6 +338,7 @@ type State struct {
 	tempBytes     int64
 	memLimit      int64
 	memExceeded   bool
+	tableOverflow bool
 
 	// Optional async interrupt flag, context cancellation, and VM instruction step budget;
 	// zero overhead in fast (*State).run when all are unset!
@@ -641,6 +643,7 @@ func (s *State) SetMemoryLimit(limit int64) {
 	}
 	s.memLimit = limit
 	s.memExceeded = false
+	s.tableOverflow = false
 }
 
 // MemoryUsage returns the current VM-accounted memory usage in bytes.
@@ -656,11 +659,98 @@ func (s *State) MemoryUsage() int64 {
 	if s.jit != nil {
 		jitBytes = s.jit.trackedBytes()
 	}
-	n := arenaBytes + s.extraMemBytes + s.tempBytes + s.intern.bucketBytes() + jitBytes
+	n := arenaBytes + s.extraMemBytes + s.tempBytes + s.intern.bucketBytes() + jitBytes + s.goSideBytes()
 	if n < 0 {
 		return 0
 	}
 	return n
+}
+
+// goSideBytes accounts for live Go-heap per-State side-table metadata (GoRefs, shape maps,
+// proto index, hashed-table/twup lists) in O(1) without charging host-only pinnedRefs or
+// transient GC scratch worklists.
+func (s *State) goSideBytes() int64 {
+	var n int64
+	if s.goRefs != nil {
+		// Account excess GoRefs backing slots beyond the initial 16-slot baseline.
+		if extra := s.goRefs.SlotCount() - 16; extra > 0 {
+			n += int64(extra) * 32
+		}
+	}
+	if extra := len(s.protos) - 16; extra > 0 {
+		n += int64(extra) * 8
+	}
+	if extra := len(s.hashedTables) - 16; extra > 0 {
+		n += int64(extra) * 4
+	}
+	if extra := len(s.twups) - 16; extra > 0 {
+		n += int64(extra) * 4
+	}
+	n += s.shapes.memBytes()
+	return n
+}
+
+// compactSideTables trims trailing empty slots and oversized Go-heap tracking slices
+// after GC sweep so long-lived VMs do not retain O(peak) metadata or scan dead proto slots.
+func (s *State) compactSideTables() {
+	// Trim trailing nil slots in s.protos and prune matching indices from s.freeProtoIDs.
+	if len(s.protos) > 1 {
+		lastLive := 0
+		for i := len(s.protos) - 1; i >= 1; i-- {
+			if s.protos[i] != nil {
+				lastLive = i
+				break
+			}
+		}
+		newLen := lastLive + 1
+		if newLen < len(s.protos) {
+			s.protos = s.protos[:newLen]
+			if len(s.freeProtoIDs) > 0 {
+				kept := s.freeProtoIDs[:0]
+				for _, id := range s.freeProtoIDs {
+					if int(id) < newLen {
+						kept = append(kept, id)
+					}
+				}
+				s.freeProtoIDs = kept
+			}
+		}
+		if cap(s.protos) > 64 && len(s.protos)*4 < cap(s.protos) {
+			shrunk := make([]*boundProto, len(s.protos), max(len(s.protos), 16))
+			copy(shrunk, s.protos)
+			s.protos = shrunk
+		}
+	}
+	if cap(s.freeProtoIDs) > 64 && len(s.freeProtoIDs)*4 < cap(s.freeProtoIDs) {
+		if len(s.freeProtoIDs) == 0 {
+			s.freeProtoIDs = nil
+		} else {
+			shrunk := make([]uint32, len(s.freeProtoIDs))
+			copy(shrunk, s.freeProtoIDs)
+			s.freeProtoIDs = shrunk
+		}
+	}
+	if cap(s.hashedTables) > 64 && len(s.hashedTables)*4 < cap(s.hashedTables) {
+		if len(s.hashedTables) == 0 {
+			s.hashedTables = nil
+		} else {
+			shrunk := make([]arena.ObjRef, len(s.hashedTables))
+			copy(shrunk, s.hashedTables)
+			s.hashedTables = shrunk
+		}
+	}
+	if cap(s.twups) > 64 && len(s.twups)*4 < cap(s.twups) {
+		if len(s.twups) == 0 {
+			s.twups = nil
+		} else {
+			shrunk := make([]arena.ObjRef, len(s.twups))
+			copy(shrunk, s.twups)
+			s.twups = shrunk
+		}
+	}
+	if s.pinnedRefs != nil && len(s.pinnedRefs) == 0 {
+		s.pinnedRefs = nil
+	}
 }
 
 func (s *State) memError() *LuaError {
@@ -680,8 +770,14 @@ func isMemError(err error) bool {
 	return errors.As(err, &le2) && le2.isMemErr
 }
 
-// ConsumeMemErr returns and clears a pending deferred memory-limit error (or uncatchable abort error)
-// from table mutation.
+// Package-level sentinel errors matching official PUC-Rio Lua 5.5.1 static error messages.
+var (
+	errTableOverflow = errors.New("table overflow")
+	errBlockTooBig   = errors.New("memory allocation error: block too big")
+)
+
+// ConsumeMemErr returns and clears a pending deferred memory-limit error (or table overflow /
+// uncatchable abort error) from table mutation.
 func (s *State) ConsumeMemErr() error {
 	if s.abortErr != nil {
 		err := s.abortErr
@@ -689,7 +785,12 @@ func (s *State) ConsumeMemErr() error {
 			s.abortErr = nil
 		}
 		s.memExceeded = false
+		s.tableOverflow = false
 		return err
+	}
+	if s.tableOverflow {
+		s.tableOverflow = false
+		return errTableOverflow
 	}
 	if s.memExceeded {
 		s.memExceeded = false
@@ -1129,7 +1230,7 @@ func (s *State) allocArenaNative(nf *NativeFunc) (Value, error) {
 	an.goRef = s.goRefs.Alloc(nf)
 	an.numUpvals = nf.NumUpvals
 	an.intrinsic = nf.Intrinsic
-	if nf.Collectable {
+	if nf.Collectable || len(nf.upvals) > 0 {
 		an.hdr.Flags |= natFlagCollectable
 	}
 	if len(nf.upvals) > 0 {
@@ -1279,10 +1380,14 @@ func (s *State) allocProtoSlot(bp *boundProto) uint32 {
 }
 
 func (s *State) bindProto(p *bytecode.Proto) (*ArenaProto, *boundProto, error) {
-	return s.bindProtoWithCache(p, nil)
+	return s.bindProtoWithCaches(p, nil, nil)
 }
 
 func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaString) (*ArenaProto, *boundProto, error) {
+	return s.bindProtoWithCaches(p, longStrs, make(map[string]struct{}, 16))
+}
+
+func (s *State) bindProtoWithCaches(p *bytecode.Proto, longStrs map[string]*LuaString, seenDbg map[string]struct{}) (*ArenaProto, *boundProto, error) {
 	ref, err := s.collector.Alloc(int(unsafe.Sizeof(ArenaProto{})), gcKindProto)
 	if err != nil {
 		return nil, nil, err
@@ -1352,7 +1457,7 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaSt
 		ap.nSub = uint32(len(p.Protos))
 		subs = arena.SliceFast[arena.ObjRef](s.arena, sref, 0, len(p.Protos))
 		for i, sub := range p.Protos {
-			subAP, _, berr := s.bindProtoWithCache(sub, longStrs)
+			subAP, _, berr := s.bindProtoWithCaches(sub, longStrs, seenDbg)
 			if berr != nil {
 				return nil, nil, berr
 			}
@@ -1360,7 +1465,7 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaSt
 		}
 	}
 
-	goBytes := protoGoBytes(p)
+	goBytes := protoGoBytesSeen(p, seenDbg)
 	bp := &boundProto{
 		proto:     p,
 		insns:     codeOf(p.Code),
@@ -1385,33 +1490,51 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaSt
 // protoGoBytes returns the Go-side retained storage for one immutable *bytecode.Proto
 // (excluding Arena-allocated consts/IC/sub buffers already counted in Arena.AllocBytes).
 func protoGoBytes(p *bytecode.Proto) int64 {
+	return protoGoBytesSeen(p, nil)
+}
+
+// protoGoBytesSeen computes Go-side retained storage for p while deduplicating shared
+// Source and debug identifier strings across nested protos (preventing quadratic false OOM).
+func protoGoBytesSeen(p *bytecode.Proto, seenDbg map[string]struct{}) int64 {
 	if p == nil {
 		return 0
 	}
+	addStr := func(str string) int64 {
+		if len(str) == 0 {
+			return 0
+		}
+		if seenDbg != nil {
+			if _, ok := seenDbg[str]; ok {
+				return 0
+			}
+			seenDbg[str] = struct{}{}
+		}
+		return int64(len(str))
+	}
 	n := int64(192) // Proto + boundProto headers
-	n += int64(len(p.Source))
+	n += addStr(p.Source)
 	n += int64(len(p.Code)) * 4
 	n += int64(len(p.Consts)) * 24
 	n += int64(len(p.Upvalues)) * 24
 	for _, uv := range p.Upvalues {
-		n += int64(len(uv.Name))
+		n += addStr(uv.Name)
 	}
 	n += int64(len(p.Protos)) * 8
 	n += int64(len(p.LineInfo))
 	n += int64(len(p.AbsLineInfo)) * 8
 	n += int64(len(p.LocVars)) * 24
 	for _, lv := range p.LocVars {
-		n += int64(len(lv.Name))
+		n += addStr(lv.Name)
 	}
 	n += int64(len(p.ICSlot)) * 4
 	return n
 }
 
-func protoOwnBytes(p *bytecode.Proto, withIC bool) int64 {
+func protoOwnBytesSeen(p *bytecode.Proto, withIC bool, seenDbg map[string]struct{}) int64 {
 	if p == nil {
 		return 0
 	}
-	n := protoGoBytes(p) +
+	n := protoGoBytesSeen(p, seenDbg) +
 		arenaAllocSize(int64(unsafe.Sizeof(ArenaProto{}))) +
 		arenaAllocSize(int64(len(p.Consts))*int64(unsafe.Sizeof(Value{}))) +
 		arenaAllocSize(int64(len(p.Protos))*int64(unsafe.Sizeof(arena.ObjRef(0))))
@@ -1422,15 +1545,16 @@ func protoOwnBytes(p *bytecode.Proto, withIC bool) int64 {
 }
 
 // protoTreeBytes estimates the total retained storage for a Proto tree,
-// deduplicating string constant payloads within the tree.
+// deduplicating string constant payloads and shared Source/debug strings within the tree.
 func protoTreeBytes(p *bytecode.Proto, withIC bool) int64 {
 	if p == nil {
 		return 0
 	}
 	var seen map[string]struct{}
+	seenDbg := make(map[string]struct{}, 16)
 	var walk func(cur *bytecode.Proto) int64
 	walk = func(cur *bytecode.Proto) int64 {
-		total := protoOwnBytes(cur, withIC)
+		total := protoOwnBytesSeen(cur, withIC, seenDbg)
 		for _, c := range cur.Consts {
 			if c.Kind == bytecode.ConstString {
 				if seen == nil {
@@ -2485,6 +2609,9 @@ func (s *State) GetGlobalMM(name string) (Value, error) {
 func (s *State) TryIntern(str string) (*LuaString, error) {
 	if ls, ok := s.intern.lookupExistingShort(str); ok {
 		return ls, nil
+	}
+	if int64(len(str)) >= math.MaxInt64-int64(luaStringHeaderSize) {
+		return nil, errBlockTooBig
 	}
 	need := arenaAllocSize(int64(len(str)) + int64(luaStringHeaderSize))
 	if len(str) <= maxShortStringLen {

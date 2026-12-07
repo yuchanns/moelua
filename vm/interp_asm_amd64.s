@@ -2208,6 +2208,8 @@ len_check_str:
 	JNE	exit_cold
 	RESOLVE_FAST(SI, SI, DX, len_str_large, len_str_ready)
 	MOVL	STR_LEN(SI), AX
+	CMPL	AX, $-1
+	JE	exit_cold
 	MOVL	R11, DX
 	SHRL	$7, DX
 	MOVBLZX	DL, DX

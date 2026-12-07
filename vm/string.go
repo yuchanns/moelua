@@ -3,6 +3,7 @@ package vm
 import (
 	"hash/maphash"
 	"io"
+	"math"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -38,9 +39,9 @@ func initGlobalStrSeed() uint32 {
 // equality == string equality and hash/ID lookups never touch string bytes.
 type LuaString struct {
 	hdr   arena.GCHeader // 8B: Next (allgc list), Kind (short/long), Mark, Class, Flags
-	ID    uint64         // 8B: monotonically unique per-State short-string ID (0 for long strings)
+	ID    uint64         // 8B: monotonic short-string ID (short); exact 64-bit byte length (long)
 	Hash  uint32         // 4B: FNV-1a hash (eager for short strings, lazy for long strings)
-	Len   uint32         // 4B: exact byte length
+	Len   uint32         // 4B: exact byte length, or math.MaxUint32 sentinel when >= 4 GiB-1
 	HNext arena.ObjRef   // 4B: intrusive hash bucket chain in stringInterner.buckets (short only)
 	self  arena.ObjRef   // 4B: own ObjRef inside frozenArena (if strFlagFixed) or State.arena
 }
@@ -52,14 +53,37 @@ const (
 	_ = uint(unsafe.Sizeof(LuaString{}) - 32)
 )
 
+// ByteLen returns the exact 64-bit byte length of ls without uint32 truncation.
+// Short strings always have Len <= 40; long strings store their full 64-bit length in ID
+// and set Len = math.MaxUint32 when >= 4 GiB-1.
+func (ls *LuaString) ByteLen() int {
+	if ls == nil {
+		return 0
+	}
+	if ls.Len == math.MaxUint32 {
+		return int(ls.ID)
+	}
+	return int(ls.Len)
+}
+
+func (ls *LuaString) setLongLen(n int) {
+	ls.ID = uint64(n)
+	if uint64(n) >= math.MaxUint32 {
+		ls.Len = math.MaxUint32
+	} else {
+		ls.Len = uint32(n)
+	}
+}
+
 // Str returns a zero-copy string view of ls's inline Arena payload bytes.
 // Valid while ls remains live in its owning State's Arena; host callers retaining
 // a Go string beyond Lua GC or State.Close must copy via strings.Clone.
 func (ls *LuaString) Str() string {
-	if ls == nil || ls.Len == 0 {
+	n := ls.ByteLen()
+	if n == 0 {
 		return ""
 	}
-	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(ls), luaStringHeaderSize)), ls.Len)
+	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(ls), luaStringHeaderSize)), n)
 }
 
 // IsShort reports whether ls is an interned short string (Len <= 40).
@@ -79,7 +103,7 @@ func newTransientLongString(str string) *LuaString {
 	ls := (*LuaString)(unsafe.Pointer(unsafe.SliceData(buf)))
 	ls.hdr.Kind = gcKindLongStr
 	ls.hdr.Flags = strFlagFixed
-	ls.Len = uint32(len(str))
+	ls.setLongLen(len(str))
 	copy(buf[luaStringHeaderSize:], str)
 	return ls
 }
@@ -418,7 +442,7 @@ func (s *State) stringsEqual(a, b *LuaString) (bool, error) {
 	if a.IsShort() || b.IsShort() {
 		return false, nil
 	}
-	if a.Len != b.Len {
+	if a.ByteLen() != b.ByteLen() {
 		return false, nil
 	}
 	if ha, hb := atomic.LoadUint32(&a.Hash), atomic.LoadUint32(&b.Hash); ha != 0 && hb != 0 && ha != hb {
@@ -707,7 +731,7 @@ func (ls *LuaString) hashWithCancel(cancelFn func() error) (uint32, error) {
 }
 
 func (s *State) ensureStrKeyHash(ls *LuaString) error {
-	if s == nil || ls == nil || ls.IsShort() || int(ls.Len) <= strHashCancelChunk || atomic.LoadUint32(&ls.Hash) != 0 {
+	if s == nil || ls == nil || ls.IsShort() || ls.ByteLen() <= strHashCancelChunk || atomic.LoadUint32(&ls.Hash) != 0 {
 		return nil
 	}
 	cancelFn := s.nativeCancelFunc()
@@ -721,7 +745,7 @@ func (s *State) ensureStrKeyHash(ls *LuaString) error {
 // checkTableLongStrProbe cooperatively polls execution controls before table hash probes
 // compare a huge long string against distinct same-length long strings in the probe chain.
 func (s *State) checkTableLongStrProbe(t *Table, ls *LuaString) error {
-	if s == nil || t == nil || t.hashRef == arena.NullRef || ls == nil || ls.IsShort() || int(ls.Len) <= strCmpCancelChunk || !s.hasInterruptControl() {
+	if s == nil || t == nil || t.hashRef == arena.NullRef || ls == nil || ls.IsShort() || ls.ByteLen() <= strCmpCancelChunk || !s.hasInterruptControl() {
 		return nil
 	}
 	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
@@ -738,7 +762,7 @@ func (s *State) checkTableLongStrProbe(t *Table, ls *LuaString) error {
 		}
 		if nd.key.IsString() {
 			other := s.asString(nd.key)
-			if other != ls && !other.IsShort() && other.Len == ls.Len {
+			if other != ls && !other.IsShort() && other.ByteLen() == ls.ByteLen() {
 				eq, err := s.stringsEqual(other, ls)
 				if err != nil {
 					return err
@@ -882,6 +906,9 @@ func (si *stringInterner) tryIntern(s string) (*LuaString, error) {
 		si.nuse++
 		return ls, nil
 	}
+	if int64(len(s)) >= math.MaxInt64-int64(luaStringHeaderSize) {
+		return nil, errBlockTooBig
+	}
 	total := luaStringHeaderSize + len(s)
 	a := si.activeArena()
 	var (
@@ -897,7 +924,7 @@ func (si *stringInterner) tryIntern(s string) (*LuaString, error) {
 		return nil, err
 	}
 	ls := arena.AsFast[LuaString](a, ref)
-	ls.Len = uint32(len(s))
+	ls.setLongLen(len(s))
 	ls.self = ref
 	if si.bootstrapping {
 		ls.hdr.Flags |= strFlagFixed

@@ -185,6 +185,8 @@ func (s *State) allocArrBuf(elemSize, capElems int) (arena.ObjRef, error) {
 	return ref, nil
 }
 
+const maxHashSize = 1 << 30 // MAXHSIZE (ltable.c:91,99)
+
 func hashCapFor(nrec int64) int64 {
 	if nrec <= 0 {
 		return 0
@@ -192,8 +194,8 @@ func hashCapFor(nrec int64) int64 {
 	sz := int64(4)
 	need := nrec * 2
 	for sz < need {
-		if sz > (1 << 30) {
-			return sz
+		if sz >= maxHashSize {
+			return maxHashSize
 		}
 		sz <<= 1
 	}
@@ -268,6 +270,16 @@ func (t *Table) slotsGrowthDelta(s *State) int64 {
 	return newBytes - oldBytes
 }
 
+func (s *State) freeArenaAux(ref arena.ObjRef) {
+	if ref == arena.NullRef {
+		return
+	}
+	if s.collector != nil {
+		s.collector.SubDebt(int64(s.arena.SlotSize(ref)))
+	}
+	s.arena.Free(ref)
+}
+
 // TryNewTable allocates a Lua table after enforcing State memory limits and accounting
 // the requested backing capacity. Suitable for host embedding APIs and table.create.
 func (s *State) TryNewTable(nseq, nrec int) (*Table, error) {
@@ -277,15 +289,11 @@ func (s *State) TryNewTable(nseq, nrec int) (*Table, error) {
 	if nrec < 0 {
 		nrec = 0
 	}
-	if int64(nrec) > (1<<26) || int64(nseq) > (1<<28) {
-		return nil, fmt.Errorf("table overflow")
+	if int64(nrec) > maxHashSize || int64(nseq) > maxArrSize {
+		return nil, errTableOverflow
 	}
 	actualBytes := tablePreallocBytes(int64(nseq), int64(nrec))
-	checkBytes := actualBytes
-	if OptimizeEnabled && nseq > 0 {
-		checkBytes += int64(nseq) * 8
-	}
-	if err := s.checkMem(checkBytes); err != nil {
+	if err := s.checkMem(actualBytes); err != nil {
 		return nil, err
 	}
 	t := s.NewTable(nseq, nrec)
@@ -402,12 +410,6 @@ func (t *Table) Metatable(s *State) *Table {
 
 func (s *State) tableBarrier(t *Table, v Value) {
 	if v.tag >= tagFirstGC && t.hdr.Mark&arena.MarkBlack != 0 {
-		s.barrierBackRef(t.self)
-	}
-}
-
-func (s *State) tableBarrierRef(t *Table, ref arena.ObjRef) {
-	if ref != arena.NullRef && t.hdr.IsBlack() {
 		s.barrierBackRef(t.self)
 	}
 }
@@ -571,8 +573,8 @@ func (t *Table) initHash(s *State, n int) bool {
 }
 
 const (
-	maxArrBits = 28
-	maxArrSize = 1 << maxArrBits
+	maxArrBits = 31
+	maxArrSize = 1 << maxArrBits // MAXASIZE (ltable.c:70,84-85)
 )
 
 type tableCounters struct {
@@ -690,9 +692,9 @@ func (ct *tableCounters) computeSizes() uint32 {
 	return optimal
 }
 
-func hashCapForLive(live uint32, deleted bool) int {
+func hashCapForLive(live uint32, deleted bool) (int, bool) {
 	if live == 0 {
-		return 0
+		return 0, true
 	}
 	need := uint64(live)
 	if deleted {
@@ -702,12 +704,15 @@ func hashCapForLive(live uint32, deleted bool) int {
 	}
 	sz := uint64(4)
 	for need*10 >= sz*7 {
-		if sz >= (1 << 26) {
-			return 1 << 26
+		if sz >= maxHashSize {
+			if uint64(live) >= maxHashSize {
+				return 0, false
+			}
+			return maxHashSize, true
 		}
 		sz <<= 1
 	}
-	return int(sz)
+	return int(sz), true
 }
 
 func readArrElem(a *arena.Arena, ref arena.ObjRef, kind arrKind, idx int) Value {
@@ -770,7 +775,11 @@ func (t *Table) rehash(s *State, key, val Value) bool {
 			}
 		}
 	}
-	newHashCap := hashCapForLive(needHash, ct.deleted)
+	newHashCap, ok := hashCapForLive(needHash, ct.deleted)
+	if !ok {
+		s.tableOverflow = true
+		return false
+	}
 	return t.resizeTable(s, recomputeArr, newArrCap, newHashCap, demoteShape, key, val)
 }
 
@@ -958,7 +967,7 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 					t.hashPutNoGrow(s, IntValue(int64(j)+1), v)
 				}
 			}
-			s.arena.Free(oldArrRef)
+			s.freeArenaAux(oldArrRef)
 		}
 		t.consumeArrHint(s)
 		t.arrRef = arena.NullRef
@@ -980,7 +989,7 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 					arena.SliceFast[bool](s.arena, oldArrRef, 0, int(oldArrLen)))
 			}
 			if oldArrRef != arena.NullRef {
-				s.arena.Free(oldArrRef)
+				s.freeArenaAux(oldArrRef)
 			}
 			t.arrRef = newArrRef
 			t.arrCap = newArrCap
@@ -1007,7 +1016,7 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 				curLen--
 			}
 			if oldArrRef != arena.NullRef {
-				s.arena.Free(oldArrRef)
+				s.freeArenaAux(oldArrRef)
 			}
 			t.arrRef = newArrRef
 			t.arrLen = curLen
@@ -1029,7 +1038,7 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 		}
 		t.shapeRef = arena.NullRef
 		if t.slotsRef != arena.NullRef {
-			s.arena.Free(t.slotsRef)
+			s.freeArenaAux(t.slotsRef)
 			t.slotsRef = arena.NullRef
 		}
 		t.slotsLen = 0
@@ -1055,7 +1064,7 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 			}
 			t.hashPutNoGrow(s, nd.key, nd.val)
 		}
-		s.arena.Free(oldNodesRef)
+		s.freeArenaAux(oldNodesRef)
 	}
 
 	// Insert the extra (key, val) entry.
@@ -1177,7 +1186,7 @@ func (t *Table) hashFindStrSlot(s *State, k *LuaString) (int, bool) {
 					return int(idx), true
 				}
 				other := s.asString(nd.key)
-				if !other.IsShort() && other.Len == k.Len && other.Str() == k.Str() {
+				if !other.IsShort() && other.ByteLen() == k.ByteLen() && other.Str() == k.Str() {
 					return int(idx), true
 				}
 			}
@@ -1247,6 +1256,10 @@ func (t *Table) hashSetChecked(s *State, key, val Value) (int, error) {
 		}
 	}
 	if !t.rehash(s, key, val) {
+		if s.tableOverflow {
+			s.tableOverflow = false
+			return -1, errTableOverflow
+		}
 		return -1, s.memError()
 	}
 	return 0, nil
@@ -1267,7 +1280,11 @@ func (t *Table) demoteToDict(s *State, key, val Value) bool {
 			live++
 		}
 	}
-	sz := hashCapForLive(live+1, false)
+	sz, ok := hashCapForLive(live+1, false)
+	if !ok {
+		s.tableOverflow = true
+		return false
+	}
 	if s.memLimit > 0 {
 		hashBytes := arenaAllocSize(int64(unsafe.Sizeof(tableHash{}))) +
 			arenaAllocSize(int64(sz)*int64(unsafe.Sizeof(hashNode{})))
@@ -1294,7 +1311,7 @@ func (t *Table) demoteToDict(s *State, key, val Value) bool {
 	}
 	t.shapeRef = arena.NullRef
 	if t.slotsRef != arena.NullRef {
-		s.arena.Free(t.slotsRef)
+		s.freeArenaAux(t.slotsRef)
 		t.slotsRef = arena.NullRef
 	}
 	t.slotsLen = 0
@@ -1330,7 +1347,7 @@ func (t *Table) appendSlot(s *State, val Value) bool {
 	fillNil(dst[idx+1:])
 	dst[idx] = val
 	if t.slotsRef != arena.NullRef {
-		s.arena.Free(t.slotsRef)
+		s.freeArenaAux(t.slotsRef)
 	} else {
 		t.inlineSlots[0] = NilValue()
 		t.inlineSlots[1] = NilValue()
@@ -1511,7 +1528,7 @@ func (t *Table) promoteArrToGeneric(s *State, val Value) bool {
 		fillNil(g[n:])
 	}
 	if oldRef != arena.NullRef {
-		s.arena.Free(oldRef)
+		s.freeArenaAux(oldRef)
 	}
 	t.arrRef = newRef
 	t.arrCap = uint32(capN)
@@ -1779,7 +1796,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						copy(grown, t.arrIntSlice(s.arena))
 						grown[idx] = val.Int()
 						if t.arrRef != arena.NullRef {
-							s.arena.Free(t.arrRef)
+							s.freeArenaAux(t.arrRef)
 						}
 						t.arrRef = newRef
 						t.arrLen = uint32(n + 1)
@@ -1842,7 +1859,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						copy(grown, t.arrFloatSlice(s.arena))
 						grown[idx] = val.Float()
 						if t.arrRef != arena.NullRef {
-							s.arena.Free(t.arrRef)
+							s.freeArenaAux(t.arrRef)
 						}
 						t.arrRef = newRef
 						t.arrLen = uint32(n + 1)
@@ -1905,7 +1922,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						copy(grown, t.arrBoolSlice(s.arena))
 						grown[idx] = val.IsTrue()
 						if t.arrRef != arena.NullRef {
-							s.arena.Free(t.arrRef)
+							s.freeArenaAux(t.arrRef)
 						}
 						t.arrRef = newRef
 						t.arrLen = uint32(n + 1)

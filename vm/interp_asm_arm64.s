@@ -1834,6 +1834,8 @@ len_check_str:
 	BNE	exit_cold
 	RESOLVE_FAST(R5, R7, R8, len_str_large, len_str_ready)
 	MOVWU	STR_LEN(R7), R11
+	CMNW	$1, R11
+	BEQ	exit_cold
 	UBFX	$7, R25, $8, R2
 	ADD	R2<<4, R21, R12
 	STP	(R11, ZR), (R12)

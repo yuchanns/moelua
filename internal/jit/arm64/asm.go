@@ -378,6 +378,7 @@ func (a *Assembler) SUBWImm(rd, rn Reg, imm uint32) { a.emitAddSubImm(0x51000000
 func (a *Assembler) CMPImm(rn Reg, imm uint32)  { a.emitAddSubImm(0xF1000000, XZR, rn, imm) }
 func (a *Assembler) CMNImm(rn Reg, imm uint32)  { a.emitAddSubImm(0xB1000000, XZR, rn, imm) }
 func (a *Assembler) CMPWImm(rn Reg, imm uint32) { a.emitAddSubImm(0x71000000, XZR, rn, imm) }
+func (a *Assembler) CMNWImm(rn Reg, imm uint32) { a.emitAddSubImm(0x31000000, XZR, rn, imm) }
 
 func (a *Assembler) emitAddSubShift(base uint32, rd, rn, rm Reg, sh Shift, amt uint8) {
 	if sh > ShiftASR || amt > 63 {

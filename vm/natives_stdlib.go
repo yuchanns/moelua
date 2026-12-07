@@ -308,10 +308,27 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	var count int
 	replaced := false
 	cancelFn := s.nativeCancelFunc()
+	var bufTracked int64
+	defer func() {
+		if bufTracked > 0 {
+			s.tempBytes -= bufTracked
+		}
+	}()
 	var checkSize func(int64) error
 	if s.memLimit > 0 {
 		checkSize = func(n int64) error {
-			return s.checkMem(n + 48)
+			delta := n - bufTracked
+			if delta < 0 {
+				delta = 0
+			}
+			if err := s.checkMem(delta + 48); err != nil {
+				return err
+			}
+			if n > bufTracked {
+				s.tempBytes += n - bufTracked
+				bufTracked = n
+			}
+			return nil
 		}
 	}
 	switch {
@@ -370,6 +387,10 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if bufTracked > 0 {
+		s.tempBytes -= bufTracked
+		bufTracked = 0
 	}
 	if !replaced && args[0].IsString() {
 		return []Value{args[0], IntValue(int64(count))}, nil
@@ -649,13 +670,34 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 	if err := s.preCoerceFormatArgs(fmtStr, fargs); err != nil {
 		return nil, err
 	}
+	var bufTracked int64
+	defer func() {
+		if bufTracked > 0 {
+			s.tempBytes -= bufTracked
+		}
+	}()
 	var checkSize func(int64) error
 	if s.memLimit > 0 {
 		checkSize = func(n int64) error {
-			return s.checkMem(n + 48)
+			delta := n - bufTracked
+			if delta < 0 {
+				delta = 0
+			}
+			if err := s.checkMem(delta + 48); err != nil {
+				return err
+			}
+			if n > bufTracked {
+				s.tempBytes += n - bufTracked
+				bufTracked = n
+			}
+			return nil
 		}
 	}
 	res, err := luastdlib.FormatWithControls(fmtStr, fargs, checkSize, s.nativeCancelFunc())
+	if bufTracked > 0 {
+		s.tempBytes -= bufTracked
+		bufTracked = 0
+	}
 	if err != nil {
 		return nil, err
 	}

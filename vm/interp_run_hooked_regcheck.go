@@ -572,7 +572,7 @@ reloadFrame:
 					continue
 				}
 			} else if rb.IsString() {
-				regs[a].SetInt(int64(s.asString(rb).Len))
+				regs[a].SetInt(int64(s.asString(rb).ByteLen()))
 				continue
 			}
 			goto cold

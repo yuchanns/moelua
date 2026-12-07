@@ -246,12 +246,79 @@ type metaTransKey struct {
 }
 
 type shapeRegistry struct {
-	nextID      uint64
-	rootRef     arena.ObjRef
-	metaRoots   map[metaRootKey]arena.ObjRef
-	metaTrans   map[metaTransKey]arena.ObjRef
-	transShapes []arena.ObjRef // shapes with >= 1 transition; pruned in GC PreSweep
-	proxyShapes []arena.ObjRef // canonical __index-proxy shapes; cleared on poison or GC PreSweep
+	nextID        uint64
+	rootRef       arena.ObjRef
+	metaRoots     map[metaRootKey]arena.ObjRef
+	metaTrans     map[metaTransKey]arena.ObjRef
+	transShapes   []arena.ObjRef // shapes with >= 1 transition; pruned in GC PreSweep
+	proxyShapes   []arena.ObjRef // canonical __index-proxy shapes; cleared on poison or GC PreSweep
+	metaRootsPeak int
+	metaTransPeak int
+}
+
+func (sr *shapeRegistry) memBytes() int64 {
+	// Account live shape registry map/slice entries (beyond small initial slice baseline).
+	var n int64
+	if l := len(sr.metaRoots); l > 0 {
+		n += int64(l) * 32
+	}
+	if l := len(sr.metaTrans); l > 0 {
+		n += int64(l) * 40
+	}
+	if extra := len(sr.transShapes) - 16; extra > 0 {
+		n += int64(extra) * 4
+	}
+	if extra := len(sr.proxyShapes) - 16; extra > 0 {
+		n += int64(extra) * 4
+	}
+	return n
+}
+
+// shrinkMaps rebuilds Go maps whose backing buckets grew much larger than live occupancy
+// and shrinks oversized tracking slices after GC pruning.
+func (sr *shapeRegistry) shrinkMaps() {
+	if sr.metaRootsPeak > 64 && len(sr.metaRoots)*4 < sr.metaRootsPeak {
+		if len(sr.metaRoots) == 0 {
+			sr.metaRoots = nil
+		} else {
+			m := make(map[metaRootKey]arena.ObjRef, len(sr.metaRoots))
+			for k, v := range sr.metaRoots {
+				m[k] = v
+			}
+			sr.metaRoots = m
+		}
+		sr.metaRootsPeak = len(sr.metaRoots)
+	}
+	if sr.metaTransPeak > 64 && len(sr.metaTrans)*4 < sr.metaTransPeak {
+		if len(sr.metaTrans) == 0 {
+			sr.metaTrans = nil
+		} else {
+			m := make(map[metaTransKey]arena.ObjRef, len(sr.metaTrans))
+			for k, v := range sr.metaTrans {
+				m[k] = v
+			}
+			sr.metaTrans = m
+		}
+		sr.metaTransPeak = len(sr.metaTrans)
+	}
+	if cap(sr.transShapes) > 64 && len(sr.transShapes)*4 < cap(sr.transShapes) {
+		if len(sr.transShapes) == 0 {
+			sr.transShapes = nil
+		} else {
+			shrunk := make([]arena.ObjRef, len(sr.transShapes))
+			copy(shrunk, sr.transShapes)
+			sr.transShapes = shrunk
+		}
+	}
+	if cap(sr.proxyShapes) > 64 && len(sr.proxyShapes)*4 < cap(sr.proxyShapes) {
+		if len(sr.proxyShapes) == 0 {
+			sr.proxyShapes = nil
+		} else {
+			shrunk := make([]arena.ObjRef, len(sr.proxyShapes))
+			copy(shrunk, sr.proxyShapes)
+			sr.proxyShapes = shrunk
+		}
+	}
 }
 
 func (sr *shapeRegistry) init(s *State) {
@@ -407,7 +474,7 @@ func (sr *shapeRegistry) Root(s *State, metaRef arena.ObjRef, metaProxy bool, ro
 		return arena.AsSmall[Shape](s.arena, shRef)
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMemWithRoots(128, rootObj, metaRoot, NilValue()); err != nil {
+		if err := s.checkMemWithRoots(128+32, rootObj, metaRoot, NilValue()); err != nil {
 			s.memExceeded = true
 			return nil
 		}
@@ -422,6 +489,9 @@ func (sr *shapeRegistry) Root(s *State, metaRef arena.ObjRef, metaProxy bool, ro
 		return nil
 	}
 	sr.metaRoots[rk] = sh.self
+	if len(sr.metaRoots) > sr.metaRootsPeak {
+		sr.metaRootsPeak = len(sr.metaRoots)
+	}
 	return sh
 }
 
@@ -453,7 +523,7 @@ func (sr *shapeRegistry) Transition(s *State, shRef arena.ObjRef, k *LuaString, 
 		}
 	}
 	if s.memLimit > 0 {
-		est := arenaAllocSize(int64(unsafe.Sizeof(Shape{})))
+		est := arenaAllocSize(int64(unsafe.Sizeof(Shape{}))) + 4
 		if n >= 4 && int(sh.transLen) >= int(sh.transCap) && int(sh.transCap) < maxShapeTransCap {
 			newCap := min(max(int(sh.transCap)*2, 8), maxShapeTransCap)
 			_, newSlot := arena.SizeClassFor(newCap * int(unsafe.Sizeof(shapeTrans{})))
@@ -505,6 +575,7 @@ func (sr *shapeRegistry) Transition(s *State, shRef arena.ObjRef, k *LuaString, 
 			if sh.transRef != arena.NullRef {
 				src := arena.SliceFast[shapeTrans](s.arena, sh.transRef, 0, int(sh.transLen))
 				copy(dst, src)
+				s.collector.SubDebt(int64(s.arena.SlotSize(sh.transRef)))
 				s.arena.Free(sh.transRef)
 			}
 			sh.transRef = newRef
@@ -549,6 +620,12 @@ func (sr *shapeRegistry) WithMeta(s *State, shRef, metaRef arena.ObjRef, metaPro
 	} else {
 		sr.metaTrans = make(map[metaTransKey]arena.ObjRef, 16)
 	}
+	if s.memLimit > 0 {
+		if err := s.checkMemWithRoots(40, rootObj, metaRoot, NilValue()); err != nil {
+			s.memExceeded = true
+			return shRef, false
+		}
+	}
 	cur := sr.Root(s, metaRef, metaProxy, rootObj, metaRoot)
 	if cur == nil {
 		s.memExceeded = true
@@ -569,6 +646,9 @@ func (sr *shapeRegistry) WithMeta(s *State, shRef, metaRef arena.ObjRef, metaPro
 		curRef = next.self
 	}
 	sr.metaTrans[key] = curRef
+	if len(sr.metaTrans) > sr.metaTransPeak {
+		sr.metaTransPeak = len(sr.metaTrans)
+	}
 	return curRef, true
 }
 

@@ -577,7 +577,7 @@ reloadFrame:
 					continue
 				}
 			} else if rb.IsString() {
-				regs[a].SetInt(int64(s.asString(rb).Len))
+				regs[a].SetInt(int64(s.asString(rb).ByteLen()))
 				continue
 			}
 			goto cold
@@ -1085,7 +1085,7 @@ func execIntrinsic1(s *State, intr uint8, regs *[256]Value, a uint8, nargs int) 
 			k := regs[a+2]
 			if t.hasHash() && k.IsString() {
 				ls := s.asString(k)
-				if !ls.IsShort() && int(ls.Len) > strHashCancelChunk && atomic.LoadUint32(&ls.Hash) == 0 {
+				if !ls.IsShort() && ls.ByteLen() > strHashCancelChunk && atomic.LoadUint32(&ls.Hash) == 0 {
 					return false
 				}
 			}
@@ -1098,12 +1098,12 @@ func execIntrinsic1(s *State, intr uint8, regs *[256]Value, a uint8, nargs int) 
 			return true
 		}
 		if arg0.IsString() {
-			regs[a].SetInt(int64(s.asString(arg0).Len))
+			regs[a].SetInt(int64(s.asString(arg0).ByteLen()))
 			return true
 		}
 	case intrStringLen:
 		if arg0.IsString() {
-			regs[a].SetInt(int64(s.asString(arg0).Len))
+			regs[a].SetInt(int64(s.asString(arg0).ByteLen()))
 			return true
 		}
 	}

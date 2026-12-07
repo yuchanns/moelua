@@ -1001,3 +1001,44 @@ func BenchmarkArenaPtrDeref(b *testing.B) {
 		}
 	})
 }
+
+// TestArenaStickyHeadAvoidsBoundaryPingPong verifies that freeing a slot on a previously
+// full slab page does not preempt the active head page and trigger page open/reclaim thrashing
+// (e.g., Lua table sliding-window rehash ping-ponging across a full page boundary).
+func TestArenaStickyHeadAvoidsBoundaryPingPong(t *testing.T) {
+	a := arena.New()
+	defer a.Close()
+
+	// Fill page 1 of the 160B size class (class 9: initial 2048B ramp = 12 slots).
+	const slotSize = 160
+	var held []arena.ObjRef
+	for a.ActivePages() <= 1 {
+		ref, err := a.AllocZeroed(slotSize)
+		if err != nil {
+			t.Fatalf("AllocZeroed: %v", err)
+		}
+		held = append(held, ref)
+	}
+	// Last ref opened page 2; free the last slot of page 1 so page 1 becomes available again.
+	cur := held[len(held)-1]
+	a.Free(held[len(held)-2])
+	held = held[:len(held)-2]
+
+	// Repeatedly allocate a replacement slot and free the previous one: must stay on page 2
+	// with zero Go heap allocations and zero page open/reclaim cycles.
+	allocs := testing.AllocsPerRun(500, func() {
+		next, err := a.AllocZeroed(slotSize)
+		if err != nil {
+			t.Fatalf("AllocZeroed: %v", err)
+		}
+		a.Free(cur)
+		cur = next
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 Go allocs/run across full-page boundary, got %.2f (activePages=%d)", allocs, a.ActivePages())
+	}
+	a.Free(cur)
+	for _, r := range held {
+		a.Free(r)
+	}
+}

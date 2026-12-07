@@ -499,6 +499,117 @@ func (th *Thread) ensureFrameCap(s *State, need, limit int) error {
 	return nil
 }
 
+// tryGrowFramesNoGC attempts to grow th.frames to hold at least need frames without
+// triggering emergency GC or raising an error (matching ldo.c:231-234 luaE_extendCI(L, 0)).
+func (th *Thread) tryGrowFramesNoGC(s *State, need, limit int) bool {
+	if need <= th.framesCap {
+		return true
+	}
+	if need > limit {
+		return false
+	}
+	newCap := th.framesCap * 2
+	if newCap < defaultFrameCap {
+		newCap = defaultFrameCap
+	}
+	for newCap < need {
+		newCap *= 2
+	}
+	if newCap > limit {
+		newCap = limit
+	}
+	var oldBytes int64
+	if th.framesRef != arena.NullRef {
+		oldBytes = int64(s.arena.SlotSize(th.framesRef))
+	}
+	newBytes := arenaRoundedBytes(newCap * int(unsafe.Sizeof(callFrame{})))
+	if s.memLimit > 0 && s.MemoryUsage()+max(newBytes-oldBytes, 0) > s.memLimit {
+		if need < newCap {
+			newCap = need
+			newBytes = arenaRoundedBytes(newCap * int(unsafe.Sizeof(callFrame{})))
+		}
+		if s.MemoryUsage()+max(newBytes-oldBytes, 0) > s.memLimit {
+			return false
+		}
+	}
+	oldRef := th.framesRef
+	oldCap := th.framesCap
+	newRef, err := s.arena.AllocZeroed(newCap * int(unsafe.Sizeof(callFrame{})))
+	if err != nil {
+		return false
+	}
+	s.collector.AddDebt(int64(s.arena.SlotSize(newRef)))
+	nf := arena.SliceFast[callFrame](s.arena, newRef, 0, newCap)
+	if oldRef != arena.NullRef && oldCap > 0 {
+		copy(nf, arena.SliceFast[callFrame](s.arena, oldRef, 0, oldCap))
+		s.freeArenaAux(oldRef)
+	}
+	th.framesRef = newRef
+	th.framesCap = newCap
+	th.noteFrame(need)
+	return true
+}
+
+// tryGrowStackNoGC attempts to grow th.stack so need+stackSlack slots fit without
+// triggering emergency GC or raising an error (matching ldo.c:238,338 luaD_growstack(L, n, 0)).
+func (th *Thread) tryGrowStackNoGC(s *State, need int) bool {
+	if need+stackSlack <= th.stackLen {
+		return true
+	}
+	if th.stackLen > maxStackSlots || need < 0 || need+stackSlack > maxStackSlots {
+		return false
+	}
+	minSize := need + stackSlack
+	newSize := th.stackLen * 2
+	if newSize < 128 {
+		newSize = 128
+	}
+	for newSize < minSize {
+		newSize *= 2
+	}
+	if newSize > maxStackSlots {
+		newSize = maxStackSlots
+	}
+	var oldBytes int64
+	if th.nativeArgsDepth == 0 && th.stackRef != arena.NullRef {
+		oldBytes = int64(s.arena.SlotSize(th.stackRef))
+	}
+	newBytes := arenaRoundedBytes(newSize * int(unsafe.Sizeof(Value{})))
+	if s.memLimit > 0 && s.MemoryUsage()+max(newBytes-oldBytes, 0) > s.memLimit {
+		if minSize < newSize {
+			newSize = minSize
+			newBytes = arenaRoundedBytes(newSize * int(unsafe.Sizeof(Value{})))
+		}
+		if s.MemoryUsage()+max(newBytes-oldBytes, 0) > s.memLimit {
+			return false
+		}
+	}
+	oldRef := th.stackRef
+	oldLen := th.stackLen
+	newRef, err := s.arena.Alloc(newSize * int(unsafe.Sizeof(Value{})))
+	if err != nil {
+		return false
+	}
+	s.collector.AddDebt(int64(s.arena.SlotSize(newRef)))
+	ns := arena.SliceFast[Value](s.arena, newRef, 0, newSize)
+	if oldRef != arena.NullRef && oldLen > 0 {
+		copy(ns, arena.SliceFast[Value](s.arena, oldRef, 0, oldLen))
+	}
+	fillNil(ns[oldLen:])
+	th.stackRef = newRef
+	th.stackLen = newSize
+	th.highStack = newSize
+	th.stackGen++
+	if oldRef != arena.NullRef {
+		if th.nativeArgsDepth == 0 {
+			s.freeArenaAux(oldRef)
+		} else {
+			s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
+		}
+	}
+	return true
+}
+
 func (th *Thread) ensureStack(s *State, need int) error {
 	if need+stackSlack <= th.stackLen {
 		return nil

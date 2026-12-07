@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"github.com/yuchanns/moelua/internal/luastdlib"
 )
 
 func (s *State) registerFunc(tbl *Table, name string, intr uint8, fn func(*State, []Value) ([]Value, error)) *NativeFunc {
@@ -278,7 +280,28 @@ func nativeToString(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'tostring' (value expected)")
 	}
-	if args[0].IsString() && s.getTMByObj(args[0], TMToString).IsNil() {
+	if tm := s.getTMByObj(args[0], TMToString); !tm.IsNil() {
+		res, err := s.Call(tm, args[0])
+		if err != nil {
+			return nil, err
+		}
+		if len(res) > 0 {
+			if res[0].IsString() {
+				// Return the already-interned LuaString directly without cloning or re-interning
+				// (matches lauxlib.c:luaL_tolstring and prevents spurious OOM on cached large strings).
+				return []Value{res[0]}, nil
+			}
+			if res[0].IsNumber() {
+				ls, err := s.TryIntern(s.FormatValue(res[0]))
+				if err != nil {
+					return nil, err
+				}
+				return []Value{StringValue(ls)}, nil
+			}
+		}
+		return nil, fmt.Errorf("'__tostring' must return a string")
+	}
+	if args[0].IsString() {
 		return []Value{args[0]}, nil
 	}
 	str, err := s.toStringValue(args[0])
@@ -428,7 +451,7 @@ func nativeRawLen(s *State, args []Value) ([]Value, error) {
 		return []Value{IntValue(s.asTable(args[0]).Len(s))}, nil
 	}
 	if args[0].IsString() {
-		return []Value{IntValue(int64(s.asString(args[0]).Len))}, nil
+		return []Value{IntValue(int64(s.asString(args[0]).ByteLen()))}, nil
 	}
 	return nil, fmt.Errorf("bad argument #1 to 'rawlen' (table or string expected)")
 }
@@ -1113,8 +1136,8 @@ func nativeTableCreate(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("bad argument #2 to 'create' (out of range)")
 		}
 	}
-	if nrec > (1<<26) || nseq > (1<<28) {
-		return nil, fmt.Errorf("table overflow")
+	if nrec > maxHashSize || nseq > maxArrSize {
+		return nil, errTableOverflow
 	}
 	checkBytes := s.tableCreateCheckBytes(nseq, nrec)
 	if err := s.checkMem(checkBytes); err != nil {
@@ -1156,7 +1179,7 @@ func (s *State) checkTab(v Value, what int, argNum int, globalName string) error
 
 func (s *State) tableLen(v Value) (int64, error) {
 	if v.IsString() {
-		return int64(s.asString(v).Len), nil
+		return int64(s.asString(v).ByteLen()), nil
 	}
 	if v.IsTable() {
 		t := s.asTable(v)
@@ -1513,6 +1536,12 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 	cancelFn := s.nativeCancelFunc()
 	var iterCount int64
 	copyWork := 0
+	var trackedBuf int64
+	defer func() {
+		if trackedBuf > 0 {
+			s.tempBytes -= trackedBuf
+		}
+	}()
 	for k := i; k <= j; k++ {
 		if cancelFn != nil && (iterCount&1023) == 0 {
 			if err := cancelFn(); err != nil {
@@ -1522,7 +1551,7 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		iterCount++
 		if k > i && sep != "" {
 			if s.memLimit > 0 {
-				if err := s.checkMem(int64(sb.Len()) + int64(len(sep)) + 48); err != nil {
+				if err := s.checkMem(int64(sb.Len()) + int64(len(sep)) - trackedBuf + 48); err != nil {
 					return nil, err
 				}
 			}
@@ -1534,6 +1563,12 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		if rawFast {
 			v = t.RawGetInt(s, k)
 		} else {
+			if s.memLimit > 0 {
+				if cur := int64(sb.Len()); cur > trackedBuf {
+					s.tempBytes += cur - trackedBuf
+					trackedBuf = cur
+				}
+			}
 			var err error
 			v, err = s.tableGetInt(args[0], k)
 			if err != nil {
@@ -1543,9 +1578,14 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		if !v.IsString() && !v.IsNumber() {
 			return nil, fmt.Errorf("invalid value (%s) at index %d in table for 'concat'", v.TypeName(), k)
 		}
-		piece := s.FormatValue(v)
+		var piece string
+		if v.IsString() {
+			piece = s.asString(v).Str()
+		} else {
+			piece = s.FormatValue(v)
+		}
 		if s.memLimit > 0 {
-			if err := s.checkMem(int64(sb.Len()) + int64(len(piece)) + 48); err != nil {
+			if err := s.checkMem(int64(sb.Len()) + int64(len(piece)) - trackedBuf + 48); err != nil {
 				return nil, err
 			}
 		}
@@ -1555,6 +1595,10 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		if k == math.MaxInt64 {
 			break
 		}
+	}
+	if trackedBuf > 0 {
+		s.tempBytes -= trackedBuf
+		trackedBuf = 0
 	}
 	outStr := sb.String()
 	ls, err := s.TryIntern(outStr)
@@ -2650,11 +2694,11 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 	cancelFn := s.nativeCancelFunc()
 	if l+ls > 0 {
 		if l > math.MaxInt64-ls || (l+ls) > math.MaxInt64/n {
-			return nil, fmt.Errorf("resulting string too large")
+			return nil, luastdlib.ErrStringTooLarge
 		}
 		totalBytes := n*l + (n-1)*ls
 		if totalBytes >= math.MaxInt64-int64(luaStringHeaderSize) {
-			return nil, fmt.Errorf("resulting string too large")
+			return nil, luastdlib.ErrStringTooLarge
 		}
 		if s.memLimit > 0 {
 			if err := s.checkMem(totalBytes + int64(luaStringHeaderSize)); err != nil {
@@ -2774,13 +2818,23 @@ func nativeStringReverse(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
 		return nil, fmt.Errorf("bad argument #1 to 'reverse' (string expected)")
 	}
-	str := s.FormatValue(args[0])
-	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
+	var str string
+	if args[0].IsString() {
 		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(str)) + 48); err != nil {
+			raw := s.asString(args[0]).Str()
+			mark := s.PinTempMark()
+			s.PinTemp(args[0])
+			err := s.checkMem(int64(len(raw)) + 48)
+			s.UnpinTemp(mark)
+			if err != nil {
 				return nil, err
 			}
 		}
+		str = s.asString(args[0]).Str()
+	} else {
+		str = s.FormatValue(args[0])
+	}
+	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
 		b := make([]byte, 0, min(len(str), 65536))
 		for i := len(str) - 1; i >= 0; i-- {
 			b = append(b, str[i])
@@ -2795,11 +2849,6 @@ func nativeStringReverse(s *State, args []Value) ([]Value, error) {
 			return nil, err
 		}
 		return []Value{StringValue(ls)}, nil
-	}
-	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
-			return nil, err
-		}
 	}
 	b := []byte(str)
 	for i, j := 0, len(b)-1; i < j; i, j = i+1, j-1 {
@@ -2817,13 +2866,23 @@ func nativeStringLower(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #1 to 'lower' (string expected)")
 	}
 	// ASCII-only tolower matching C locale (Lua 5.5 default locale)
-	str := s.FormatValue(args[0])
-	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
+	var str string
+	if args[0].IsString() {
 		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(str)) + 48); err != nil {
+			raw := s.asString(args[0]).Str()
+			mark := s.PinTempMark()
+			s.PinTemp(args[0])
+			err := s.checkMem(int64(len(raw)) + 48)
+			s.UnpinTemp(mark)
+			if err != nil {
 				return nil, err
 			}
 		}
+		str = s.asString(args[0]).Str()
+	} else {
+		str = s.FormatValue(args[0])
+	}
+	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
 		b := make([]byte, 0, min(len(str), 65536))
 		for i := 0; i < len(str); i++ {
 			c := str[i]
@@ -2843,11 +2902,6 @@ func nativeStringLower(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(ls)}, nil
 	}
-	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
-			return nil, err
-		}
-	}
 	b := []byte(str)
 	for i, c := range b {
 		if c >= 'A' && c <= 'Z' {
@@ -2865,13 +2919,23 @@ func nativeStringUpper(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
 		return nil, fmt.Errorf("bad argument #1 to 'upper' (string expected)")
 	}
-	str := s.FormatValue(args[0])
-	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
+	var str string
+	if args[0].IsString() {
 		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(str)) + 48); err != nil {
+			raw := s.asString(args[0]).Str()
+			mark := s.PinTempMark()
+			s.PinTemp(args[0])
+			err := s.checkMem(int64(len(raw)) + 48)
+			s.UnpinTemp(mark)
+			if err != nil {
 				return nil, err
 			}
 		}
+		str = s.asString(args[0]).Str()
+	} else {
+		str = s.FormatValue(args[0])
+	}
+	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
 		b := make([]byte, 0, min(len(str), 65536))
 		for i := 0; i < len(str); i++ {
 			c := str[i]
@@ -2890,11 +2954,6 @@ func nativeStringUpper(s *State, args []Value) ([]Value, error) {
 			return nil, err
 		}
 		return []Value{StringValue(ls)}, nil
-	}
-	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
-			return nil, err
-		}
 	}
 	b := []byte(str)
 	for i, c := range b {
