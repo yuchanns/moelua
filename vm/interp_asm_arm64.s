@@ -2304,6 +2304,9 @@ op_TAILCALL:
 	MOVD	CF_FUNCIDX(R13), R14        // funcIdx
 	ADD	$1, R14, R15                // newBase = funcIdx + 1
 	SUB	$1, R3, R3                  // nargs = B - 1
+	MOVBU	BP_NUMPARAMS(R10), R9
+	CMP	R9, R3
+	CSEL	LT, R3, R9, R3              // effNArgs = min(nargs, numParams)
 	MOVBU	BP_MAXSTACK(R10), R8        // maxStack
 	// Compute need = newBase + max(nargs, maxStack) + STACK_SLACK
 	CMP	R8, R3
@@ -2436,14 +2439,17 @@ op_CALL:
 	STP	(ZR, ZR), 176(R4)
 	MOVD	ZR, 192(R4)
 call_nf_clean:
-	// Fill missing params with nil: nargs = B - 1 < nparams
+	// Clear [newBase + min(nargs, nparams) .. newBase + maxStack) with nil
+	// (fills missing params and wipes stale registers above nparams).
 	SUB	$1, R3, R3                  // nargs = B - 1
 	MOVBU	BP_NUMPARAMS(R10), R11
 	CMP	R11, R3
+	CSEL	LT, R3, R11, R3             // clearFrom = min(nargs, nparams)
+	CMP	R8, R3
 	BGE	call_params_done
-	ADD	R15, R3, R2                 // newBase + nargs
-	ADD	R2<<4, R17, R2              // &stack[newBase + nargs]
-	SUB	R3, R11, R3                 // count = nparams - nargs (> 0)
+	ADD	R15, R3, R2                 // newBase + clearFrom
+	ADD	R2<<4, R17, R2              // &stack[newBase + clearFrom]
+	SUB	R3, R8, R3                  // count = maxStack - clearFrom (> 0)
 	MOVD	$TAG_NIL, R11
 call_nil_loop:
 	STP	(ZR, R11), (R2)
@@ -2476,6 +2482,7 @@ call_params_done:
 	MOVD	R2, TH_HIGHFRAMES(R12)
 call_hf_ok:
 	// R9 still holds frameEnd = newBase + maxStack
+	MOVD	R9, TH_TOP(R12)
 	MOVD	TH_HIGHSTACK(R12), R3
 	CMP	R3, R9
 	BLE	call_hs_ok
@@ -2633,16 +2640,16 @@ ret1_set_top:
 	BLE	exit_done
 
 // Shared fast caller restore for OP_RETURN0 and OP_RETURN1.
-// Inputs: R5 = frames base, R9 = newNFrame (> entryDepth).
+// Inputs: R5 = frames base, R6 = nres, R9 = newNFrame (> entryDepth).
 return_restore_caller:
 	SUB	$1, R9, R2                  // callerCI = newNFrame - 1
 	MOVD	$CF_SIZE, R3
 	MUL	R2, R3, R4
 	ADD	R4, R5, R4                  // callerCF = &frames[callerCI]
-	MOVBU	CF_KIND(R4), R6
-	CBNZ	R6, exit_reload             // non-Lua frame -> Go prepareLuaFrame
-	MOVBU	CF_FINISH(R4), R6
-	CBNZ	R6, exit_reload             // pending continuation -> Go prepareLuaFrame
+	MOVBU	CF_KIND(R4), R10
+	CBNZ	R10, exit_reload            // non-Lua frame -> Go prepareLuaFrame
+	MOVBU	CF_FINISH(R4), R10
+	CBNZ	R10, exit_reload            // pending continuation -> Go prepareLuaFrame
 	MOVD	R2, CTX_CI(R19)
 	MOVD	CF_BASE(R4), R7
 	MOVD	R7, CTX_BASE(R19)
@@ -2673,6 +2680,12 @@ ret_check_bp:
 	MOVD	R14, CTX_ICSLOTS(R19)
 	MOVD	R15, CTX_IC(R19)
 ret_same_bp:
+	TBNZ	$63, R6, ret_keep_top       // nres < 0 (MULTRET) -> keep th.top = funcIdx + actualNRes
+	MOVBU	BP_MAXSTACK(R13), R14
+	ADD	R14, R7, R14                // caller.base + caller.maxStack
+	MOVD	CTX_TH(R19), R15
+	MOVD	R14, TH_TOP(R15)
+ret_keep_top:
 	MOVD	CF_PC(R4), R14
 	ADD	R14<<2, R16, R20            // R_PC = insns + caller.pc*4
 	DISPATCH_NEXT

@@ -466,9 +466,6 @@ func (s *State) packWithCancel(fmtStr string, checkSize func(int64) error, cance
 				return "", err
 			}
 			if pad := size - uint64(len(str)); pad > 0 {
-				if pad > (1 << 30) {
-					return "", errors.New("result too long")
-				}
 				if err := writeZeroPadWithCancel(&sb, pad, cancelFn, &copyWork); err != nil {
 					return "", err
 				}

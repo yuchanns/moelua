@@ -2779,6 +2779,9 @@ op_TAILCALL:
 	MOVQ	CF_FUNCIDX(AX), DX          // funcIdx
 	MOVQ	DX, X1                      // save funcIdx
 	DECL	CX                          // nargs = B - 1
+	MOVBLZX	BP_NUMPARAMS(DI), AX
+	CMPQ	CX, AX
+	CMOVQGT	AX, CX                      // effNArgs = min(nargs, numParams)
 	MOVBLZX	BP_MAXSTACK(DI), BX         // maxStack
 	MOVQ	BX, AX
 	CMPQ	CX, BX
@@ -2924,15 +2927,19 @@ op_CALL:
 	MOVUPS	X2, 176(DX)
 	MOVQ	$0, 192(DX)
 call_nf_clean:
-	// Fill missing params with nil: nargs = B - 1 < nparams
+	// Clear [newBase + min(nargs, nparams) .. newBase + maxStack) with nil
+	// (fills missing params and wipes stale registers above nparams).
 	DECL	CX                          // nargs = B - 1
 	MOVBLZX	BP_NUMPARAMS(DI), R12       // R12 temporarily = nparams (will be set to &stack[newBase] below)
 	CMPQ	CX, R12
+	CMOVQGT	R12, CX                     // clearFrom = min(nargs, nparams)
+	MOVBLZX	BP_MAXSTACK(DI), R12
+	CMPQ	CX, R12
 	JGE	call_params_done
-	SUBQ	CX, R12                     // count = nparams - nargs (> 0)
-	ADDQ	AX, CX                      // newBase + nargs
+	SUBQ	CX, R12                     // count = maxStack - clearFrom (> 0)
+	ADDQ	AX, CX                      // newBase + clearFrom
 	SHLQ	$4, CX
-	ADDQ	CTX_STACK(R15), CX          // &stack[newBase + nargs]
+	ADDQ	CTX_STACK(R15), CX          // &stack[newBase + clearFrom]
 call_nil_loop:
 	MOVQ	$0, VAL_BITS(CX)
 	MOVQ	$TAG_NIL, VAL_TAG(CX)
@@ -2969,6 +2976,7 @@ call_params_done:
 call_hf_ok:
 	MOVBLZX	BP_MAXSTACK(DI), CX
 	ADDQ	AX, CX                      // frameEnd = newBase + maxStack
+	MOVQ	CX, TH_TOP(DX)
 	CMPQ	CX, TH_HIGHSTACK(DX)
 	JLE	call_hs_ok
 	MOVQ	CX, TH_HIGHSTACK(DX)
@@ -3069,6 +3077,7 @@ op_RETURN0:
 	IMULQ	$CF_SIZE, AX
 	ADDQ	CTX_FRAMES(R15), AX         // cf
 	MOVQ	CF_NRESULTS(AX), CX         // nres
+	MOVQ	CX, X1                      // save nres for return_restore_caller
 	MOVQ	CF_FUNCIDX(AX), DX          // funcIdx
 	MOVQ	CTX_TH(R15), SI
 	MOVQ	TH_NFRAME(SI), BX
@@ -3102,6 +3111,7 @@ op_RETURN1:
 	IMULQ	$CF_SIZE, AX
 	ADDQ	CTX_FRAMES(R15), AX         // cf
 	MOVQ	CF_NRESULTS(AX), CX         // nres
+	MOVQ	CX, X1                      // save nres for return_restore_caller
 	MOVQ	CF_FUNCIDX(AX), DX          // funcIdx
 	MOVQ	CTX_TH(R15), SI
 	MOVQ	TH_NFRAME(SI), BX
@@ -3177,6 +3187,14 @@ ret_check_bp:
 ret_same_bp:
 	MOVQ	CTX_INSNS(R15), R13
 ret_set_pc:
+	MOVQ	X1, CX                      // saved nres
+	TESTQ	CX, CX
+	JS	ret_keep_top                // nres < 0 (MULTRET) -> keep th.top
+	MOVBLZX	BP_MAXSTACK(DI), CX
+	ADDQ	CF_BASE(AX), CX             // caller.base + caller.maxStack
+	MOVQ	CTX_TH(R15), DX
+	MOVQ	CX, TH_TOP(DX)
+ret_keep_top:
 	MOVQ	CF_PC(AX), CX
 	LEAQ	(R13)(CX*4), R13
 	DISPATCH_NEXT

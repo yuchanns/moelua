@@ -159,9 +159,16 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			if err := checkReg(pc, op, "B", inst.B()); err != nil {
 				return err
 			}
-		case OP_LOADI, OP_LOADF, OP_LOADFALSE, OP_LOADTRUE, OP_CLOSE, OP_TBC, OP_RETURN1:
+		case OP_LOADI, OP_LOADF, OP_LOADFALSE, OP_LOADTRUE, OP_TBC, OP_RETURN1:
 			if err := checkReg(pc, op, "A", inst.A()); err != nil {
 				return err
+			}
+		case OP_CLOSE:
+			// Match Lua 5.5 lvm.c:1641 & compiler/parser.go:445-450: backward gotos
+			// crossing const/global declarations at the end of a block legally emit
+			// OP_CLOSE A=MaxStackSize (closes any open upvalues/TBC at >= base+A).
+			if inst.A() > maxStack {
+				return fmt.Errorf("verify: pc %d OP_CLOSE A=%d > maxstack %d", pc, inst.A(), maxStack)
 			}
 		case OP_LOADK:
 			if err := checkReg(pc, op, "A", inst.A()); err != nil {

@@ -204,7 +204,7 @@ func arenaAllocSize(n int64) int64 {
 	if n <= 0 {
 		return 0
 	}
-	if n > (1 << 30) {
+	if n > int64(math.MaxInt-(arena.Align-1)) {
 		return n
 	}
 	_, sz := arena.SizeClassFor(int(n))
@@ -289,6 +289,9 @@ func (s *State) TryNewTable(nseq, nrec int) (*Table, error) {
 		return nil, err
 	}
 	t := s.NewTable(nseq, nrec)
+	if err := s.ConsumeMemErr(); err != nil {
+		return nil, err
+	}
 	if t == nil {
 		return nil, s.memError()
 	}

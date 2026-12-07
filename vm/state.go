@@ -652,7 +652,11 @@ func (s *State) MemoryUsage() int64 {
 	if s.intern.bootstrapping && s.intern.bootArena != nil {
 		arenaBytes += s.intern.bootArena.AllocBytes()
 	}
-	n := arenaBytes + s.extraMemBytes + s.tempBytes + s.intern.bucketBytes()
+	var jitBytes int64
+	if s.jit != nil {
+		jitBytes = s.jit.trackedBytes()
+	}
+	n := arenaBytes + s.extraMemBytes + s.tempBytes + s.intern.bucketBytes() + jitBytes
 	if n < 0 {
 		return 0
 	}
@@ -694,12 +698,11 @@ func (s *State) ConsumeMemErr() error {
 	return nil
 }
 
-// checkMem verifies that allocating delta bytes stays within hard safety bounds and s.memLimit.
+// checkMem verifies that allocating delta bytes stays within s.memLimit.
 // On limit pressure it runs an emergency GC cycle (without invoking __gc finalizers,
 // matching PUC-Rio Lua's emergency collector).
 func (s *State) checkMem(delta int64) error {
-	const hardSingleAllocLimit = 1 << 30 // 1 GiB single allocation guard against Go OOM fatal
-	if delta < 0 || delta > hardSingleAllocLimit {
+	if delta < 0 {
 		return s.memError()
 	}
 	if s.memLimit > 0 && s.MemoryUsage()+delta > s.memLimit {
@@ -2498,8 +2501,6 @@ func (s *State) TryIntern(str string) (*LuaString, error) {
 		if err := s.checkMem(need); err != nil {
 			return nil, err
 		}
-	} else if int64(len(str))+int64(luaStringHeaderSize) > (1 << 30) {
-		return nil, s.memError()
 	}
 	ls, err := s.intern.tryIntern(str)
 	if err != nil {
@@ -2515,7 +2516,13 @@ func (s *State) TryAllocNative(nf *NativeFunc) (Value, error) {
 		return NilValue(), nil
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMem(int64(unsafe.Sizeof(ArenaNative{})) + int64(len(nf.upvals))*16); err != nil {
+		mark := s.PinTempMark()
+		for _, v := range nf.upvals {
+			s.PinTemp(v)
+		}
+		err := s.checkMem(int64(unsafe.Sizeof(ArenaNative{})) + int64(len(nf.upvals))*16)
+		s.UnpinTemp(mark)
+		if err != nil {
 			return NilValue(), err
 		}
 	}

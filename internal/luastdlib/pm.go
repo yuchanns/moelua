@@ -817,9 +817,15 @@ func GSubTableWithLimits(s, pattern string, lookup func(key CaptureVal) (string,
 }
 
 func writeCheckedString(b *strings.Builder, str string, checkSize func(int64) error) error {
-	if checkSize != nil && len(str) > 0 {
-		if err := checkSize(int64(b.Len()) + int64(len(str))); err != nil {
-			return err
+	if len(str) > 0 {
+		next := int64(b.Len()) + int64(len(str))
+		if next < 0 {
+			return errors.New("resulting string too large")
+		}
+		if checkSize != nil {
+			if err := checkSize(next); err != nil {
+				return err
+			}
 		}
 	}
 	b.WriteString(str)
@@ -827,8 +833,12 @@ func writeCheckedString(b *strings.Builder, str string, checkSize func(int64) er
 }
 
 func writeCheckedByte(b *strings.Builder, c byte, checkSize func(int64) error) error {
+	next := int64(b.Len()) + 1
+	if next < 0 {
+		return errors.New("resulting string too large")
+	}
 	if checkSize != nil {
-		if err := checkSize(int64(b.Len()) + 1); err != nil {
+		if err := checkSize(next); err != nil {
 			return err
 		}
 	}

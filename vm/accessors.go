@@ -42,20 +42,6 @@ func (s *State) gcNeedsStep() bool { return s.collector.NeedsStep() }
 func (s *State) recordNewTableAlloc(_ int64, _ int)      {}
 func (s *State) noteShapeMetaKeyWrite(_ *Table, _ *LuaString) {}
 
-func (s *State) checkPreallocMem(delta int64) error {
-	if s.memLimit > 0 {
-		return s.checkMem(delta)
-	}
-	return nil
-}
-
-func (s *State) checkPreallocMemWithRoots(delta int64, r1, r2, r3 Value) error {
-	if s.memLimit > 0 {
-		return s.checkMemWithRoots(delta, r1, r2, r3)
-	}
-	return nil
-}
-
 func (s *State) tableCreateCheckBytes(nseq, nrec int64) int64 {
 	checkBytes := tablePreallocBytes(nseq, nrec)
 	if OptimizeEnabled && nseq > 0 {

@@ -8,15 +8,12 @@ import (
 )
 
 // ErrOutOfMemory is returned when an allocation would exceed the Arena's configured
-// memory limit, hard single-allocation cap, or addressable page/span capacity.
+// memory limit or addressable page/span capacity.
 var ErrOutOfMemory = errors.New("not enough memory")
 
 // MaxSmallSize is the largest allocation served from segregated 64 KiB slab pages.
 // Allocations strictly larger than MaxSmallSize are backed by dedicated large []byte spans.
 const MaxSmallSize = 32768
-
-// hardMaxAllocSize guards against integer overflow and pathological single allocations (1 GiB).
-const hardMaxAllocSize = 1 << 30
 
 // classSizes defines 26 segregated 8-byte-aligned size classes spanning 16 B .. 32 KiB.
 // Every class packs >= 93.75% of each 64 KiB slab page with zero external free-list overhead.
@@ -221,7 +218,7 @@ func (a *Arena) BackingBytes() int64 {
 // CanAlloc reports whether allocating size bytes would stay within the configured limit
 // and single-allocation bounds without mutating Arena state.
 func (a *Arena) CanAlloc(size int) bool {
-	if size <= 0 || size > hardMaxAllocSize {
+	if size <= 0 || size > math.MaxInt-(Align-1) {
 		return false
 	}
 	_, need := SizeClassFor(size)
@@ -246,7 +243,7 @@ func (a *Arena) ensureInit() {
 // Returned memory may contain stale bytes from prior freed allocations; use AllocZeroed
 // or AllocGC when zero-initialized memory is required.
 func (a *Arena) Alloc(size int) (ObjRef, error) {
-	if size <= 0 || size > hardMaxAllocSize {
+	if size <= 0 || size > math.MaxInt-(Align-1) {
 		return NullRef, ErrOutOfMemory
 	}
 	a.ensureInit()

@@ -30,9 +30,13 @@ func protoHasLoop(p *bytecode.Proto) bool {
 }
 
 // getOrCompileJIT returns the compiled jitFunc for bp if already compiled or once
-// its hotness threshold is reached. Returns nil while the function remains cold or
-// if compilation fails/is skipped.
-func (j *jitState) getOrCompileJIT(bp *boundProto) *jitFunc {
+// its hotness threshold is reached. Returns nil while the function remains cold, if
+// compilation would exceed State memory/VMA budgets, or if compilation fails/is skipped.
+func (s *State) getOrCompileJIT(bp *boundProto) *jitFunc {
+	j := s.jit
+	if j == nil || !j.enabled {
+		return nil
+	}
 	idx := bp.protoIdx
 	j.ensureIdx(idx)
 	if f := j.funcs[idx]; f != nil {
@@ -49,8 +53,24 @@ func (j *jitState) getOrCompileJIT(bp *boundProto) *jitFunc {
 	if h < jitCompileThreshold && !protoHasLoop(bp.proto) {
 		return nil
 	}
-	f, err := getOrCompileSharedTier1(bp, !j.disableSIMD)
+	if s.memLimit > 0 {
+		estBytes := estimateJITCodeBytes(bp.proto)
+		if s.MemoryUsage()+estBytes > s.memLimit {
+			j.entries[idx] = jitEntrySkip
+			return nil
+		}
+	}
+	f, err := getOrCompileSharedTier1(bp, !j.disableSIMD, s.memLimit == 0)
 	if err != nil || f == nil || len(f.pcEntries) == 0 {
+		if f != nil {
+			f.free()
+		}
+		j.entries[idx] = jitEntrySkip
+		return nil
+	}
+	actualBytes := f.memBytes()
+	if s.memLimit > 0 && s.MemoryUsage()+actualBytes > s.memLimit {
+		f.free()
 		j.entries[idx] = jitEntrySkip
 		return nil
 	}
@@ -58,6 +78,8 @@ func (j *jitState) getOrCompileJIT(bp *boundProto) *jitFunc {
 	j.funcs[idx] = f
 	j.entries[idx] = f.pcEntries[0]
 	j.pcTables[idx] = uintptr(unsafe.Pointer(&f.pcEntries[0]))
+	j.codeBytes += actualBytes
+	j.liveFuncs++
 	return f
 }
 
@@ -66,15 +88,38 @@ func (j *jitState) getOrCompileJIT(bp *boundProto) *jitFunc {
 // native return targets resolve dynamically through pcTables and no native frame is active.
 func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value) *jitFunc {
 	j := s.jit
+	if j == nil || !j.enabled {
+		return nil
+	}
 	idx := bp.protoIdx
+	if int(idx) >= len(j.funcs) {
+		return nil
+	}
 	old := j.funcs[idx]
 	if old == nil || old.tier >= 2 || !old.hasFeedbackQ {
 		return old
 	}
+	oldBytes := old.memBytes()
+	if s.memLimit > 0 {
+		estBytes := estimateJITCodeBytes(bp.proto)
+		if s.MemoryUsage()+estBytes > s.memLimit {
+			old.tier = 2 // stay on Tier-1 under tight budget without retrying
+			return old
+		}
+	}
 	fb := collectJITFeedback(s, cl, bp, regs, !j.disableSIMD)
 	f2, err := compileBaselineNative(bp, fb)
 	if err != nil || f2 == nil || len(f2.pcEntries) == 0 {
+		if f2 != nil {
+			f2.free()
+		}
 		old.tier = 2 // avoid retrying
+		return old
+	}
+	newBytes := f2.memBytes()
+	if s.memLimit > 0 && s.MemoryUsage()+newBytes-oldBytes > s.memLimit {
+		f2.free()
+		old.tier = 2
 		return old
 	}
 	f2.tier = 2
@@ -106,6 +151,10 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 	j.funcs[idx] = f2
 	j.entries[idx] = f2.pcEntries[0]
 	j.pcTables[idx] = uintptr(unsafe.Pointer(&f2.pcEntries[0]))
+	j.codeBytes += newBytes - oldBytes
+	if j.codeBytes < 0 {
+		j.codeBytes = 0
+	}
 	old.free()
 	return f2
 }
@@ -176,7 +225,13 @@ reloadFrame:
 			goto reloadFrame
 		}
 	}
-	jf = s.jit.getOrCompileJIT(ev.bp)
+	if s.jit == nil || !s.jit.enabled {
+		if s.needsHookedRun(th) {
+			return s.runHooked(th, entryDepth)
+		}
+		return s.runFallbackNoJIT(th, entryDepth)
+	}
+	jf = s.getOrCompileJIT(ev.bp)
 	if jf != nil && jf.tier == 1 && jf.hasFeedbackQ {
 		idx := ev.bp.protoIdx
 		s.jit.hotness[idx]++
@@ -199,11 +254,8 @@ reloadFrame:
 			if done {
 				return nil
 			}
-			if s.needsHookedRun(th) {
-				if !reload {
-					th.framesSlice(s.arena)[ev.ci].pc = nextPC
-				}
-				return s.runHooked(th, entryDepth)
+			if left, err := s.leaveJIT(th, ev.ci, nextPC, !reload, entryDepth); left {
+				return err
 			}
 			if reload {
 				goto reloadFrame
@@ -275,7 +327,11 @@ reloadFrame:
 					ev.bp = bp
 					ev.consts = bp.consts
 					ev.insns = bp.insns
-					jf = s.jit.funcs[bp.protoIdx]
+					if int(bp.protoIdx) < len(s.jit.funcs) {
+						jf = s.jit.funcs[bp.protoIdx]
+					} else {
+						jf = nil
+					}
 				}
 				regs = windowIn(ev.stack, ev.base)
 			} else if cf := &ev.frames[ev.ci]; cf.clRef != ev.cl.self {
@@ -291,6 +347,11 @@ reloadFrame:
 				if reload {
 					goto reloadFrame
 				}
+			}
+			if s.jit == nil || !s.jit.enabled {
+				th.framesSlice(s.arena)[ev.ci].pc = pc
+				runtime.KeepAlive(s)
+				return s.runFallbackNoJIT(th, entryDepth)
 			}
 			if jf == nil || pc < 0 || pc >= len(jf.pcEntries) {
 				goto reloadFrame
@@ -347,7 +408,11 @@ reloadFrame:
 				ev.bp = bp
 				ev.consts = bp.consts
 				ev.insns = bp.insns
-				jf = s.jit.funcs[bp.protoIdx]
+				if int(bp.protoIdx) < len(s.jit.funcs) {
+					jf = s.jit.funcs[bp.protoIdx]
+				} else {
+					jf = nil
+				}
 			}
 			regs = windowIn(ev.stack, ev.base)
 		} else if cf := &ev.frames[ev.ci]; cf.clRef != ev.cl.self {
@@ -364,12 +429,9 @@ reloadFrame:
 			runtime.KeepAlive(s)
 			return nil
 		}
-		if s.needsHookedRun(th) {
-			if !reload {
-				th.framesSlice(s.arena)[ev.ci].pc = nextPC
-			}
+		if left, err := s.leaveJIT(th, ev.ci, nextPC, !reload, entryDepth); left {
 			runtime.KeepAlive(s)
-			return s.runHooked(th, entryDepth)
+			return err
 		}
 		if reload {
 			goto reloadFrame
@@ -389,7 +451,7 @@ reloadFrame:
 		ev.stack = th.stackSlice(s.arena)
 		regs = windowIn(ev.stack, ev.base)
 		if jf == nil || jf.proto != ev.bp.proto {
-			jf = s.jit.getOrCompileJIT(ev.bp)
+			jf = s.getOrCompileJIT(ev.bp)
 		}
 	}
 }
@@ -660,4 +722,22 @@ func (s *State) stepJITUncompiled(th *Thread, ev *frameEnv, ipc int, w bytecode.
 		return pc, false, false, nil
 	}
 	return s.stepAsmCold(th, ev, ipc, w, regs, entryDepth)
+}
+
+// leaveJIT hands the current frame back to the interpreter after a JIT exit
+// when hooks became active or the JIT was disabled meanwhile, storing resumePC
+// in the frame first if savePC is set. left reports whether control left the
+// JIT; err is then the interpreter's result.
+func (s *State) leaveJIT(th *Thread, ci, resumePC int, savePC bool, entryDepth int) (left bool, err error) {
+	hooked := s.needsHookedRun(th)
+	if !hooked && s.jit != nil && s.jit.enabled {
+		return false, nil
+	}
+	if savePC {
+		th.framesSlice(s.arena)[ci].pc = resumePC
+	}
+	if hooked {
+		return true, s.runHooked(th, entryDepth)
+	}
+	return true, s.runFallbackNoJIT(th, entryDepth)
 }

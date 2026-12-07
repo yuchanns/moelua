@@ -19,6 +19,9 @@ const (
 	// maxStructuralCacheEntries caps the number of distinct compiled Tier-1 protos kept
 	// in the structural-fingerprint LRU (deduplicating repeated DoString parses across VMs).
 	maxStructuralCacheEntries = 64
+	// maxWeakProtoCacheEntries strictly bounds byProto so repeated dynamic load() loops
+	// cannot accumulate unbounded PROT_EXEC OS mappings before Go GC runs cleanups.
+	maxWeakProtoCacheEntries = 256
 	// maxStructuralProtoCodeLen skips structural-LRU snapshot storage for huge chunks
 	// (those still share via the O(1) weak.Pointer[*bytecode.Proto] map when loaded as a Chunk).
 	maxStructuralProtoCodeLen = 4096
@@ -56,35 +59,47 @@ type structuralCacheNode struct {
 	next  *structuralCacheNode
 }
 
+type protoCacheNode struct {
+	wk      protoWeakKey
+	entry   cachedTier1Entry
+	cleanup runtime.Cleanup
+	prev    *protoCacheNode
+	next    *protoCacheNode
+}
+
 type jitCodeCache struct {
-	mu      sync.Mutex
-	byProto map[protoWeakKey]cachedTier1Entry
-	byHash  map[[16]byte][]*structuralCacheNode
-	lruHead *structuralCacheNode // most recently used
-	lruTail *structuralCacheNode // least recently used
-	lruLen  int
+	mu        sync.RWMutex
+	byProto   map[protoWeakKey]*protoCacheNode
+	protoHead *protoCacheNode
+	protoTail *protoCacheNode
+	byHash    map[[16]byte][]*structuralCacheNode
+	lruHead   *structuralCacheNode // most recently used
+	lruTail   *structuralCacheNode // least recently used
+	lruLen    int
 }
 
 var globalJITCache = &jitCodeCache{
-	byProto: make(map[protoWeakKey]cachedTier1Entry, 64),
+	byProto: make(map[protoWeakKey]*protoCacheNode, 64),
 	byHash:  make(map[[16]byte][]*structuralCacheNode, maxStructuralCacheEntries),
 }
 
-// getOrCompileSharedTier1 returns a State-owned jitFunc backed by a shared, reference-counted
-// Tier-1 jitCode for bp.proto. Independent States loading the same *bytecode.Proto (or parsing
-// identical Lua source via DoString) share a single sealed RX executable mapping.
-func getOrCompileSharedTier1(bp *boundProto, enableSIMD bool) (*jitFunc, error) {
+// getOrCompileSharedTier1 returns a State-owned jitFunc backed by a shared (or private when
+// cacheInsert is false), reference-counted Tier-1 jitCode for bp.proto. Independent States
+// loading the same *bytecode.Proto (or parsing identical Lua source via DoString) share a
+// single sealed RX executable mapping.
+func getOrCompileSharedTier1(bp *boundProto, enableSIMD bool, cacheInsert bool) (*jitFunc, error) {
 	p := bp.proto
 	if p == nil || len(p.Code) == 0 {
 		return compileBaselineNative(bp, &ir.Feedback{EnableSIMD: enableSIMD})
 	}
 	wk := protoWeakKey{wp: weak.Make(p), simd: enableSIMD}
 
-	// Fast path 1: exact *bytecode.Proto pointer hit (O(1), zero hashing).
-	globalJITCache.mu.Lock()
-	if ent, ok := globalJITCache.byProto[wk]; ok {
+	// Fast path 1: concurrent read-locked exact *bytecode.Proto pointer hit (O(1), zero hashing).
+	globalJITCache.mu.RLock()
+	if node, ok := globalJITCache.byProto[wk]; ok {
+		ent := node.entry
 		ent.code.retain()
-		globalJITCache.mu.Unlock()
+		globalJITCache.mu.RUnlock()
 		return &jitFunc{
 			proto:        p,
 			code:         ent.code,
@@ -93,17 +108,18 @@ func getOrCompileSharedTier1(bp *boundProto, enableSIMD bool) (*jitFunc, error) 
 			hasFeedbackQ: ent.hasFeedbackQ,
 		}, nil
 	}
+	globalJITCache.mu.RUnlock()
 
 	// Fast path 2: structural fingerprint hit for identical DoString parses across States.
 	canStruct := len(p.Code) <= maxStructuralProtoCodeLen
 	var fp [16]byte
 	if canStruct {
 		fp = fingerprintProto(p, enableSIMD)
-		if node := globalJITCache.findStructuralLocked(fp, p, enableSIMD); node != nil {
-			globalJITCache.touchLocked(node)
+		var evictedProto *jitCode
+		globalJITCache.mu.Lock()
+		if node, ok := globalJITCache.byProto[wk]; ok {
 			ent := node.entry
-			globalJITCache.insertWeakLocked(p, wk, ent)
-			ent.code.retain() // caller's ref
+			ent.code.retain()
 			globalJITCache.mu.Unlock()
 			return &jitFunc{
 				proto:        p,
@@ -113,23 +129,47 @@ func getOrCompileSharedTier1(bp *boundProto, enableSIMD bool) (*jitFunc, error) 
 				hasFeedbackQ: ent.hasFeedbackQ,
 			}, nil
 		}
+		if node := globalJITCache.findStructuralLocked(fp, p, enableSIMD); node != nil {
+			globalJITCache.touchLocked(node)
+			ent := node.entry
+			if cacheInsert {
+				evictedProto = globalJITCache.insertWeakLocked(p, wk, ent)
+			}
+			ent.code.retain() // caller's ref
+			globalJITCache.mu.Unlock()
+			if evictedProto != nil {
+				evictedProto.release()
+			}
+			return &jitFunc{
+				proto:        p,
+				code:         ent.code,
+				pcEntries:    ent.code.pcEntries,
+				tier:         1,
+				hasFeedbackQ: ent.hasFeedbackQ,
+			}, nil
+		}
+		globalJITCache.mu.Unlock()
 	}
-	globalJITCache.mu.Unlock()
 
-	// Compile outside the mutex so concurrent VMs never serialize on codegen/execmem.
+	// Compile outside the lock so concurrent VMs never serialize on codegen/execmem.
 	compiled, err := compileBaselineNative(bp, &ir.Feedback{EnableSIMD: enableSIMD})
 	if err != nil || compiled == nil || compiled.code == nil {
 		return compiled, err
 	}
 	compiled.hasFeedbackQ = protoNeedsFeedback(p)
+	if !cacheInsert {
+		return compiled, nil
+	}
 	newEnt := cachedTier1Entry{
 		code:         compiled.code,
 		hasFeedbackQ: compiled.hasFeedbackQ,
 	}
 
+	var evictedStruct, evictedProto *jitCode
 	globalJITCache.mu.Lock()
 	// Re-check in case another goroutine finished compiling the same proto concurrently.
-	if ent, ok := globalJITCache.byProto[wk]; ok {
+	if node, ok := globalJITCache.byProto[wk]; ok {
+		ent := node.entry
 		ent.code.retain()
 		globalJITCache.mu.Unlock()
 		compiled.free() // release duplicate compiled region
@@ -141,14 +181,16 @@ func getOrCompileSharedTier1(bp *boundProto, enableSIMD bool) (*jitFunc, error) 
 			hasFeedbackQ: ent.hasFeedbackQ,
 		}, nil
 	}
-	var evicted *jitCode
 	if canStruct {
 		if node := globalJITCache.findStructuralLocked(fp, p, enableSIMD); node != nil {
 			globalJITCache.touchLocked(node)
 			ent := node.entry
-			globalJITCache.insertWeakLocked(p, wk, ent)
+			evictedProto = globalJITCache.insertWeakLocked(p, wk, ent)
 			ent.code.retain()
 			globalJITCache.mu.Unlock()
+			if evictedProto != nil {
+				evictedProto.release()
+			}
 			compiled.free() // release duplicate compiled region
 			return &jitFunc{
 				proto:        p,
@@ -158,35 +200,75 @@ func getOrCompileSharedTier1(bp *boundProto, enableSIMD bool) (*jitFunc, error) 
 				hasFeedbackQ: ent.hasFeedbackQ,
 			}, nil
 		}
-		evicted = globalJITCache.insertStructuralLocked(fp, snapshotProtoSig(p, enableSIMD), newEnt)
+		evictedStruct = globalJITCache.insertStructuralLocked(fp, snapshotProtoSig(p, enableSIMD), newEnt)
 	}
-	globalJITCache.insertWeakLocked(p, wk, newEnt)
+	evictedProto = globalJITCache.insertWeakLocked(p, wk, newEnt)
 	globalJITCache.mu.Unlock()
-	if evicted != nil {
-		evicted.release()
+	if evictedStruct != nil {
+		evictedStruct.release()
+	}
+	if evictedProto != nil {
+		evictedProto.release()
 	}
 
 	return compiled, nil
 }
 
-func (c *jitCodeCache) insertWeakLocked(p *bytecode.Proto, wk protoWeakKey, ent cachedTier1Entry) {
+func (c *jitCodeCache) insertWeakLocked(p *bytecode.Proto, wk protoWeakKey, ent cachedTier1Entry) *jitCode {
 	if _, exists := c.byProto[wk]; exists {
-		return
+		return nil
 	}
 	ent.code.retain()
-	c.byProto[wk] = ent
-	runtime.AddCleanup(p, cleanupSharedProtoEntry, wk)
+	node := &protoCacheNode{
+		wk:    wk,
+		entry: ent,
+	}
+	node.cleanup = runtime.AddCleanup(p, cleanupSharedProtoEntry, wk)
+	c.byProto[wk] = node
+	node.next = c.protoHead
+	if c.protoHead != nil {
+		c.protoHead.prev = node
+	} else {
+		c.protoTail = node
+	}
+	c.protoHead = node
+	if len(c.byProto) > maxWeakProtoCacheEntries {
+		ev := c.protoTail
+		c.removeProtoNodeLocked(ev)
+		delete(c.byProto, ev.wk)
+		ev.cleanup.Stop()
+		return ev.entry.code
+	}
+	return nil
+}
+
+func (c *jitCodeCache) removeProtoNodeLocked(node *protoCacheNode) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		c.protoHead = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		c.protoTail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
 }
 
 func cleanupSharedProtoEntry(wk protoWeakKey) {
 	globalJITCache.mu.Lock()
-	ent, ok := globalJITCache.byProto[wk]
+	node, ok := globalJITCache.byProto[wk]
+	var code *jitCode
 	if ok {
+		globalJITCache.removeProtoNodeLocked(node)
 		delete(globalJITCache.byProto, wk)
+		code = node.entry.code
 	}
 	globalJITCache.mu.Unlock()
-	if ok && ent.code != nil {
-		ent.code.release()
+	if code != nil {
+		code.release()
 	}
 }
 
@@ -271,12 +353,15 @@ func (c *jitCodeCache) removeNodeLocked(node *structuralCacheNode) {
 func clearSharedJITCodeCache() {
 	globalJITCache.mu.Lock()
 	var toRelease []*jitCode
-	for k, ent := range globalJITCache.byProto {
+	for k, node := range globalJITCache.byProto {
 		delete(globalJITCache.byProto, k)
-		if ent.code != nil {
-			toRelease = append(toRelease, ent.code)
+		node.cleanup.Stop()
+		if node.entry.code != nil {
+			toRelease = append(toRelease, node.entry.code)
 		}
 	}
+	globalJITCache.protoHead = nil
+	globalJITCache.protoTail = nil
 	for n := globalJITCache.lruHead; n != nil; n = n.next {
 		if n.entry.code != nil {
 			toRelease = append(toRelease, n.entry.code)

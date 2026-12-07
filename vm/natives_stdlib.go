@@ -229,7 +229,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 			pinIDs = append(pinIDs, s.Ref(patVal))
 		}
 	}
-	if err := s.checkPreallocMem(s.gmatchPreallocBytes()); err != nil {
+	if err := s.checkMem(s.gmatchPreallocBytes()); err != nil {
 		return nil, err
 	}
 	it := luastdlib.GMatchWithCancel(str, pat, initPos, s.dynamicNativeCancelFunc())
@@ -311,7 +311,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	var checkSize func(int64) error
 	if s.memLimit > 0 {
 		checkSize = func(n int64) error {
-			return s.checkMem(n + 48)
+			return s.checkMem(stringAllocBytes(n))
 		}
 	}
 	switch {
@@ -404,8 +404,11 @@ func nativeStringPack(s *State, args []Value) ([]Value, error) {
 	if err := s.preCoercePackArgs(fmtStr, pargs); err != nil {
 		return nil, err
 	}
-	checkSize := func(n int64) error {
-		return s.checkMem(n + 48)
+	var checkSize func(int64) error
+	if s.memLimit > 0 {
+		checkSize = func(n int64) error {
+			return s.checkMem(stringAllocBytes(n))
+		}
 	}
 	var res string
 	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
@@ -463,7 +466,7 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 			checkNow := (count & 63) == 0
 			if pv.Kind == luastdlib.PackString {
 				if _, exists := s.intern.lookupExistingShort(pv.Str); !exists {
-					strBytes += int64(len(pv.Str)) + 48
+					strBytes += stringAllocBytes(int64(len(pv.Str)))
 					checkNow = true
 				}
 			}
@@ -649,7 +652,7 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 	var checkSize func(int64) error
 	if s.memLimit > 0 {
 		checkSize = func(n int64) error {
-			return s.checkMem(n + 48)
+			return s.checkMem(stringAllocBytes(n))
 		}
 	}
 	res, err := luastdlib.FormatWithControls(fmtStr, fargs, checkSize, s.nativeCancelFunc())
@@ -668,7 +671,7 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 func nativeUTF8Char(s *State, args []Value) ([]Value, error) {
 	if s.memLimit > 0 && len(args) > 0 {
 		// Check budget before allocating the transient []int64 and encoded UTF-8 buffer.
-		if err := s.checkMem(int64(len(args))*9 + 48); err != nil {
+		if err := s.checkMem(stringAllocBytes(int64(len(args))*9)); err != nil {
 			return nil, err
 		}
 	}
@@ -1072,11 +1075,11 @@ func nativeStringDump(s *State, args []Value) ([]Value, error) {
 	var checkSize func(int64) error
 	if s.memLimit > 0 {
 		est := estimateDumpBytes(p, strip)
-		if err := s.checkMem(est + 48); err != nil {
+		if err := s.checkMem(stringAllocBytes(est)); err != nil {
 			return nil, err
 		}
 		checkSize = func(n int64) error {
-			return s.checkMem(n + 48)
+			return s.checkMem(stringAllocBytes(n))
 		}
 	}
 	w := limitedStringWriter{checkSize: checkSize, cancelFn: cancelFn}

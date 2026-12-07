@@ -40,6 +40,17 @@ func (s *State) catchSlow(th *Thread, ev *frameEnv, pushed bool, err error) (boo
 // Outlined out of (*State).run so reloadFrame stays a single fast branch.
 //
 //go:noinline
+func (s *State) restoreCallerTop(th *Thread, frames []callFrame) {
+	if cf := &frames[th.nframe-1]; cf.kind == frameLua && cf.finish == finishNone {
+		th.top = s.luaFrameEnd(cf)
+	}
+}
+
+// luaFrameEnd returns the first stack slot past a Lua frame's register window.
+func (s *State) luaFrameEnd(cf *callFrame) int {
+	return cf.base + int(s.boundProtoOf(s.frameClosure(cf)).maxStack)
+}
+
 func (s *State) prepareLuaFrame(th *Thread, entryDepth int) (bool, error) {
 	for th.nframe > entryDepth {
 		cf := &th.framesSlice(s.arena)[th.nframe-1]
@@ -3682,6 +3693,13 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, err
 		}
 		th.nframe--
+		if nres >= 0 && th.nframe > entryDepth {
+			if callerCF := &th.framesSlice(s.arena)[th.nframe-1]; callerCF.kind == frameLua && callerCF.finish == finishNone {
+				if end := s.luaFrameEnd(callerCF); th.top < end {
+					th.top = end
+				}
+			}
+		}
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(th.top)
 			if s.abortErr != nil {
@@ -3774,6 +3792,13 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				fillNil(st[funcIdx+cp : funcIdx+nres])
 			}
 			th.top = funcIdx + nres
+			if th.nframe > entryDepth {
+				if callerCF := &th.framesSlice(s.arena)[th.nframe-1]; callerCF.kind == frameLua && callerCF.finish == finishNone {
+					if end := s.luaFrameEnd(callerCF); th.top < end {
+						th.top = end
+					}
+				}
+			}
 		}
 		if th.nframe <= entryDepth {
 			return coldReturn, 0, nil
@@ -3808,6 +3833,11 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			if s.memExceeded {
 				s.memExceeded = false
 				return coldContinue, pc, s.memError()
+			}
+		}
+		if w.VB() == 0 {
+			if end := ev.base + int(ev.bp.maxStack); th.top < end {
+				th.top = end
 			}
 		}
 		return coldContinue, pc, nil
@@ -3845,7 +3875,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		nextra := nactual - nparams
 		if p.Flag&bytecode.PFVarargTable != 0 {
-			if err := s.checkPreallocMem(tablePreallocBytes(int64(nextra), 1)); err != nil {
+			if err := s.checkMem(tablePreallocBytes(int64(nextra), 1)); err != nil {
 				return coldContinue, pc, err
 			}
 			vt := s.NewTable(nextra, 1)
@@ -4217,8 +4247,8 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 		}
 	}
 	if allSimple {
-		if totalLen > (1<<30) || (s.memLimit > 0 && int64(totalLen)+48 > s.memLimit-s.MemoryUsage()) {
-			if err := s.checkMem(int64(totalLen) + 48); err != nil {
+		if totalLen > (1<<30) || (s.memLimit > 0 && stringAllocBytes(int64(totalLen)) > s.memLimit-s.MemoryUsage()) {
+			if err := s.checkMem(stringAllocBytes(int64(totalLen))); err != nil {
 				return false, err
 			}
 			st = th.stackSlice(s.arena)
@@ -4278,7 +4308,7 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur int) (bool, err
 			ls, rs := s.FormatValue(lhs), s.FormatValue(rhs)
 			totalLen := len(ls) + len(rs)
 			if s.memLimit > 0 {
-				if err := s.checkMem(int64(totalLen) + 48); err != nil {
+				if err := s.checkMem(stringAllocBytes(int64(totalLen))); err != nil {
 					return false, err
 				}
 			}

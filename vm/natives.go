@@ -1121,6 +1121,9 @@ func nativeTableCreate(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	t := s.NewTable(int(nseq), int(nrec))
+	if err := s.ConsumeMemErr(); err != nil {
+		return nil, err
+	}
 	if t == nil {
 		return nil, s.memError()
 	}
@@ -1519,7 +1522,7 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		iterCount++
 		if k > i && sep != "" {
 			if s.memLimit > 0 {
-				if err := s.checkMem(int64(sb.Len()) + int64(len(sep)) + 48); err != nil {
+				if err := s.checkMem(stringAllocBytes(int64(sb.Len()) + int64(len(sep)))); err != nil {
 					return nil, err
 				}
 			}
@@ -1542,7 +1545,7 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		}
 		piece := s.FormatValue(v)
 		if s.memLimit > 0 {
-			if err := s.checkMem(int64(sb.Len()) + int64(len(piece)) + 48); err != nil {
+			if err := s.checkMem(stringAllocBytes(int64(sb.Len()) + int64(len(piece)))); err != nil {
 				return nil, err
 			}
 		}
@@ -1702,11 +1705,20 @@ func nativeTableMove(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeTablePack(s *State, args []Value) ([]Value, error) {
-	if err := s.checkPreallocMem(tablePreallocBytes(int64(len(args)), 1)); err != nil {
+	if err := s.checkMem(tablePreallocBytes(int64(len(args)), 1)); err != nil {
 		return nil, err
 	}
 	cancelFn := s.nativeCancelFunc()
 	t := s.NewTable(len(args), 1)
+	if err := s.ConsumeMemErr(); err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, s.memError()
+	}
+	mark := s.PinTempMark()
+	s.PinTemp(TableValue(t))
+	defer s.UnpinTemp(mark)
 	for i, a := range args {
 		if cancelFn != nil && ((i+1)&1023) == 0 {
 			if err := cancelFn(); err != nil {
@@ -2440,7 +2452,7 @@ func nativeStringChar(s *State, args []Value) ([]Value, error) {
 	cancelFn := s.nativeCancelFunc()
 	if cancelFn != nil {
 		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(args)) + 48); err != nil {
+			if err := s.checkMem(stringAllocBytes(int64(len(args)))); err != nil {
 				return nil, err
 			}
 		}
@@ -2464,7 +2476,7 @@ func nativeStringChar(s *State, args []Value) ([]Value, error) {
 		return []Value{StringValue(ls)}, nil
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(args)) + 48); err != nil {
+		if err := s.checkMem(stringAllocBytes(int64(len(args)))); err != nil {
 			return nil, err
 		}
 	}
@@ -2571,7 +2583,7 @@ func nativeStringSub(s *State, args []Value) ([]Value, error) {
 	}
 	if len(sub) > maxShortStringLen && len(sub) < len(str) {
 		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(sub)) + 48); err != nil {
+			if err := s.checkMem(stringAllocBytes(int64(len(sub)))); err != nil {
 				return nil, err
 			}
 		}
@@ -2630,7 +2642,6 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 	if n <= 0 {
 		return []Value{StringValue(s.intern.Intern(""))}, nil
 	}
-	const maxRepSize = 1 << 30 // 1 GiB guard matching checkMem hardSingleAllocLimit
 	l := int64(len(str))
 	ls := int64(len(sep))
 	if l == 0 && ls == 0 {
@@ -2638,16 +2649,19 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 	}
 	cancelFn := s.nativeCancelFunc()
 	if l+ls > 0 {
-		if n > maxRepSize || (l > 0 && n > maxRepSize/l) || (ls > 0 && n-1 > maxRepSize/ls) || n*l+(n-1)*ls > maxRepSize {
+		if l > math.MaxInt64-ls || (l+ls) > math.MaxInt64/n {
 			return nil, fmt.Errorf("resulting string too large")
 		}
 		totalBytes := n*l + (n-1)*ls
-		if cancelFn != nil {
-			if s.memLimit > 0 {
-				if err := s.checkMem(totalBytes + 48); err != nil {
-					return nil, err
-				}
+		if totalBytes >= math.MaxInt64-int64(luaStringHeaderSize) {
+			return nil, fmt.Errorf("resulting string too large")
+		}
+		if s.memLimit > 0 {
+			if err := s.checkMem(totalBytes + int64(luaStringHeaderSize)); err != nil {
+				return nil, err
 			}
+		}
+		if cancelFn != nil {
 			const repPollBytes = 262144
 			if totalBytes <= repPollBytes {
 				if s.ctx != nil {
@@ -2734,11 +2748,6 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 			}
 			return []Value{StringValue(interned)}, nil
 		}
-		if s.memLimit > 0 {
-			if err := s.checkMem(totalBytes + 48); err != nil {
-				return nil, err
-			}
-		}
 	}
 	var out string
 	if sep == "" {
@@ -2768,7 +2777,7 @@ func nativeStringReverse(s *State, args []Value) ([]Value, error) {
 	str := s.FormatValue(args[0])
 	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
 		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(str)) + 48); err != nil {
+			if err := s.checkMem(stringAllocBytes(int64(len(str)))); err != nil {
 				return nil, err
 			}
 		}
@@ -2788,7 +2797,7 @@ func nativeStringReverse(s *State, args []Value) ([]Value, error) {
 		return []Value{StringValue(ls)}, nil
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
+		if err := s.checkMem(stringAllocBytes(int64(len(str)))); err != nil {
 			return nil, err
 		}
 	}
@@ -2811,7 +2820,7 @@ func nativeStringLower(s *State, args []Value) ([]Value, error) {
 	str := s.FormatValue(args[0])
 	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
 		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(str)) + 48); err != nil {
+			if err := s.checkMem(stringAllocBytes(int64(len(str)))); err != nil {
 				return nil, err
 			}
 		}
@@ -2835,7 +2844,7 @@ func nativeStringLower(s *State, args []Value) ([]Value, error) {
 		return []Value{StringValue(ls)}, nil
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
+		if err := s.checkMem(stringAllocBytes(int64(len(str)))); err != nil {
 			return nil, err
 		}
 	}
@@ -2859,7 +2868,7 @@ func nativeStringUpper(s *State, args []Value) ([]Value, error) {
 	str := s.FormatValue(args[0])
 	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
 		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(str)) + 48); err != nil {
+			if err := s.checkMem(stringAllocBytes(int64(len(str)))); err != nil {
 				return nil, err
 			}
 		}
@@ -2883,7 +2892,7 @@ func nativeStringUpper(s *State, args []Value) ([]Value, error) {
 		return []Value{StringValue(ls)}, nil
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
+		if err := s.checkMem(stringAllocBytes(int64(len(str)))); err != nil {
 			return nil, err
 		}
 	}

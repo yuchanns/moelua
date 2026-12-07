@@ -47,6 +47,13 @@ type LuaString struct {
 
 const luaStringHeaderSize = int(unsafe.Sizeof(LuaString{}))
 
+// stringAllocOverhead is the per-string memory charge on top of the payload:
+// the LuaString header plus arena block bookkeeping.
+const stringAllocOverhead = 48
+
+// stringAllocBytes returns the memory charged for a string with n payload bytes.
+func stringAllocBytes(n int64) int64 { return n + stringAllocOverhead }
+
 const (
 	_ = uint(32 - unsafe.Sizeof(LuaString{}))
 	_ = uint(unsafe.Sizeof(LuaString{}) - 32)
@@ -213,7 +220,7 @@ func (s *State) joinStringsWithCancel(parts ...string) (string, error) {
 		total += int64(len(p))
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMem(total + 48); err != nil {
+		if err := s.checkMem(stringAllocBytes(total)); err != nil {
 			return "", err
 		}
 	}
