@@ -45,11 +45,10 @@ type GoRefs struct {
 	liveCount int
 }
 
-// NewGoRefs creates an empty generational Go handle table.
+// NewGoRefs creates an empty lazy generational Go handle table (allocates zero
+// backing storage until the first Alloc).
 func NewGoRefs() *GoRefs {
-	return &GoRefs{
-		slots: make([]goRefSlot, 1, 16),
-	}
+	return &GoRefs{}
 }
 
 // Alloc pins v in the handle table and returns a unique generation-tagged GoHandle.
@@ -168,12 +167,13 @@ func (g *GoRefs) Clone() *GoRefs {
 	return g.CloneWith(nil)
 }
 
-// CloneWith returns an independent copy of g preserving all active GoHandle indices and
-// generations. When cloneVal is non-nil, it is invoked on each live slot's Go value to
-// independently clone mutable built-in payloads.
-func (g *GoRefs) CloneWith(cloneVal func(any) any) *GoRefs {
-	if g == nil || len(g.slots) <= 1 {
-		return NewGoRefs()
+// CloneInto initializes dst as an independent copy of g preserving all active
+// GoHandle indices and generations. When g has zero live handles, dst is reset
+// with zero heap allocations.
+func (g *GoRefs) CloneInto(dst *GoRefs, cloneVal func(any) any) {
+	if g == nil || g.liveCount == 0 || len(g.slots) <= 1 {
+		*dst = GoRefs{}
+		return
 	}
 	slots := slices.Clone(g.slots)
 	if cloneVal != nil {
@@ -183,11 +183,32 @@ func (g *GoRefs) CloneWith(cloneVal func(any) any) *GoRefs {
 			}
 		}
 	}
-	return &GoRefs{
+	*dst = GoRefs{
 		slots:     slots,
 		freeHead:  g.freeHead,
 		liveCount: g.liveCount,
 	}
+}
+
+// CloneWith returns an independent copy of g preserving all active GoHandle indices and
+// generations. When cloneVal is non-nil, it is invoked on each live slot's Go value to
+// independently clone mutable built-in payloads.
+func (g *GoRefs) CloneWith(cloneVal func(any) any) *GoRefs {
+	dst := &GoRefs{}
+	g.CloneInto(dst, cloneVal)
+	return dst
+}
+
+// Clear drops the backing slice and resets all state so Go's GC can reclaim storage
+// immediately on State.Close.
+func (g *GoRefs) Clear() {
+	if g == nil {
+		return
+	}
+	clear(g.slots)
+	g.slots = nil
+	g.freeHead = 0
+	g.liveCount = 0
 }
 
 // ClearAll releases every pinned Go value immediately (used on State.Close),

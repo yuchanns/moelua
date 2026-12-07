@@ -111,6 +111,46 @@ func ApplyGCParam(p byte, x int64) int64 {
 	return math.MaxInt64
 }
 
+// CollectorClient bridges object-layout-specific traversal, weak clearing, finalization,
+// and cleanup into Collector without per-State callback closure allocations.
+type CollectorClient interface {
+	MarkRoots(c *Collector)
+	MarkAtomicRoots(c *Collector)
+	AfterGrayAgain(c *Collector)
+	PreSweep(c *Collector)
+	AuxBytes(a *Arena, ref ObjRef) int64
+	Traverse(c *Collector, ref ObjRef) int64
+	TraverseEphemeron(c *Collector, ref ObjRef, dir int) bool
+	ClearByKeys(c *Collector, ref ObjRef)
+	ClearByValues(c *Collector, ref ObjRef)
+	IsThread(ref ObjRef) bool
+	IsOpenUpval(ref ObjRef) bool
+	MarkLeaf(c *Collector, ref ObjRef) bool
+	FreeObject(a *Arena, ref ObjRef)
+	RunFinalizer(c *Collector, ref ObjRef)
+	CheckSizes(c *Collector)
+	CancelCheck() error
+}
+
+type noopCollectorClient struct{}
+
+func (noopCollectorClient) MarkRoots(*Collector)                      {}
+func (noopCollectorClient) MarkAtomicRoots(*Collector)                {}
+func (noopCollectorClient) AfterGrayAgain(*Collector)                 {}
+func (noopCollectorClient) PreSweep(*Collector)                       {}
+func (noopCollectorClient) AuxBytes(*Arena, ObjRef) int64             { return 0 }
+func (noopCollectorClient) Traverse(*Collector, ObjRef) int64         { return 1 }
+func (noopCollectorClient) TraverseEphemeron(*Collector, ObjRef, int) bool { return false }
+func (noopCollectorClient) ClearByKeys(*Collector, ObjRef)            {}
+func (noopCollectorClient) ClearByValues(*Collector, ObjRef)          {}
+func (noopCollectorClient) IsThread(ObjRef) bool                      { return false }
+func (noopCollectorClient) IsOpenUpval(ObjRef) bool                   { return false }
+func (noopCollectorClient) MarkLeaf(*Collector, ObjRef) bool          { return false }
+func (noopCollectorClient) FreeObject(a *Arena, ref ObjRef)           { a.Free(ref) }
+func (noopCollectorClient) RunFinalizer(*Collector, ObjRef)           {}
+func (noopCollectorClient) CheckSizes(*Collector)                     {}
+func (noopCollectorClient) CancelCheck() error                        { return nil }
+
 // Callbacks bridges object-layout-specific traversal, weak clearing, finalization,
 // and cleanup into the generic Arena Lua 5.5.1 GC engine.
 type Callbacks struct {
@@ -179,21 +219,133 @@ type Callbacks struct {
 	CancelCheck func() error
 }
 
+type callbacksClient struct {
+	cb Callbacks
+}
+
+func (cc *callbacksClient) MarkRoots(c *Collector) {
+	if cc.cb.MarkRoots != nil {
+		cc.cb.MarkRoots(c)
+	}
+}
+
+func (cc *callbacksClient) MarkAtomicRoots(c *Collector) {
+	if cc.cb.MarkAtomicRoots != nil {
+		cc.cb.MarkAtomicRoots(c)
+	} else if cc.cb.MarkRoots != nil {
+		cc.cb.MarkRoots(c)
+	}
+}
+
+func (cc *callbacksClient) AfterGrayAgain(c *Collector) {
+	if cc.cb.AfterGrayAgain != nil {
+		cc.cb.AfterGrayAgain(c)
+	}
+}
+
+func (cc *callbacksClient) PreSweep(c *Collector) {
+	if cc.cb.PreSweep != nil {
+		cc.cb.PreSweep(c)
+	}
+}
+
+func (cc *callbacksClient) AuxBytes(a *Arena, ref ObjRef) int64 {
+	if cc.cb.AuxBytes != nil {
+		return cc.cb.AuxBytes(a, ref)
+	}
+	return 0
+}
+
+func (cc *callbacksClient) Traverse(c *Collector, ref ObjRef) int64 {
+	if cc.cb.Traverse != nil {
+		return cc.cb.Traverse(c, ref)
+	}
+	return 1
+}
+
+func (cc *callbacksClient) TraverseEphemeron(c *Collector, ref ObjRef, dir int) bool {
+	if cc.cb.TraverseEphemeron != nil {
+		return cc.cb.TraverseEphemeron(c, ref, dir)
+	}
+	return false
+}
+
+func (cc *callbacksClient) ClearByKeys(c *Collector, ref ObjRef) {
+	if cc.cb.ClearByKeys != nil {
+		cc.cb.ClearByKeys(c, ref)
+	}
+}
+
+func (cc *callbacksClient) ClearByValues(c *Collector, ref ObjRef) {
+	if cc.cb.ClearByValues != nil {
+		cc.cb.ClearByValues(c, ref)
+	}
+}
+
+func (cc *callbacksClient) IsThread(ref ObjRef) bool {
+	return cc.cb.IsThread != nil && cc.cb.IsThread(ref)
+}
+
+func (cc *callbacksClient) IsOpenUpval(ref ObjRef) bool {
+	return cc.cb.IsOpenUpval != nil && cc.cb.IsOpenUpval(ref)
+}
+
+func (cc *callbacksClient) MarkLeaf(c *Collector, ref ObjRef) bool {
+	return cc.cb.MarkLeaf != nil && cc.cb.MarkLeaf(c, ref)
+}
+
+func (cc *callbacksClient) FreeObject(a *Arena, ref ObjRef) {
+	if cc.cb.FreeObject != nil {
+		cc.cb.FreeObject(a, ref)
+		return
+	}
+	a.Free(ref)
+}
+
+func (cc *callbacksClient) RunFinalizer(c *Collector, ref ObjRef) {
+	if cc.cb.RunFinalizer != nil {
+		cc.cb.RunFinalizer(c, ref)
+	}
+}
+
+func (cc *callbacksClient) CheckSizes(c *Collector) {
+	if cc.cb.CheckSizes != nil {
+		cc.cb.CheckSizes(c)
+	}
+}
+
+func (cc *callbacksClient) CancelCheck() error {
+	if cc.cb.CancelCheck != nil {
+		return cc.cb.CancelCheck()
+	}
+	return nil
+}
+
 // Collector implements PUC-Rio Lua 5.5.1's per-State incremental tri-color mark-sweep
 // and generational minor/major garbage collector directly over a noscan Arena.
+// Pointer-bearing fields are grouped at the start of the struct to minimize Go GC ptrdata.
 type Collector struct {
-	arena *Arena
-	cb    Callbacks
+	arena     *Arena
+	client    CollectorClient
+	cancelErr error
 
-	state        GCState
-	mode         GCMode
-	currentWhite uint8
-	running      bool
-	inGC         bool
-	inFinalizer  bool
-	emergency    bool
-	closing      bool
-	freedAll     bool
+	// Noscan []ObjRef gray and weak worklists (element ptrdata == 0 -> invisible to Go GC).
+	gray           []ObjRef
+	grayAgain      []ObjRef
+	weak           []ObjRef
+	allWeak        []ObjRef
+	ephemeron      []ObjRef
+	ephemeronClear []ObjRef
+
+	// Pacing and generational promotion accounting (exact lgc.c semantics).
+	gcMarked     int64
+	gcMajorMinor int64
+	debt         int64
+	debtThresh   int64
+
+	// Diagnostic counters for tests and observability.
+	minorCycles uint64
+	majorCycles uint64
 
 	// Intrusive GC object lists linked via GCHeader.Next (zero Go pointers).
 	allgc   ObjRef
@@ -211,49 +363,79 @@ type Collector struct {
 	finobjrold ObjRef
 
 	// Incremental sweep cursor (sweepPrev == NullRef points to list head).
-	sweepList uint8
 	sweepPrev ObjRef
 
-	// Noscan []ObjRef gray and weak worklists (ptrdata == 0 -> invisible to Go GC).
-	gray           []ObjRef
-	grayAgain      []ObjRef
-	weak           []ObjRef
-	allWeak        []ObjRef
-	ephemeron      []ObjRef
-	ephemeronClear []ObjRef
-
-	// Pacing and generational promotion accounting (exact lgc.c semantics).
-	gcMarked     int64
-	gcMajorMinor int64
-	debt         int64
-	debtThresh   int64
 	params       [numGCParams]byte
-
-	// Diagnostic counters for tests and observability.
-	minorCycles uint64
-	majorCycles uint64
-	cancelErr   error
+	state        GCState
+	mode         GCMode
+	currentWhite uint8
+	sweepList    uint8
+	running      bool
+	inGC         bool
+	inFinalizer  bool
+	emergency    bool
+	closing      bool
+	freedAll     bool
 }
 
-// NewCollector creates a Lua 5.5.1 Collector managing GC objects inside a.
-func NewCollector(a *Arena, cb Callbacks) *Collector {
-	return &Collector{
+var defaultGCParams = [numGCParams]byte{
+	CodeGCParam(20),   // minormul
+	CodeGCParam(50),   // majorminor
+	CodeGCParam(70),   // minormajor
+	CodeGCParam(250),  // pause
+	CodeGCParam(200),  // stepmul
+	CodeGCParam(9600), // stepsize
+}
+
+// InitClient initializes c in place with arena a and CollectorClient client (zero allocations).
+func (c *Collector) InitClient(a *Arena, client CollectorClient) {
+	if client == nil {
+		client = noopCollectorClient{}
+	}
+	*c = Collector{
 		arena:        a,
-		cb:           cb,
+		client:       client,
 		state:        GCSPause,
 		mode:         ModeIncremental,
 		currentWhite: MarkWhite0,
 		running:      true,
 		debtThresh:   9600,
-		params: [numGCParams]byte{
-			CodeGCParam(20),   // minormul
-			CodeGCParam(50),   // majorminor
-			CodeGCParam(70),   // minormajor
-			CodeGCParam(250),  // pause
-			CodeGCParam(200),  // stepmul
-			CodeGCParam(9600), // stepsize
-		},
+		params:       defaultGCParams,
 	}
+}
+
+// NewCollectorClient creates a Lua 5.5.1 Collector backed by a CollectorClient interface.
+func NewCollectorClient(a *Arena, client CollectorClient) *Collector {
+	c := &Collector{}
+	c.InitClient(a, client)
+	return c
+}
+
+// NewCollector creates a Lua 5.5.1 Collector managing GC objects inside a.
+func NewCollector(a *Arena, cb Callbacks) *Collector {
+	return NewCollectorClient(a, &callbacksClient{cb: cb})
+}
+
+// ForEachAllGC invokes fn for every ObjRef currently linked on the allgc list.
+func (c *Collector) ForEachAllGC(fn func(ref ObjRef)) {
+	for cur := c.allgc; cur != NullRef; {
+		next := c.arena.Header(cur).Next
+		fn(cur)
+		cur = next
+	}
+}
+
+// ReleaseWorklists clears GC worklist slices and drops Arena/Client references after FreeAll.
+func (c *Collector) ReleaseWorklists() {
+	c.gray = nil
+	c.grayAgain = nil
+	c.weak = nil
+	c.allWeak = nil
+	c.ephemeron = nil
+	c.ephemeronClear = nil
+	c.cancelErr = nil
+	c.client = nil
+	c.arena = nil
 }
 
 // Arena returns the underlying noscan Arena managed by this Collector.
@@ -452,20 +634,18 @@ func (c *Collector) MarkObject(ref ObjRef) {
 func (c *Collector) reallyMarkObject(ref ObjRef) {
 	hdr := c.arena.Header(ref)
 	c.gcMarked += int64(c.arena.SlotSize(ref))
-	if c.cb.AuxBytes != nil {
-		if aux := c.cb.AuxBytes(c.arena, ref); aux > 0 {
-			c.gcMarked += aux
-		}
+	if aux := c.client.AuxBytes(c.arena, ref); aux > 0 {
+		c.gcMarked += aux
 	}
-	if c.cb.MarkLeaf != nil && c.cb.MarkLeaf(c, ref) {
-		if c.cb.IsOpenUpval != nil && c.cb.IsOpenUpval(ref) {
+	if c.client.MarkLeaf(c, ref) {
+		if c.client.IsOpenUpval(ref) {
 			hdr.SetGray()
 		} else {
 			hdr.SetBlack()
 		}
 		return
 	}
-	if c.cb.IsOpenUpval != nil && c.cb.IsOpenUpval(ref) {
+	if c.client.IsOpenUpval(ref) {
 		hdr.SetGray()
 		return
 	}
@@ -658,11 +838,7 @@ func (c *Collector) correctAllGCPointers(removed, next ObjRef) {
 }
 
 func (c *Collector) freeObj(ref ObjRef) {
-	if c.cb.FreeObject != nil {
-		c.cb.FreeObject(c.arena, ref)
-		return
-	}
-	c.arena.Free(ref)
+	c.client.FreeObject(c.arena, ref)
 }
 
 func (c *Collector) clearGrayLists() {
@@ -677,9 +853,7 @@ func (c *Collector) clearGrayLists() {
 func (c *Collector) restartCollection() {
 	c.clearGrayLists()
 	c.gcMarked = 0
-	if c.cb.MarkRoots != nil {
-		c.cb.MarkRoots(c)
-	}
+	c.client.MarkRoots(c)
 	c.markBeingFnz()
 }
 
@@ -693,10 +867,8 @@ func (c *Collector) propagateOne() int64 {
 	hdr := c.arena.Header(ref)
 	hdr.SetBlack()
 	var work int64 = 1
-	if c.cb.Traverse != nil {
-		if w := c.cb.Traverse(c, ref); w > 0 {
-			work = w
-		}
+	if w := c.client.Traverse(c, ref); w > 0 {
+		work = w
 	}
 	if c.cancelErr != nil {
 		// Traverse was interrupted before visiting all outgoing references;
@@ -734,11 +906,9 @@ func (c *Collector) convergeEphemerons() {
 			}
 			hdr := c.arena.Header(ref)
 			hdr.SetBlack()
-			if c.cb.TraverseEphemeron != nil {
-				if c.cb.TraverseEphemeron(c, ref, dir) {
-					c.propagateAll()
-					changed = true
-				}
+			if c.client.TraverseEphemeron(c, ref, dir) {
+				c.propagateAll()
+				changed = true
 			}
 			if c.cancelErr != nil {
 				if !slices.Contains(c.ephemeron, ref) {
@@ -769,8 +939,8 @@ func (c *Collector) separateToBeFnz(all bool) {
 	cur := c.finobj
 	steps := 0
 	for cur != limit && cur != NullRef {
-		if !all && c.cb.CancelCheck != nil && (steps&2047) == 2047 {
-			if err := c.cb.CancelCheck(); err != nil {
+		if !all && (steps&2047) == 2047 {
+			if err := c.client.CancelCheck(); err != nil {
 				c.cancelErr = err
 				break
 			}
@@ -842,11 +1012,7 @@ func (c *Collector) atomic() {
 	c.grayAgain = c.grayAgain[:0]
 
 	c.state = GCSAtomic
-	if c.cb.MarkAtomicRoots != nil {
-		c.cb.MarkAtomicRoots(c)
-	} else if c.cb.MarkRoots != nil {
-		c.cb.MarkRoots(c)
-	}
+	c.client.MarkAtomicRoots(c)
 	c.propagateAll()
 	if c.cancelErr != nil {
 		c.abortAtomic(savedGrayAgain)
@@ -862,10 +1028,8 @@ func (c *Collector) atomic() {
 		return
 	}
 
-	if c.cb.AfterGrayAgain != nil {
-		c.cb.AfterGrayAgain(c)
-		c.propagateAll()
-	}
+	c.client.AfterGrayAgain(c)
+	c.propagateAll()
 	if c.cancelErr != nil {
 		c.abortAtomic(savedGrayAgain)
 		return
@@ -879,20 +1043,18 @@ func (c *Collector) atomic() {
 	}
 
 	// 2. Clear dead values from weak-v and all-weak tables BEFORE checking finalizers.
-	if c.cb.ClearByValues != nil {
-		for _, ref := range c.weak {
-			c.cb.ClearByValues(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
+	for _, ref := range c.weak {
+		c.client.ClearByValues(c, ref)
+		if c.cancelErr != nil {
+			c.abortAtomic(savedGrayAgain)
+			return
 		}
-		for _, ref := range c.allWeak {
-			c.cb.ClearByValues(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
+	}
+	for _, ref := range c.allWeak {
+		c.client.ClearByValues(c, ref)
+		if c.cancelErr != nil {
+			c.abortAtomic(savedGrayAgain)
+			return
 		}
 	}
 	origWeakLen := len(c.weak)
@@ -919,54 +1081,48 @@ func (c *Collector) atomic() {
 		c.abortAtomic(savedGrayAgain)
 		return
 	}
-	if c.cb.ClearByKeys != nil {
-		for _, ref := range c.ephemeron {
-			c.cb.ClearByKeys(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-		for _, ref := range c.ephemeronClear {
-			c.cb.ClearByKeys(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-		for _, ref := range c.allWeak {
-			c.cb.ClearByKeys(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-	}
-
-	// 6. Clear dead values from weak tables newly discovered during resurrection.
-	if c.cb.ClearByValues != nil {
-		for _, ref := range c.weak[origWeakLen:] {
-			c.cb.ClearByValues(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-		for _, ref := range c.allWeak[origAllWeakLen:] {
-			c.cb.ClearByValues(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-	}
-
-	if c.cb.PreSweep != nil {
-		c.cb.PreSweep(c)
+	for _, ref := range c.ephemeron {
+		c.client.ClearByKeys(c, ref)
 		if c.cancelErr != nil {
 			c.abortAtomic(savedGrayAgain)
 			return
 		}
+	}
+	for _, ref := range c.ephemeronClear {
+		c.client.ClearByKeys(c, ref)
+		if c.cancelErr != nil {
+			c.abortAtomic(savedGrayAgain)
+			return
+		}
+	}
+	for _, ref := range c.allWeak {
+		c.client.ClearByKeys(c, ref)
+		if c.cancelErr != nil {
+			c.abortAtomic(savedGrayAgain)
+			return
+		}
+	}
+
+	// 6. Clear dead values from weak tables newly discovered during resurrection.
+	for _, ref := range c.weak[origWeakLen:] {
+		c.client.ClearByValues(c, ref)
+		if c.cancelErr != nil {
+			c.abortAtomic(savedGrayAgain)
+			return
+		}
+	}
+	for _, ref := range c.allWeak[origAllWeakLen:] {
+		c.client.ClearByValues(c, ref)
+		if c.cancelErr != nil {
+			c.abortAtomic(savedGrayAgain)
+			return
+		}
+	}
+
+	c.client.PreSweep(c)
+	if c.cancelErr != nil {
+		c.abortAtomic(savedGrayAgain)
+		return
 	}
 
 	// Flip current white for the upcoming sweep phase.
@@ -1093,17 +1249,15 @@ func (c *Collector) runOneFinalizer() bool {
 	if ref == NullRef {
 		return false
 	}
-	if c.cb.RunFinalizer != nil {
-		savedInGC := c.inGC
-		savedInFin := c.inFinalizer
-		c.inGC = false
-		c.inFinalizer = true
-		defer func() {
-			c.inFinalizer = savedInFin
-			c.inGC = savedInGC
-		}()
-		c.cb.RunFinalizer(c, ref)
-	}
+	savedInGC := c.inGC
+	savedInFin := c.inFinalizer
+	c.inGC = false
+	c.inFinalizer = true
+	defer func() {
+		c.inFinalizer = savedInFin
+		c.inGC = savedInGC
+	}()
+	c.client.RunFinalizer(c, ref)
 	return true
 }
 
@@ -1112,11 +1266,9 @@ func (c *Collector) callAllPendingFinalizers() {
 		if c.cancelErr != nil {
 			break
 		}
-		if c.cb.CancelCheck != nil {
-			if err := c.cb.CancelCheck(); err != nil {
-				c.cancelErr = err
-				break
-			}
+		if err := c.client.CancelCheck(); err != nil {
+			c.cancelErr = err
+			break
 		}
 		if !c.runOneFinalizer() {
 			break
@@ -1159,10 +1311,10 @@ func (c *Collector) sweep2Old(head *ObjRef) {
 			continue
 		}
 		hdr.SetAge(AgeOld)
-		if c.cb.IsThread != nil && c.cb.IsThread(cur) {
+		if c.client.IsThread(cur) {
 			hdr.SetGray()
 			c.grayAgain = append(c.grayAgain, cur)
-		} else if c.cb.IsOpenUpval != nil && c.cb.IsOpenUpval(cur) {
+		} else if c.client.IsOpenUpval(cur) {
 			hdr.SetGray()
 		} else {
 			hdr.SetBlack()
@@ -1205,10 +1357,8 @@ func (c *Collector) sweepGen(head *ObjRef, startPrev ObjRef, limit ObjRef, first
 			hdr.SetAge(nextAge)
 			if nextAge == AgeOld1 {
 				*addedOld += int64(c.arena.SlotSize(cur))
-				if c.cb.AuxBytes != nil {
-					if aux := c.cb.AuxBytes(c.arena, cur); aux > 0 {
-						*addedOld += aux
-					}
+				if aux := c.client.AuxBytes(c.arena, cur); aux > 0 {
+					*addedOld += aux
 				}
 				if firstOld1 != nil && *firstOld1 == NullRef {
 					*firstOld1 = cur
@@ -1237,7 +1387,7 @@ func (c *Collector) correctGrayList(src []ObjRef, dst []ObjRef) []ObjRef {
 			hdr.SetBlack()
 			hdr.SetAge(AgeTouched2)
 			dst = append(dst, ref)
-		case c.cb.IsThread != nil && c.cb.IsThread(ref):
+		case c.client.IsThread(ref):
 			hdr.SetGray()
 			dst = append(dst, ref)
 		default:
@@ -1279,8 +1429,8 @@ func (c *Collector) markOld(from, to ObjRef) {
 
 func (c *Collector) finishGenCycle() {
 	c.correctGrayLists()
-	if !c.emergency && c.cb.CheckSizes != nil {
-		c.cb.CheckSizes(c)
+	if !c.emergency {
+		c.client.CheckSizes(c)
 	}
 	c.state = GCSPropagate
 	if c.tobefnz != NullRef && !c.emergency {
@@ -1442,8 +1592,8 @@ func (c *Collector) singleStep(fast bool) int64 {
 		c.sweepStep(GCSSwpEnd, sweepListNone, fast)
 		res = gcSweepMax
 	case GCSSwpEnd:
-		if !c.emergency && c.cb.CheckSizes != nil {
-			c.cb.CheckSizes(c)
+		if !c.emergency {
+			c.client.CheckSizes(c)
 		}
 		c.state = GCSCallFin
 		res = gcSweepMax
@@ -1452,11 +1602,9 @@ func (c *Collector) singleStep(fast bool) int64 {
 			if c.cancelErr != nil {
 				return 0
 			}
-			if c.cb.CancelCheck != nil {
-				if err := c.cb.CancelCheck(); err != nil {
-					c.cancelErr = err
-					return 0
-				}
+			if err := c.client.CancelCheck(); err != nil {
+				c.cancelErr = err
+				return 0
 			}
 			c.runOneFinalizer()
 			res = cwuFin
@@ -1474,8 +1622,8 @@ func (c *Collector) runUntilState(target GCState, fast bool) {
 		if c.cancelErr != nil {
 			return
 		}
-		if c.cb.CancelCheck != nil && (iters&4095) == 4095 {
-			if err := c.cb.CancelCheck(); err != nil {
+		if (iters & 4095) == 4095 {
+			if err := c.client.CancelCheck(); err != nil {
 				c.cancelErr = err
 				return
 			}
@@ -1515,8 +1663,8 @@ func (c *Collector) incStep(stepSize int64) bool {
 			break
 		}
 		iters++
-		if c.cb.CancelCheck != nil && (iters&1023) == 1023 {
-			if err := c.cb.CancelCheck(); err != nil {
+		if (iters & 1023) == 1023 {
+			if err := c.client.CancelCheck(); err != nil {
 				c.cancelErr = err
 				break
 			}

@@ -62,11 +62,89 @@ const (
 	tagUserdata     uint64 = 13
 	tagThread       uint64 = 14
 	tagDeadKey      uint64 = 15
+	tagNone         uint64 = 16
 
 	tagFirstGC     = tagString
 	tagFirstWeakGC = tagClosure
 	tagLastGC      = tagThread
 )
+
+// ValueType identifies the Lua 5.5 value type tag (matching lua.h LUA_T*).
+type ValueType int
+
+const (
+	TypeNone          ValueType = -1
+	TypeNil           ValueType = 0
+	TypeBoolean       ValueType = 1
+	TypeLightUserdata ValueType = 2
+	TypeNumber        ValueType = 3
+	TypeString        ValueType = 4
+	TypeTable         ValueType = 5
+	TypeFunction      ValueType = 6
+	TypeUserdata      ValueType = 7
+	TypeThread        ValueType = 8
+)
+
+// String returns the Lua 5.5 type name for t (matching lua_typename).
+func (t ValueType) String() string {
+	switch t {
+	case TypeNone:
+		return "no value"
+	case TypeNil:
+		return "nil"
+	case TypeBoolean:
+		return "boolean"
+	case TypeLightUserdata, TypeUserdata:
+		return "userdata"
+	case TypeNumber:
+		return "number"
+	case TypeString:
+		return "string"
+	case TypeTable:
+		return "table"
+	case TypeFunction:
+		return "function"
+	case TypeThread:
+		return "thread"
+	default:
+		return "no value"
+	}
+}
+
+// ErrorKind classifies a Lua 5.5 status or error code (matching lua.h LUA_OK..LUA_ERRFILE).
+type ErrorKind uint8
+
+const (
+	ErrOK     ErrorKind = 0
+	ErrYield  ErrorKind = 1
+	ErrRun    ErrorKind = 2
+	ErrSyntax ErrorKind = 3
+	ErrMem    ErrorKind = 4
+	ErrErr    ErrorKind = 5
+	ErrFile   ErrorKind = 6
+)
+
+// String returns the canonical symbolic name of k.
+func (k ErrorKind) String() string {
+	switch k {
+	case ErrOK:
+		return "ok"
+	case ErrYield:
+		return "yield"
+	case ErrRun:
+		return "runtime error"
+	case ErrSyntax:
+		return "syntax error"
+	case ErrMem:
+		return "memory error"
+	case ErrErr:
+		return "error handler error"
+	case ErrFile:
+		return "file error"
+	default:
+		return "unknown error"
+	}
+}
 
 // GC object kind tags stored in arena.GCHeader.Kind for every Arena-managed VM object.
 const (
@@ -225,6 +303,8 @@ func (an *ArenaNative) isCollectable() bool {
 // LuaError wraps any Lua Value raised via error(v) so pcall/xpcall preserve non-string errors verbatim.
 type LuaError struct {
 	Val       Value
+	Kind      ErrorKind
+	Cause     error
 	msg       string // pre-formatted Go string cached when escaping to Go host (safe across GC / State.Close)
 	hasMsg    bool
 	xpHandled bool // true once an enclosing xpcall message handler has already run for this error
@@ -238,6 +318,23 @@ func (e *LuaError) Error() string {
 	return FormatValue(e.Val)
 }
 
+// Unwrap returns the underlying Go cause error, if any.
+func (e *LuaError) Unwrap() error {
+	return e.Cause
+}
+
+// ErrorKind returns the Lua 5.5 ErrorKind classification for e.
+func (e *LuaError) ErrorKind() ErrorKind {
+	if e.Kind != ErrOK {
+		return e.Kind
+	}
+	if e.isMemErr {
+		return ErrMem
+	}
+	return ErrRun
+}
+
+func NoneValue() Value  { return Value{tag: tagNone} }
 func NilValue() Value   { return Value{tag: tagNil} }
 func FalseValue() Value { return Value{tag: tagFalse} }
 func TrueValue() Value  { return Value{tag: tagTrue} }
@@ -343,10 +440,29 @@ func LightUDTokenValue(id uint64) Value {
 	return Value{bits: id, tag: tagTokenLightUD}
 }
 
-func (v Value) IsNil() bool   { return v.tag == tagNil }
-func (v Value) IsFalse() bool { return v.tag == tagFalse }
-func (v Value) IsTrue() bool  { return v.tag == tagTrue }
-func (v Value) IsBool() bool  { return v.tag-tagFalse <= 1 }
+func (v Value) IsNone() bool      { return v.tag == tagNone }
+func (v Value) IsNil() bool       { return v.tag == tagNil }
+func (v Value) IsNoneOrNil() bool { return v.tag == tagNil || v.tag == tagNone }
+func (v Value) IsFalse() bool     { return v.tag == tagFalse }
+func (v Value) IsTrue() bool      { return v.tag == tagTrue }
+func (v Value) IsBool() bool      { return v.tag-tagFalse <= 1 }
+func (v Value) IsInteger() bool   { return v.IsInt() }
+
+// Bool returns (b, true) if v is a Lua boolean, or (false, false) otherwise.
+func (v Value) Bool() (bool, bool) {
+	if v.tag == tagTrue {
+		return true, true
+	}
+	if v.tag == tagFalse {
+		return false, true
+	}
+	return false, false
+}
+
+// ToBool converts v to Go bool using Lua truthiness semantics (only nil, none, and false are falsy).
+func (v Value) ToBool() bool {
+	return v.tag != tagNil && v.tag != tagFalse && v.tag != tagNone
+}
 
 // IsFalsy reports whether v is nil or false in 1 SUB + 1 CMP.
 func (v Value) IsFalsy() bool {
@@ -358,25 +474,37 @@ func (v Value) IsNumber() bool {
 	return v.tag <= 1
 }
 
-func (v Value) IsString() bool       { return v.tag-tagFrozenString <= 1 }
-func (v Value) IsFrozenString() bool { return v.tag == tagFrozenString }
-func (v Value) IsTable() bool        { return v.tag == tagTable }
-func (v Value) IsClosure() bool      { return v.tag == tagClosure }
-func (v Value) IsStaticNative() bool { return v.tag == tagStaticNative }
-func (v Value) IsDynNative() bool    { return v.tag == tagNative }
-func (v Value) IsNative() bool       { return v.tag == tagStaticNative || v.tag == tagNative }
-func (v Value) IsThread() bool       { return v.tag == tagThread }
-func (v Value) IsUserdata() bool     { return v.tag == tagUserdata }
-func (v Value) IsLightUD() bool      { return v.tag-tagLightUD <= 1 }
+func (v Value) IsString() bool          { return v.tag-tagFrozenString <= 1 }
+func (v Value) CanCoerceString() bool   { return v.IsString() || v.IsNumber() }
+func (v Value) IsFrozenString() bool    { return v.tag == tagFrozenString }
+func (v Value) IsTable() bool           { return v.tag == tagTable }
+func (v Value) IsClosure() bool         { return v.tag == tagClosure }
+func (v Value) IsStaticNative() bool    { return v.tag == tagStaticNative }
+func (v Value) IsDynNative() bool       { return v.tag == tagNative }
+func (v Value) IsNative() bool          { return v.tag == tagStaticNative || v.tag == tagNative }
+func (v Value) IsGoFunction() bool      { return v.tag == tagStaticNative || v.tag == tagNative }
+func (v Value) IsThread() bool          { return v.tag == tagThread }
+func (v Value) IsUserdata() bool        { return v.tag == tagUserdata }
+func (v Value) IsLightUD() bool         { return v.tag-tagLightUD <= 1 }
+func (v Value) IsLightUserdata() bool   { return v.tag-tagLightUD <= 1 }
+func (v Value) IsAnyUserdata() bool     { return v.tag == tagUserdata || v.tag-tagLightUD <= 1 }
 func (v Value) IsFunction() bool {
 	return v.tag == tagClosure || v.tag == tagStaticNative || v.tag == tagNative
 }
 func (v Value) IsDeadKey() bool { return v.tag == tagDeadKey }
 
+// LightUserdata returns (addr, true) if v is a light userdata, or (0, false) otherwise.
+func (v Value) LightUserdata() (uintptr, bool) {
+	if v.tag-tagLightUD <= 1 {
+		return uintptr(v.bits), true
+	}
+	return 0, false
+}
+
 // IsGCObject reports whether v holds a per-State Arena ObjRef managed by State.collector
 // (dynamic String, Closure, DynNative, Table, Userdata, or Thread).
 func (v Value) IsGCObject() bool {
-	return v.tag >= tagFirstGC && v.tag <= tagLastGC
+	return v.tag-tagFirstGC <= tagLastGC-tagFirstGC
 }
 
 // Ref returns the underlying arena.ObjRef stored in v (only meaningful for Arena-backed tags).
@@ -485,26 +613,27 @@ func (s *State) CoerceInt(v Value) (int64, bool) {
 	return 0, false
 }
 
-var valTypeTags = [16]int{
-	0:               3, // LUA_TNUMBER (Int/Float)
-	1:               3, // LUA_TNUMBER (Float/Int)
-	tagNil:          0, // LUA_TNIL
-	tagFalse:        1, // LUA_TBOOLEAN
-	tagTrue:         1, // LUA_TBOOLEAN
-	tagLightUD:      2, // LUA_TLIGHTUSERDATA
-	tagTokenLightUD: 2, // LUA_TLIGHTUSERDATA
-	tagStaticNative: 6, // LUA_TFUNCTION
-	tagFrozenString: 4, // LUA_TSTRING
-	tagString:       4, // LUA_TSTRING
-	tagClosure:      6, // LUA_TFUNCTION
-	tagNative:       6, // LUA_TFUNCTION
-	tagTable:        5, // LUA_TTABLE
-	tagUserdata:     7, // LUA_TUSERDATA
-	tagThread:       8, // LUA_TTHREAD
+var valTypeTags = [17]int{
+	0:               3,  // LUA_TNUMBER (Int/Float)
+	1:               3,  // LUA_TNUMBER (Float/Int)
+	tagNil:          0,  // LUA_TNIL
+	tagFalse:        1,  // LUA_TBOOLEAN
+	tagTrue:         1,  // LUA_TBOOLEAN
+	tagLightUD:      2,  // LUA_TLIGHTUSERDATA
+	tagTokenLightUD: 2,  // LUA_TLIGHTUSERDATA
+	tagStaticNative: 6,  // LUA_TFUNCTION
+	tagFrozenString: 4,  // LUA_TSTRING
+	tagString:       4,  // LUA_TSTRING
+	tagClosure:      6,  // LUA_TFUNCTION
+	tagNative:       6,  // LUA_TFUNCTION
+	tagTable:        5,  // LUA_TTABLE
+	tagUserdata:     7,  // LUA_TUSERDATA
+	tagThread:       8,  // LUA_TTHREAD
 	tagDeadKey:      0,
+	tagNone:         -1, // LUA_TNONE
 }
 
-// TypeTag returns the Lua 5.5 numeric type tag (0..8 matching lua.h LUA_T*).
+// TypeTag returns the Lua 5.5 numeric type tag (-1..8 matching lua.h LUA_T*).
 func (v Value) TypeTag() int {
 	if v.tag < uint64(len(valTypeTags)) {
 		return valTypeTags[v.tag]
@@ -512,7 +641,12 @@ func (v Value) TypeTag() int {
 	return 7
 }
 
-var valTypeNames = [16]string{
+// Type returns the Lua 5.5 ValueType of v.
+func (v Value) Type() ValueType {
+	return ValueType(v.TypeTag())
+}
+
+var valTypeNames = [17]string{
 	0:               "number",
 	1:               "number",
 	tagNil:          "nil",
@@ -529,6 +663,7 @@ var valTypeNames = [16]string{
 	tagUserdata:     "userdata",
 	tagThread:       "thread",
 	tagDeadKey:      "nil",
+	tagNone:         "no value",
 }
 
 // TypeName returns the Lua 5.5 type(v) string.
@@ -784,6 +919,8 @@ func FormatFloat(f float64) string {
 // For string Values (stored in per-State Arena storage), use (*State).FormatValue(v).
 func FormatValue(v Value) string {
 	switch {
+	case v.IsNone():
+		return "no value"
 	case v.IsNil():
 		return "nil"
 	case v.IsFalse():
@@ -835,6 +972,8 @@ func (s *State) valueAddr(v Value) uintptr {
 // Returned strings are safely cloned copies independent of Arena lifetime.
 func (s *State) FormatValue(v Value) string {
 	switch {
+	case v.IsNone():
+		return "no value"
 	case v.IsNil():
 		return "nil"
 	case v.IsFalse():

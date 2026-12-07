@@ -91,3 +91,38 @@ func TestGoRefsGetAs(t *testing.T) {
 		t.Fatalf("GetAs(freed hp) unexpectedly succeeded")
 	}
 }
+
+func TestGoRefsLazyAndCloneInto(t *testing.T) {
+	empty := NewGoRefs()
+	if empty.slots != nil || empty.LiveCount() != 0 {
+		t.Fatalf("expected lazy nil slots on NewGoRefs, got len=%d live=%d", len(empty.slots), empty.LiveCount())
+	}
+
+	var dst GoRefs
+	allocs := testing.AllocsPerRun(100, func() {
+		empty.CloneInto(&dst, nil)
+	})
+	if allocs != 0 {
+		t.Fatalf("empty CloneInto allocated %.1f times, want 0", allocs)
+	}
+
+	// Allocating then freeing all handles yields liveCount==0, so CloneInto stays zero-alloc.
+	h := empty.Alloc("ephemeral")
+	empty.Free(h)
+	allocs = testing.AllocsPerRun(100, func() {
+		empty.CloneInto(&dst, nil)
+	})
+	if allocs != 0 {
+		t.Fatalf("drained CloneInto allocated %.1f times, want 0", allocs)
+	}
+
+	h1 := empty.Alloc("live")
+	empty.CloneInto(&dst, func(v any) any { return v.(string) + "!" })
+	if got, ok := dst.Get(h1); !ok || got != "live!" {
+		t.Fatalf("dst.Get(h1) = (%v, %v), want (live!, true)", got, ok)
+	}
+	dst.Clear()
+	if dst.slots != nil || dst.LiveCount() != 0 {
+		t.Fatalf("Clear left slots=%v live=%d", dst.slots, dst.LiveCount())
+	}
+}

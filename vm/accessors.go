@@ -216,7 +216,7 @@ func (s *State) barrierObjRef(parent, child arena.ObjRef) {
 
 func (s *State) setClosedUpvalVal(uv *Upvalue, val Value) {
 	uv.closed = val
-	if val.tag >= tagFirstGC && uv.hdr.Mark&arena.MarkBlack != 0 {
+	if val.IsGCObject() && uv.hdr.Mark&arena.MarkBlack != 0 {
 		s.barrierObjRef(uv.self, val.Ref())
 	}
 }

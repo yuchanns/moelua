@@ -16,25 +16,30 @@ import (
 // exact PUC-Rio lgc.c incremental tri-color + generational minor/major cycles,
 // weak/ephemeron clearing, LIFO __gc finalizers, and automatic GoRefs reclamation.
 
+// gcClient adapts *State to arena.CollectorClient without per-State callback closure allocations.
+type gcClient State
+
+func (g *gcClient) MarkRoots(c *arena.Collector)                       { (*State)(g).gcMarkRoots(c) }
+func (g *gcClient) MarkAtomicRoots(c *arena.Collector)                 { (*State)(g).gcMarkRoots(c) }
+func (g *gcClient) AfterGrayAgain(c *arena.Collector)                  { (*State)(g).gcRemarkUpvals(c) }
+func (g *gcClient) PreSweep(c *arena.Collector)                        { (*State)(g).gcPreSweep(c) }
+func (g *gcClient) AuxBytes(a *arena.Arena, ref arena.ObjRef) int64    { return (*State)(g).gcAuxBytes(a, ref) }
+func (g *gcClient) Traverse(c *arena.Collector, ref arena.ObjRef) int64 { return (*State)(g).gcTraverse(c, ref) }
+func (g *gcClient) TraverseEphemeron(c *arena.Collector, ref arena.ObjRef, dir int) bool {
+	return (*State)(g).gcTraverseEphemeron(c, ref, dir)
+}
+func (g *gcClient) ClearByKeys(c *arena.Collector, ref arena.ObjRef)   { (*State)(g).gcClearByKeys(c, ref) }
+func (g *gcClient) ClearByValues(c *arena.Collector, ref arena.ObjRef) { (*State)(g).gcClearByValues(c, ref) }
+func (g *gcClient) IsThread(ref arena.ObjRef) bool                     { return (*State)(g).gcIsThread(ref) }
+func (g *gcClient) IsOpenUpval(ref arena.ObjRef) bool                  { return (*State)(g).gcIsOpenUpval(ref) }
+func (g *gcClient) MarkLeaf(c *arena.Collector, ref arena.ObjRef) bool { return (*State)(g).gcMarkLeaf(c, ref) }
+func (g *gcClient) FreeObject(a *arena.Arena, ref arena.ObjRef)        { (*State)(g).gcFreeObject(a, ref) }
+func (g *gcClient) RunFinalizer(c *arena.Collector, ref arena.ObjRef)  { (*State)(g).gcRunFinalizer(c, ref) }
+func (g *gcClient) CheckSizes(c *arena.Collector)                      { (*State)(g).gcCheckSizes(c) }
+func (g *gcClient) CancelCheck() error                                 { return (*State)(g).gcCancelCheck() }
+
 func (s *State) initCollector() {
-	s.collector = arena.NewCollector(s.arena, arena.Callbacks{
-		MarkRoots:         s.gcMarkRoots,
-		MarkAtomicRoots:   s.gcMarkRoots,
-		AfterGrayAgain:    s.gcRemarkUpvals,
-		PreSweep:          s.gcPreSweep,
-		AuxBytes:          s.gcAuxBytes,
-		Traverse:          s.gcTraverse,
-		TraverseEphemeron: s.gcTraverseEphemeron,
-		ClearByKeys:       s.gcClearByKeys,
-		ClearByValues:     s.gcClearByValues,
-		IsThread:          s.gcIsThread,
-		IsOpenUpval:       s.gcIsOpenUpval,
-		MarkLeaf:          s.gcMarkLeaf,
-		FreeObject:        s.gcFreeObject,
-		RunFinalizer:      s.gcRunFinalizer,
-		CheckSizes:        s.gcCheckSizes,
-		CancelCheck:       s.gcCancelCheck,
-	})
+	s.collector = arena.NewCollectorClient(s.arena, (*gcClient)(s))
 	s.intern.arena = s.arena
 	s.intern.collector = s.collector
 }

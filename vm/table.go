@@ -397,7 +397,7 @@ func (t *Table) Metatable(s *State) *Table {
 }
 
 func (s *State) tableBarrier(t *Table, v Value) {
-	if v.tag >= tagFirstGC && t.hdr.Mark&arena.MarkBlack != 0 {
+	if v.IsGCObject() && t.hdr.Mark&arena.MarkBlack != 0 {
 		s.barrierBackRef(t.self)
 	}
 }

@@ -1506,3 +1506,73 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 		c.FreeAll()
 	})
 }
+
+type noopTestClient struct {
+	roots []arena.ObjRef
+}
+
+func (n *noopTestClient) MarkRoots(c *arena.Collector) {
+	for _, r := range n.roots {
+		c.MarkObject(r)
+	}
+}
+func (n *noopTestClient) MarkAtomicRoots(c *arena.Collector)             { n.MarkRoots(c) }
+func (n *noopTestClient) AfterGrayAgain(*arena.Collector)                {}
+func (n *noopTestClient) PreSweep(*arena.Collector)                      {}
+func (n *noopTestClient) AuxBytes(*arena.Arena, arena.ObjRef) int64      { return 0 }
+func (n *noopTestClient) Traverse(*arena.Collector, arena.ObjRef) int64  { return 1 }
+func (n *noopTestClient) TraverseEphemeron(*arena.Collector, arena.ObjRef, int) bool {
+	return false
+}
+func (n *noopTestClient) ClearByKeys(*arena.Collector, arena.ObjRef)   {}
+func (n *noopTestClient) ClearByValues(*arena.Collector, arena.ObjRef) {}
+func (n *noopTestClient) IsThread(arena.ObjRef) bool                   { return false }
+func (n *noopTestClient) IsOpenUpval(arena.ObjRef) bool                { return false }
+func (n *noopTestClient) MarkLeaf(*arena.Collector, arena.ObjRef) bool { return false }
+func (n *noopTestClient) FreeObject(a *arena.Arena, ref arena.ObjRef)  { a.Free(ref) }
+func (n *noopTestClient) RunFinalizer(*arena.Collector, arena.ObjRef)  {}
+func (n *noopTestClient) CheckSizes(*arena.Collector)                  {}
+func (n *noopTestClient) CancelCheck() error                           { return nil }
+
+func TestCollectorInitClientZeroAllocAndForEachAllGC(t *testing.T) {
+	a := arena.New()
+	client := &noopTestClient{}
+	var c arena.Collector
+
+	allocs := testing.AllocsPerRun(100, func() {
+		c.InitClient(a, client)
+	})
+	if allocs != 0 {
+		t.Fatalf("InitClient allocated %.1f times, want 0", allocs)
+	}
+
+	r1, err := c.Alloc(16, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := c.Alloc(16, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.roots = []arena.ObjRef{r1}
+
+	var visited []arena.ObjRef
+	c.ForEachAllGC(func(ref arena.ObjRef) {
+		visited = append(visited, ref)
+	})
+	if len(visited) != 2 || visited[0] != r2 || visited[1] != r1 {
+		t.Fatalf("ForEachAllGC visited %v, want [%d %d]", visited, r2, r1)
+	}
+
+	c.Full(false)
+	visited = visited[:0]
+	c.ForEachAllGC(func(ref arena.ObjRef) {
+		visited = append(visited, ref)
+	})
+	if len(visited) != 1 || visited[0] != r1 {
+		t.Fatalf("after GC ForEachAllGC visited %v, want [%d]", visited, r1)
+	}
+
+	c.FreeAll()
+	c.ReleaseWorklists()
+}
