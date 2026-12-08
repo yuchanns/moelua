@@ -41,7 +41,7 @@ func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
 			if nk.IsInt() {
 				gotInt = append(gotInt, nk.Int())
 			} else if nk.IsString() {
-				ks := s.AsString(nk).Str()
+				ks := s.StringOf(s.AsString(nk))
 				gotStr = append(gotStr, ks)
 				wantVal, ok := wantVals[ks]
 				if !ok || nv.Int() != wantVal {
@@ -76,7 +76,7 @@ func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
 				break
 			}
 			if nk.IsString() {
-				ks := s.AsString(nk).Str()
+				ks := s.StringOf(s.AsString(nk))
 				if seen[ks] {
 					t.Fatalf("nProps=%d duplicate key %q during deletion", nProps, ks)
 				}

@@ -48,6 +48,7 @@ func TestTableSlidingWindow3M(t *testing.T) {
 
 	for _, mode := range modes {
 		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
 			cases := []struct {
 				name string
 				init string
@@ -62,6 +63,7 @@ func TestTableSlidingWindow3M(t *testing.T) {
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
 					s := vm.NewState()
 					defer s.Close()
 					if mode.jit {

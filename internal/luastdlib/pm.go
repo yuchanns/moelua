@@ -816,10 +816,23 @@ func GSubTableWithLimits(s, pattern string, lookup func(key CaptureVal) (string,
 	})
 }
 
+// Sentinel errors matching official PUC-Rio Lua 5.5.1 lauxlib.c / lstrlib.c messages.
+var (
+	ErrStringTooLarge = errors.New("resulting string too large")
+	ErrResultTooLong  = errors.New("result too long")
+	ErrOutOfMemory    = errors.New("not enough memory")
+)
+
 func writeCheckedString(b *strings.Builder, str string, checkSize func(int64) error) error {
-	if checkSize != nil && len(str) > 0 {
-		if err := checkSize(int64(b.Len()) + int64(len(str))); err != nil {
-			return err
+	if len(str) > 0 {
+		next := int64(b.Len()) + int64(len(str))
+		if next < 0 {
+			return ErrStringTooLarge
+		}
+		if checkSize != nil {
+			if err := checkSize(next); err != nil {
+				return err
+			}
 		}
 	}
 	b.WriteString(str)
@@ -827,8 +840,12 @@ func writeCheckedString(b *strings.Builder, str string, checkSize func(int64) er
 }
 
 func writeCheckedByte(b *strings.Builder, c byte, checkSize func(int64) error) error {
+	next := int64(b.Len()) + 1
+	if next < 0 {
+		return ErrStringTooLarge
+	}
 	if checkSize != nil {
-		if err := checkSize(int64(b.Len()) + 1); err != nil {
+		if err := checkSize(next); err != nil {
 			return err
 		}
 	}

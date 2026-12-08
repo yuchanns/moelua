@@ -985,16 +985,8 @@ func (c *a64Baseline) emitLen(ipc int, w bytecode.Instruction) {
 	lStoreLen := c.a.NewLabel()
 	c.a.CMPImm(arm64.X3, uint32(arrGeneric))
 	c.a.BCond(arm64.NE, lStoreLen)
-	// For arrGeneric with hashRef==0: #t == arrLen iff arrLen == 0 || !arr[arrLen-1].IsNil().
-	c.a.CBZ(arm64.X0, lStoreLen)
-	c.a.LDRW(arm64.X3, arm64.X2, jitTblArrRef)
-	c.a.CBZ(arm64.X3, c.cold(ipc))
-	c.emitResolveFast(arm64.X3, arm64.X4, arm64.X5)
-	c.a.SUBImm(arm64.X5, arm64.X0, 1)
-	c.a.ADDShift(arm64.X4, arm64.X4, arm64.X5, arm64.ShiftLSL, 4)
-	c.a.LDR(arm64.X5, arm64.X4, jitValTag)
-	c.a.CMPImm(arm64.X5, uint32(tagNil))
-	c.a.BCond(arm64.EQ, c.cold(ipc))
+	// For arrGeneric with arrLen > 0, defer to cold Table.Len (Lua 5.5 lenhint + maxvicinity).
+	c.a.CBNZ(arm64.X0, c.cold(ipc))
 	c.a.Bind(lStoreLen)
 	c.storeReg(w.A(), arm64.X0, arm64.XZR)
 	c.a.B(lDone)
@@ -1004,6 +996,8 @@ func (c *a64Baseline) emitLen(ipc int, w bytecode.Instruction) {
 	c.a.BCond(arm64.NE, c.cold(ipc))
 	c.emitResolveFast(arm64.X0, arm64.X2, arm64.X3)
 	c.a.LDRW(arm64.X0, arm64.X2, jitStrLen)
+	c.a.CMNWImm(arm64.X0, 1)
+	c.a.BCond(arm64.EQ, c.cold(ipc))
 	c.storeReg(w.A(), arm64.X0, arm64.XZR)
 	c.a.Bind(lDone)
 }
@@ -2000,15 +1994,17 @@ func (c *a64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.STR(arm64.XZR, arm64.X4, 192)
 	c.a.Bind(lClean)
 
-	// Fill missing params with nil if nargs < numParams
+	// Clear [newBase + min(nargs, numParams) .. newBase + maxStack) to nil
 	c.a.LDRB(arm64.X11, arm64.X10, jitBPNumParams)
 	c.a.MOVZ(arm64.X3, uint16(nargs), 0)
-	lParamsDone := c.a.NewLabel()
 	c.a.CMP(arm64.X3, arm64.X11)
+	c.a.CSEL(arm64.X3, arm64.X3, arm64.X11, arm64.LT) // X3 = min(nargs, numParams)
+	lParamsDone := c.a.NewLabel()
+	c.a.CMP(arm64.X3, arm64.X8)
 	c.a.BCond(arm64.GE, lParamsDone)
 	c.a.ADD(arm64.X2, arm64.X15, arm64.X3)
 	c.a.ADDShift(arm64.X2, a64Stack, arm64.X2, arm64.ShiftLSL, 4)
-	c.a.SUB(arm64.X3, arm64.X11, arm64.X3)
+	c.a.SUB(arm64.X3, arm64.X8, arm64.X3)
 	c.a.MOVZ(arm64.X11, uint16(tagNil), 0)
 	lNilLoop := c.a.NewLabel()
 	c.a.Bind(lNilLoop)
@@ -2045,6 +2041,7 @@ func (c *a64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.BCond(arm64.LE, lHFOK)
 	c.a.STR(arm64.X2, arm64.X12, jitThHighFrames)
 	c.a.Bind(lHFOK)
+	c.a.STR(arm64.X9, arm64.X12, jitThTop)
 	c.a.LDR(arm64.X3, arm64.X12, jitThHighStack)
 	lHSOK := c.a.NewLabel()
 	c.a.CMP(arm64.X9, arm64.X3)
@@ -2167,6 +2164,9 @@ func (c *a64Baseline) emitTailCall(ipc int, w bytecode.Instruction) {
 	c.a.ADDImm(arm64.X15, arm64.X14, 1) // newBase = funcIdx + 1
 	c.a.LDRB(arm64.X8, arm64.X10, jitBPMaxStack)
 	c.a.MOVZ(arm64.X3, uint16(nargs), 0)
+	c.a.LDRB(arm64.X9, arm64.X10, jitBPNumParams)
+	c.a.CMP(arm64.X3, arm64.X9)
+	c.a.CSEL(arm64.X3, arm64.X3, arm64.X9, arm64.LT) // X3 = min(nargs, numParams)
 	c.a.CMP(arm64.X3, arm64.X8)
 	c.a.CSEL(arm64.X9, arm64.X3, arm64.X8, arm64.GT)
 	c.a.ADD(arm64.X9, arm64.X15, arm64.X9)
@@ -2180,10 +2180,10 @@ func (c *a64Baseline) emitTailCall(ipc int, w bytecode.Instruction) {
 	c.a.SUBSImm(a64Poll, a64Poll, 1)
 	c.a.BCond(arm64.LE, c.poll(ipc))
 
-	// Copy [regs+a*16 .. +(1+nargs)*16) -> [stack+funcIdx*16 ..)
+	// Copy [regs+a*16 .. +(1+effNArgs)*16) -> [stack+funcIdx*16 ..)
 	c.a.ADDImm(arm64.X4, a64Regs, uint32(a*16))
 	c.a.ADDShift(arm64.X2, a64Stack, arm64.X14, arm64.ShiftLSL, 4)
-	c.a.MOVZ(arm64.X11, uint16(nargs+1), 0)
+	c.a.ADDImm(arm64.X11, arm64.X3, 1)
 	lCopy := c.a.NewLabel()
 	c.a.Bind(lCopy)
 	c.a.LDP(arm64.X6, arm64.X9, arm64.X4, 0)
@@ -2347,7 +2347,7 @@ func (c *a64Baseline) emitReturn(ipc int, w bytecode.Instruction) {
 	c.a.B(c.cold(ipc))
 }
 
-// emitReturnRestoreCaller restores caller frame (inputs: X5=frames, X9=newNFrame > entryDepth)
+// emitReturnRestoreCaller restores caller frame (inputs: X5=frames, X6=nres, X9=newNFrame > entryDepth)
 // and tail-jumps directly to caller's compiled native pcEntries[callerPC], or exits jitExitReload.
 func (c *a64Baseline) emitReturnRestoreCaller() {
 	c.a.Bind(c.retRestore)
@@ -2355,10 +2355,10 @@ func (c *a64Baseline) emitReturnRestoreCaller() {
 	c.a.MOVZ(arm64.X3, uint16(jitCFSize), 0)
 	c.a.MUL(arm64.X4, arm64.X2, arm64.X3)
 	c.a.ADD(arm64.X4, arm64.X5, arm64.X4) // X4 = callerCF
-	c.a.LDRB(arm64.X6, arm64.X4, jitCFKind)
-	c.a.CBNZ(arm64.X6, c.reloadLabel())
-	c.a.LDRB(arm64.X6, arm64.X4, jitCFFinish)
-	c.a.CBNZ(arm64.X6, c.reloadLabel())
+	c.a.LDRB(arm64.X10, arm64.X4, jitCFKind)
+	c.a.CBNZ(arm64.X10, c.reloadLabel())
+	c.a.LDRB(arm64.X10, arm64.X4, jitCFFinish)
+	c.a.CBNZ(arm64.X10, c.reloadLabel())
 
 	c.a.LDRW(arm64.X8, arm64.X4, jitCFClRef)
 	c.emitResolveSmall(arm64.X8, arm64.X9, arm64.X10) // X9 = caller *Closure
@@ -2398,6 +2398,14 @@ func (c *a64Baseline) emitReturnRestoreCaller() {
 	c.a.LDR(a64IC, arm64.X13, jitBPIC)
 	c.a.STR(arm64.X14, a64Ctx, jitCtxICSlots)
 	c.a.Bind(lSameBP)
+	lKeepTop := c.a.NewLabel()
+	c.a.CMPImm(arm64.X6, 0)
+	c.a.BCond(arm64.LT, lKeepTop)
+	c.a.LDRB(arm64.X14, arm64.X13, jitBPMaxStack)
+	c.a.ADD(arm64.X14, arm64.X7, arm64.X14)
+	c.a.LDR(arm64.X12, a64Ctx, jitCtxTh)
+	c.a.STR(arm64.X14, arm64.X12, jitThTop)
+	c.a.Bind(lKeepTop)
 
 	c.a.LDR(arm64.X14, arm64.X4, jitCFPC)
 	c.a.LDRReg(arm64.X16, arm64.X16, arm64.X14, true)

@@ -520,3 +520,29 @@ func TestVerifyReturnOpenBaseHiddenVarargAndUndumpOverflow(t *testing.T) {
 		t.Fatalf("expected Verify to reject ADDK with string constant")
 	}
 }
+
+func TestVerifyAbsLineInfoWithoutLineInfo(t *testing.T) {
+	// Match PUC-Rio ldebug.c:luaG_getfuncline and vm/debug.go: when LineInfo is
+	// empty, AbsLineInfo is never consulted and must not cause Verify to reject
+	// an otherwise valid prototype.
+	p := &bytecode.Proto{
+		Source:       "=absline_only",
+		MaxStackSize: 2,
+		Code:         []bytecode.Instruction{bytecode.Instruction(bytecode.OP_RETURN0)},
+		AbsLineInfo:  []bytecode.AbsLineInfo{{PC: 5, Line: 42}},
+	}
+	if err := bytecode.Verify(p); err != nil {
+		t.Fatalf("expected Verify to ignore AbsLineInfo when LineInfo is empty, got %v", err)
+	}
+	// When LineInfo is present, out-of-range AbsLineInfo PC must still be rejected.
+	pBad := &bytecode.Proto{
+		Source:       "=absline_bad_pc",
+		MaxStackSize: 2,
+		Code:         []bytecode.Instruction{bytecode.Instruction(bytecode.OP_RETURN0)},
+		LineInfo:     []int8{1},
+		AbsLineInfo:  []bytecode.AbsLineInfo{{PC: 5, Line: 42}},
+	}
+	if err := bytecode.Verify(pBad); err == nil {
+		t.Fatalf("expected Verify to reject out-of-range AbsLineInfo when LineInfo is present")
+	}
+}

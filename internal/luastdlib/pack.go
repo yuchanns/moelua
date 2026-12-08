@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -385,10 +387,10 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 		}
 		pos = nextPos
 		if size > packMaxSize-nToAlign || size+nToAlign > packMaxSize-totalSize {
-			return "", errors.New("result too long")
+			return "", ErrResultTooLong
 		}
 		nextTotal := totalSize + nToAlign + size
-		if checkSize != nil && nextTotal > totalSize {
+		if nextTotal > totalSize && checkSize != nil {
 			if err := checkSize(int64(nextTotal)); err != nil {
 				return "", err
 			}
@@ -477,10 +479,11 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 			}
 			buf = append(buf, s...)
 			if pad := size - uint64(len(s)); pad > 0 {
-				if pad > (1 << 30) {
-					return "", errors.New("result too long")
+				var ok bool
+				buf, ok = tryGrowZeroBytes(buf, pad)
+				if !ok {
+					return "", ErrOutOfMemory
 				}
-				buf = append(buf, make([]byte, pad)...)
 			}
 
 		case kString:
@@ -493,9 +496,9 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 				return "", fmt.Errorf("bad argument #%d to 'pack' (string length does not fit in given size)", argNum)
 			}
 			if slen > packMaxSize-totalSize {
-				return "", errors.New("result too long")
+				return "", ErrResultTooLong
 			}
-			if checkSize != nil && slen > 0 {
+			if slen > 0 && checkSize != nil {
 				if err := checkSize(int64(totalSize + slen)); err != nil {
 					return "", err
 				}
@@ -514,7 +517,7 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 			}
 			slen := uint64(len(s)) + 1
 			if slen > packMaxSize-totalSize {
-				return "", errors.New("result too long")
+				return "", ErrResultTooLong
 			}
 			if checkSize != nil {
 				if err := checkSize(int64(totalSize + slen)); err != nil {
@@ -527,6 +530,31 @@ func PackWithControls(fmtStr string, checkSize func(int64) error, cancelFn func(
 		}
 	}
 	return string(buf), nil
+}
+
+// tryGrowZeroBytes appends extra zero bytes to buf without allocating a separate
+// padding slice, returning ok=false if the requested growth exceeds Go's runtime
+// addressable slice ceiling (makeslice/growslice len out of range).
+func tryGrowZeroBytes(buf []byte, extra uint64) (out []byte, ok bool) {
+	if extra > uint64(math.MaxInt) || uint64(len(buf)) > uint64(math.MaxInt)-extra {
+		return nil, false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if _, isRuntime := r.(runtime.Error); isRuntime {
+				out = nil
+				ok = false
+				return
+			}
+			panic(r)
+		}
+	}()
+	n := int(extra)
+	oldLen := len(buf)
+	buf = slices.Grow(buf, n)
+	out = buf[:oldLen+n]
+	clear(out[oldLen:])
+	return out, true
 }
 
 // PackSize implements Lua 5.5.1 string.packsize(fmt).

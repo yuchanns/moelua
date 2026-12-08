@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yuchanns/moelua/bytecode"
@@ -33,22 +34,20 @@ const (
 )
 
 type tmplProtoDesc struct {
-	proto    *bytecode.Proto
-	arenaRef arena.ObjRef
-	protoIdx uint32
-	goBytes  int64
+	proto        *bytecode.Proto
+	arenaRef     arena.ObjRef
+	protoIdx     uint32
+	goBytes      int64
+	srcChargeIdx int
 }
 
 // Template is an immutable, compacted Arena snapshot of a configured Lua 5.5.1 environment.
-// Multiple goroutines may call (*Template).Clone concurrently to spawn fully isolated States
-// in microseconds without re-running library registration.
+// Multiple goroutines may call (*Template).Clone / CloneInto concurrently to spawn fully
+// isolated States in microseconds without re-running library registration.
 type Template struct {
-	// Immutable read-only frozen bootstrap strings shared across cloned States.
-	strArena      *arena.Arena
-	frozenBuckets []arena.ObjRef
-	frozenMask    uint32
-	tms           [tmCount]*LuaString
-	nextStrID     uint64
+	// Immutable read-only frozen bootstrap strings shared across cloned States via 1 pointer.
+	shared    *tmplShared
+	nextStrID uint64
 
 	// Read-only Arena & GoRefs snapshots cloned per State.
 	arena            *arena.Arena
@@ -57,25 +56,28 @@ type Template struct {
 	gcSnap           arena.CollectorSnapshot
 
 	// Snapshot metadata copied into each cloned State (all ObjRefs remain identical!).
-	mainThreadRef arena.ObjRef
-	registryRef   arena.ObjRef
-	stringMetaRef arena.ObjRef
-	fileMetaRef   arena.ObjRef
-	pkgRef        arena.ObjRef
-	stdinRef      arena.ObjRef
-	stdoutRef     arena.ObjRef
-	stderrRef     arena.ObjRef
-	defaultInput  Value
-	defaultOutput Value
-	typeMetaRefs  [9]arena.ObjRef
-	openedLibs    LibMask
-	pkgAllowOS    bool
-	fsSearchers   int
-	protoEpoch    uint64
-	extraMemBytes int64
+	mainThreadRef  arena.ObjRef
+	registryRef    arena.ObjRef
+	stringMetaRef  arena.ObjRef
+	fileMetaRef    arena.ObjRef
+	pkgRef         arena.ObjRef
+	stdinRef       arena.ObjRef
+	stdoutRef      arena.ObjRef
+	stderrRef      arena.ObjRef
+	defaultInput   Value
+	defaultOutput  Value
+	typeMetaRefs   [9]arena.ObjRef
+	openedLibs     LibMask
+	pkgAllowOS     bool
+	fsSearchers    int
+	protoEpoch     uint64
+	nextUpvalToken uint64
+	defaultSeed    uint32
+	extraMemBytes  int64
 
-	protos       []*tmplProtoDesc
-	freeProtoIDs []uint32
+	protos          []*tmplProtoDesc
+	protoSrcCharges []int64
+	freeProtoIDs    []uint32
 
 	nextShapeID     uint64
 	shapesRootRef   arena.ObjRef
@@ -87,24 +89,18 @@ type Template struct {
 	twups           []arena.ObjRef
 	hasDeadHashKeys bool
 	warnOn          bool
+	noEnv           bool
+	pkgEnvBaked     bool
 	immUpvalTokens  map[uint32][]uint64
-
-	builtinNext           *NativeFunc
-	builtinIPairsIter     *NativeFunc
-	builtinDebugGetInfo   *NativeFunc
-	builtinDebugTraceback *NativeFunc
-	builtinDebugGetLocal  *NativeFunc
-	builtinDebugSetLocal  *NativeFunc
-	builtinDebugSetHook   *NativeFunc
-	builtinCoroYield      *NativeFunc
+	extStrs         []extStrEntry
+	extStrFree      []uint32
 }
 
 var (
 	stdTmplAllOnce sync.Once
 	stdTmplAll     *Template
 
-	stdTmplMu    sync.RWMutex
-	stdTmplCache = make(map[LibMask]*Template, 8)
+	stdTmplCache atomic.Pointer[map[LibMask]*Template]
 )
 
 const maxCachedLibTemplates = 32
@@ -121,27 +117,37 @@ func getStdTemplate(mask LibMask) *Template {
 		})
 		return stdTmplAll
 	}
-	stdTmplMu.RLock()
-	if t, ok := stdTmplCache[mask]; ok {
-		stdTmplMu.RUnlock()
-		return t
+	if cur := stdTmplCache.Load(); cur != nil {
+		if t, ok := (*cur)[mask]; ok {
+			return t
+		}
 	}
-	stdTmplMu.RUnlock()
 
 	t, err := BuildTemplate(mask, nil)
 	if err != nil {
 		panic(err)
 	}
-	stdTmplMu.Lock()
-	if existing, ok := stdTmplCache[mask]; ok {
-		stdTmplMu.Unlock()
-		return existing
+	for {
+		cur := stdTmplCache.Load()
+		var n int
+		if cur != nil {
+			if existing, ok := (*cur)[mask]; ok {
+				return existing
+			}
+			n = len(*cur)
+		}
+		if n >= maxCachedLibTemplates {
+			return t
+		}
+		next := make(map[LibMask]*Template, n+1)
+		if cur != nil {
+			maps.Copy(next, *cur)
+		}
+		next[mask] = t
+		if stdTmplCache.CompareAndSwap(cur, &next) {
+			return t
+		}
 	}
-	if len(stdTmplCache) < maxCachedLibTemplates {
-		stdTmplCache[mask] = t
-	}
-	stdTmplMu.Unlock()
-	return t
 }
 
 // BuildTemplate constructs a fresh bootstrap State with the selected standard libraries,
@@ -165,13 +171,13 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			return nil, err
 		}
 		b.compactOpenFiles()
-		if len(b.openFiles) > 0 {
+		if n := b.openFileCount(); n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s); close files before finalizing template", len(b.openFiles))
+			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s); close files before finalizing template", n)
 		}
-		if len(b.pinnedRefs) > 0 || len(b.tempRoots) > 0 {
+		if n := b.pinnedCount() + b.tempRootsLen; n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s); release pins before finalizing template", len(b.pinnedRefs)+len(b.tempRoots))
+			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s); release pins before finalizing template", n)
 		}
 		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle) {
 			b.Close()
@@ -182,17 +188,18 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		b.SetContext(nil)
 		b.SetInstructionLimit(0)
 		b.SetMemoryLimit(0)
+		b.SetAllocHook(nil)
 		b.closeJIT()
 		b.collector.SetMode(arena.ModeIncremental)
 		b.CollectFull()
 		b.compactOpenFiles()
-		if len(b.openFiles) > 0 {
+		if n := b.openFileCount(); n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s) after GC", len(b.openFiles))
+			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s) after GC", n)
 		}
-		if len(b.pinnedRefs) > 0 || len(b.tempRoots) > 0 {
+		if n := b.pinnedCount() + b.tempRootsLen; n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s) after GC", len(b.pinnedRefs)+len(b.tempRoots))
+			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s) after GC", n)
 		}
 		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle) {
 			b.Close()
@@ -217,6 +224,9 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		if lf.w != nil {
 			_ = lf.flushWriter()
 			b.subExtraMem(int64(lf.w.Size()))
+		}
+		if lf.r != nil {
+			b.subExtraMem(int64(lf.r.Size()))
 		}
 		b.goRefs.Free(u.dataRef)
 		u.dataRef = arena.NullGoHandle
@@ -251,6 +261,9 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 					_ = x.flushWriter()
 					b.subExtraMem(int64(x.w.Size()))
 				}
+				if x.r != nil {
+					b.subExtraMem(int64(x.r.Size()))
+				}
 				return &luaFile{f: x.f, isStd: true}
 			}
 			return &luaFile{closed: true}
@@ -265,92 +278,166 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 
 	// Capture surviving boundProto descriptors (non-empty when setup defined Lua closures).
 	var protos []*tmplProtoDesc
+	var protoSrcCharges []int64
 	if len(b.protos) > 1 {
 		protos = make([]*tmplProtoDesc, len(b.protos))
+		var srcChargeMap map[*protoSharedCharge]int
 		for i := 1; i < len(b.protos); i++ {
 			if bp := b.protos[i]; bp != nil {
-				protos[i] = &tmplProtoDesc{
-					proto:    bp.proto,
-					arenaRef: bp.arenaRef,
-					protoIdx: bp.protoIdx,
-					goBytes:  bp.goBytes,
+				scIdx := -1
+				if bp.srcCharge != nil {
+					if srcChargeMap == nil {
+						srcChargeMap = make(map[*protoSharedCharge]int)
+					}
+					var ok bool
+					if scIdx, ok = srcChargeMap[bp.srcCharge]; !ok {
+						scIdx = len(protoSrcCharges)
+						srcChargeMap[bp.srcCharge] = scIdx
+						protoSrcCharges = append(protoSrcCharges, bp.srcCharge.bytes)
+					}
 				}
+				protos[i] = &tmplProtoDesc{
+					proto:        bp.proto,
+					arenaRef:     bp.arenaRef,
+					protoIdx:     bp.protoIdx,
+					goBytes:      bp.goBytes,
+					srcChargeIdx: scIdx,
+				}
+			}
+		}
+	}
+
+	// Materialize any surviving external strings created during setup into immutable
+	// Go strings with release == nil (releasing setup-owned buffers once) so cloned
+	// States never share mutable buffers or double-call release callbacks. Trim trailing
+	// empty slots and preserve interior holes in extStrFree so clones avoid unnecessary
+	// State.ext allocations and reuse interior slots cleanly.
+	var tmplExtStrs []extStrEntry
+	var tmplExtStrFree []uint32
+	if b.ext != nil && len(b.ext.extStrs) > 1 {
+		free := make([]bool, len(b.ext.extStrs))
+		for _, slot := range b.ext.extStrFree {
+			if int(slot) > 0 && int(slot) < len(free) {
+				free[slot] = true
+			}
+		}
+		lastLive := 0
+		for i := len(b.ext.extStrs) - 1; i >= 1; i-- {
+			if !free[i] {
+				lastLive = i
+				break
+			}
+		}
+		if lastLive > 0 {
+			tmplExtStrs = make([]extStrEntry, lastLive+1)
+			for i := 1; i <= lastLive; i++ {
+				if free[i] {
+					tmplExtStrFree = append(tmplExtStrFree, uint32(i))
+					continue
+				}
+				e := b.ext.extStrs[i]
+				tmplExtStrs[i] = extStrEntry{str: strings.Clone(e.str)}
+				if e.charged > 0 {
+					b.subExtStrBytes(e.charged)
+				}
+				if e.release != nil {
+					e.release()
+				}
+				b.ext.extStrs[i] = extStrEntry{}
 			}
 		}
 	}
 
 	// Freeze all bootstrap strings into the template's read-only string arena and compact
 	// both snapshot arenas so Clone() copies one flat slab with zero pointer relocation.
-	strArena, frozenBuckets, frozenMask := b.intern.FreezeBootstrap()
-	strArena.CompactSnapshot()
-	var tms [tmCount]*LuaString
-	for i := range tmCount {
-		if b.intern.tms[i] != nil {
-			tms[i] = arena.AsFast[LuaString](strArena, b.intern.tms[i].self)
-		}
-	}
+	shared := b.intern.FreezeBootstrap()
 	b.arena.CompactSnapshot()
 	b.closeJIT()
 	b.SetHost(nil)
 
+	var immTokens map[uint32][]uint64
+	if b.ext != nil {
+		immTokens = cloneUpvalTokens(b.ext.immUpvalTokens)
+	}
+	var metaRoots map[metaRootKey]arena.ObjRef
+	if len(b.shapes.metaRoots) > 0 {
+		metaRoots = maps.Clone(b.shapes.metaRoots)
+	}
+	var metaTrans map[metaTransKey]arena.ObjRef
+	if len(b.shapes.metaTrans) > 0 {
+		metaTrans = maps.Clone(b.shapes.metaTrans)
+	}
+
 	return &Template{
-		strArena:              strArena,
-		frozenBuckets:         frozenBuckets,
-		frozenMask:            frozenMask,
-		tms:                   tms,
-		nextStrID:             b.intern.nextID,
-		arena:                 b.arena,
-		goRefs:                tmplGoRefs,
-		hasMutableGoRefs:      hasMutableGoRefs,
-		gcSnap:                b.collector.Snapshot(),
-		mainThreadRef:         b.mainThreadRef,
-		registryRef:           b.registryRef,
-		stringMetaRef:         b.stringMetaRef,
-		fileMetaRef:           b.fileMetaRef,
-		pkgRef:                b.pkgRef,
-		stdinRef:              stdinRef,
-		stdoutRef:             stdoutRef,
-		stderrRef:             stderrRef,
-		defaultInput:          b.defaultInput,
-		defaultOutput:         b.defaultOutput,
-		typeMetaRefs:          b.typeMetaRefs,
-		openedLibs:            b.openedLibs,
-		pkgAllowOS:            b.pkgAllowOS,
-		fsSearchers:           b.fsSearchers,
-		protoEpoch:            b.protoEpoch,
-		extraMemBytes:         b.extraMemBytes,
-		protos:                protos,
-		freeProtoIDs:          slices.Clone(b.freeProtoIDs),
-		nextShapeID:           b.shapes.nextID,
-		shapesRootRef:         b.shapes.rootRef,
-		metaRoots:             maps.Clone(b.shapes.metaRoots),
-		metaTrans:             maps.Clone(b.shapes.metaTrans),
-		transShapes:           slices.Clone(b.shapes.transShapes),
-		proxyShapes:           slices.Clone(b.shapes.proxyShapes),
-		hashedTables:          slices.Clone(b.hashedTables),
-		twups:                 slices.Clone(b.twups),
-		hasDeadHashKeys:       b.hasDeadHashKeys,
-		warnOn:                b.warnOn,
-		immUpvalTokens:        cloneUpvalTokens(b.immUpvalTokens),
-		builtinNext:           b.builtinNext,
-		builtinIPairsIter:     b.builtinIPairsIter,
-		builtinDebugGetInfo:   b.builtinDebugGetInfo,
-		builtinDebugTraceback: b.builtinDebugTraceback,
-		builtinDebugGetLocal:  b.builtinDebugGetLocal,
-		builtinDebugSetLocal:  b.builtinDebugSetLocal,
-		builtinDebugSetHook:   b.builtinDebugSetHook,
-		builtinCoroYield:      b.builtinCoroYield,
+		shared:           shared,
+		nextStrID:        b.intern.nextID,
+		arena:            b.arena,
+		goRefs:           tmplGoRefs,
+		hasMutableGoRefs: hasMutableGoRefs,
+		gcSnap:           b.collector.Snapshot(),
+		mainThreadRef:    b.mainThreadRef,
+		registryRef:      b.registryRef,
+		stringMetaRef:    b.stringMetaRef,
+		fileMetaRef:      b.fileMetaRef,
+		pkgRef:           b.pkgRef,
+		stdinRef:         stdinRef,
+		stdoutRef:        stdoutRef,
+		stderrRef:        stderrRef,
+		defaultInput:     b.defaultInput,
+		defaultOutput:    b.defaultOutput,
+		typeMetaRefs:     b.typeMetaRefs,
+		openedLibs:       b.openedLibs,
+		pkgAllowOS:       b.pkgAllowOS,
+		fsSearchers:      b.fsSearchers,
+		protoEpoch:       b.protoEpoch,
+		nextUpvalToken:   b.nextUpvalToken,
+		defaultSeed:      b.intern.seed,
+		extraMemBytes:    b.extraMemBytes,
+		protos:           protos,
+		protoSrcCharges:  protoSrcCharges,
+		freeProtoIDs:     slices.Clone(b.freeProtoIDs),
+		nextShapeID:      b.shapes.nextID,
+		shapesRootRef:    b.shapes.rootRef,
+		metaRoots:        metaRoots,
+		metaTrans:        metaTrans,
+		transShapes:      slices.Clone(b.shapes.transShapes),
+		proxyShapes:      slices.Clone(b.shapes.proxyShapes),
+		hashedTables:     slices.Clone(b.hashedTables),
+		twups:            slices.Clone(b.twups),
+		hasDeadHashKeys:  b.hasDeadHashKeys,
+		warnOn:           b.warnOn,
+		noEnv:            b.noEnv,
+		pkgEnvBaked:      b.applyEnvInSetup,
+		immUpvalTokens:   immTokens,
+		extStrs:          tmplExtStrs,
+		extStrFree:       tmplExtStrFree,
 	}, nil
 }
 
 // Clone instantiates an isolated Lua 5.5.1 State from tmpl via zero-relocation Arena copy.
 // Safe to call concurrently from multiple goroutines.
 func (tmpl *Template) Clone(noEnv bool) *State {
+	s := &State{}
+	tmpl.CloneInto(s, noEnv)
+	return s
+}
+
+// CloneInto initializes dst in place as an isolated Lua 5.5.1 State cloned from tmpl
+// (zero extra State/Collector/GoRefs heap allocations when embedded in a host wrapper).
+// Safe to call concurrently from multiple goroutines.
+func (tmpl *Template) CloneInto(s *State, noEnv bool) {
 	a := tmpl.arena.CloneSnapshot()
 
 	var protos []*boundProto
 	if len(tmpl.protos) > 1 {
 		protos = make([]*boundProto, len(tmpl.protos))
+		var srcCharges []*protoSharedCharge
+		if len(tmpl.protoSrcCharges) > 0 {
+			srcCharges = make([]*protoSharedCharge, len(tmpl.protoSrcCharges))
+			for i, n := range tmpl.protoSrcCharges {
+				srcCharges[i] = &protoSharedCharge{bytes: n}
+			}
+		}
 		for i := 1; i < len(tmpl.protos); i++ {
 			tp := tmpl.protos[i]
 			if tp == nil {
@@ -364,11 +451,21 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 			var ic []ICEntry
 			if ap.icRef != arena.NullRef && ap.nIC > 0 {
 				ic = arena.SliceFast[ICEntry](a, ap.icRef, 0, int(ap.nIC))
+				for j := range ic {
+					if ic[j].polyRef != arena.NullRef {
+						a.Free(ic[j].polyRef)
+					}
+				}
 				clear(ic)
 			}
 			var sub []arena.ObjRef
 			if ap.subRef != arena.NullRef && ap.nSub > 0 {
 				sub = arena.SliceFast[arena.ObjRef](a, ap.subRef, 0, int(ap.nSub))
+			}
+			var sc *protoSharedCharge
+			if tp.srcChargeIdx >= 0 {
+				sc = srcCharges[tp.srcChargeIdx]
+				sc.refs++
 			}
 			protos[i] = &boundProto{
 				proto:     tp.proto,
@@ -383,70 +480,68 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 				numParams: tp.proto.NumParams,
 				maxStack:  tp.proto.MaxStackSize,
 				isVararg:  tp.proto.IsVararg(),
+				srcCharge: sc,
 			}
 		}
-	} else {
-		protos = []*boundProto{nil}
 	}
 
-	s := &State{
-		arena:         a,
-		mainThreadRef: tmpl.mainThreadRef,
-		curRef:        tmpl.mainThreadRef,
-		registryRef:   tmpl.registryRef,
-		stringMetaRef: tmpl.stringMetaRef,
-		fileMetaRef:   tmpl.fileMetaRef,
-		pkgRef:        tmpl.pkgRef,
-		stdinRef:      tmpl.stdinRef,
-		stdoutRef:     tmpl.stdoutRef,
-		stderrRef:     tmpl.stderrRef,
-		typeMetaRefs:  tmpl.typeMetaRefs,
-		openedLibs:    tmpl.openedLibs,
-		pkgAllowOS:    tmpl.pkgAllowOS,
-		fsSearchers:   tmpl.fsSearchers,
-		protoEpoch:    tmpl.protoEpoch,
-		protos:        protos,
-		freeProtoIDs:  slices.Clone(tmpl.freeProtoIDs),
-		extraMemBytes: tmpl.extraMemBytes,
+	seed := tmpl.defaultSeed
+	if seed == 0 {
+		seed = globalStrSeed
+	}
+	*s = State{
+		arena:           a,
+		mainThreadRef:   tmpl.mainThreadRef,
+		curRef:          tmpl.mainThreadRef,
+		registryRef:     tmpl.registryRef,
+		stringMetaRef:   tmpl.stringMetaRef,
+		fileMetaRef:     tmpl.fileMetaRef,
+		pkgRef:          tmpl.pkgRef,
+		stdinRef:        tmpl.stdinRef,
+		stdoutRef:       tmpl.stdoutRef,
+		stderrRef:       tmpl.stderrRef,
+		typeMetaRefs:    tmpl.typeMetaRefs,
+		openedLibs:      tmpl.openedLibs,
+		pkgAllowOS:      tmpl.pkgAllowOS,
+		fsSearchers:     tmpl.fsSearchers,
+		protoEpoch:      tmpl.protoEpoch,
+		nextUpvalToken:  tmpl.nextUpvalToken,
+		protos:          protos,
+		freeProtoIDs:    slices.Clone(tmpl.freeProtoIDs),
+		extraMemBytes:   tmpl.extraMemBytes,
 		intern: stringInterner{
-			seed:          globalStrSeed,
-			nextID:        tmpl.nextStrID,
-			frozenArena:   tmpl.strArena,
-			frozenBuckets: tmpl.frozenBuckets,
-			frozenMask:    tmpl.frozenMask,
-			tms:           tmpl.tms,
+			shared: tmpl.shared,
+			seed:   seed,
+			nextID: tmpl.nextStrID,
 		},
 		shapes: shapeRegistry{
-			nextID:      tmpl.nextShapeID,
-			rootRef:     tmpl.shapesRootRef,
-			metaRoots:   maps.Clone(tmpl.metaRoots),
-			metaTrans:   maps.Clone(tmpl.metaTrans),
-			transShapes: slices.Clone(tmpl.transShapes),
-			proxyShapes: slices.Clone(tmpl.proxyShapes),
+			nextID:          tmpl.nextShapeID,
+			rootRef:         tmpl.shapesRootRef,
+			metaRoots:       tmpl.metaRoots,
+			metaRootsShared: tmpl.metaRoots != nil,
+			metaTrans:       tmpl.metaTrans,
+			metaTransShared: tmpl.metaTrans != nil,
+			transShapes:     slices.Clone(tmpl.transShapes),
+			proxyShapes:     slices.Clone(tmpl.proxyShapes),
 		},
-		hashedTables:          slices.Clone(tmpl.hashedTables),
-		twups:                 slices.Clone(tmpl.twups),
-		hasDeadHashKeys:       tmpl.hasDeadHashKeys,
-		warnOn:                tmpl.warnOn,
-		immUpvalTokens:        cloneUpvalTokens(tmpl.immUpvalTokens),
-		nextRefID:             1,
-		out:                   os.Stdout,
-		errOut:                os.Stderr,
-		startTime:             time.Now(),
-		compilerFn:            defaultCompileFunc,
-		compilerReaderFn:      defaultCompileReaderFunc,
-		builtinNext:           tmpl.builtinNext,
-		builtinIPairsIter:     tmpl.builtinIPairsIter,
-		builtinDebugGetInfo:   tmpl.builtinDebugGetInfo,
-		builtinDebugTraceback: tmpl.builtinDebugTraceback,
-		builtinDebugGetLocal:  tmpl.builtinDebugGetLocal,
-		builtinDebugSetLocal:  tmpl.builtinDebugSetLocal,
-		builtinDebugSetHook:   tmpl.builtinDebugSetHook,
-		builtinCoroYield:      tmpl.builtinCoroYield,
+		hashedTables:    slices.Clone(tmpl.hashedTables),
+		twups:           slices.Clone(tmpl.twups),
+		hasDeadHashKeys: tmpl.hasDeadHashKeys,
+		warnOn:          tmpl.warnOn,
+		startTime:       time.Now(),
 	}
-	var goRefs *arena.GoRefs
+	if len(tmpl.immUpvalTokens) > 0 {
+		s.ensureExt().immUpvalTokens = cloneUpvalTokens(tmpl.immUpvalTokens)
+	}
+	if len(tmpl.extStrs) > 0 {
+		ext := s.ensureExt()
+		ext.extStrs = slices.Clone(tmpl.extStrs)
+		if len(tmpl.extStrFree) > 0 {
+			ext.extStrFree = slices.Clone(tmpl.extStrFree)
+		}
+	}
 	if tmpl.hasMutableGoRefs {
-		goRefs = tmpl.goRefs.CloneWith(func(v any) any {
+		tmpl.goRefs.CloneInto(&s.goRefsVal, func(v any) any {
 			switch x := v.(type) {
 			case *gmatchState:
 				if x == nil {
@@ -466,9 +561,9 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 			}
 		})
 	} else {
-		goRefs = tmpl.goRefs.Clone()
+		tmpl.goRefs.CloneInto(&s.goRefsVal, nil)
 	}
-	s.goRefs = goRefs
+	s.goRefs = &s.goRefsVal
 
 	s.initCollector()
 	s.collector.RestoreSnapshot(tmpl.gcSnap)
@@ -477,33 +572,33 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 	// Bind fresh GoRefs handles for stdin, stdout, stderr when LibIO is present in tmpl,
 	// and preserve whichever default input/output streams setup configured (e.g. io.output(io.stderr)).
 	if tmpl.stdinRef != arena.NullRef {
-		arena.AsSmall[Userdata](a, tmpl.stdinRef).dataRef = goRefs.Alloc(&luaFile{f: os.Stdin, isStd: true})
+		u := arena.AsSmall[Userdata](a, tmpl.stdinRef)
+		u.dataRef = s.goRefs.Alloc(&luaFile{f: os.Stdin, isStd: true})
+		u.hdr.Flags |= udFlagFile
 		s.stdinInput = userdataRefValue(tmpl.stdinRef)
 	}
 	if tmpl.stdoutRef != arena.NullRef {
-		arena.AsSmall[Userdata](a, tmpl.stdoutRef).dataRef = goRefs.Alloc(&luaFile{f: os.Stdout, isStd: true})
+		u := arena.AsSmall[Userdata](a, tmpl.stdoutRef)
+		u.dataRef = s.goRefs.Alloc(&luaFile{f: os.Stdout, isStd: true})
+		u.hdr.Flags |= udFlagFile
 	}
 	if tmpl.stderrRef != arena.NullRef {
-		arena.AsSmall[Userdata](a, tmpl.stderrRef).dataRef = goRefs.Alloc(&luaFile{f: os.Stderr, isStd: true})
+		u := arena.AsSmall[Userdata](a, tmpl.stderrRef)
+		u.dataRef = s.goRefs.Alloc(&luaFile{f: os.Stderr, isStd: true})
+		u.hdr.Flags |= udFlagFile
 	}
 	s.defaultInput = tmpl.defaultInput
 	s.defaultOutput = tmpl.defaultOutput
+	s.noEnv = tmpl.noEnv || noEnv
 
-	if !noEnv {
-		if !s.isNoEnv() {
-			s.applyPackageEnv()
-		}
-	} else {
-		s.registry().RawSetStr(s, s.intern.Intern("LUA_NOENV"), TrueValue())
+	if !s.noEnv && !tmpl.pkgEnvBaked && !s.isNoEnv() {
+		s.applyPackageEnv()
 	}
-	return s
 }
 
 // SetNoEnv marks this State to ignore LUA_PATH/LUA_CPATH environment variables (LUA_NOENV).
 func (s *State) SetNoEnv() {
-	if reg := s.registry(); reg != nil {
-		reg.RawSetStr(s, s.intern.Intern("LUA_NOENV"), TrueValue())
-	}
+	s.noEnv = true
 }
 
 // ApplyPackageEnv applies LUA_PATH_5_5/LUA_PATH and LUA_CPATH_5_5/LUA_CPATH to package

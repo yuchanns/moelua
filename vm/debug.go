@@ -97,30 +97,25 @@ func (s *State) initDebugLib() *Table {
 	pinDbg := s.pinRuntime(TableValue(dbg))
 	defer s.unpinRuntime(pinDbg)
 
-	getInfo := s.registerFunc(dbg, "getinfo", intrNone, nativeDebugGetInfo)
-	traceback := s.registerFunc(dbg, "traceback", intrNone, nativeDebugTraceback)
-	getLocal := s.registerFunc(dbg, "getlocal", intrNone, nativeDebugGetLocal)
-	setLocal := s.registerFunc(dbg, "setlocal", intrNone, nativeDebugSetLocal)
-	s.registerFunc(dbg, "getupvalue", intrNone, nativeDebugGetUpvalue)
-	s.registerFunc(dbg, "setupvalue", intrNone, nativeDebugSetUpvalue)
-	s.registerFunc(dbg, "upvalueid", intrNone, nativeDebugUpvalueID)
-	s.registerFunc(dbg, "upvaluejoin", intrNone, nativeDebugUpvalueJoin)
-	s.registerFunc(dbg, "getmetatable", intrNone, nativeDebugGetMetatable)
-	s.registerFunc(dbg, "setmetatable", intrNone, nativeDebugSetMetatable)
-	s.registerFunc(dbg, "getregistry", intrNone, nativeDebugGetRegistry)
-	s.registerFunc(dbg, "getuservalue", intrNone, nativeDebugGetUserValue)
-	s.registerFunc(dbg, "setuservalue", intrNone, nativeDebugSetUserValue)
-	setHook := s.registerFunc(dbg, "sethook", intrNone, nativeDebugSetHook)
-	s.registerFunc(dbg, "gethook", intrNone, nativeDebugGetHook)
-	s.registerFunc(dbg, "debug", intrNone, nativeDebugDebug)
+	s.registerStdFunc(dbg, stdBuiltinDebugGetInfo)
+	s.registerStdFunc(dbg, stdBuiltinDebugTraceback)
+	s.registerStdFunc(dbg, stdBuiltinDebugGetLocal)
+	s.registerStdFunc(dbg, stdBuiltinDebugSetLocal)
+	s.registerStdFunc(dbg, stdBuiltinDebugGetUpvalue)
+	s.registerStdFunc(dbg, stdBuiltinDebugSetUpvalue)
+	s.registerStdFunc(dbg, stdBuiltinDebugUpvalueID)
+	s.registerStdFunc(dbg, stdBuiltinDebugUpvalueJoin)
+	s.registerStdFunc(dbg, stdBuiltinDebugGetMetatable)
+	s.registerStdFunc(dbg, stdBuiltinDebugSetMetatable)
+	s.registerStdFunc(dbg, stdBuiltinDebugGetRegistry)
+	s.registerStdFunc(dbg, stdBuiltinDebugGetUserValue)
+	s.registerStdFunc(dbg, stdBuiltinDebugSetUserValue)
+	s.registerStdFunc(dbg, stdBuiltinDebugSetHook)
+	s.registerStdFunc(dbg, stdBuiltinDebugGetHook)
+	s.registerStdFunc(dbg, stdBuiltinDebugDebug)
 	if s.memExceeded {
 		return nil
 	}
-	s.builtinDebugGetInfo = getInfo
-	s.builtinDebugTraceback = traceback
-	s.builtinDebugGetLocal = getLocal
-	s.builtinDebugSetLocal = setLocal
-	s.builtinDebugSetHook = setHook
 	return dbg
 }
 
@@ -132,7 +127,7 @@ func (s *State) getOrCreateHookTable() (*Table, error) {
 	if v := reg.RawGetStr(s, key); v.IsTable() {
 		return s.asTable(v), nil
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		if err := s.checkMem(256); err != nil {
 			return nil, err
 		}
@@ -140,7 +135,7 @@ func (s *State) getOrCreateHookTable() (*Table, error) {
 	ht := s.NewDictTable(4)
 	pinHT := s.pinRuntime(TableValue(ht))
 	defer s.unpinRuntime(pinHT)
-	ht.RawSetStr(s, s.intern.tms[TMMode], StringValue(s.intern.Intern("k")))
+	ht.RawSetStr(s, s.intern.tm(TMMode), StringValue(s.intern.Intern("k")))
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -369,12 +364,12 @@ func nativeDebugTraceback(s *State, args []Value) ([]Value, error) {
 	if th != s.cur() && !explicitLevel {
 		level = 0
 	}
-	hasNativeTop := s.topFrameIsNative(th, s.builtinDebugTraceback)
+	hasNativeTop := s.topFrameIsNative(th, stdBuiltinDebugTraceback)
 	includeSelf := th == s.cur() && level == 0 && !hasNativeTop
 	if th == s.cur() && level > 0 && !hasNativeTop {
 		level--
 	}
-	if hasMsg && s.memLimit > 0 {
+	if hasMsg && s.memCtrl {
 		if err := s.checkMem(int64(len(msg)) + 256); err != nil {
 			return nil, err
 		}
@@ -457,7 +452,7 @@ func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, 
 	if err != nil {
 		return nil, err
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		ref := s.Ref(TableValue(info))
 		defer s.Unref(ref)
 	}
@@ -530,10 +525,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 		if ok {
 			lvl := int(lv)
 			if th == s.cur() && lvl == 0 {
-				cfunc := NilValue()
-				if s.builtinDebugGetInfo != nil {
-					cfunc = s.NativeValue(s.builtinDebugGetInfo)
-				}
+				cfunc := staticNativeValue(stdBuiltinDebugGetInfo.staticIdx)
 				info, err := fillCFrameInfo(s, flags, cfunc, "getinfo", "field", 0, 0)
 				if err != nil {
 					return nil, err
@@ -541,10 +533,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 				return []Value{TableValue(info)}, nil
 			}
 			if th != s.cur() && th.status == ThreadSuspended && !th.hookYielded && lvl == 0 {
-				cfunc := NilValue()
-				if s.builtinCoroYield != nil {
-					cfunc = s.NativeValue(s.builtinCoroYield)
-				}
+				cfunc := staticNativeValue(stdBuiltinCoroYield.staticIdx)
 				info, err := fillCFrameInfo(s, flags, cfunc, "yield", "field", 0, 0)
 				if err != nil {
 					return nil, err
@@ -552,7 +541,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 				return []Value{TableValue(info)}, nil
 			}
 			target := lvl
-			if (th == s.cur() && !s.topFrameIsNative(th, s.builtinDebugGetInfo)) ||
+			if (th == s.cur() && !s.topFrameIsNative(th, stdBuiltinDebugGetInfo)) ||
 				(th != s.cur() && th.status == ThreadSuspended && !th.hookYielded) {
 				target = lvl - 1
 			}
@@ -614,7 +603,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		infoRef := s.Ref(TableValue(info))
 		defer s.Unref(infoRef)
 	}
@@ -1099,7 +1088,7 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(s.intern.Intern("(C temporary)")), args[idx-1]}, nil
 	}
-	cfIdx := resolveFrameIndex(s, th, int(lv), s.builtinDebugGetLocal)
+	cfIdx := resolveFrameIndex(s, th, int(lv), stdBuiltinDebugGetLocal)
 	if cfIdx < 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'getlocal' (level out of range)")
 	}
@@ -1159,7 +1148,7 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 	if !ok1 || !ok2 {
 		return nil, fmt.Errorf("bad arguments to 'setlocal'")
 	}
-	cfIdx := resolveFrameIndex(s, th, int(lv), s.builtinDebugSetLocal)
+	cfIdx := resolveFrameIndex(s, th, int(lv), stdBuiltinDebugSetLocal)
 	if cfIdx < 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'setlocal' (level out of range)")
 	}
@@ -1310,7 +1299,7 @@ func nativeDebugUpvalueID(s *State, args []Value) ([]Value, error) {
 	if idx < 1 || int(idx) > s.closureUpvalCount(cl) {
 		return []Value{NilValue()}, nil
 	}
-	return []Value{LightUDTokenValue(s.closureUpval(cl, int(idx)-1).tokenID())}, nil
+	return []Value{LightUDTokenValue(s.closureUpval(cl, int(idx)-1).tokenID(s))}, nil
 }
 
 func nativeDebugUpvalueJoin(s *State, args []Value) ([]Value, error) {
@@ -1596,7 +1585,7 @@ func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 	th.hookCount = count
 	if !th.hookYielded {
 		idx := th.nframe - 1
-		if th == s.cur() && s.topFrameIsNative(th, s.builtinDebugSetHook) {
+		if th == s.cur() && s.topFrameIsNative(th, stdBuiltinDebugSetHook) {
 			idx--
 		}
 		if idx >= 0 {
@@ -1638,7 +1627,9 @@ func nativeDebugGetHook(s *State, args []Value) ([]Value, error) {
 func nativeDebugDebug(s *State, _ []Value) ([]Value, error) {
 	sc := bufio.NewScanner(os.Stdin)
 	for {
-		_, _ = fmt.Fprint(s.errOut, "lua_debug> ")
+		if w := s.errOutput(); w != nil {
+			_, _ = fmt.Fprint(w, "lua_debug> ")
+		}
 		if !sc.Scan() {
 			return nil, nil
 		}
@@ -1648,11 +1639,15 @@ func nativeDebugDebug(s *State, _ []Value) ([]Value, error) {
 		}
 		fn, err := s.LoadTextChunk([]byte(line), "=(debug command)")
 		if err != nil {
-			_, _ = fmt.Fprintf(s.errOut, "%s\n", s.FormatError(err))
+			if w := s.errOutput(); w != nil {
+				_, _ = fmt.Fprintf(w, "%s\n", s.FormatError(err))
+			}
 			continue
 		}
 		if _, err := s.Call(fn); err != nil {
-			_, _ = fmt.Fprintf(s.errOut, "%s\n", s.FormatError(err))
+			if w := s.errOutput(); w != nil {
+				_, _ = fmt.Fprintf(w, "%s\n", s.FormatError(err))
+			}
 		}
 	}
 }

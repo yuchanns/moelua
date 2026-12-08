@@ -26,9 +26,9 @@ func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
 
 	// Interning a frozen stdlib short string must NOT allocate in the per-State Arena.
 	frozen := s.Intern("tostring")
-	if !frozen.IsShort() || !frozen.IsFixed() || frozen.Str() != "tostring" {
+	if !frozen.IsShort() || !frozen.IsFixed() || s.StringOf(frozen) != "tostring" {
 		t.Fatalf("expected frozen stdlib string, got short=%v fixed=%v str=%q",
-			frozen.IsShort(), frozen.IsFixed(), frozen.Str())
+			frozen.IsShort(), frozen.IsFixed(), s.StringOf(frozen))
 	}
 	if st := s.ArenaStats(); st.LiveObjects != st0.LiveObjects || st.AllocBytes != st0.AllocBytes {
 		t.Fatalf("frozen stdlib lookup unexpectedly allocated in per-State Arena: before=%+v after=%+v", st0, st)
@@ -37,7 +37,7 @@ func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
 	// Dynamic short strings deduplicate by pointer equality and live in the per-State Arena.
 	a := s.Intern("arena_short_key_1")
 	b := s.Intern("arena_short_key_1")
-	if a != b || !a.IsShort() || a.IsFixed() || a.Str() != "arena_short_key_1" {
+	if a != b || !a.IsShort() || a.IsFixed() || s.StringOf(a) != "arena_short_key_1" {
 		t.Fatalf("short string interning mismatch: a=%p b=%p short=%v fixed=%v", a, b, a.IsShort(), a.IsFixed())
 	}
 
@@ -86,7 +86,7 @@ func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := s.Call(cl)
-	if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ephem_key_40000" {
+	if err != nil || len(res) != 1 || s.StringOf(s.AsString(res[0])) != "ephem_key_40000" {
 		t.Fatalf("auto-pace loop failed: res=%v err=%v", res, err)
 	}
 	if st := s.ArenaStats(); st.AllocBytes > 1024*1024 {

@@ -594,7 +594,7 @@ func (e *a64OptEmit) emitLoadUpvalPre(uvIdx int, bitsReg, tagReg arm64.Reg, fail
 	e.a.LDRW(arm64.X16, a64Ctx, jitCtxThSelf)
 	e.a.CMP(arm64.X15, arm64.X16)
 	e.a.BCond(arm64.NE, fail)
-	e.a.LDR(arm64.X15, arm64.X14, jitUvStackIdx)
+	e.a.LDRSW(arm64.X15, arm64.X14, jitUvStackIdx)
 	e.a.ADDShift(arm64.X15, a64Stack, arm64.X15, arm64.ShiftLSL, 4)
 	e.a.LDP(bitsReg, tagReg, arm64.X15, 0)
 	e.a.Bind(lDone)

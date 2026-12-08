@@ -4,19 +4,17 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"runtime"
 	"unsafe"
 )
 
 // ErrOutOfMemory is returned when an allocation would exceed the Arena's configured
-// memory limit, hard single-allocation cap, or addressable page/span capacity.
+// memory limit or addressable page/span capacity.
 var ErrOutOfMemory = errors.New("not enough memory")
 
 // MaxSmallSize is the largest allocation served from segregated 64 KiB slab pages.
 // Allocations strictly larger than MaxSmallSize are backed by dedicated large []byte spans.
 const MaxSmallSize = 32768
-
-// hardMaxAllocSize guards against integer overflow and pathological single allocations (1 GiB).
-const hardMaxAllocSize = 1 << 30
 
 // classSizes defines 26 segregated 8-byte-aligned size classes spanning 16 B .. 32 KiB.
 // Every class packs >= 93.75% of each 64 KiB slab page with zero external free-list overhead.
@@ -190,9 +188,6 @@ func (a *Arena) SetLimit(limit int64) {
 	a.limit = limit
 }
 
-// Limit returns the configured hard byte cap (0 if unlimited).
-func (a *Arena) Limit() int64 { return a.limit }
-
 // AllocBytes returns the exact number of live bytes currently allocated in the Arena.
 func (a *Arena) AllocBytes() int64 { return a.allocBytes }
 
@@ -218,19 +213,6 @@ func (a *Arena) BackingBytes() int64 {
 	return total
 }
 
-// CanAlloc reports whether allocating size bytes would stay within the configured limit
-// and single-allocation bounds without mutating Arena state.
-func (a *Arena) CanAlloc(size int) bool {
-	if size <= 0 || size > hardMaxAllocSize {
-		return false
-	}
-	_, need := SizeClassFor(size)
-	if a.limit > 0 && (int64(need) > a.limit || a.allocBytes > a.limit-int64(need)) {
-		return false
-	}
-	return true
-}
-
 func (a *Arena) ensureInit() {
 	if len(a.pages) == 0 {
 		a.pages = make([][]byte, 1, 8)
@@ -246,7 +228,7 @@ func (a *Arena) ensureInit() {
 // Returned memory may contain stale bytes from prior freed allocations; use AllocZeroed
 // or AllocGC when zero-initialized memory is required.
 func (a *Arena) Alloc(size int) (ObjRef, error) {
-	if size <= 0 || size > hardMaxAllocSize {
+	if size <= 0 || size > math.MaxInt-(Align-1) {
 		return NullRef, ErrOutOfMemory
 	}
 	a.ensureInit()
@@ -292,21 +274,41 @@ func (a *Arena) AllocGC(size int, kind uint8, currentWhite uint8) (ObjRef, error
 	return ref, nil
 }
 
+func tryMakeArenaBytes(size int) (b []byte, ok bool) {
+	if size <= 0 {
+		return nil, false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if _, isRuntime := r.(runtime.Error); isRuntime {
+				b = nil
+				ok = false
+				return
+			}
+			panic(r)
+		}
+	}()
+	return make([]byte, size), true
+}
+
 func (a *Arena) allocLarge(alignedSize int) (ObjRef, error) {
+	if len(a.freeLargeIDs) == 0 && len(a.largeSpans) > math.MaxInt32 {
+		return NullRef, ErrOutOfMemory
+	}
+	buf, ok := tryMakeArenaBytes(alignedSize)
+	if !ok {
+		return NullRef, ErrOutOfMemory
+	}
+	if uintptr(unsafe.Pointer(unsafe.SliceData(buf)))%Align != 0 {
+		panic("arena: large span not 8-byte aligned")
+	}
 	var idx uint32
 	if n := len(a.freeLargeIDs); n > 0 {
 		idx = a.freeLargeIDs[n-1]
 		a.freeLargeIDs = a.freeLargeIDs[:n-1]
 	} else {
-		if len(a.largeSpans) > math.MaxInt32 {
-			return NullRef, ErrOutOfMemory
-		}
 		idx = uint32(len(a.largeSpans))
 		a.largeSpans = append(a.largeSpans, nil)
-	}
-	buf := make([]byte, alignedSize)
-	if uintptr(unsafe.Pointer(unsafe.SliceData(buf)))%Align != 0 {
-		panic("arena: large span not 8-byte aligned")
 	}
 	a.largeSpans[idx] = buf
 	a.allocBytes += int64(alignedSize)
@@ -409,12 +411,21 @@ func (a *Arena) linkAvail(pid uint32) {
 	}
 	cls := meta.class
 	head := a.classAvail[cls]
-	meta.prevAvail = 0
-	meta.nextAvail = head
-	if head != 0 {
-		a.pageMeta[head].prevAvail = pid
+	if head == 0 {
+		meta.prevAvail = 0
+		meta.nextAvail = 0
+		a.classAvail[cls] = pid
+	} else {
+		// Keep the active head page sticky so freeing a slot in a previously full page
+		// does not preempt a newly opened page and trigger open/reclaim ping-pong.
+		next := a.pageMeta[head].nextAvail
+		meta.prevAvail = head
+		meta.nextAvail = next
+		a.pageMeta[head].nextAvail = pid
+		if next != 0 {
+			a.pageMeta[next].prevAvail = pid
+		}
 	}
-	a.classAvail[cls] = pid
 	meta.inAvail = true
 }
 

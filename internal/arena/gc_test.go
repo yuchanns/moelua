@@ -2,6 +2,7 @@ package arena_test
 
 import (
 	"errors"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -12,6 +13,136 @@ import (
 
 	"github.com/yuchanns/moelua/internal/arena"
 )
+
+type testCallbacks struct {
+	MarkRoots         func(c *arena.Collector)
+	MarkAtomicRoots   func(c *arena.Collector)
+	AfterGrayAgain    func(c *arena.Collector)
+	PreSweep          func(c *arena.Collector)
+	AuxBytes          func(a *arena.Arena, ref arena.ObjRef) int64
+	Traverse          func(c *arena.Collector, ref arena.ObjRef) int64
+	TraverseEphemeron func(c *arena.Collector, ref arena.ObjRef, dir int) bool
+	ClearByKeys       func(c *arena.Collector, ref arena.ObjRef)
+	ClearByValues     func(c *arena.Collector, ref arena.ObjRef)
+	IsThread          func(ref arena.ObjRef) bool
+	IsOpenUpval       func(ref arena.ObjRef) bool
+	MarkLeaf          func(c *arena.Collector, ref arena.ObjRef) bool
+	FreeObject        func(a *arena.Arena, ref arena.ObjRef)
+	RunFinalizer      func(c *arena.Collector, ref arena.ObjRef)
+	CanRunFinalizer   func() bool
+	CheckSizes        func(c *arena.Collector)
+	CancelCheck       func() error
+}
+
+type testCallbacksClient struct {
+	cb testCallbacks
+}
+
+func (cc *testCallbacksClient) MarkRoots(c *arena.Collector) {
+	if cc.cb.MarkRoots != nil {
+		cc.cb.MarkRoots(c)
+	}
+}
+
+func (cc *testCallbacksClient) MarkAtomicRoots(c *arena.Collector) {
+	if cc.cb.MarkAtomicRoots != nil {
+		cc.cb.MarkAtomicRoots(c)
+	} else if cc.cb.MarkRoots != nil {
+		cc.cb.MarkRoots(c)
+	}
+}
+
+func (cc *testCallbacksClient) AfterGrayAgain(c *arena.Collector) {
+	if cc.cb.AfterGrayAgain != nil {
+		cc.cb.AfterGrayAgain(c)
+	}
+}
+
+func (cc *testCallbacksClient) PreSweep(c *arena.Collector) {
+	if cc.cb.PreSweep != nil {
+		cc.cb.PreSweep(c)
+	}
+}
+
+func (cc *testCallbacksClient) AuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
+	if cc.cb.AuxBytes != nil {
+		return cc.cb.AuxBytes(a, ref)
+	}
+	return 0
+}
+
+func (cc *testCallbacksClient) Traverse(c *arena.Collector, ref arena.ObjRef) int64 {
+	if cc.cb.Traverse != nil {
+		return cc.cb.Traverse(c, ref)
+	}
+	return 1
+}
+
+func (cc *testCallbacksClient) TraverseEphemeron(c *arena.Collector, ref arena.ObjRef, dir int) bool {
+	if cc.cb.TraverseEphemeron != nil {
+		return cc.cb.TraverseEphemeron(c, ref, dir)
+	}
+	return false
+}
+
+func (cc *testCallbacksClient) ClearByKeys(c *arena.Collector, ref arena.ObjRef) {
+	if cc.cb.ClearByKeys != nil {
+		cc.cb.ClearByKeys(c, ref)
+	}
+}
+
+func (cc *testCallbacksClient) ClearByValues(c *arena.Collector, ref arena.ObjRef) {
+	if cc.cb.ClearByValues != nil {
+		cc.cb.ClearByValues(c, ref)
+	}
+}
+
+func (cc *testCallbacksClient) IsThread(ref arena.ObjRef) bool {
+	return cc.cb.IsThread != nil && cc.cb.IsThread(ref)
+}
+
+func (cc *testCallbacksClient) IsOpenUpval(ref arena.ObjRef) bool {
+	return cc.cb.IsOpenUpval != nil && cc.cb.IsOpenUpval(ref)
+}
+
+func (cc *testCallbacksClient) MarkLeaf(c *arena.Collector, ref arena.ObjRef) bool {
+	return cc.cb.MarkLeaf != nil && cc.cb.MarkLeaf(c, ref)
+}
+
+func (cc *testCallbacksClient) FreeObject(a *arena.Arena, ref arena.ObjRef) {
+	if cc.cb.FreeObject != nil {
+		cc.cb.FreeObject(a, ref)
+		return
+	}
+	a.Free(ref)
+}
+
+func (cc *testCallbacksClient) RunFinalizer(c *arena.Collector, ref arena.ObjRef) {
+	if cc.cb.RunFinalizer != nil {
+		cc.cb.RunFinalizer(c, ref)
+	}
+}
+
+func (cc *testCallbacksClient) CanRunFinalizer() bool {
+	return cc.cb.CanRunFinalizer == nil || cc.cb.CanRunFinalizer()
+}
+
+func (cc *testCallbacksClient) CheckSizes(c *arena.Collector) {
+	if cc.cb.CheckSizes != nil {
+		cc.cb.CheckSizes(c)
+	}
+}
+
+func (cc *testCallbacksClient) CancelCheck() error {
+	if cc.cb.CancelCheck != nil {
+		return cc.cb.CancelCheck()
+	}
+	return nil
+}
+
+func newTestCollector(a *arena.Arena, cb testCallbacks) *arena.Collector {
+	return arena.NewCollectorClient(a, &testCallbacksClient{cb: cb})
+}
 
 const (
 	toyKindTable uint8 = 1
@@ -97,7 +228,7 @@ func newToyVM() *toyVM {
 		return marked
 	}
 
-	vm.gc = arena.NewCollector(vm.a, arena.Callbacks{
+	vm.gc = newTestCollector(vm.a, testCallbacks{
 		MarkRoots: func(c *arena.Collector) {
 			for _, r := range vm.roots {
 				c.MarkObject(r)
@@ -758,7 +889,7 @@ func TestGCAtomicHooksAndAuxBytesAccounting(t *testing.T) {
 	)
 
 	var c *arena.Collector
-	c = arena.NewCollector(a, arena.Callbacks{
+	c = newTestCollector(a, testCallbacks{
 		MarkRoots: func(c *arena.Collector) {
 			c.MarkObject(rootObj)
 		},
@@ -879,7 +1010,7 @@ func TestGCSnapshotRestoreCloneIsolation(t *testing.T) {
 			nextID: tmpl.nextID,
 			freed:  make(map[uint32]bool),
 		}
-		cvm.gc = arena.NewCollector(clonedArena, arena.Callbacks{
+		cvm.gc = newTestCollector(clonedArena, testCallbacks{
 			MarkRoots: func(c *arena.Collector) {
 				for _, r := range cvm.roots {
 					c.MarkObject(r)
@@ -1024,7 +1155,7 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 			finCount  int
 		)
 		var c *arena.Collector
-		c = arena.NewCollector(a, arena.Callbacks{
+		c = newTestCollector(a, testCallbacks{
 			CancelCheck: func() error {
 				if cancelNow {
 					return errCanceled
@@ -1099,7 +1230,7 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 			cancelTrv bool
 		)
 		var c *arena.Collector
-		c = arena.NewCollector(a, arena.Callbacks{
+		c = newTestCollector(a, testCallbacks{
 			MarkRoots: func(c *arena.Collector) {
 				for _, r := range roots {
 					c.MarkObject(r)
@@ -1199,7 +1330,7 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 			cancelTrv bool
 		)
 		var c *arena.Collector
-		c = arena.NewCollector(a, arena.Callbacks{
+		c = newTestCollector(a, testCallbacks{
 			MarkRoots: func(c *arena.Collector) {
 				c.MarkObject(parent)
 			},
@@ -1282,7 +1413,7 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 					cancelNow bool
 				)
 				var c *arena.Collector
-				c = arena.NewCollector(a, arena.Callbacks{
+				c = newTestCollector(a, testCallbacks{
 					MarkRoots: func(c *arena.Collector) {
 						c.MarkObject(root)
 						c.MarkObject(weakValT)
@@ -1375,7 +1506,7 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 			cancelAfter bool
 		)
 		var c *arena.Collector
-		c = arena.NewCollector(a, arena.Callbacks{
+		c = newTestCollector(a, testCallbacks{
 			MarkAtomicRoots: func(c *arena.Collector) {
 				// Root discovered only during atomic phase (not in savedGrayAgain).
 				c.MarkObject(weakValRoot)
@@ -1457,7 +1588,7 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 			finOrder      []uint32
 		)
 		var c *arena.Collector
-		c = arena.NewCollector(a, arena.Callbacks{
+		c = newTestCollector(a, testCallbacks{
 			FreeObject: func(a *arena.Arena, ref arena.ObjRef) {
 				a.Free(ref)
 			},
@@ -1505,4 +1636,103 @@ func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
 		}
 		c.FreeAll()
 	})
+}
+
+func TestCollectorSubDebtSignedCredit(t *testing.T) {
+	a := arena.New()
+	defer a.Close()
+	c := newTestCollector(a, testCallbacks{})
+	c.Full(false)
+
+	// SubDebt past 0 must retain signed credit (matching PUC-Rio lmem.c:154,187),
+	// so subsequent AddDebt smaller than the credit does not prematurely trigger NeedsStep.
+	c.SubDebt(100_000)
+	c.AddDebt(80_000)
+	if c.NeedsStep() {
+		t.Fatalf("expected signed credit from SubDebt to offset AddDebt without triggering NeedsStep")
+	}
+	c.AddDebt(100_000)
+	if !c.NeedsStep() {
+		t.Fatalf("expected NeedsStep once net debt crosses debtThresh")
+	}
+
+	// Guard against int64 underflow wraparound.
+	c.Full(false)
+	c.SubDebt(math.MaxInt64)
+	c.SubDebt(math.MaxInt64)
+	if c.NeedsStep() {
+		t.Fatalf("SubDebt underflow wrapped into positive debt")
+	}
+	c.FreeAll()
+}
+
+type noopTestClient struct {
+	roots []arena.ObjRef
+}
+
+func (n *noopTestClient) MarkRoots(c *arena.Collector) {
+	for _, r := range n.roots {
+		c.MarkObject(r)
+	}
+}
+func (n *noopTestClient) MarkAtomicRoots(c *arena.Collector)             { n.MarkRoots(c) }
+func (n *noopTestClient) AfterGrayAgain(*arena.Collector)                {}
+func (n *noopTestClient) PreSweep(*arena.Collector)                      {}
+func (n *noopTestClient) AuxBytes(*arena.Arena, arena.ObjRef) int64      { return 0 }
+func (n *noopTestClient) Traverse(*arena.Collector, arena.ObjRef) int64  { return 1 }
+func (n *noopTestClient) TraverseEphemeron(*arena.Collector, arena.ObjRef, int) bool {
+	return false
+}
+func (n *noopTestClient) ClearByKeys(*arena.Collector, arena.ObjRef)   {}
+func (n *noopTestClient) ClearByValues(*arena.Collector, arena.ObjRef) {}
+func (n *noopTestClient) IsThread(arena.ObjRef) bool                   { return false }
+func (n *noopTestClient) IsOpenUpval(arena.ObjRef) bool                { return false }
+func (n *noopTestClient) MarkLeaf(*arena.Collector, arena.ObjRef) bool { return false }
+func (n *noopTestClient) FreeObject(a *arena.Arena, ref arena.ObjRef)  { a.Free(ref) }
+func (n *noopTestClient) RunFinalizer(*arena.Collector, arena.ObjRef)  {}
+func (n *noopTestClient) CanRunFinalizer() bool                        { return true }
+func (n *noopTestClient) CheckSizes(*arena.Collector)                  {}
+func (n *noopTestClient) CancelCheck() error                           { return nil }
+
+func TestCollectorInitClientZeroAllocAndForEachAllGC(t *testing.T) {
+	a := arena.New()
+	client := &noopTestClient{}
+	var c arena.Collector
+
+	allocs := testing.AllocsPerRun(100, func() {
+		c.InitClient(a, client)
+	})
+	if allocs != 0 {
+		t.Fatalf("InitClient allocated %.1f times, want 0", allocs)
+	}
+
+	r1, err := c.Alloc(16, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := c.Alloc(16, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.roots = []arena.ObjRef{r1}
+
+	var visited []arena.ObjRef
+	c.ForEachAllGC(func(ref arena.ObjRef) {
+		visited = append(visited, ref)
+	})
+	if len(visited) != 2 || visited[0] != r2 || visited[1] != r1 {
+		t.Fatalf("ForEachAllGC visited %v, want [%d %d]", visited, r2, r1)
+	}
+
+	c.Full(false)
+	visited = visited[:0]
+	c.ForEachAllGC(func(ref arena.ObjRef) {
+		visited = append(visited, ref)
+	})
+	if len(visited) != 1 || visited[0] != r1 {
+		t.Fatalf("after GC ForEachAllGC visited %v, want [%d]", visited, r1)
+	}
+
+	c.FreeAll()
+	c.ReleaseWorklists()
 }

@@ -42,20 +42,6 @@ func (s *State) gcNeedsStep() bool { return s.collector.NeedsStep() }
 func (s *State) recordNewTableAlloc(_ int64, _ int)      {}
 func (s *State) noteShapeMetaKeyWrite(_ *Table, _ *LuaString) {}
 
-func (s *State) checkPreallocMem(delta int64) error {
-	if s.memLimit > 0 {
-		return s.checkMem(delta)
-	}
-	return nil
-}
-
-func (s *State) checkPreallocMemWithRoots(delta int64, r1, r2, r3 Value) error {
-	if s.memLimit > 0 {
-		return s.checkMemWithRoots(delta, r1, r2, r3)
-	}
-	return nil
-}
-
 func (s *State) tableCreateCheckBytes(nseq, nrec int64) int64 {
 	checkBytes := tablePreallocBytes(nseq, nrec)
 	if OptimizeEnabled && nseq > 0 {
@@ -216,7 +202,7 @@ func (s *State) barrierObjRef(parent, child arena.ObjRef) {
 
 func (s *State) setClosedUpvalVal(uv *Upvalue, val Value) {
 	uv.closed = val
-	if val.tag >= tagFirstGC && uv.hdr.Mark&arena.MarkBlack != 0 {
+	if val.IsGCObject() && uv.hdr.Mark&arena.MarkBlack != 0 {
 		s.barrierObjRef(uv.self, val.Ref())
 	}
 }
@@ -226,7 +212,7 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 	subAP := s.asProto(subRef)
 	sbp := s.protos[subAP.protoIdx]
 	sub := sbp.proto
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		estBytes := int64(32 + len(sub.Upvalues)*56)
 		if err := s.checkMem(estBytes); err != nil {
 			return nil, 0, err
@@ -306,18 +292,20 @@ func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
 	}
 	n := s.nativeUpvalCount(fn)
 	sidx := fn.staticNativeIdx()
-	if s.immUpvalTokens == nil {
-		s.immUpvalTokens = make(map[uint32][]uint64)
+	ext := s.ensureExt()
+	if ext.immUpvalTokens == nil {
+		ext.immUpvalTokens = make(map[uint32][]uint64)
 	}
-	ids := s.immUpvalTokens[sidx]
+	ids := ext.immUpvalTokens[sidx]
 	if len(ids) < n {
 		grown := make([]uint64, n)
 		copy(grown, ids)
 		ids = grown
-		s.immUpvalTokens[sidx] = ids
+		ext.immUpvalTokens[sidx] = ids
 	}
 	if ids[idx] == 0 {
-		ids[idx] = globalUpvalTokenID.Add(1)
+		s.nextUpvalToken++
+		ids[idx] = s.nextUpvalToken
 	}
 	return ids[idx], nil
 }
@@ -437,7 +425,7 @@ func (s *State) transitionShapeFor(oldSh *Shape, key *LuaString, tblVal, val Val
 }
 
 func (s *State) checkShapeSlotMem(t *Table, next *Shape, key *LuaString, val Value) error {
-	if s.memLimit > 0 && t.slotsLen == t.slotsCap {
+	if s.memCtrl && t.slotsLen == t.slotsCap {
 		if delta := t.slotsGrowthDelta(s); delta > 0 {
 			prevPinned := s.pinnedShapeRef
 			s.pinnedShapeRef = next.self

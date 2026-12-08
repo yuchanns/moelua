@@ -130,7 +130,7 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 	t.Run("direct_op_tbc_growth_oom", func(t *testing.T) {
 		s2 := NewState()
 		defer s2.Close()
-		s2.SetGlobal("tighten", s2.allocStaticNative(&NativeFunc{
+		s2.SetGlobal("tighten", s2.NativeValue(&NativeFunc{
 			Name: "tighten",
 			Fn: func(st *State, _ []Value) ([]Value, error) {
 				st.CollectFull()
@@ -138,7 +138,7 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 				return nil, nil
 			},
 		}))
-		s2.SetGlobal("relax", s2.allocStaticNative(&NativeFunc{
+		s2.SetGlobal("relax", s2.NativeValue(&NativeFunc{
 			Name: "relax",
 			Fn: func(st *State, _ []Value) ([]Value, error) {
 				st.SetMemoryLimit(0)
@@ -199,7 +199,7 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 			}
 		}
 		defer th.popSyncCloseErr(s2, 0)
-		s2.SetGlobal("tighten_sync", s2.allocStaticNative(&NativeFunc{
+		s2.SetGlobal("tighten_sync", s2.NativeValue(&NativeFunc{
 			Name: "tighten_sync",
 			Fn: func(st *State, _ []Value) ([]Value, error) {
 				st.CollectFull()
@@ -207,7 +207,7 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 				return nil, nil
 			},
 		}))
-		s2.SetGlobal("relax_sync", s2.allocStaticNative(&NativeFunc{
+		s2.SetGlobal("relax_sync", s2.NativeValue(&NativeFunc{
 			Name: "relax_sync",
 			Fn: func(st *State, _ []Value) ([]Value, error) {
 				st.SetMemoryLimit(0)

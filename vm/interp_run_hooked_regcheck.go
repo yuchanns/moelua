@@ -196,7 +196,7 @@ reloadFrame:
 			goto slowFinish
 
 		case bytecode.OP_NEWTABLE:
-			if OptimizeEnabled && !s.gcNeedsStep() && s.memLimit == 0 && !w.K() && w.VC() == 0 && w.VB() <= 2 {
+			if OptimizeEnabled && !s.gcNeedsStep() && !s.memCtrl && !w.K() && w.VC() == 0 && w.VB() <= 2 {
 				if t := s.newSmallRecordTable(); t != nil {
 					regs[a] = TableValue(t)
 					pc++
@@ -572,7 +572,7 @@ reloadFrame:
 					continue
 				}
 			} else if rb.IsString() {
-				regs[a].SetInt(int64(s.asString(rb).Len))
+				regs[a].SetInt(int64(s.strLen(s.asString(rb))))
 				continue
 			}
 			goto cold
@@ -779,8 +779,10 @@ reloadFrame:
 					need := newBase + int(bp.maxStack) + stackSlack
 					if need <= th.stackSize() {
 						nparams := int(bp.numParams)
-						if nargs < nparams {
-							fillNil(ev.stack[newBase+nargs : newBase+nparams])
+						maxStack := int(bp.maxStack)
+						clearFrom := min(nargs, nparams)
+						if clearFrom < maxStack {
+							fillNil(ev.stack[newBase+clearFrom : newBase+maxStack])
 						}
 						ev.frames[ev.ci].pc = pc
 						newCI := th.nframe
@@ -799,7 +801,9 @@ reloadFrame:
 						if newCI+1 > th.highFrames {
 							th.highFrames = newCI + 1
 						}
-						if frameEnd := newBase + int(bp.maxStack); frameEnd > th.highStack {
+						frameEnd := newBase + maxStack
+						th.top = frameEnd
+						if frameEnd > th.highStack {
 							th.highStack = frameEnd
 						}
 						ev.ci = newCI

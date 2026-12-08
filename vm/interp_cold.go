@@ -40,6 +40,17 @@ func (s *State) catchSlow(th *Thread, ev *frameEnv, pushed bool, err error) (boo
 // Outlined out of (*State).run so reloadFrame stays a single fast branch.
 //
 //go:noinline
+func (s *State) restoreCallerTop(th *Thread, frames []callFrame) {
+	if cf := &frames[th.nframe-1]; cf.kind == frameLua && cf.finish == finishNone {
+		th.top = s.luaFrameEnd(cf)
+	}
+}
+
+// luaFrameEnd returns the first stack slot past a Lua frame's register window.
+func (s *State) luaFrameEnd(cf *callFrame) int {
+	return cf.base + int(s.boundProtoOf(s.frameClosure(cf)).maxStack)
+}
+
 func (s *State) prepareLuaFrame(th *Thread, entryDepth int) (bool, error) {
 	for th.nframe > entryDepth {
 		cf := &th.framesSlice(s.arena)[th.nframe-1]
@@ -845,22 +856,14 @@ func (s *State) selfSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instructi
 	return s.getFieldSlow(th, ev, ipc, w, regs)
 }
 
+const maxTagLoop = 2000 // MAXTAGLOOP (lvm.c:50)
+
 func (s *State) walkIndexChainOrFn(orig *Table, key *LuaString) (val Value, fnTM Value, fnObj Value, cacheable bool, err error) {
 	cur := TableValue(orig)
-	for loop := 0; loop < 2000; loop++ {
+	for range maxTagLoop {
 		var tm Value
 		if cur.IsTable() {
 			t := s.asTable(cur)
-			if loop > 0 {
-				t.markProto(s)
-				if herr := s.ensureLookupStrKeyHash(t, key); herr != nil {
-					return NilValue(), NilValue(), NilValue(), false, herr
-				}
-				v := t.RawGetStr(s, key)
-				if !v.IsNil() {
-					return v, NilValue(), NilValue(), true, nil
-				}
-			}
 			if !t.hasMeta() {
 				return NilValue(), NilValue(), NilValue(), true, nil
 			}
@@ -883,6 +886,16 @@ func (s *State) walkIndexChainOrFn(orig *Table, key *LuaString) (val Value, fnTM
 			return NilValue(), tm, cur, false, nil
 		}
 		cur = tm
+		if cur.IsTable() {
+			t := s.asTable(cur)
+			t.markProto(s)
+			if herr := s.ensureLookupStrKeyHash(t, key); herr != nil {
+				return NilValue(), NilValue(), NilValue(), false, herr
+			}
+			if v := t.RawGetStr(s, key); !v.IsNil() {
+				return v, NilValue(), NilValue(), true, nil
+			}
+		}
 	}
 	return NilValue(), NilValue(), NilValue(), false, fmt.Errorf("'__index' chain too long; possible loop")
 }
@@ -928,7 +941,7 @@ func (s *State) setFieldSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 						t.tmFlags = 0
 					}
 					if t.isProto() {
-						if key == s.intern.tms[TMIndex] || key == s.intern.tms[TMNewIndex] {
+						if key == s.intern.tm(TMIndex) || key == s.intern.tm(TMNewIndex) {
 							if val.IsTable() {
 								s.asTable(val).markProto(s)
 							}
@@ -964,7 +977,7 @@ func (s *State) setFieldSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 						t.tmFlags = 0
 					}
 					if t.isProto() {
-						if key == s.intern.tms[TMIndex] || key == s.intern.tms[TMNewIndex] {
+						if key == s.intern.tm(TMIndex) || key == s.intern.tm(TMNewIndex) {
 							if val.IsTable() {
 								s.asTable(val).markProto(s)
 							}
@@ -1117,20 +1130,10 @@ func (s *State) indexVarInfo(th *Thread, ev *frameEnv) string {
 
 func (s *State) finishGetYieldable(th *Thread, ev *frameEnv, obj, key Value, dstReg uint8) (bool, error) {
 	cur := obj
-	for loop := 0; loop < 2000; loop++ {
+	for loop := range maxTagLoop {
 		var tm Value
 		if cur.IsTable() {
 			t := s.asTable(cur)
-			if loop > 0 {
-				if err := s.ensureLookupKeyHash(t, key); err != nil {
-					return false, err
-				}
-				v := t.RawGet(s, key)
-				if !v.IsNil() {
-					th.stackSlice(s.arena)[ev.base+int(dstReg)] = v
-					return false, nil
-				}
-			}
 			tm = s.getTM(t.Metatable(s), TMIndex)
 			if tm.IsNil() {
 				th.stackSlice(s.arena)[ev.base+int(dstReg)] = NilValue()
@@ -1150,24 +1153,26 @@ func (s *State) finishGetYieldable(th *Thread, ev *frameEnv, obj, key Value, dst
 			return s.pushMetamethodFrame(th, ev, tm, []Value{cur, key}, finishSetReg, dstReg, false)
 		}
 		cur = tm
+		if cur.IsTable() {
+			t := s.asTable(cur)
+			if err := s.ensureLookupKeyHash(t, key); err != nil {
+				return false, err
+			}
+			if v := t.RawGet(s, key); !v.IsNil() {
+				th.stackSlice(s.arena)[ev.base+int(dstReg)] = v
+				return false, nil
+			}
+		}
 	}
 	return false, fmt.Errorf("'__index' chain too long; possible loop")
 }
 
 func (s *State) finishSetYieldable(th *Thread, ev *frameEnv, obj, key, val Value) (bool, error) {
 	cur := obj
-	for loop := 0; loop < 2000; loop++ {
+	for loop := range maxTagLoop {
 		var tm Value
 		if cur.IsTable() {
 			t := s.asTable(cur)
-			if loop > 0 {
-				if err := s.ensureLookupKeyHash(t, key); err != nil {
-					return false, err
-				}
-				if !t.RawGet(s, key).IsNil() {
-					return false, t.RawSet(s, key, val)
-				}
-			}
 			tm = s.getTM(t.Metatable(s), TMNewIndex)
 			if tm.IsNil() {
 				return false, t.RawSet(s, key, val)
@@ -1186,25 +1191,25 @@ func (s *State) finishSetYieldable(th *Thread, ev *frameEnv, obj, key, val Value
 			return s.pushMetamethodFrame(th, ev, tm, []Value{cur, key, val}, finishSetDrop, 0, false)
 		}
 		cur = tm
+		if cur.IsTable() {
+			t := s.asTable(cur)
+			if err := s.ensureLookupKeyHash(t, key); err != nil {
+				return false, err
+			}
+			if !t.RawGet(s, key).IsNil() {
+				return false, t.RawSet(s, key, val)
+			}
+		}
 	}
 	return false, fmt.Errorf("'__newindex' chain too long; possible loop")
 }
 
 func (s *State) finishGet(obj, key Value) (Value, error) {
 	cur := obj
-	for loop := 0; loop < 2000; loop++ {
+	for range maxTagLoop {
 		var tm Value
 		if cur.IsTable() {
 			t := s.asTable(cur)
-			if loop > 0 {
-				if err := s.ensureLookupKeyHash(t, key); err != nil {
-					return NilValue(), err
-				}
-				v := t.RawGet(s, key)
-				if !v.IsNil() {
-					return v, nil
-				}
-			}
 			tm = s.getTM(t.Metatable(s), TMIndex)
 			if tm.IsNil() {
 				return NilValue(), nil
@@ -1215,18 +1220,26 @@ func (s *State) finishGet(obj, key Value) (Value, error) {
 				return NilValue(), fmt.Errorf("attempt to index a %s value", s.objTypeName(cur))
 			}
 		}
-		if !tm.IsFunction() {
-			cur = tm
-			continue
+		if tm.IsFunction() {
+			res, err := s.Call(tm, cur, key)
+			if err != nil {
+				return NilValue(), err
+			}
+			if len(res) == 0 {
+				return NilValue(), nil
+			}
+			return res[0], nil
 		}
-		res, err := s.Call(tm, cur, key)
-		if err != nil {
-			return NilValue(), err
+		cur = tm
+		if cur.IsTable() {
+			t := s.asTable(cur)
+			if err := s.ensureLookupKeyHash(t, key); err != nil {
+				return NilValue(), err
+			}
+			if v := t.RawGet(s, key); !v.IsNil() {
+				return v, nil
+			}
 		}
-		if len(res) == 0 {
-			return NilValue(), nil
-		}
-		return res[0], nil
 	}
 	return NilValue(), fmt.Errorf("'__index' chain too long; possible loop")
 }
@@ -2448,7 +2461,7 @@ func (s *State) strToNumForLoop(v Value) (Value, error) {
 	if !v.IsString() {
 		return v, nil
 	}
-	iv, fv, isInt, ok, err := s.strToNum(s.asString(v).Str())
+	iv, fv, isInt, ok, err := s.strToNum(s.strOf(v))
 	if err != nil {
 		return NilValue(), err
 	}
@@ -2946,6 +2959,10 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_LEN:
 		rb := regs[uint8(w>>bytecode.PosB)]
+		if rb.IsString() {
+			regs[a].SetInt(int64(s.strLen(s.asString(rb))))
+			return coldContinue, pc, nil
+		}
 		tm := s.getTMByObj(rb, TMLen)
 		if tm.IsNil() {
 			if rb.IsTable() {
@@ -3682,6 +3699,13 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, err
 		}
 		th.nframe--
+		if nres >= 0 && th.nframe > entryDepth {
+			if callerCF := &th.framesSlice(s.arena)[th.nframe-1]; callerCF.kind == frameLua && callerCF.finish == finishNone {
+				if end := s.luaFrameEnd(callerCF); th.top < end {
+					th.top = end
+				}
+			}
+		}
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(th.top)
 			if s.abortErr != nil {
@@ -3774,6 +3798,13 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				fillNil(st[funcIdx+cp : funcIdx+nres])
 			}
 			th.top = funcIdx + nres
+			if th.nframe > entryDepth {
+				if callerCF := &th.framesSlice(s.arena)[th.nframe-1]; callerCF.kind == frameLua && callerCF.finish == finishNone {
+					if end := s.luaFrameEnd(callerCF); th.top < end {
+						th.top = end
+					}
+				}
+			}
 		}
 		if th.nframe <= entryDepth {
 			return coldReturn, 0, nil
@@ -3808,6 +3839,11 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			if s.memExceeded {
 				s.memExceeded = false
 				return coldContinue, pc, s.memError()
+			}
+		}
+		if w.VB() == 0 {
+			if end := ev.base + int(ev.bp.maxStack); th.top < end {
+				th.top = end
 			}
 		}
 		return coldContinue, pc, nil
@@ -3845,7 +3881,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		nextra := nactual - nparams
 		if p.Flag&bytecode.PFVarargTable != 0 {
-			if err := s.checkPreallocMem(tablePreallocBytes(int64(nextra), 1)); err != nil {
+			if err := s.checkMem(tablePreallocBytes(int64(nextra), 1)); err != nil {
 				return coldContinue, pc, err
 			}
 			vt := s.NewTable(nextra, 1)
@@ -4050,7 +4086,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			} else {
 				regs[a] = NilValue()
 			}
-		} else if rc.IsString() && s.asString(rc).Str() == "n" {
+		} else if rc.IsString() && s.strOf(rc) == "n" {
 			regs[a] = IntValue(int64(cf.nextraargs))
 		} else {
 			regs[a] = NilValue()
@@ -4061,7 +4097,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		if !regs[a].IsNil() {
 			bx := w.Bx()
 			if bx > 0 && bx-1 < len(ev.consts) && ev.consts[bx-1].IsString() {
-				return coldContinue, pc, fmt.Errorf("global '%s' already defined", s.asString(ev.consts[bx-1]).Str())
+				return coldContinue, pc, fmt.Errorf("global '%s' already defined", s.strOf(ev.consts[bx-1]))
 			}
 			return coldContinue, pc, fmt.Errorf("global '?' already defined")
 		}
@@ -4090,7 +4126,7 @@ func (s *State) objTypeName(v Value) string {
 	}
 	if mt := s.getMetatableOf(v); mt != nil {
 		if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
-			return s.asString(nm).Str()
+			return s.strOf(nm)
 		}
 	}
 	return v.TypeName()
@@ -4206,7 +4242,7 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 	for i := 0; i < n; i++ {
 		v := st[start+i]
 		if v.IsString() {
-			totalLen += len(s.asString(v).Str())
+			totalLen += len(s.strOf(v))
 		} else if v.IsNumber() {
 			ns := s.FormatValue(v)
 			totalLen += len(ns)
@@ -4217,8 +4253,8 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 		}
 	}
 	if allSimple {
-		if totalLen > (1<<30) || (s.memLimit > 0 && int64(totalLen)+48 > s.memLimit-s.MemoryUsage()) {
-			if err := s.checkMem(int64(totalLen) + 48); err != nil {
+		if s.memCtrl {
+			if err := s.checkMem(stringAllocBytes(int64(totalLen))); err != nil {
 				return false, err
 			}
 			st = th.stackSlice(s.arena)
@@ -4241,7 +4277,7 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 			v := st[start+i]
 			var part string
 			if v.IsString() {
-				part = s.asString(v).Str()
+				part = s.strOf(v)
 			} else {
 				part = numStrs[ni]
 				ni++
@@ -4277,8 +4313,8 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur int) (bool, err
 		if (lhs.IsString() || lhs.IsNumber()) && (rhs.IsString() || rhs.IsNumber()) {
 			ls, rs := s.FormatValue(lhs), s.FormatValue(rhs)
 			totalLen := len(ls) + len(rs)
-			if s.memLimit > 0 {
-				if err := s.checkMem(int64(totalLen) + 48); err != nil {
+			if s.memCtrl {
+				if err := s.checkMem(stringAllocBytes(int64(totalLen))); err != nil {
 					return false, err
 				}
 			}

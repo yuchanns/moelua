@@ -2,138 +2,158 @@ package vm
 
 import (
 	"cmp"
-	"crypto/rand"
-	"encoding/binary"
 	"fmt"
 	"math"
 	"math/bits"
+	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
-	"unsafe"
+
+	"github.com/yuchanns/moelua/internal/luastdlib"
 )
 
 func (s *State) registerFunc(tbl *Table, name string, intr uint8, fn func(*State, []Value) ([]Value, error)) *NativeFunc {
 	if s.memExceeded {
 		return nil
 	}
-	val := s.allocStaticNative(&NativeFunc{Name: name, Fn: fn, Intrinsic: intr})
+	nf := &NativeFunc{Name: name, Fn: fn, Intrinsic: intr, Collectable: true}
+	val := s.NativeValue(nf)
 	tbl.RawSetStr(s, s.intern.Intern(name), val)
-	return s.asNative(val)
+	return nf
 }
 
 func (s *State) initStdlib() {
 	s.OpenLibs(LibAll)
 }
 
+func strArithToNum(st *State, v Value) (Value, bool, error) {
+	if v.IsNumber() {
+		return v, true, nil
+	}
+	if !v.IsString() {
+		return NilValue(), false, nil
+	}
+	res, err := nativeToNumber(st, []Value{v})
+	if err != nil {
+		return NilValue(), false, err
+	}
+	if len(res) == 0 || res[0].IsNil() {
+		return NilValue(), false, nil
+	}
+	return res[0], true, nil
+}
+
+func makeStrBinArith(tm TM, op string, iop func(int64, int64) (int64, error), fop func(float64, float64) float64, floatOnly bool) func(*State, []Value) ([]Value, error) {
+	return func(st *State, args []Value) ([]Value, error) {
+		if len(args) < 2 {
+			return nil, fmt.Errorf("attempt to %s", op)
+		}
+		n1, ok1, err1 := strArithToNum(st, args[0])
+		if err1 != nil {
+			return nil, err1
+		}
+		n2, ok2, err2 := strArithToNum(st, args[1])
+		if err2 != nil {
+			return nil, err2
+		}
+		if !ok1 || !ok2 {
+			// Per Lua 5.5 lstrlib.c:trymt — if the 2nd operand is NOT a string and has the metamethod, call it!
+			if !args[1].IsString() {
+				if other := st.getTMByObj(args[1], tm); !other.IsNil() {
+					return st.Call(other, args[0], args[1])
+				}
+			}
+			return nil, fmt.Errorf("attempt to %s a '%s' with a '%s'", op, args[0].TypeName(), args[1].TypeName())
+		}
+		if !floatOnly && BothInt(n1, n2) {
+			r, err := iop(n1.Int(), n2.Int())
+			if err != nil {
+				return nil, err
+			}
+			return []Value{IntValue(r)}, nil
+		}
+		f1, _ := n1.ToFloat()
+		f2, _ := n2.ToFloat()
+		return []Value{FloatValue(fop(f1, f2))}, nil
+	}
+}
+
+func nativeStrUnm(st *State, args []Value) ([]Value, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("attempt to negate a 'nil' value")
+	}
+	n, ok, err := strArithToNum(st, args[0])
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("attempt to negate a '%s' value", args[0].TypeName())
+	}
+	if n.IsInt() {
+		return []Value{IntValue(-n.Int())}, nil
+	}
+	return []Value{FloatValue(-n.Float())}, nil
+}
+
 // initStringArithMetamethods installs Lua 5.4/5.5 string-to-number arithmetic metamethods
 // on the string metatable (stateless so they are safe in the frozen stdlib template).
 func (s *State) initStringArithMetamethods(mt *Table) {
-	strToNum := func(st *State, v Value) (Value, bool, error) {
-		if v.IsNumber() {
-			return v, true, nil
-		}
-		if !v.IsString() {
-			return NilValue(), false, nil
-		}
-		res, err := nativeToNumber(st, []Value{v})
-		if err != nil {
-			return NilValue(), false, err
-		}
-		if len(res) == 0 || res[0].IsNil() {
-			return NilValue(), false, nil
-		}
-		return res[0], true, nil
-	}
-	binArith := func(tm TM, op string, iop func(int64, int64) (int64, error), fop func(float64, float64) float64, floatOnly bool) func(*State, []Value) ([]Value, error) {
-		return func(st *State, args []Value) ([]Value, error) {
-			if len(args) < 2 {
-				return nil, fmt.Errorf("attempt to %s", op)
-			}
-			n1, ok1, err1 := strToNum(st, args[0])
-			if err1 != nil {
-				return nil, err1
-			}
-			n2, ok2, err2 := strToNum(st, args[1])
-			if err2 != nil {
-				return nil, err2
-			}
-			if !ok1 || !ok2 {
-				// Per Lua 5.5 lstrlib.c:trymt — if the 2nd operand is NOT a string and has the metamethod, call it!
-				if !args[1].IsString() {
-					if other := st.getTMByObj(args[1], tm); !other.IsNil() {
-						return st.Call(other, args[0], args[1])
-					}
-				}
-				return nil, fmt.Errorf("attempt to %s a '%s' with a '%s'", op, args[0].TypeName(), args[1].TypeName())
-			}
-			if !floatOnly && BothInt(n1, n2) {
-				r, err := iop(n1.Int(), n2.Int())
-				if err != nil {
-					return nil, err
-				}
-				return []Value{IntValue(r)}, nil
-			}
-			f1, _ := n1.ToFloat()
-			f2, _ := n2.ToFloat()
-			return []Value{FloatValue(fop(f1, f2))}, nil
-		}
-	}
-	s.registerFunc(mt, "__add", intrNone, binArith(TMAdd, "add", func(a, b int64) (int64, error) { return a + b, nil }, func(a, b float64) float64 { return a + b }, false))
-	s.registerFunc(mt, "__sub", intrNone, binArith(TMSub, "sub", func(a, b int64) (int64, error) { return a - b, nil }, func(a, b float64) float64 { return a - b }, false))
-	s.registerFunc(mt, "__mul", intrNone, binArith(TMMul, "mul", func(a, b int64) (int64, error) { return a * b, nil }, func(a, b float64) float64 { return a * b }, false))
-	s.registerFunc(mt, "__mod", intrNone, binArith(TMMod, "mod", IntMod, FloatMod, false))
-	s.registerFunc(mt, "__pow", intrNone, binArith(TMPow, "pow", nil, math.Pow, true))
-	s.registerFunc(mt, "__div", intrNone, binArith(TMDiv, "div", nil, func(a, b float64) float64 { return a / b }, true))
-	s.registerFunc(mt, "__idiv", intrNone, binArith(TMIDiv, "idiv", IntDiv, func(a, b float64) float64 { return math.Floor(a / b) }, false))
-	s.registerFunc(mt, "__unm", intrNone, func(st *State, args []Value) ([]Value, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("attempt to negate a 'nil' value")
-		}
-		n, ok, err := strToNum(st, args[0])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("attempt to negate a '%s' value", args[0].TypeName())
-		}
-		if n.IsInt() {
-			return []Value{IntValue(-n.Int())}, nil
-		}
-		return []Value{FloatValue(-n.Float())}, nil
-	})
+	s.registerStdFunc(mt, stdBuiltinStrAdd)
+	s.registerStdFunc(mt, stdBuiltinStrSub)
+	s.registerStdFunc(mt, stdBuiltinStrMul)
+	s.registerStdFunc(mt, stdBuiltinStrMod)
+	s.registerStdFunc(mt, stdBuiltinStrPow)
+	s.registerStdFunc(mt, stdBuiltinStrDiv)
+	s.registerStdFunc(mt, stdBuiltinStrIDiv)
+	s.registerStdFunc(mt, stdBuiltinStrUnm)
 }
 
 func nativePrint(s *State, args []Value) ([]Value, error) {
+	out := s.output()
 	cancelFn := s.nativeCancelFunc()
 	work := 0
 	for i, a := range args {
 		if i > 0 {
-			_, _ = s.out.Write([]byte{'\t'})
+			_, _ = out.Write([]byte{'\t'})
 		}
 		str, err := s.toStringValue(a)
 		if err != nil {
 			return nil, err
 		}
-		if err := writeIOStringWithCancel(s.out, str, cancelFn, &work); err != nil {
+		if err := writeIOStringWithCancel(out, str, cancelFn, &work); err != nil {
 			return nil, err
 		}
 	}
-	_, _ = s.out.Write([]byte{'\n'})
+	_, _ = out.Write([]byte{'\n'})
 	return nil, nil
 }
 
+// callToString runs v's __tostring metamethod as luaL_tolstring does
+// (lauxlib.c:937-941), returning its string or number result; ok is false when
+// v has no __tostring.
+func (s *State) callToString(v Value) (res Value, ok bool, err error) {
+	tm := s.getTMByObj(v, TMToString)
+	if tm.IsNil() {
+		return NilValue(), false, nil
+	}
+	out, err := s.Call(tm, v)
+	if err != nil {
+		return NilValue(), true, err
+	}
+	if len(out) == 0 || (!out[0].IsString() && !out[0].IsNumber()) {
+		return NilValue(), true, fmt.Errorf("'__tostring' must return a string")
+	}
+	return out[0], true, nil
+}
+
 func (s *State) toStringValue(v Value) (string, error) {
-	if tm := s.getTMByObj(v, TMToString); !tm.IsNil() {
-		res, err := s.Call(tm, v)
+	if res, ok, err := s.callToString(v); ok {
 		if err != nil {
 			return "", err
 		}
-		if len(res) > 0 && (res[0].IsString() || res[0].IsNumber()) {
-			return s.FormatValue(res[0]), nil
-		}
-		return "", fmt.Errorf("'__tostring' must return a string")
+		return s.FormatValue(res), nil
 	}
 	// Per Lua 5.5 lauxlib.c:luaL_tolstring, numbers, strings, booleans, and nil always
 	// format as their primitive representation even if their metatable defines __name.
@@ -143,9 +163,9 @@ func (s *State) toStringValue(v Value) (string, error) {
 	if mt := s.getMetatableOf(v); mt != nil {
 		if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
 			if v.IsLightUD() {
-				return s.joinStringsWithCancel(s.asString(nm).Str(), ": ", v.formatLightUDAddr())
+				return s.joinStringsWithCancel(s.strOf(nm), ": ", v.formatLightUDAddr())
 			}
-			return s.joinStringsWithCancel(s.asString(nm).Str(), ": ", fmt.Sprintf("0x%x", s.valueAddr(v)))
+			return s.joinStringsWithCancel(s.strOf(nm), ": ", fmt.Sprintf("0x%x", s.valueAddr(v)))
 		}
 	}
 	return s.FormatValue(v), nil
@@ -218,7 +238,7 @@ func nativeError(s *State, args []Value) ([]Value, error) {
 	}
 	if level > 0 && args[0].IsString() {
 		if where := s.errorWhere(level); where != "" {
-			msg := s.asString(args[0]).Str()
+			msg := s.strOf(args[0])
 			joined, err := s.joinStringsWithCancel(where, msg)
 			if err != nil {
 				return nil, err
@@ -278,7 +298,22 @@ func nativeToString(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'tostring' (value expected)")
 	}
-	if args[0].IsString() && s.getTMByObj(args[0], TMToString).IsNil() {
+	if res, ok, err := s.callToString(args[0]); ok {
+		if err != nil {
+			return nil, err
+		}
+		if res.IsString() {
+			// Return the existing LuaString without re-interning (no spurious OOM
+			// on large cached strings).
+			return []Value{res}, nil
+		}
+		ls, err := s.TryIntern(s.FormatValue(res))
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(ls)}, nil
+	}
+	if args[0].IsString() {
 		return []Value{args[0]}, nil
 	}
 	str, err := s.toStringValue(args[0])
@@ -304,7 +339,7 @@ func nativeToNumber(s *State, args []Value) ([]Value, error) {
 		if !v.IsString() {
 			return []Value{NilValue()}, nil
 		}
-		iv, fv, isInt, ok, err := s.strToNum(s.asString(v).Str())
+		iv, fv, isInt, ok, err := s.strToNum(s.strOf(v))
 		if err != nil {
 			return nil, err
 		}
@@ -334,7 +369,7 @@ func nativeToNumber(s *State, args []Value) ([]Value, error) {
 	if base < 2 || base > 36 {
 		return nil, fmt.Errorf("bad argument #2 to 'tonumber' (base out of range)")
 	}
-	iv, ok, err := s.strToIntBase(s.asString(v).Str(), int(base))
+	iv, ok, err := s.strToIntBase(s.strOf(v), int(base))
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +383,7 @@ func nativeSelect(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'select'")
 	}
-	if args[0].IsString() && strings.HasPrefix(s.asString(args[0]).Str(), "#") {
+	if args[0].IsString() && strings.HasPrefix(s.strOf(args[0]), "#") {
 		return []Value{IntValue(int64(len(args) - 1))}, nil
 	}
 	idx, ok, err := s.coerceInt(args[0])
@@ -428,7 +463,7 @@ func nativeRawLen(s *State, args []Value) ([]Value, error) {
 		return []Value{IntValue(s.asTable(args[0]).Len(s))}, nil
 	}
 	if args[0].IsString() {
-		return []Value{IntValue(int64(s.asString(args[0]).Len))}, nil
+		return []Value{IntValue(int64(s.strLen(s.asString(args[0]))))}, nil
 	}
 	return nil, fmt.Errorf("bad argument #1 to 'rawlen' (table or string expected)")
 }
@@ -516,7 +551,7 @@ func nativePairs(s *State, args []Value) ([]Value, error) {
 		copy(out, res)
 		return out, nil
 	}
-	return []Value{s.NativeValue(s.builtinNext), args[0], NilValue(), NilValue()}, nil
+	return []Value{staticNativeValue(stdBuiltinNext.staticIdx), args[0], NilValue(), NilValue()}, nil
 }
 
 func nativeIPairsIter(s *State, args []Value) ([]Value, error) {
@@ -559,7 +594,7 @@ func nativeIPairs(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'ipairs'")
 	}
-	return []Value{s.NativeValue(s.builtinIPairsIter), args[0], IntValue(0)}, nil
+	return []Value{staticNativeValue(stdBuiltinIPairsIter.staticIdx), args[0], IntValue(0)}, nil
 }
 
 // --- math ---
@@ -899,7 +934,7 @@ func nativeMathToInteger(s *State, args []Value) ([]Value, error) {
 		return []Value{IntValue(i)}, nil
 	}
 	if args[0].IsString() {
-		iv, fv, isInt, ok, err := s.strToNum(s.asString(args[0]).Str())
+		iv, fv, isInt, ok, err := s.strToNum(s.strOf(args[0]))
 		if err != nil {
 			return nil, err
 		}
@@ -1022,29 +1057,8 @@ func nativeMathRandom(s *State, args []Value) ([]Value, error) {
 	}
 }
 
-var (
-	globalRandSalt    uint64
-	globalRandCounter atomic.Uint64
-)
-
-func init() {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err == nil {
-		globalRandSalt = binary.LittleEndian.Uint64(b[:])
-	} else {
-		globalRandSalt = uint64(time.Now().UnixNano()) ^ 0x9e3779b97f4a7c15
-	}
-}
-
-func makeRandomSeed(s *State) uint64 {
-	seq := globalRandCounter.Add(1)
-	x := globalRandSalt ^ uint64(time.Now().UnixNano()) ^ (seq * 0x9e3779b97f4a7c15) ^ uint64(uintptr(unsafe.Pointer(s)))
-	x ^= x >> 30
-	x *= 0xbf58476d1ce4e5b9
-	x ^= x >> 27
-	x *= 0x94d049bb133111eb
-	x ^= x >> 31
-	return x
+func makeRandomSeed(_ *State) uint64 {
+	return rand.Uint64()
 }
 
 func (s *State) seedRNG(x, y uint64) {
@@ -1113,14 +1127,17 @@ func nativeTableCreate(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("bad argument #2 to 'create' (out of range)")
 		}
 	}
-	if nrec > (1<<26) || nseq > (1<<28) {
-		return nil, fmt.Errorf("table overflow")
+	if nrec > maxHashSize || nseq > maxArrSize {
+		return nil, errTableOverflow
 	}
 	checkBytes := s.tableCreateCheckBytes(nseq, nrec)
 	if err := s.checkMem(checkBytes); err != nil {
 		return nil, err
 	}
 	t := s.NewTable(int(nseq), int(nrec))
+	if err := s.ConsumeMemErr(); err != nil {
+		return nil, err
+	}
 	if t == nil {
 		return nil, s.memError()
 	}
@@ -1153,7 +1170,7 @@ func (s *State) checkTab(v Value, what int, argNum int, globalName string) error
 
 func (s *State) tableLen(v Value) (int64, error) {
 	if v.IsString() {
-		return int64(s.asString(v).Len), nil
+		return int64(s.strLen(s.asString(v))), nil
 	}
 	if v.IsTable() {
 		t := s.asTable(v)
@@ -1218,13 +1235,10 @@ func (s *State) tableSetInt(v Value, idx int64, val Value) error {
 	}
 	cur := v
 	key := IntValue(idx)
-	for loop := 0; loop < 2000; loop++ {
+	for range maxTagLoop {
 		var tm Value
 		if cur.IsTable() {
 			t := s.asTable(cur)
-			if loop > 0 && !t.RawGet(s, key).IsNil() {
-				return t.RawSet(s, key, val)
-			}
 			tm = s.getTM(t.Metatable(s), TMNewIndex)
 			if tm.IsNil() {
 				return t.RawSet(s, key, val)
@@ -1240,6 +1254,12 @@ func (s *State) tableSetInt(v Value, idx int64, val Value) error {
 			return err
 		}
 		cur = tm
+		if cur.IsTable() {
+			t := s.asTable(cur)
+			if !t.RawGet(s, key).IsNil() {
+				return t.RawSet(s, key, val)
+			}
+		}
 	}
 	return fmt.Errorf("'__newindex' chain too long; possible loop")
 }
@@ -1510,6 +1530,8 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 	cancelFn := s.nativeCancelFunc()
 	var iterCount int64
 	copyWork := 0
+	bufMem := s.beginTempMem()
+	defer bufMem.release()
 	for k := i; k <= j; k++ {
 		if cancelFn != nil && (iterCount&1023) == 0 {
 			if err := cancelFn(); err != nil {
@@ -1518,8 +1540,8 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		}
 		iterCount++
 		if k > i && sep != "" {
-			if s.memLimit > 0 {
-				if err := s.checkMem(int64(sb.Len()) + int64(len(sep)) + 48); err != nil {
+			if s.memCtrl {
+				if err := bufMem.check(int64(sb.Len()+len(sep)), stringAllocOverhead); err != nil {
 					return nil, err
 				}
 			}
@@ -1531,6 +1553,9 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		if rawFast {
 			v = t.RawGetInt(s, k)
 		} else {
+			if s.memCtrl {
+				bufMem.track(int64(sb.Len()))
+			}
 			var err error
 			v, err = s.tableGetInt(args[0], k)
 			if err != nil {
@@ -1540,25 +1565,43 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		if !v.IsString() && !v.IsNumber() {
 			return nil, fmt.Errorf("invalid value (%s) at index %d in table for 'concat'", v.TypeName(), k)
 		}
-		piece := s.FormatValue(v)
-		if s.memLimit > 0 {
-			if err := s.checkMem(int64(sb.Len()) + int64(len(piece)) + 48); err != nil {
+		var piece string
+		if v.IsString() {
+			piece = s.strOf(v)
+		} else {
+			piece = s.FormatValue(v)
+		}
+		if s.memCtrl && v.IsString() {
+			mark := s.PinTempMark()
+			s.PinTemp(v)
+			err := bufMem.check(int64(sb.Len()+len(piece)), stringAllocOverhead)
+			if err == nil {
+				err = writeStringWithCancel(&sb, piece, cancelFn, &copyWork)
+			}
+			s.UnpinTemp(mark)
+			if err != nil {
 				return nil, err
 			}
-		}
-		if err := writeStringWithCancel(&sb, piece, cancelFn, &copyWork); err != nil {
-			return nil, err
+		} else {
+			if s.memCtrl {
+				if err := bufMem.check(int64(sb.Len()+len(piece)), stringAllocOverhead); err != nil {
+					return nil, err
+				}
+			}
+			if err := writeStringWithCancel(&sb, piece, cancelFn, &copyWork); err != nil {
+				return nil, err
+			}
 		}
 		if k == math.MaxInt64 {
 			break
 		}
 	}
-	outStr := sb.String()
-	ls, err := s.TryIntern(outStr)
+	bufMem.release()
+	v, err := s.tryBufferString(sb.String())
 	if err != nil {
 		return nil, err
 	}
-	return []Value{StringValue(ls)}, nil
+	return []Value{v}, nil
 }
 
 func nativeTableMove(s *State, args []Value) ([]Value, error) {
@@ -1702,11 +1745,20 @@ func nativeTableMove(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeTablePack(s *State, args []Value) ([]Value, error) {
-	if err := s.checkPreallocMem(tablePreallocBytes(int64(len(args)), 1)); err != nil {
+	if err := s.checkMem(tablePreallocBytes(int64(len(args)), 1)); err != nil {
 		return nil, err
 	}
 	cancelFn := s.nativeCancelFunc()
 	t := s.NewTable(len(args), 1)
+	if err := s.ConsumeMemErr(); err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, s.memError()
+	}
+	mark := s.PinTempMark()
+	s.PinTemp(TableValue(t))
+	defer s.UnpinTemp(mark)
 	for i, a := range args {
 		if cancelFn != nil && ((i+1)&1023) == 0 {
 			if err := cancelFn(); err != nil {
@@ -1778,7 +1830,7 @@ func nativeTableUnpack(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("too many results to unpack")
 	}
 	n := int(un) + 1
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		if err := s.checkMem(int64(n) * 16); err != nil {
 			return nil, err
 		}
@@ -2337,7 +2389,7 @@ func nativeStringByte(s *State, args []Value) ([]Value, error) {
 	}
 	var str string
 	if args[0].IsString() {
-		str = s.asString(args[0]).Str()
+		str = s.strOf(args[0])
 	} else if args[0].IsNumber() {
 		str = s.FormatValue(args[0])
 	} else {
@@ -2393,7 +2445,7 @@ func nativeStringByte(s *State, args []Value) ([]Value, error) {
 	if count > 1_000_000 {
 		return nil, fmt.Errorf("string slice too long")
 	}
-	if s.memLimit > 0 {
+	if s.memCtrl {
 		if err := s.checkMem(count * 16); err != nil {
 			return nil, err
 		}
@@ -2439,8 +2491,8 @@ func nativeStringChar(s *State, args []Value) ([]Value, error) {
 	}
 	cancelFn := s.nativeCancelFunc()
 	if cancelFn != nil {
-		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(args)) + 48); err != nil {
+		if s.memCtrl {
+			if err := s.checkMem(stringAllocBytes(int64(len(args)))); err != nil {
 				return nil, err
 			}
 		}
@@ -2457,14 +2509,14 @@ func nativeStringChar(s *State, args []Value) ([]Value, error) {
 			}
 			buf = append(buf, b)
 		}
-		ls, err := s.TryIntern(string(buf))
+		v, err := s.tryBufferBytes(buf)
 		if err != nil {
 			return nil, err
 		}
-		return []Value{StringValue(ls)}, nil
+		return []Value{v}, nil
 	}
-	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(args)) + 48); err != nil {
+	if s.memCtrl {
+		if err := s.checkMem(stringAllocBytes(int64(len(args)))); err != nil {
 			return nil, err
 		}
 	}
@@ -2476,11 +2528,11 @@ func nativeStringChar(s *State, args []Value) ([]Value, error) {
 		}
 		buf[i] = b
 	}
-	ls, err := s.TryIntern(string(buf))
+	v, err := s.tryBufferBytes(buf)
 	if err != nil {
 		return nil, err
 	}
-	return []Value{StringValue(ls)}, nil
+	return []Value{v}, nil
 }
 
 // badArgErr mirrors Lua 5.5 lauxlib.c:luaL_argerror: resolves the callee name from the
@@ -2517,7 +2569,7 @@ func nativeStringSub(s *State, args []Value) ([]Value, error) {
 	}
 	var str string
 	if args[0].IsString() {
-		str = s.asString(args[0]).Str()
+		str = s.strOf(args[0])
 	} else if args[0].IsNumber() {
 		str = s.FormatValue(args[0])
 	} else {
@@ -2570,8 +2622,8 @@ func nativeStringSub(s *State, args []Value) ([]Value, error) {
 		return []Value{args[0]}, nil
 	}
 	if len(sub) > maxShortStringLen && len(sub) < len(str) {
-		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(sub)) + 48); err != nil {
+		if s.memCtrl {
+			if err := s.checkMem(stringAllocBytes(int64(len(sub)))); err != nil {
 				return nil, err
 			}
 		}
@@ -2598,7 +2650,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 	}
 	var str string
 	if args[0].IsString() {
-		str = s.asString(args[0]).Str()
+		str = s.strOf(args[0])
 	} else if args[0].IsNumber() {
 		str = s.FormatValue(args[0])
 	} else {
@@ -2620,7 +2672,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 	sep := ""
 	if len(args) >= 3 && !args[2].IsNil() {
 		if args[2].IsString() {
-			sep = s.asString(args[2]).Str()
+			sep = s.strOf(args[2])
 		} else if args[2].IsNumber() {
 			sep = s.FormatValue(args[2])
 		} else {
@@ -2630,274 +2682,241 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 	if n <= 0 {
 		return []Value{StringValue(s.intern.Intern(""))}, nil
 	}
-	const maxRepSize = 1 << 30 // 1 GiB guard matching checkMem hardSingleAllocLimit
 	l := int64(len(str))
 	ls := int64(len(sep))
 	if l == 0 && ls == 0 {
 		return []Value{StringValue(s.intern.Intern(""))}, nil
 	}
 	cancelFn := s.nativeCancelFunc()
-	if l+ls > 0 {
-		if n > maxRepSize || (l > 0 && n > maxRepSize/l) || (ls > 0 && n-1 > maxRepSize/ls) || n*l+(n-1)*ls > maxRepSize {
-			return nil, fmt.Errorf("resulting string too large")
+	if l > math.MaxInt64-ls || (l+ls) > math.MaxInt64/n {
+		return nil, luastdlib.ErrStringTooLarge
+	}
+	totalBytes := n*l + (n-1)*ls
+	if totalBytes >= math.MaxInt64-int64(luaStringHeaderSize) {
+		return nil, luastdlib.ErrStringTooLarge
+	}
+	if s.memCtrl {
+		if err := s.checkMem(totalBytes + int64(luaStringHeaderSize)); err != nil {
+			return nil, err
 		}
-		totalBytes := n*l + (n-1)*ls
-		if cancelFn != nil {
-			if s.memLimit > 0 {
-				if err := s.checkMem(totalBytes + 48); err != nil {
+	}
+	if cancelFn != nil {
+		if uint64(totalBytes) > maxGoSliceBytes {
+			return nil, s.memError()
+		}
+		const repPollBytes = 262144
+		if totalBytes <= repPollBytes {
+			if s.ctx != nil {
+				if err := s.ctx.Err(); err != nil {
+					s.abortErr = err
 					return nil, err
 				}
 			}
-			const repPollBytes = 262144
-			if totalBytes <= repPollBytes {
-				if s.ctx != nil {
-					if err := s.ctx.Err(); err != nil {
-						s.abortErr = err
-						return nil, err
-					}
-				}
-				var out string
-				if sep == "" {
-					out = strings.Repeat(str, int(n))
-				} else {
-					var sb strings.Builder
-					sb.Grow(int(totalBytes))
-					for i := int64(0); i < n; i++ {
-						if i > 0 {
-							sb.WriteString(sep)
-						}
-						sb.WriteString(str)
-					}
-					out = sb.String()
-				}
-				interned, err := s.TryIntern(out)
-				if err != nil {
-					return nil, err
-				}
-				return []Value{StringValue(interned)}, nil
-			}
-			var sb strings.Builder
-			var work int64
-			writeChunk := func(chunk string) error {
-				if len(chunk) == 0 {
-					return nil
-				}
-				for off := 0; off < len(chunk); {
-					rem := repPollBytes - int(work&(repPollBytes-1))
-					end := min(off+rem, len(chunk))
-					sb.WriteString(chunk[off:end])
-					work += int64(end - off)
-					off = end
-					if (work & (repPollBytes - 1)) == 0 {
-						if err := cancelFn(); err != nil {
-							return err
-						}
-					}
-				}
-				return nil
-			}
+			var out string
 			if sep == "" {
-				unit := str
-				unitCount := int64(1)
-				for int64(len(unit))*2 <= repPollBytes && unitCount*2 <= n {
-					unit += unit
-					unitCount *= 2
-				}
-				remCount := n
-				for remCount >= unitCount {
-					if err := writeChunk(unit); err != nil {
-						return nil, err
-					}
-					remCount -= unitCount
-				}
-				for remCount > 0 {
-					if err := writeChunk(str); err != nil {
-						return nil, err
-					}
-					remCount--
-				}
+				out = strings.Repeat(str, int(n))
 			} else {
+				var sb strings.Builder
+				sb.Grow(int(totalBytes))
 				for i := int64(0); i < n; i++ {
 					if i > 0 {
-						if err := writeChunk(sep); err != nil {
-							return nil, err
-						}
+						sb.WriteString(sep)
 					}
-					if err := writeChunk(str); err != nil {
-						return nil, err
-					}
+					sb.WriteString(str)
 				}
+				out = sb.String()
 			}
-			interned, err := s.TryIntern(sb.String())
+			v, err := s.tryBufferString(out)
 			if err != nil {
 				return nil, err
 			}
-			return []Value{StringValue(interned)}, nil
+			return []Value{v}, nil
 		}
-		if s.memLimit > 0 {
-			if err := s.checkMem(totalBytes + 48); err != nil {
-				return nil, err
-			}
-		}
-	}
-	var out string
-	if sep == "" {
-		out = strings.Repeat(str, int(n))
-	} else {
 		var sb strings.Builder
-		sb.Grow(int(n)*len(str) + int(n-1)*len(sep))
-		for i := int64(0); i < n; i++ {
-			if i > 0 {
-				sb.WriteString(sep)
+		var work int64
+		writeChunk := func(chunk string) error {
+			if len(chunk) == 0 {
+				return nil
 			}
-			sb.WriteString(str)
+			for off := 0; off < len(chunk); {
+				rem := repPollBytes - int(work&(repPollBytes-1))
+				end := min(off+rem, len(chunk))
+				sb.WriteString(chunk[off:end])
+				work += int64(end - off)
+				off = end
+				if (work & (repPollBytes - 1)) == 0 {
+					if err := cancelFn(); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
 		}
-		out = sb.String()
+		if sep == "" {
+			unit := str
+			unitCount := int64(1)
+			for int64(len(unit))*2 <= repPollBytes && unitCount*2 <= n {
+				unit += unit
+				unitCount *= 2
+			}
+			remCount := n
+			for remCount >= unitCount {
+				if err := writeChunk(unit); err != nil {
+					return nil, err
+				}
+				remCount -= unitCount
+			}
+			for remCount > 0 {
+				if err := writeChunk(str); err != nil {
+					return nil, err
+				}
+				remCount--
+			}
+		} else {
+			for i := int64(0); i < n; i++ {
+				if i > 0 {
+					if err := writeChunk(sep); err != nil {
+						return nil, err
+					}
+				}
+				if err := writeChunk(str); err != nil {
+					return nil, err
+				}
+			}
+		}
+		v, err := s.tryBufferString(sb.String())
+		if err != nil {
+			return nil, err
+		}
+		return []Value{v}, nil
 	}
-	interned, err := s.TryIntern(out)
+	out, ok := tryRepeatString(str, sep, n, totalBytes)
+	if !ok {
+		return nil, s.memError()
+	}
+	v, err := s.tryBufferString(out)
 	if err != nil {
 		return nil, err
 	}
-	return []Value{StringValue(interned)}, nil
+	return []Value{v}, nil
+}
+
+func tryRepeatString(str, sep string, n, totalBytes int64) (out string, ok bool) {
+	if totalBytes < 0 || uint64(totalBytes) > uint64(math.MaxInt) {
+		return "", false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if _, isRuntime := r.(runtime.Error); isRuntime {
+				out = ""
+				ok = false
+				return
+			}
+			panic(r)
+		}
+	}()
+	if sep == "" {
+		return strings.Repeat(str, int(n)), true
+	}
+	var sb strings.Builder
+	sb.Grow(int(totalBytes))
+	for i := int64(0); i < n; i++ {
+		if i > 0 {
+			sb.WriteString(sep)
+		}
+		sb.WriteString(str)
+	}
+	return sb.String(), true
 }
 
 func nativeStringReverse(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return nil, fmt.Errorf("bad argument #1 to 'reverse' (string expected)")
-	}
-	str := s.FormatValue(args[0])
-	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
-		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(str)) + 48); err != nil {
-				return nil, err
-			}
-		}
-		b := make([]byte, 0, min(len(str), 65536))
-		for i := len(str) - 1; i >= 0; i-- {
-			b = append(b, str[i])
-			if (len(b) & 65535) == 0 {
-				if err := cancelFn(); err != nil {
-					return nil, err
-				}
-			}
-		}
-		ls, err := s.TryIntern(string(b))
-		if err != nil {
-			return nil, err
-		}
-		return []Value{StringValue(ls)}, nil
-	}
-	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
-			return nil, err
-		}
-	}
-	b := []byte(str)
-	for i, j := 0, len(b)-1; i < j; i, j = i+1, j-1 {
-		b[i], b[j] = b[j], b[i]
-	}
-	ls, err := s.TryIntern(string(b))
+	str, err := s.stringOpArg(args, "reverse")
 	if err != nil {
 		return nil, err
 	}
-	return []Value{StringValue(ls)}, nil
+	last := len(str) - 1
+	return s.mapStringChunks(str, func(dst []byte, off int) {
+		for i := range dst {
+			dst[i] = str[last-off-i]
+		}
+	})
 }
 
+// nativeStringLower and nativeStringUpper map ASCII only, as the C locale does
+// (Lua 5.5 default).
 func nativeStringLower(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return nil, fmt.Errorf("bad argument #1 to 'lower' (string expected)")
-	}
-	// ASCII-only tolower matching C locale (Lua 5.5 default locale)
-	str := s.FormatValue(args[0])
-	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
-		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(str)) + 48); err != nil {
-				return nil, err
-			}
-		}
-		b := make([]byte, 0, min(len(str), 65536))
-		for i := 0; i < len(str); i++ {
-			c := str[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			b = append(b, c)
-			if ((i + 1) & 65535) == 0 {
-				if err := cancelFn(); err != nil {
-					return nil, err
-				}
-			}
-		}
-		ls, err := s.TryIntern(string(b))
-		if err != nil {
-			return nil, err
-		}
-		return []Value{StringValue(ls)}, nil
-	}
-	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
-			return nil, err
-		}
-	}
-	b := []byte(str)
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] = c + ('a' - 'A')
-		}
-	}
-	ls, err := s.TryIntern(string(b))
+	str, err := s.stringOpArg(args, "lower")
 	if err != nil {
 		return nil, err
 	}
-	return []Value{StringValue(ls)}, nil
+	return s.mapStringChunks(str, func(dst []byte, off int) {
+		for i := range dst {
+			c := str[off+i]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			dst[i] = c
+		}
+	})
 }
 
 func nativeStringUpper(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return nil, fmt.Errorf("bad argument #1 to 'upper' (string expected)")
-	}
-	str := s.FormatValue(args[0])
-	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
-		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(str)) + 48); err != nil {
-				return nil, err
-			}
-		}
-		b := make([]byte, 0, min(len(str), 65536))
-		for i := 0; i < len(str); i++ {
-			c := str[i]
-			if c >= 'a' && c <= 'z' {
-				c -= 'a' - 'A'
-			}
-			b = append(b, c)
-			if ((i + 1) & 65535) == 0 {
-				if err := cancelFn(); err != nil {
-					return nil, err
-				}
-			}
-		}
-		ls, err := s.TryIntern(string(b))
-		if err != nil {
-			return nil, err
-		}
-		return []Value{StringValue(ls)}, nil
-	}
-	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
-			return nil, err
-		}
-	}
-	b := []byte(str)
-	for i, c := range b {
-		if c >= 'a' && c <= 'z' {
-			b[i] = c - ('a' - 'A')
-		}
-	}
-	ls, err := s.TryIntern(string(b))
+	str, err := s.stringOpArg(args, "upper")
 	if err != nil {
 		return nil, err
 	}
-	return []Value{StringValue(ls)}, nil
+	return s.mapStringChunks(str, func(dst []byte, off int) {
+		for i := range dst {
+			c := str[off+i]
+			if 'a' <= c && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			dst[i] = c
+		}
+	})
+}
+
+// stringOpArg returns args[0] as a string for string.lower/upper/reverse.
+// For a string argument it first charges a same-sized result against the
+// memory limit, keeping the argument pinned across a possible emergency GC.
+func (s *State) stringOpArg(args []Value, fname string) (string, error) {
+	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
+		return "", fmt.Errorf("bad argument #1 to '%s' (string expected)", fname)
+	}
+	if !args[0].IsString() {
+		return s.FormatValue(args[0]), nil
+	}
+	if s.memCtrl {
+		mark := s.PinTempMark()
+		s.PinTemp(args[0])
+		err := s.checkMem(stringAllocBytes(int64(s.strLen(s.asString(args[0])))))
+		s.UnpinTemp(mark)
+		if err != nil {
+			return "", err
+		}
+	}
+	return s.strOf(args[0]), nil
+}
+
+// mapStringChunks builds a len(src)-byte result by calling fill on successive
+// 64 KiB windows (off is the window's offset), polling cancellation between
+// windows, and interns it.
+func (s *State) mapStringChunks(src string, fill func(dst []byte, off int)) ([]Value, error) {
+	b := make([]byte, len(src))
+	cancelFn := s.nativeCancelFunc()
+	for off := 0; off < len(b); off += strCloneCancelChunk {
+		if cancelFn != nil && off > 0 {
+			if err := cancelFn(); err != nil {
+				return nil, err
+			}
+		}
+		fill(b[off:min(off+strCloneCancelChunk, len(b))], off)
+	}
+	v, err := s.tryBufferBytes(b)
+	if err != nil {
+		return nil, err
+	}
+	return []Value{v}, nil
 }
 
 func nativeOSClock(s *State, _ []Value) ([]Value, error) {

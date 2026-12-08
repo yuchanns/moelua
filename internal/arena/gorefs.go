@@ -45,11 +45,10 @@ type GoRefs struct {
 	liveCount int
 }
 
-// NewGoRefs creates an empty generational Go handle table.
+// NewGoRefs creates an empty lazy generational Go handle table (allocates zero
+// backing storage until the first Alloc).
 func NewGoRefs() *GoRefs {
-	return &GoRefs{
-		slots: make([]goRefSlot, 1, 16),
-	}
+	return &GoRefs{}
 }
 
 // Alloc pins v in the handle table and returns a unique generation-tagged GoHandle.
@@ -168,12 +167,13 @@ func (g *GoRefs) Clone() *GoRefs {
 	return g.CloneWith(nil)
 }
 
-// CloneWith returns an independent copy of g preserving all active GoHandle indices and
-// generations. When cloneVal is non-nil, it is invoked on each live slot's Go value to
-// independently clone mutable built-in payloads.
-func (g *GoRefs) CloneWith(cloneVal func(any) any) *GoRefs {
-	if g == nil || len(g.slots) <= 1 {
-		return NewGoRefs()
+// CloneInto initializes dst as an independent copy of g preserving all active
+// GoHandle indices and generations. When g has zero live handles, dst is reset
+// with zero heap allocations.
+func (g *GoRefs) CloneInto(dst *GoRefs, cloneVal func(any) any) {
+	if g == nil || g.liveCount == 0 || len(g.slots) <= 1 {
+		*dst = GoRefs{}
+		return
 	}
 	slots := slices.Clone(g.slots)
 	if cloneVal != nil {
@@ -183,11 +183,77 @@ func (g *GoRefs) CloneWith(cloneVal func(any) any) *GoRefs {
 			}
 		}
 	}
-	return &GoRefs{
+	*dst = GoRefs{
 		slots:     slots,
 		freeHead:  g.freeHead,
 		liveCount: g.liveCount,
 	}
+}
+
+// SlotCount returns the current length of the handle table (excluding the sentinel slot 0).
+func (g *GoRefs) SlotCount() int {
+	if g == nil || len(g.slots) <= 1 {
+		return 0
+	}
+	return len(g.slots) - 1
+}
+
+// Trim shrinks trailing freed slots and reallocates the backing slice when mostly empty,
+// preserving all active GoHandle indices and generations.
+func (g *GoRefs) Trim() {
+	if g == nil || len(g.slots) <= 64 {
+		return
+	}
+	lastLive := 0
+	for i := len(g.slots) - 1; i >= 1; i-- {
+		if g.slots[i].live {
+			lastLive = i
+			break
+		}
+	}
+	newLen := lastLive + 1
+	if newLen < 1 {
+		newLen = 1
+	}
+	if newLen == len(g.slots) && cap(g.slots) <= len(g.slots)*2 {
+		return
+	}
+	if newLen*4 >= cap(g.slots) && cap(g.slots) <= 1024 {
+		return
+	}
+	newCap := max(newLen, 16)
+	shrunk := make([]goRefSlot, newLen, newCap)
+	copy(shrunk, g.slots[:newLen])
+	var freeHead uint32
+	for i := newLen - 1; i >= 1; i-- {
+		if !shrunk[i].live {
+			shrunk[i].nextFree = freeHead
+			freeHead = uint32(i)
+		}
+	}
+	g.slots = shrunk
+	g.freeHead = freeHead
+}
+
+// CloneWith returns an independent copy of g preserving all active GoHandle indices and
+// generations. When cloneVal is non-nil, it is invoked on each live slot's Go value to
+// independently clone mutable built-in payloads.
+func (g *GoRefs) CloneWith(cloneVal func(any) any) *GoRefs {
+	dst := &GoRefs{}
+	g.CloneInto(dst, cloneVal)
+	return dst
+}
+
+// Clear drops the backing slice and resets all state so Go's GC can reclaim storage
+// immediately on State.Close.
+func (g *GoRefs) Clear() {
+	if g == nil {
+		return
+	}
+	clear(g.slots)
+	g.slots = nil
+	g.freeHead = 0
+	g.liveCount = 0
 }
 
 // ClearAll releases every pinned Go value immediately (used on State.Close),

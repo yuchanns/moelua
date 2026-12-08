@@ -24,6 +24,11 @@ const (
 	vmPackMaxAlign   = 8
 	vmPackMaxIntSize = 16
 	vmPackMaxSize    = uint64(math.MaxInt64)
+	is64BitArch = uint64(^uint(0) >> 63)
+	// maxGoSliceBytes matches Go runtime's addressable heap limit (1<<48 on 64-bit,
+	// math.MaxInt32 on 32-bit/wasm) so chunked loops fail fast with ErrMem on
+	// physically unallocatable requests instead of iterating billions of times.
+	maxGoSliceBytes = uint64(1)<<(48*is64BitArch) | uint64(math.MaxInt32)*(1-is64BitArch)
 )
 
 var (
@@ -373,7 +378,7 @@ func (s *State) packWithCancel(fmtStr string, checkSize func(int64) error, cance
 			return "", errors.New("result too long")
 		}
 		nextTotal := totalSize + nToAlign + size
-		if checkSize != nil && nextTotal > totalSize {
+		if nextTotal > totalSize && checkSize != nil {
 			if err := checkSize(int64(nextTotal)); err != nil {
 				return "", err
 			}
@@ -466,8 +471,8 @@ func (s *State) packWithCancel(fmtStr string, checkSize func(int64) error, cance
 				return "", err
 			}
 			if pad := size - uint64(len(str)); pad > 0 {
-				if pad > (1 << 30) {
-					return "", errors.New("result too long")
+				if pad > maxGoSliceBytes || uint64(sb.Len()) > maxGoSliceBytes-pad {
+					return "", s.memError()
 				}
 				if err := writeZeroPadWithCancel(&sb, pad, cancelFn, &copyWork); err != nil {
 					return "", err

@@ -527,12 +527,10 @@ func (s *State) Preload(name string, loader GoFunc) error {
 		// Root the newly created loader across PreloadTable().RawSetStr (emergency GC recount).
 		s.vm.PinTemp(v)
 	} else {
-		var ok bool
-		ls, ok = s.vm.LookupString(name)
-		if !ok {
-			return nil
+		if pt := s.vm.PreloadTable(); pt != nil {
+			pt.RawDeleteGoString(s.vm, name)
 		}
-		s.vm.PinTemp(vm.StringValue(ls))
+		return s.vm.ConsumeMemErr()
 	}
 	if pt := s.vm.PreloadTable(); pt != nil {
 		pt.RawSetStr(s.vm, ls, v)
@@ -855,11 +853,7 @@ func (s *State) GetMetatableByName(name string) *Table {
 	if !s.ready() {
 		return nil
 	}
-	ls, ok := s.vm.LookupString(name)
-	if !ok {
-		return nil
-	}
-	if existing := s.vm.Registry().RawGetStr(s.vm, ls); existing.IsTable() {
+	if existing := s.vm.Registry().RawGetGoString(s.vm, name); existing.IsTable() {
 		return &Table{state: s, raw: s.vm.AsTable(existing)}
 	}
 	return nil
@@ -875,11 +869,7 @@ func (s *State) GetMetafield(v Value, event string) Value {
 	if mt == nil {
 		return vm.NilValue()
 	}
-	ls, ok := s.vm.LookupString(event)
-	if !ok {
-		return vm.NilValue()
-	}
-	return mt.RawGetStr(s.vm, ls)
+	return mt.RawGetGoString(s.vm, event)
 }
 
 // CallMeta looks up event in v's metatable and, if non-nil, calls it with v and returns
@@ -1095,23 +1085,18 @@ func (s *State) TrySetGlobal(name string, v Value) error {
 	defer s.vm.UnpinTemp(mark)
 	var ls *vm.LuaString
 	if v.IsNil() {
-		var ok bool
-		ls, ok = s.vm.LookupString(name)
-		if !ok {
-			return nil
-		}
-		s.vm.PinTemp(vm.StringValue(ls))
-	} else {
-		// Root v (held only by Go) across key allocation so an emergency GC triggered by
-		// TryIntern recounts it against the memory limit.
-		s.vm.PinTemp(v)
-		var err error
-		ls, err = s.vm.TryIntern(name)
-		if err != nil {
-			return err
-		}
-		s.vm.PinTemp(vm.StringValue(ls))
+		s.vm.GlobalEnv().RawDeleteGoString(s.vm, name)
+		return s.vm.ConsumeMemErr()
 	}
+	// Root v (held only by Go) across key allocation so an emergency GC triggered by
+	// TryIntern recounts it against the memory limit.
+	s.vm.PinTemp(v)
+	var err error
+	ls, err = s.vm.TryIntern(name)
+	if err != nil {
+		return err
+	}
+	s.vm.PinTemp(vm.StringValue(ls))
 	s.vm.GlobalEnv().RawSetStr(s.vm, ls, v)
 	return s.vm.ConsumeMemErr()
 }
@@ -1187,7 +1172,7 @@ func (s *State) ToString(v Value) (string, bool) {
 	if !s.ready() || !v.IsString() {
 		return "", false
 	}
-	return strings.Clone(s.vm.AsString(v).Str()), true
+	return strings.Clone(s.vm.StringOf(s.vm.AsString(v))), true
 }
 
 // Call invokes a Lua function, GoFunc, or callable table/userdata with args.
@@ -1387,11 +1372,7 @@ func (t *Table) GetString(key string) Value {
 	if !t.ready() {
 		return vm.NilValue()
 	}
-	ls, ok := t.state.vm.LookupString(key)
-	if !ok {
-		return vm.NilValue()
-	}
-	return t.raw.RawGetStr(t.state.vm, ls)
+	return t.raw.RawGetGoString(t.state.vm, key)
 }
 
 // SetString performs rawset(t, key, val), returning an error if the State is closed or memory limit is exceeded.
@@ -1399,29 +1380,21 @@ func (t *Table) SetString(key string, val Value) error {
 	if !t.ready() {
 		return ErrStateClosed
 	}
+	if val.IsNil() {
+		t.raw.RawDeleteGoString(t.state.vm, key)
+		return t.state.vm.ConsumeMemErr()
+	}
 	mark := t.state.vm.PinTempMark()
 	defer t.state.vm.UnpinTemp(mark)
-	var ls *vm.LuaString
-	if val.IsNil() {
-		var ok bool
-		ls, ok = t.state.vm.LookupString(key)
-		if !ok {
-			return nil
-		}
-		t.state.vm.PinTemp(vm.TableValue(t.raw))
-		t.state.vm.PinTemp(vm.StringValue(ls))
-	} else {
-		// Root val and t (possibly held only by Go) across key allocation so an emergency GC
-		// triggered by TryIntern recounts them against the memory limit.
-		t.state.vm.PinTemp(val)
-		t.state.vm.PinTemp(vm.TableValue(t.raw))
-		var err error
-		ls, err = t.state.vm.TryIntern(key)
-		if err != nil {
-			return err
-		}
-		t.state.vm.PinTemp(vm.StringValue(ls))
+	// Root val and t (possibly held only by Go) across key allocation so an emergency GC
+	// triggered by TryIntern recounts them against the memory limit.
+	t.state.vm.PinTemp(val)
+	t.state.vm.PinTemp(vm.TableValue(t.raw))
+	ls, err := t.state.vm.TryIntern(key)
+	if err != nil {
+		return err
 	}
+	t.state.vm.PinTemp(vm.StringValue(ls))
 	t.raw.RawSetStr(t.state.vm, ls, val)
 	return t.state.vm.ConsumeMemErr()
 }
