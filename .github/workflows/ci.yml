@@ -23,6 +23,40 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+          fetch-depth: 0
+
+      - name: Enforce third_party/lua integrity and frozen Layer 0 targets
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ -d third_party/lua ]; then
+            dirty="$(git -C third_party/lua status --porcelain)"
+            if [ -n "$dirty" ]; then
+              echo "ERROR: third_party/lua submodule has local modifications:" >&2
+              echo "$dirty" >&2
+              exit 1
+            fi
+          fi
+          if [ -n "${BASE_SHA:-}" ] && ! git diff --quiet "${BASE_SHA}" HEAD -- third_party/lua; then
+            echo "ERROR: third_party/lua submodule commit changed relative to base ${BASE_SHA}" >&2
+            git diff "${BASE_SHA}" HEAD -- third_party/lua >&2
+            exit 1
+          fi
+          manifest="bench/compare/testdata/FROZEN_TARGETS.sha256"
+          if [ -n "${BASE_SHA:-}" ] && git cat-file -e "${BASE_SHA}:${manifest}" 2>/dev/null; then
+            echo "Checking all Layer 0 targets frozen at base ${BASE_SHA} remain unmodified..."
+            tmp="$(mktemp)"
+            trap 'rm -f "$tmp"' EXIT
+            git show "${BASE_SHA}:${manifest}" > "$tmp"
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd bench/compare && sha256sum -c "$tmp" --quiet)
+            else
+              (cd bench/compare && shasum -a 256 -c "$tmp" --quiet)
+            fi
+          fi
 
       - uses: ./.github/actions/setup-go
         with:
@@ -30,7 +64,7 @@ jobs:
 
       - uses: ./.github/actions/setup-lua-ref
         with:
-          targets: build/lua55_o2 build/luac55 build/clua_mem
+          targets: build/lua55_o2 build/luac55 build/clua_mem build/lua55_t build/clua_capi
 
       - uses: ./.github/actions/verify-go
         with:

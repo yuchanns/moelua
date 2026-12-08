@@ -1,0 +1,25 @@
+-- ioos/seek.lua: cases that match C Lua 5.5.1.
+local T, P, S, SL = dofile("prelude.lua"){}
+-- seek / setvbuf return values and errors
+local fn = "_io_seek.tmp"
+local f = assert(io.open(fn, "w+b")); f:write("0123456789")
+T("sk.cur", function() return f:seek() end)
+T("sk.set", function() return f:seek("set") end)
+T("sk.set3", function() return f:seek("set", 3), f:read(2) end)
+T("sk.cur2", function() return f:seek("cur", 2), f:read(1) end)
+T("sk.curneg", function() return f:seek("cur", -3), f:read(1) end)
+T("sk.end", function() return f:seek("end") end)
+T("sk.endneg", function() return f:seek("end", -2), f:read("a") end)
+T("sk.past", function() return f:seek("set", 100), f:read(1) end)
+T("sk.badwhence", function() return f:seek("bogus") end)
+T("sk.badwhence2", function() return f:seek(1) end)
+T("sk.offstr", function() return f:seek("set", "2") end)
+T("sk.offflt", function() return f:seek("set", 2.0) end)
+T("sk.huge", function() return f:seek("set", math.maxinteger) end)
+T("sk.vbuf.no", function() return f:setvbuf("no") end)
+T("sk.vbuf.full", function() return f:setvbuf("full", 1024) end)
+T("sk.vbuf.line", function() return f:setvbuf("line") end)
+T("sk.stdout.vbuf", function() return io.stdout:setvbuf("no") end)
+T("sk.stdin.seek", function() local a, b, c = io.stdin:seek(); return type(a), type(b), type(c) end)
+f:close()
+os.remove(fn)

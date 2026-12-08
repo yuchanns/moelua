@@ -1,0 +1,28 @@
+-- meta/primitives_mt.lua: cases that match C Lua 5.5.1.
+local T, P, S, SL = dofile("prelude.lua"){}
+-- metatables on primitive types via debug.setmetatable
+local function A(s) return (tostring(s):gsub("0x%x+", "ADDR")) end
+T("pm.num_index", function() debug.setmetatable(0, {__index = function(n, k) return k .. n end}); local r = (5).x; debug.setmetatable(0, nil); return r end)
+T("pm.num_call", function() debug.setmetatable(0, {__call = function(n, a) return n + a end}); local r = (5)(3); debug.setmetatable(0, nil); return r end)
+T("pm.num_len", function() debug.setmetatable(0, {__len = function(n) return n * 2 end}); local r = #7; debug.setmetatable(0, nil); return r end)
+T("pm.num_concat", function() debug.setmetatable(0, {__concat = function(a, b) return "C" end}); local r = 1 .. {}; debug.setmetatable(0, nil); return r end)
+T("pm.num_flt", function() debug.setmetatable(0, {__index = function(n, k) return math.type(n) end}); local r = (1.5).x; debug.setmetatable(0, nil); return r end)
+T("pm.num_getmt", function() debug.setmetatable(0, {__metatable = "nm"}); local r = getmetatable(1.5); debug.setmetatable(0, nil); return r, getmetatable(1) end)
+T("pm.nil_index", function() debug.setmetatable(nil, {__index = function(_, k) return "nil." .. k end}); local x; local r = x.foo; debug.setmetatable(nil, nil); return r end)
+T("pm.nil_call", function() debug.setmetatable(nil, {__call = function() return "nilcall" end}); local r = undefinedf(); debug.setmetatable(nil, nil); return r end)
+T("pm.bool_index", function() debug.setmetatable(true, {__index = function(b, k) return tostring(b) .. k end}); local r = (false).z; debug.setmetatable(true, nil); return r end)
+T("pm.bool_add", function() debug.setmetatable(true, {__add = function(a, b) return "badd" end}); local r = true + 1; debug.setmetatable(true, nil); return r end)
+T("pm.fn_index", function() debug.setmetatable(print, {__index = function(f, k) return "fn." .. k end}); local r = (function() end).q; debug.setmetatable(print, nil); return r end)
+T("pm.fn_concat", function() debug.setmetatable(print, {__concat = function(a, b) return "fc" end}); local r = print .. "x"; debug.setmetatable(print, nil); return r end)
+T("pm.str_newindex", function() local smt = getmetatable(""); smt.__newindex = function() error("noset") end; local ok, e = pcall(function() local s = "x"; s.y = 1 end); smt.__newindex = nil; return e end)
+T("pm.str_index_fn", function() local smt = getmetatable(""); local old = smt.__index; smt.__index = function(s, k) return k end; local r = ("x").anything; smt.__index = old; return r end)
+T("pm.str_call", function() local smt = getmetatable(""); smt.__call = function(s, a) return s .. a end; local r = ("x")("y"); smt.__call = nil; return r end)
+T("pm.thread_index", function() local co = coroutine.create(print); debug.setmetatable(co, {__index = function() return "th" end}); local r = co.x; debug.setmetatable(co, nil); return r end)
+T("pm.setmt_ret", function() local r = debug.setmetatable(5, nil); return r end)
+T("pm.getmt_prim", function() return debug.getmetatable(1), debug.getmetatable(nil), debug.getmetatable(true), debug.getmetatable(print) end)
+T("pm.lt_num", function() debug.setmetatable(0, {__lt = function() return true end}); local ok, e = pcall(function() return 1 < "x" end); debug.setmetatable(0, nil); return ok, e end)
+T("pm.eq_num", function() debug.setmetatable(0, {__eq = function() return true end}); local r = (1 == 2); debug.setmetatable(0, nil); return r end)
+T("pm.unm_bool", function() debug.setmetatable(true, {__unm = function(b) return "neg" .. tostring(b) end}); local r = -true; debug.setmetatable(true, nil); return r end)
+T("pm.close_num", function() debug.setmetatable(0, {__close = function() end}); local ok, e = pcall(load("local x <close> = 5; return 'closed'")); debug.setmetatable(0, nil); return ok, e end)
+T("pm.tostring_num", function() debug.setmetatable(0, {__tostring = function() return "NUM" end}); local r = tostring(5); debug.setmetatable(0, nil); return r end)
+T("pm.tostring_nil", function() debug.setmetatable(nil, {__tostring = function() return "NIL" end}); local r = tostring(nil); debug.setmetatable(nil, nil); return r end)

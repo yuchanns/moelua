@@ -1,0 +1,5 @@
+print("1", 1 + 2, 7 // 2, 7 % -3, 2^10, 10 / 4)
+print("2", string.format("%5.2f|%-4d|%q", 3.14159, 42, "a\nb"))
+print("3", select("#", 1, nil, 3), table.concat({1, 2, 3}, ","))
+print("4", pcall(error, {code = 1}) == false)
+print("5", math.type(1), math.type(1.0), math.type("1"))

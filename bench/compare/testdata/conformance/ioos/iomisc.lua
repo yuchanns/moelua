@@ -1,0 +1,27 @@
+-- ioos/iomisc.lua: cases that match C Lua 5.5.1.
+local T, P, S, SL = dofile("prelude.lua"){}
+-- io.input/io.output, default files, tmpfile, popen absence handling
+local fn = "_io_misc.tmp"
+T("io.input.default", function() return io.input() == io.stdin end)
+T("io.output.default", function() return io.output() == io.stdout end)
+T("io.output.file", function() local f = io.output(fn); local same = io.output() == f; io.write("hi"); io.close(); io.output(io.stdout); local g = io.open(fn); local s = g:read("a"); g:close(); return same, s end)
+T("io.input.file", function() io.input(fn); local s = io.read("a"); io.close(io.input()); io.input(io.stdin); return s end)
+T("io.input.bad", function() return io.input({}) end)
+T("io.tmpfile", function() local f = io.tmpfile(); f:write("tmp"); f:seek("set"); local s = f:read("a"); f:close(); return s, io.type(f) end)
+T("io.stdin.name", function() return getmetatable(io.stdin).__name end)
+T("io.methods", function() local o = {}; for k in pairs(getmetatable(io.stdout).__index) do o[#o + 1] = k end; table.sort(o); return table.concat(o, ",") end)
+T("io.mtkeys", function() local o = {}; for k in pairs(getmetatable(io.stdout)) do o[#o + 1] = k end; table.sort(o); return table.concat(o, ",") end)
+T("io.libkeys", function() local o = {}; for k in pairs(io) do o[#o + 1] = k end; table.sort(o); return table.concat(o, ",") end)
+T("os.libkeys", function() local o = {}; for k in pairs(os) do o[#o + 1] = k end; table.sort(o); return table.concat(o, ",") end)
+T("io.close.pclose", function() local f = io.open(fn, "w"); return f:close() end)
+T("io.gc.closes", function() local f = io.open(fn, "w"); f:write("gc"); f = nil; collectgarbage(); collectgarbage(); local g = io.open(fn); local s = g:read("a"); g:close(); return s end)
+T("io.close.tbc", function() do local f <close> = io.open(fn, "w"); f:write("tbc") end; local g = io.open(fn); local s = g:read("a"); g:close(); return s end)
+T("io.popen.r", function() local p = io.popen("echo hi"); if not p then return "nopopen" end; local s = p:read("a"); return s, p:close() end)
+T("io.popen.exit", function() local p = io.popen("exit 3"); if not p then return "nopopen" end; p:read("a"); return p:close() end)
+T("io.popen.mode", function() return io.popen("echo", "x") end)
+T("io.popen.kill", function() local p = io.popen("kill -9 $$"); p:read("a"); return p:close() end)
+T("os.execute.none", function() return os.execute() end)
+T("os.execute.true", function() return os.execute("true") end)
+T("os.execute.exit", function() return os.execute("exit 5") end)
+T("os.execute.sig", function() return os.execute("kill -9 $$") end)
+os.remove(fn)

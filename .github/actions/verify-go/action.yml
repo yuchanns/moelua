@@ -84,13 +84,14 @@ runs:
         go build -o "$env:RUNNER_TEMP\memcmp.exe" memcmp.go
         go build -o "$env:RUNNER_TEMP\genchart.exe" genchart.go
 
-    - name: Cross-engine benchmark 32/32 output parity (bench/compare)
+    - name: Cross-engine benchmark 32/32 output parity, target locks & C API oracle (bench/compare)
       if: inputs.run-compare == 'true' && runner.os != 'Windows'
       shell: bash
       working-directory: bench/compare
       run: |
         set -euo pipefail
-        go test -vet=off -timeout 5m -run TestOutputs -engines '^(C|MoeLua-JIT|MoeLua)$' .
+        go test -vet=off -timeout 5m -run '^TestOutputs$' -engines '^(C|MoeLua-JIT|MoeLua)$' .
+        go test -vet=off -timeout 5m -run '^(TestTargetIntegrity|TestConformanceMathULP|TestCAPIOracle|TestLua55TBuild)$' .
         go build -o /dev/null benchreport.go
         go build -o /dev/null memcmp.go
         go build -o /dev/null genchart.go
@@ -108,3 +109,9 @@ runs:
         else
           go test -timeout 5m -gcflags=all=-d=checkptr=2 -count=1 ./...
         fi
+
+    - name: Lua 5.5.1 byte-exact conformance corpus (bench/compare)
+      if: inputs.run-compare == 'true' && runner.os != 'Windows'
+      shell: bash
+      working-directory: bench/compare
+      run: go test -vet=off -timeout 10m -run '^TestConformance$' .

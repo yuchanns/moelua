@@ -18,7 +18,7 @@ endif
 
 .PHONY: tools generate test test-compare pgo bench bench-pgo bench-compare cli clean
 
-tools: $(BUILD_DIR)/lua55_o2 $(BUILD_DIR)/lua55_o3 $(BUILD_DIR)/lua55_o3_m1 $(BUILD_DIR)/luac55 $(BUILD_DIR)/clua_mem
+tools: $(BUILD_DIR)/lua55_o2 $(BUILD_DIR)/lua55_o3 $(BUILD_DIR)/lua55_o3_m1 $(BUILD_DIR)/luac55 $(BUILD_DIR)/clua_mem $(BUILD_DIR)/lua55_t $(BUILD_DIR)/clua_capi
 
 cli: $(BUILD_DIR)/moelua
 
@@ -54,6 +54,16 @@ $(BUILD_DIR)/lua55_o3_m1: | $(BUILD_DIR)
 $(BUILD_DIR)/clua_mem: bench/compare/clua_mem/clua_mem.c | $(BUILD_DIR)
 	$(check_lua_src)
 	cc -O2 $(LUA_PLAT_CFLAGS) -DMAKE_LIB -I$(LUA55_SRC) $(LUA55_SRC)/onelua.c bench/compare/clua_mem/clua_mem.c $(LUA_PLAT_LIBS) -o $@
+
+LUA55_T_SRCS = $(filter-out $(LUA55_SRC)/onelua.c $(LUA55_SRC)/luac.c,$(wildcard $(LUA55_SRC)/*.c))
+
+$(BUILD_DIR)/lua55_t: | $(BUILD_DIR)
+	$(check_lua_src)
+	cc -O2 $(LUA_PLAT_CFLAGS) '-DLUA_USER_H="ltests.h"' -I$(LUA55_SRC) $(LUA55_T_SRCS) $(LUA_PLAT_LIBS) -o $@
+
+$(BUILD_DIR)/clua_capi: bench/compare/clua_capi/clua_capi.c | $(BUILD_DIR)
+	$(check_lua_src)
+	cc -O2 $(LUA_PLAT_CFLAGS) -DLUA_USE_APICHECK -DMAKE_LIB -I$(LUA55_SRC) $(LUA55_SRC)/onelua.c bench/compare/clua_capi/clua_capi.c $(LUA_PLAT_LIBS) -o $@
 
 $(BUILD_DIR)/luajit_mem: bench/compare/clua_mem/clua_mem.c | $(BUILD_DIR)
 	LUAJIT_CFLAGS="$$(pkg-config --cflags luajit 2>/dev/null || echo '-I/usr/include/luajit-2.1')"; \

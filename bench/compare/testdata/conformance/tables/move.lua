@@ -1,0 +1,53 @@
+-- tables/move.lua: cases that match C Lua 5.5.1.
+local T, P, S, SL = dofile("prelude.lua"){}
+-- table.move
+local function D(t, a, b) local o = {} for i = a, b do o[#o+1] = tostring(t[i]) end return table.concat(o, ",") end
+T("mv.basic", function() local t = {1, 2, 3}; table.move(t, 1, 3, 2); return D(t, 1, 4) end)
+T("mv.back", function() local t = {1, 2, 3}; table.move(t, 2, 3, 1); return D(t, 1, 3) end)
+T("mv.other", function() local a, b = {1, 2, 3}, {}; local r = table.move(a, 1, 3, 1, b); return r == b, D(b, 1, 3) end)
+T("mv.ret", function() local a = {1}; return table.move(a, 1, 1, 1) == a end)
+T("mv.empty", function() local a = {1}; table.move(a, 2, 1, 5); return D(a, 1, 5) end)
+T("mv.neg", function() local a = {[-1] = "a", [0] = "b"}; table.move(a, -1, 0, 1); return D(a, -1, 2) end)
+T("mv.t", function() table.move({}) end)
+T("mv.f", function() table.move({}, 1) end)
+T("mv.e", function() table.move({}, 1, 2) end)
+T("mv.badt", function() table.move({}, 1, 2, 3, 4) end)
+T("mv.badf", function() table.move({}, "x", 2, 3) end)
+T("mv.fltf", function() table.move({}, 1.5, 2, 3) end)
+T("mv.tooMany", function() table.move({}, 1, math.maxinteger, 2) end)
+T("mv.tooMany2", function() table.move({}, 0, math.maxinteger, 2) end)
+T("mv.tooMany3", function() table.move({}, -1, math.maxinteger, 2) end)
+T("mv.wrap", function() table.move({}, 1, 2, math.maxinteger) end)
+T("mv.wrap2", function() table.move({}, 1, 1, math.maxinteger); return "ok" end)
+T("mv.wrap3", function() local t = {}; table.move({5}, 1, 1, math.maxinteger, t); return t[math.maxinteger] end)
+T("mv.minint", function() table.move({}, math.mininteger, -1, 1) end)
+T("mv.minint2", function() local t = {}; table.move({}, math.mininteger, math.mininteger, 1, t); return "ok" end)
+T("mv.meta", function()
+  local log = {}
+  local src = setmetatable({}, {__index = function(_, k) log[#log+1] = "g" .. k; return k end})
+  local dst = setmetatable({}, {__newindex = function(_, k, v) log[#log+1] = "s" .. k .. "=" .. v end})
+  table.move(src, 1, 3, 2, dst)
+  return table.concat(log, " ")
+end)
+T("mv.metaoverlap", function()
+  local log = {}
+  local t = setmetatable({}, {__index = function(_, k) log[#log+1] = "g" .. k; return k end,
+    __newindex = function(_, k, v) log[#log+1] = "s" .. k .. "=" .. v end})
+  table.move(t, 1, 3, 2)
+  return table.concat(log, " ")
+end)
+T("mv.metaoverlap2", function()
+  local log = {}
+  local t = setmetatable({}, {__index = function(_, k) log[#log+1] = "g" .. k; return k end,
+    __newindex = function(_, k, v) log[#log+1] = "s" .. k .. "=" .. v end})
+  table.move(t, 2, 4, 1)
+  return table.concat(log, " ")
+end)
+T("mv.strsrc", function() table.move("abc", 1, 2, 1) end)
+T("mv.nameerr", function() table.move(setmetatable({}, {__name = "X"}), 1, 2, 1, 5) end)
+T("mv.bigok", function() local t = {}; table.move({}, 1, 0, 1, t); return next(t) end)
+T("mv.order1", function() table.move(nil) end)
+T("mv.order2", function() table.move(1, "x", 1, 1) end)
+T("mv.order3", function() table.move("s", 1, 1, 1, 5) end)
+T("mv.order4", function() table.move({}, 1, 1, 1, 5) end)
+T("mv.order5", function() table.move(nil, 1, 1, nil) end)

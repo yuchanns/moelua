@@ -1,0 +1,20 @@
+-- tables/cfunc_runerror_rc3.lua: cases that differ from C Lua 5.5.1 for RC3 (position prefix added to errors raised inside C functions).
+-- Split from cfunc_runerror.lua; sibling cases live in adjacent scripts.
+local T, P, S, SL = dofile("prelude.lua"){}
+-- VM runtime errors raised while a C function is running (luaG_runerror adds no position when ci is not Lua)
+T("cr.sort_cmp", function() table.sort({1, "x"}) end)
+T("cr.max_cmp", function() return math.max(1, "x") end)
+T("cr.min_cmp", function() return math.min({}, {}) end)
+T("cr.rawset_nan", function() rawset({}, 0/0, 1) end)
+T("cr.rawset_nil", function() rawset({}, nil, 1) end)
+T("cr.next_bad", function() next({}, "x") end)
+T("cr.unpack_idx", function() return table.unpack(setmetatable({}, {__index = 5}), 1, 1) end)
+T("cr.unpack_idx2", function() return table.unpack(setmetatable({}, {__index = setmetatable({}, {__index = 5})}), 1, 1) end)
+T("cr.move_idx", function() return table.move(setmetatable({}, {__index = 5}), 1, 1, 1, {}) end)
+T("cr.move_newidx", function() return table.move({1}, 1, 1, 1, setmetatable({}, {__newindex = true})) end)
+T("cr.insert_newidx", function() return table.insert(setmetatable({}, {__newindex = 1}), 1) end)
+T("cr.gsub_idx", function() return ("a"):gsub("a", setmetatable({}, {__index = 1})) end)
+T("cr.str_idiv0", function() return "1" // 0 end)
+T("cr.str_mod0", function() return 1 % "0" end)
+T("cr.load_reader_err", function() return load(function() return {} end) end)
+T("cr.ipairs_idx", function() for _ in ipairs(setmetatable({}, {__index = 3})) do end end)
