@@ -1,6 +1,7 @@
-// Copyright 2026 MoeLua Contributors. All rights reserved.
-// Use of the source code is governed by a BSD-style
-// license that can be found in the LICENSE file.
+// Copyright 2026 The lua-go Authors. All rights reserved.
+// Modifications copyright 2026 MoeLua Contributors.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE-modernc-lua file.
 
 // Package compare compares MoeLua 5.5 against native C Lua 5.5.1 (-O2 / -O3),
 // LuaJIT 2.1, and other pure-Go Lua implementations:

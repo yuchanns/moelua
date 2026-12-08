@@ -1,6 +1,7 @@
-// Copyright 2026 MoeLua Contributors. All rights reserved.
+// Copyright 2026 The lua-go Authors. All rights reserved.
+// Modifications copyright 2026 MoeLua Contributors.
 // Use of this source code is governed by a BSD-style
-// license that can be found in the LICENSE file.
+// license that can be found in the LICENSE-modernc-lua file.
 
 //go:build ignore
 
