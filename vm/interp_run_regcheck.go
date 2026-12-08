@@ -50,7 +50,7 @@ reloadFrame:
 		if done {
 			return nil
 		}
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if th.hookMask != 0 || s.hasInterruptControl() {
 			return s.runHooked(th, entryDepth)
 		}
 		ev.frames = th.framesSlice(s.arena)
@@ -848,6 +848,9 @@ reloadFrame:
 			goto slowFinish
 
 		case bytecode.OP_RETURN0:
+			if ev.frames[ev.ci].contFlags != 0 {
+				goto cold
+			}
 			nres := ev.frames[ev.ci].nresults
 			funcIdx := ev.frames[ev.ci].funcIdx
 			th.nframe--
@@ -866,6 +869,9 @@ reloadFrame:
 			goto reloadFrame
 
 		case bytecode.OP_RETURN1:
+			if ev.frames[ev.ci].contFlags != 0 {
+				goto cold
+			}
 			retVal := regs[a]
 			nres := ev.frames[ev.ci].nresults
 			funcIdx := ev.frames[ev.ci].funcIdx
@@ -968,7 +974,7 @@ reloadFrame:
 				}
 			}
 			ev.frames[ev.ci].pc = pc
-			pushed, err = s.tforCallSlow(th, &ev, a, c)
+			pc, pushed, err = s.tforCallSlow(th, &ev, pc, a, c)
 			goto slowFinish
 
 		case bytecode.OP_TFORLOOP:
@@ -1009,7 +1015,7 @@ reloadFrame:
 		}
 
 	slowContinue:
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if th.hookMask != 0 || s.hasInterruptControl() {
 			th.framesSlice(s.arena)[ev.ci].pc = pc
 			return s.runHooked(th, entryDepth)
 		}
@@ -1020,7 +1026,7 @@ reloadFrame:
 		continue
 
 	slowReload:
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if th.hookMask != 0 || s.hasInterruptControl() {
 			return s.runHooked(th, entryDepth)
 		}
 		goto reloadFrame

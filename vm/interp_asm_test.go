@@ -154,6 +154,7 @@ func TestAsmOffsetsHeaderSync(t *testing.T) {
 		"CF_NRESULTS":          int64(unsafe.Offsetof(callFrame{}.nresults)),
 		"CF_NEXTRAARGS":        int64(unsafe.Offsetof(callFrame{}.nextraargs)),
 		"CF_FINISH":            int64(unsafe.Offsetof(callFrame{}.finish)),
+		"CF_CONTFLAGS":         int64(unsafe.Offsetof(callFrame{}.contFlags)),
 		"CF_DIRTY":             int64(unsafe.Offsetof(callFrame{}.dirty)),
 		"CF_ISTAILCALL":        int64(unsafe.Offsetof(callFrame{}.isTailCall)),
 		"CF_EXTRAARGS":         int64(unsafe.Offsetof(callFrame{}.extraArgs)),

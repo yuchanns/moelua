@@ -70,7 +70,7 @@ func makeStrBinArith(tm TM, op string, iop func(int64, int64) (int64, error), fo
 		if !floatOnly && BothInt(n1, n2) {
 			r, err := iop(n1.Int(), n2.Int())
 			if err != nil {
-				return nil, err
+				return nil, st.runError(err.Error())
 			}
 			return []Value{IntValue(r)}, nil
 		}
@@ -219,7 +219,22 @@ func (s *State) errorWhere(level int) string {
 }
 
 func nativeError(s *State, args []Value) ([]Value, error) {
+	setErrorFrameTop := func(errVal Value) {
+		// Match PUC-Rio lbaselib.c:luaB_error (lua_settop(L, 1)): leave errVal at slot 1
+		// so dead-coroutine debug.getlocal(co, 0, 1) returns "(C temporary)", errVal (RC12),
+		// while callXPCallHandler reuses slot 1 (L->top-1) matching ldebug.c:844-847 (RC19).
+		if th := s.cur(); th != nil && th.nframe > 0 {
+			cf := &th.framesSlice(s.arena)[th.nframe-1]
+			if cf.kind == frameNative {
+				if st := th.stackSlice(s.arena); cf.base < len(st) {
+					st[cf.base] = errVal
+					th.top = cf.base + 1
+				}
+			}
+		}
+	}
 	if len(args) == 0 {
+		setErrorFrameTop(NilValue())
 		return nil, &LuaError{Val: NilValue()}
 	}
 	level := 1
@@ -247,9 +262,12 @@ func nativeError(s *State, args []Value) ([]Value, error) {
 			if err != nil {
 				return nil, err
 			}
-			return nil, &LuaError{Val: StringValue(ls)}
+			v := StringValue(ls)
+			setErrorFrameTop(v)
+			return nil, &LuaError{Val: v}
 		}
 	}
+	setErrorFrameTop(args[0])
 	return nil, &LuaError{Val: args[0]}
 }
 
@@ -1211,7 +1229,7 @@ func (s *State) tableLen(v Value) (int64, error) {
 		}
 		return 0, fmt.Errorf("object length is not an integer")
 	}
-	return 0, fmt.Errorf("attempt to get length of a %s value", v.TypeName())
+	return 0, s.runErrorf("attempt to get length of a %s value", s.vmObjTypeName(v))
 }
 
 func (s *State) tableGetInt(v Value, idx int64) (Value, error) {
@@ -1246,7 +1264,7 @@ func (s *State) tableSetInt(v Value, idx int64, val Value) error {
 		} else {
 			tm = s.getTMByObj(cur, TMNewIndex)
 			if tm.IsNil() {
-				return fmt.Errorf("attempt to index a %s value", cur.TypeName())
+				return s.runErrorf("attempt to index a %s value", s.vmObjTypeName(cur))
 			}
 		}
 		if tm.IsFunction() {
@@ -1261,7 +1279,7 @@ func (s *State) tableSetInt(v Value, idx int64, val Value) error {
 			}
 		}
 	}
-	return fmt.Errorf("'__newindex' chain too long; possible loop")
+	return s.runError("'__newindex' chain too long; possible loop")
 }
 
 func nativeTableInsert(s *State, args []Value) ([]Value, error) {
@@ -1824,16 +1842,19 @@ func nativeTableUnpack(s *State, args []Value) ([]Value, error) {
 	if i > j {
 		return nil, nil
 	}
-	// Check unsigned range to guard against MaxInt64 - MinInt64 overflow!
+	// Check unsigned range and active thread stack budget (LUAI_MAXSTACK, RC26).
 	un := uint64(j) - uint64(i)
-	if un >= 1000000 {
-		return nil, fmt.Errorf("too many results to unpack")
+	if un >= uint64(maxStackSlots) {
+		return nil, s.auxError("too many results to unpack")
 	}
 	n := int(un) + 1
 	if s.memCtrl {
 		if err := s.checkMem(int64(n) * 16); err != nil {
 			return nil, err
 		}
+	}
+	if err := s.checkStackErr(n, "too many results to unpack"); err != nil {
+		return nil, err
 	}
 	if rawFast {
 		out := make([]Value, n)
@@ -2101,23 +2122,24 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 	if hasComp && !args[1].IsFunction() {
 		return nil, s.badArgErr(2, "table.sort", fmt.Sprintf("function expected, got %s", s.objTypeName(args[1])))
 	}
-	// Root temporary in-flight elements (pivot + 2 operands) on the active thread stack across
-	// __index, comparator, and __newindex callbacks (O(1) stack slots, matching PUC-Rio ltablib.c).
+	// Root temporary in-flight elements right after table.sort's 2 arg slots (tbl, comp)
+	// matching PUC-Rio ltablib.c:lua_settop(L, 2) + lua_geti stack layout (RC12 gl.C & sl.C).
 	th := s.cur()
 	savedTop := th.top
-	baseTop := savedTop
-	frames := th.framesSlice(s.arena)
-	for fi := range th.nframe {
-		cf := &frames[fi]
-		if cl := s.frameClosure(cf); cl != nil {
-			if end := cf.base + int(s.boundProtoOf(cl).proto.MaxStackSize); end > baseTop {
-				baseTop = end
-			}
+	sortBase := -1
+	baseTop := s.liveStackTop(th)
+	if th.nframe > 0 {
+		if cf := &th.framesSlice(s.arena)[th.nframe-1]; cf.kind == frameNative {
+			sortBase = cf.base
+			baseTop = sortBase + 2
 		}
 	}
 	const sortTmpSlots = 3
 	if err := th.ensureStack(s, baseTop+sortTmpSlots+16); err != nil {
 		return nil, err
+	}
+	if sortBase >= 0 && len(args) < 2 {
+		th.stackSlice(s.arena)[sortBase+1] = NilValue()
 	}
 	slot0, slot1, slot2 := baseTop, baseTop+1, baseTop+2
 	fillNil(th.stackSlice(s.arena)[baseTop : baseTop+sortTmpSlots])
@@ -2130,7 +2152,18 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 		}
 		th.top = savedTop
 	}()
-	tbl := args[0]
+	curTbl := func() Value {
+		if sortBase >= 0 {
+			return th.stackSlice(s.arena)[sortBase]
+		}
+		return args[0]
+	}
+	curComp := func() Value {
+		if sortBase >= 0 {
+			return th.stackSlice(s.arena)[sortBase+1]
+		}
+		return args[1]
+	}
 	var cmpSteps uint64
 	checkCancel := func() error {
 		if cancelFn != nil {
@@ -2146,22 +2179,22 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 			return NilValue(), err
 		}
 		th.top = baseTop + sortTmpSlots
-		return s.tableGetInt(tbl, int64(idx))
+		return s.tableGetInt(curTbl(), int64(idx))
 	}
 	setIdx := func(idx int, v Value) error {
 		if err := checkCancel(); err != nil {
 			return err
 		}
 		th.top = baseTop + sortTmpSlots
-		return s.tableSetInt(tbl, int64(idx), v)
+		return s.tableSetInt(curTbl(), int64(idx), v)
 	}
-	comp := func(a, b Value) (bool, error) {
+	comp := func(a, b Value, liveSlots int) (bool, error) {
 		if err := checkCancel(); err != nil {
 			return false, err
 		}
-		th.top = baseTop + sortTmpSlots
+		th.top = baseTop + liveSlots
 		if hasComp {
-			res, err := s.call2OnThread(th, args[1], a, b)
+			res, err := s.call2OnThread(th, curComp(), a, b)
 			if err != nil {
 				return false, err
 			}
@@ -2199,7 +2232,7 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 					return 0, err
 				}
 				th.stackSlice(s.arena)[slot1] = ai
-				lt, err := comp(ai, th.stackSlice(s.arena)[slot0])
+				lt, err := comp(ai, th.stackSlice(s.arena)[slot0], 2)
 				if err != nil {
 					return 0, err
 				}
@@ -2219,7 +2252,7 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 					return 0, err
 				}
 				th.stackSlice(s.arena)[slot2] = aj
-				lt, err := comp(th.stackSlice(s.arena)[slot0], aj)
+				lt, err := comp(th.stackSlice(s.arena)[slot0], aj, 3)
 				if err != nil {
 					return 0, err
 				}
@@ -2263,7 +2296,7 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 				return err
 			}
 			th.stackSlice(s.arena)[slot1] = aUp
-			lt, err := comp(aUp, aLo)
+			lt, err := comp(aUp, aLo, 2)
 			if err != nil {
 				return err
 			}
@@ -2294,7 +2327,7 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 				return err
 			}
 			th.stackSlice(s.arena)[slot1] = aLo
-			lt, err = comp(aP, aLo)
+			lt, err = comp(aP, aLo, 2)
 			if err != nil {
 				return err
 			}
@@ -2311,7 +2344,7 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 					return err
 				}
 				th.stackSlice(s.arena)[slot1] = aUp
-				lt, err = comp(aUp, aP)
+				lt, err = comp(aUp, aP, 2)
 				if err != nil {
 					return err
 				}
@@ -2442,8 +2475,11 @@ func nativeStringByte(s *State, args []Value) ([]Value, error) {
 		return nil, nil
 	}
 	count := j - i + 1
-	if count > 1_000_000 {
-		return nil, fmt.Errorf("string slice too long")
+	if count > int64(maxStackSlots) {
+		return nil, s.auxError("stack overflow (string slice too long)")
+	}
+	if err := s.checkStackErr(int(count), "stack overflow (string slice too long)"); err != nil {
+		return nil, err
 	}
 	if s.memCtrl {
 		if err := s.checkMem(count * 16); err != nil {
@@ -2542,7 +2578,7 @@ func nativeStringChar(s *State, args []Value) ([]Value, error) {
 func (s *State) badArgErr(argNum int, globalName, detail string) error {
 	name := globalName
 	th := s.cur()
-	if th != nil && !th.inCCallback && th.nframe > 0 {
+	if th != nil && !th.inNativeCallback && th.nframe > 0 {
 		frames := th.framesSlice(s.arena)
 		idx := th.nframe - 1
 		if frames[idx].kind == frameNative {

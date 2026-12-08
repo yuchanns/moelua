@@ -182,6 +182,7 @@ const (
 	jitCFNResults     = int32(unsafe.Offsetof(callFrame{}.nresults))
 	jitCFNExtraArgs   = int32(unsafe.Offsetof(callFrame{}.nextraargs))
 	jitCFFinish       = int32(unsafe.Offsetof(callFrame{}.finish))
+	jitCFContFlags    = int32(unsafe.Offsetof(callFrame{}.contFlags))
 	jitCFDirty        = int32(unsafe.Offsetof(callFrame{}.dirty))
 	jitCFIsTailCall   = int32(unsafe.Offsetof(callFrame{}.isTailCall))
 	jitCFExtraArgs    = int32(unsafe.Offsetof(callFrame{}.extraArgs))

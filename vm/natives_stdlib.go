@@ -345,7 +345,33 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 			return "", false, fmt.Errorf("invalid replacement value (a %s)", val.TypeName())
 		}, maxRepl, cancelFn, checkSize)
 	case repl.IsFunction():
+		// Match PUC-Rio lstrlib.c:str_gsub (luaL_buffinit pushes a buffer placeholder userdata
+		// right after gsub's arguments so debug.getlocal sees the 4th temporary slot, RC12 gl.Cstr).
+		th := s.cur()
+		savedTop := th.top
+		bufSlot := -1
+		if th.nframe > 0 {
+			if cf := &th.framesSlice(s.arena)[th.nframe-1]; cf.kind == frameNative {
+				bufSlot = cf.base + len(args)
+				if serr := th.ensureStack(s, bufSlot+4); serr != nil {
+					return nil, serr
+				}
+				th.stackSlice(s.arena)[bufSlot] = LightUDValue(nil)
+				th.top = bufSlot + 1
+			}
+		}
+		defer func() {
+			if bufSlot >= 0 {
+				if st := th.stackSlice(s.arena); bufSlot < len(st) {
+					st[bufSlot] = NilValue()
+				}
+				th.top = savedTop
+			}
+		}()
 		outStr, count, err = luastdlib.GSubWithLimits(str, pat, func(caps []luastdlib.CaptureVal) (string, bool, error) {
+			if bufSlot >= 0 {
+				th.top = bufSlot + 1
+			}
 			cargs, cerr := s.capturesToValuesRooted(caps, len(str))
 			if cerr != nil {
 				return "", false, cerr
@@ -461,8 +487,11 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 	var strBytes int64
 	nextPos, err := runUnpack(func(pv luastdlib.PackValue) error {
 		count++
-		if count > 1_000_000 {
-			return fmt.Errorf("too many results to unpack")
+		if count >= int64(maxStackSlots) {
+			return s.auxError("stack overflow (too many results)")
+		}
+		if err := s.checkStackErr(int(count)+1, "stack overflow (too many results)"); err != nil {
+			return err
 		}
 		if s.memCtrl {
 			checkNow := (count & 63) == 0
@@ -737,8 +766,11 @@ func nativeUTF8Codepoint(s *State, args []Value) ([]Value, error) {
 	var count int64
 	if err := luastdlib.CodepointEach(str, i, j, lax, func(_ int64) error {
 		count++
-		if count > 1_000_000 {
-			return fmt.Errorf("string slice too long")
+		if count > int64(maxStackSlots) {
+			return s.auxError("stack overflow (string slice too long)")
+		}
+		if err := s.checkStackErr(int(count), "stack overflow (string slice too long)"); err != nil {
+			return err
 		}
 		if cancelFn != nil && (count&1023) == 0 {
 			if cerr := cancelFn(); cerr != nil {

@@ -3078,6 +3078,8 @@ op_RETURN0:
 	MOVQ	CTX_CI(R15), AX
 	IMULQ	$CF_SIZE, AX
 	ADDQ	CTX_FRAMES(R15), AX         // cf
+	CMPB	CF_CONTFLAGS(AX), $0
+	JNE	exit_cold                   // C-stack cost / continuation -> Go coldOp
 	MOVQ	CF_NRESULTS(AX), CX         // nres
 	MOVQ	CX, X1                      // save nres for return_restore_caller
 	MOVQ	CF_FUNCIDX(AX), DX          // funcIdx
@@ -3112,6 +3114,8 @@ op_RETURN1:
 	MOVQ	CTX_CI(R15), AX
 	IMULQ	$CF_SIZE, AX
 	ADDQ	CTX_FRAMES(R15), AX         // cf
+	CMPB	CF_CONTFLAGS(AX), $0
+	JNE	exit_cold                   // C-stack cost / continuation -> Go coldOp
 	MOVQ	CF_NRESULTS(AX), CX         // nres
 	MOVQ	CX, X1                      // save nres for return_restore_caller
 	MOVQ	CF_FUNCIDX(AX), DX          // funcIdx

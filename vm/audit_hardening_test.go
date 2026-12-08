@@ -737,7 +737,7 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 		t.Fatalf("1.5 & 'abc' = (%v, %s), want bitwise error on string value", r22[0], s.FormatValue(r22[1]))
 	}
 
-	// 5. Hooked ipairs does NOT skip OP_TFORLOOP instruction counting
+	// 5. Hooked ipairs matches PUC-Rio Lua 5.5.1 OP_TFORPREP -> OP_TFORCALL -> OP_TFORLOOP fusion (19 hits).
 	r25 := auditDoString(t, s, `
 		local t = {10, 20, 30, 40, 50}
 		local hits = 0
@@ -747,8 +747,8 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 		debug.sethook()
 		return hits, sum
 	`)
-	if r25[0].Int() != 26 || r25[1].Int() != 150 {
-		t.Fatalf("ipairs count hook = (%d, %d), want (26, 150) matching faithful dispatch", r25[0].Int(), r25[1].Int())
+	if r25[0].Int() != 19 || r25[1].Int() != 150 {
+		t.Fatalf("ipairs count hook = (%d, %d), want (19, 150) matching PUC-Rio Lua 5.5.1", r25[0].Int(), r25[1].Int())
 	}
 
 	// 6. bytecode.Verify accepts valid large OP_NEWTABLE and rejects mismatched TFORCALL/TFORLOOP & jump-to-VARARGPREP

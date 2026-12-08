@@ -1284,8 +1284,9 @@ end
 	hookSetup, err := s.LoadChunk([]byte(`
 HOOK_EVENTS = {}
 debug.sethook(function(ev)
-	local info = debug.getinfo(2, "n")
-	HOOK_EVENTS[#HOOK_EVENTS + 1] = ev .. ":" .. tostring(info and info.name)
+	local info = debug.getinfo(2, "fn")
+	local tag = (info and info.func == xpcall) and "xpcall" or tostring(info and info.name)
+	HOOK_EVENTS[#HOOK_EVENTS + 1] = ev .. ":" .. tag
 end, "cr")
 `), "=hook_setup")
 	if err != nil {

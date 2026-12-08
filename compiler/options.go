@@ -22,6 +22,7 @@ type config struct {
 	hasSkipHeaderOpt bool
 	checkMem         func(int64) error
 	cancelFn         func() error
+	nesting          NestingLimiter
 }
 
 // Option configures compilation behavior.
@@ -70,6 +71,25 @@ func WithMemoryCheck(fn func(int64) error) Option {
 func WithCancel(fn func() error) Option {
 	return func(c *config) {
 		c.cancelFn = fn
+	}
+}
+
+// NestingLimiter accounts for the parser's syntactic nesting levels against an
+// external budget, matching PUC-Rio lparser.c enterlevel/leavelevel sharing
+// L->nCcalls with the running VM. Enter is called before each level; a non-nil
+// error aborts compilation with that exact error (e.g. bare "C stack overflow").
+// Leave is called for each level whose Enter succeeded, except when compilation
+// aborts, so callers restore their own count once Compile returns.
+type NestingLimiter interface {
+	Enter() error
+	Leave()
+}
+
+// WithNestingLimiter makes the parser charge nesting levels to l instead of its
+// own MaxRecursionDepth counter. A nil l keeps the parser's counter.
+func WithNestingLimiter(l NestingLimiter) Option {
+	return func(c *config) {
+		c.nesting = l
 	}
 }
 

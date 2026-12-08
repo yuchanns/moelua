@@ -566,6 +566,13 @@ func main() {
 
 	c := newCLIState(flags.hasNoE, flags.hasJIT)
 	s := c.s
+	// Match lua.c:main -> lua_pcall(L, pmain, ...): account for the outer pmain C-call level
+	// so script execution starts at LUAI_MAXCCALLS depth 2 (pmain + docall).
+	_ = s.EnterGoCall()
+	defer func() {
+		s.LeaveGoCall()
+		s.Close()
+	}()
 
 	if flags.hasV {
 		fmt.Fprintln(os.Stdout, luaReleaseBanner)
@@ -575,6 +582,7 @@ func main() {
 
 	if !flags.hasNoE {
 		if !c.handleLuaInit(progName) {
+			s.LeaveGoCall()
 			s.Close()
 			os.Exit(1)
 		}
@@ -585,6 +593,7 @@ func main() {
 		optEnd = len(argv)
 	}
 	if !c.runArgs(progName, argv, optEnd) {
+		s.LeaveGoCall()
 		s.Close()
 		os.Exit(1)
 	}
@@ -592,6 +601,7 @@ func main() {
 	if flags.script > 0 {
 		literalFile := flags.script > 1 && argv[flags.script-1] == "--"
 		if !c.doChunkFile(progName, argv[flags.script], literalFile, true) {
+			s.LeaveGoCall()
 			s.Close()
 			os.Exit(1)
 		}
@@ -608,6 +618,4 @@ func main() {
 			_ = c.doChunkFile(progName, "-", false, false)
 		}
 	}
-
-	s.Close()
 }

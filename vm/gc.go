@@ -173,6 +173,9 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		if th.tbcRef != arena.NullRef {
 			total += int64(a.SlotSize(th.tbcRef))
 		}
+		if th.nativeTBCRef != arena.NullRef {
+			total += int64(a.SlotSize(th.nativeTBCRef))
+		}
 		if th.yieldValsRef != arena.NullRef {
 			total += int64(a.SlotSize(th.yieldValsRef))
 		}
@@ -707,14 +710,17 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 		}
 	}
 	s.markValue(c, th.errObj)
-	s.markValue(c, th.lastErrNative)
-	s.markValue(c, th.yieldNativeFn)
 	s.markValue(c, th.hook)
 	for _, yv := range th.yieldValsSlice(a) {
 		s.markValue(c, yv)
 	}
 	for _, ce := range th.syncCloseSlice(a) {
 		s.markValue(c, ce)
+	}
+	if th.nativeTBCLen > 0 {
+		for _, e := range th.nativeTBCSlice(a) {
+			s.markValue(c, e.val)
+		}
 	}
 
 	stack := th.stackSlice(a)
@@ -774,7 +780,8 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 		// and shrink oversized live-thread stacks/frames on non-emergency cycles
 		// (matching lgc.c:traversethread, ldo.c:luaD_shrinkstack, lstate.c:luaE_shrinkCI).
 		if th.self != s.curRef && th.self != s.mainThreadRef &&
-			th.status == ThreadDead && th.nframe == 0 && th.top == 0 && th.openUpvalsLen == 0 && th.tbcLen == 0 {
+			(th.status == ThreadDead || th.status == ThreadOK) && th.nframe == 0 && th.top == 0 &&
+			th.openUpvalsLen == 0 && th.tbcLen == 0 && th.nativeTBCLen == 0 {
 			if th.stackLen > 8 && th.stackRef != arena.NullRef {
 				if sref, err := a.Alloc(16); err == nil {
 					arena.SliceFast[Value](a, sref, 0, 1)[0] = NilValue()
@@ -806,6 +813,11 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 				a.Free(th.tbcRef)
 				th.tbcRef = arena.NullRef
 				th.tbcCap = 0
+			}
+			if th.nativeTBCRef != arena.NullRef {
+				a.Free(th.nativeTBCRef)
+				th.nativeTBCRef = arena.NullRef
+				th.nativeTBCCap = 0
 			}
 			if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 {
 				a.Free(th.yieldValsRef)
@@ -1270,6 +1282,15 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 			a.Free(th.stackRef)
 		}
 		if th.framesRef != arena.NullRef {
+			if s.goRefs != nil && th.nframe > 0 {
+				frames := th.framesSlice(a)
+				lim := min(th.nframe, len(frames))
+				for i := range lim {
+					if cref := frames[i].contRef; cref != arena.NullGoHandle {
+						s.goRefs.Free(cref)
+					}
+				}
+			}
 			a.Free(th.framesRef)
 		}
 		if th.openUpvalsRef != arena.NullRef {
@@ -1277,6 +1298,9 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		}
 		if th.tbcRef != arena.NullRef {
 			a.Free(th.tbcRef)
+		}
+		if th.nativeTBCRef != arena.NullRef {
+			a.Free(th.nativeTBCRef)
 		}
 		if th.yieldValsRef != arena.NullRef {
 			a.Free(th.yieldValsRef)
@@ -1357,12 +1381,12 @@ func (s *State) gcCanRunFinalizer() bool {
 	// Match ldo.c:228-240 (luaD_checkminstack): require at least 2 C-stack slots,
 	// 2 available CallInfos, and BASIC_STACK_SIZE (40) free Lua stack slots,
 	// pre-growing without emergency GC or error raising before popping tobefnz.
-	if s.nCcalls >= maxCCalls-2 {
-		return false
-	}
 	th := s.cur()
 	if th == nil {
-		return true
+		return s.nesting < maxNesting-2
+	}
+	if s.nesting+int(th.cCallFrames) >= maxNesting-2 {
+		return false
 	}
 	if th.nframe+2 > th.framesCap {
 		if th.growFrames(s, th.nframe+2, maxFrames, false) != nil {
@@ -1370,7 +1394,7 @@ func (s *State) gcCanRunFinalizer() bool {
 		}
 	}
 	const basicStackSize = 40 // 2 * LUA_MINSTACK (lstate.h:42)
-	if th.stackLen > maxStackSlots {
+	if th.stackLen > maxStackSlots+stackSlack {
 		return false
 	}
 	base := th.top
@@ -1688,22 +1712,22 @@ func (s *State) CloseWithError() error {
 	if s.collector == nil {
 		return s.closeOpenFilesWithErr()
 	}
-	var closeErr error
+	var retErr error
 	wasInFin := s.collector.InFinalizer()
 	if !s.collector.IsClosing() {
 		if mt := s.mainThread(); mt != nil {
-			mt.nframe = 0
+			mt.abortNativeConts(s, 0)
 			mt.nny++
-			errVal, _, raised := mt.closeAllSync(s, 0, NilValue(), false)
+			res := mt.closeAllSync(s, 0, closeErr{}, -1)
 			mt.nny--
-			if raised {
-				closeErr = s.materializeLuaError(&LuaError{Val: errVal, Kind: ErrRun})
+			if res.raised {
+				retErr = s.materializeLuaError(&LuaError{Val: res.val, Kind: res.kind})
 			}
 		}
 	}
 	s.collector.FreeAll()
-	if ferr := s.closeOpenFilesWithErr(); ferr != nil && closeErr == nil {
-		closeErr = ferr
+	if ferr := s.closeOpenFilesWithErr(); ferr != nil && retErr == nil {
+		retErr = ferr
 	}
 	if !wasInFin {
 		s.closeJIT()
@@ -1728,7 +1752,7 @@ func (s *State) CloseWithError() error {
 		s.extStrBytes = 0
 		s.memCtrl = false
 	}
-	return closeErr
+	return retErr
 }
 
 // GCModeKind selects the Lua 5.5 garbage collector mode (LUA_GCINC / LUA_GCGEN).

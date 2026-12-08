@@ -188,8 +188,8 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 			}
 		}
 		ev.frames[ev.ci].pc = pc
-		pushed, serr := s.tforCallSlow(th, ev, a, c)
-		return pc, pushed, false, serr
+		nextPC, pushed, serr := s.tforCallSlow(th, ev, pc, a, c)
+		return nextPC, pushed, false, serr
 	}
 
 cold:

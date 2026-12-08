@@ -2578,6 +2578,8 @@ op_RETURN0:
 	MUL	R2, R3, R4
 	MOVD	CTX_FRAMES(R19), R5
 	ADD	R4, R5, R4                  // cf = &frames[curCI]
+	MOVBU	CF_CONTFLAGS(R4), R10
+	CBNZ	R10, exit_cold              // C-stack cost / continuation -> Go coldOp
 	MOVD	CF_NRESULTS(R4), R6         // nres
 	MOVD	CF_FUNCIDX(R4), R7          // funcIdx
 	MOVD	CTX_TH(R19), R8
@@ -2611,6 +2613,8 @@ op_RETURN1:
 	MUL	R2, R3, R4
 	MOVD	CTX_FRAMES(R19), R5
 	ADD	R4, R5, R4                  // cf = &frames[curCI]
+	MOVBU	CF_CONTFLAGS(R4), R10
+	CBNZ	R10, exit_cold              // C-stack cost / continuation -> Go coldOp
 	MOVD	CF_NRESULTS(R4), R6         // nres
 	MOVD	CF_FUNCIDX(R4), R7          // funcIdx
 	MOVD	CTX_TH(R19), R8

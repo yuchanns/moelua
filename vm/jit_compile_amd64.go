@@ -543,9 +543,9 @@ func (c *x64Baseline) emitOp(ipc int, w bytecode.Instruction) {
 	case bytecode.OP_TAILCALL:
 		c.emitTailCall(ipc, w)
 	case bytecode.OP_RETURN0:
-		c.emitReturn0()
+		c.emitReturn0(ipc)
 	case bytecode.OP_RETURN1:
-		c.emitReturn1(a)
+		c.emitReturn1(ipc, a)
 	case bytecode.OP_RETURN:
 		c.emitReturn(ipc, w)
 
@@ -2302,11 +2302,13 @@ func (c *x64Baseline) emitTailCall(ipc int, w bytecode.Instruction) {
 	c.a.JMPReg(amd64.R11)
 }
 
-func (c *x64Baseline) emitReturn0() {
+func (c *x64Baseline) emitReturn0(ipc int) {
 	c.a.MOVQLoad(amd64.RAX, amd64.BaseDisp(x64Ctx, jitCtxCI))
 	c.a.IMULQImm(amd64.RAX, amd64.RAX, jitCFSize)
 	c.a.MOVQLoad(amd64.RSI, amd64.BaseDisp(x64Ctx, jitCtxFrames))
 	c.a.ADDQ(amd64.RAX, amd64.RSI) // RAX = cf, RSI = frames
+	c.a.CMPBMemImm(amd64.BaseDisp(amd64.RAX, jitCFContFlags), 0)
+	c.a.JCC(amd64.NE, c.cold(ipc))
 	c.a.MOVQLoad(amd64.RCX, amd64.BaseDisp(amd64.RAX, jitCFNResults))
 	c.a.MOVQLoad(amd64.RDX, amd64.BaseDisp(amd64.RAX, jitCFFuncIdx))
 	c.a.MOVQLoad(amd64.R8, amd64.BaseDisp(x64Ctx, jitCtxTh))
@@ -2336,12 +2338,14 @@ func (c *x64Baseline) emitReturn0() {
 	c.a.JMP(c.retRestoreLabel())
 }
 
-func (c *x64Baseline) emitReturn1(a int) {
+func (c *x64Baseline) emitReturn1(ipc, a int) {
 	c.loadReg(a, amd64.R10, amd64.R11) // retVal = (R10, R11)
 	c.a.MOVQLoad(amd64.RAX, amd64.BaseDisp(x64Ctx, jitCtxCI))
 	c.a.IMULQImm(amd64.RAX, amd64.RAX, jitCFSize)
 	c.a.MOVQLoad(amd64.RSI, amd64.BaseDisp(x64Ctx, jitCtxFrames))
 	c.a.ADDQ(amd64.RAX, amd64.RSI) // RAX = cf, RSI = frames
+	c.a.CMPBMemImm(amd64.BaseDisp(amd64.RAX, jitCFContFlags), 0)
+	c.a.JCC(amd64.NE, c.cold(ipc))
 	c.a.MOVQLoad(amd64.RCX, amd64.BaseDisp(amd64.RAX, jitCFNResults))
 	c.a.MOVQLoad(amd64.RDX, amd64.BaseDisp(amd64.RAX, jitCFFuncIdx))
 	c.a.MOVQLoad(amd64.R8, amd64.BaseDisp(x64Ctx, jitCtxTh))
@@ -2387,11 +2391,11 @@ func (c *x64Baseline) emitReturn(ipc int, w bytecode.Instruction) {
 	}
 	b := w.B()
 	if b == 1 {
-		c.emitReturn0()
+		c.emitReturn0(ipc)
 		return
 	}
 	if b == 2 {
-		c.emitReturn1(w.A())
+		c.emitReturn1(ipc, w.A())
 		return
 	}
 	c.a.JMP(c.cold(ipc))

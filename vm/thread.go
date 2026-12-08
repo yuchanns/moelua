@@ -23,8 +23,9 @@ const (
 )
 
 // errYieldSentinel is returned internally by run() when coroutine.yield suspends a Thread.
+// It aliases ErrYielded so host callers can test errors.Is(err, ErrYielded) directly.
 // No Go panic/recover is involved; all frames remain intact on Thread's Arena frame stack.
-var errYieldSentinel = errors.New("moelua: yield")
+var errYieldSentinel = ErrYielded
 
 // errCoroCloseSelf is returned internally when a running coroutine calls coroutine.close() on itself.
 var errCoroCloseSelf = errors.New("moelua: close self")
@@ -96,8 +97,16 @@ const (
 	finishConcat              // resume multi-operand OP_CONCAT loop
 	finishTForCall            // resume OP_TFORCALL -> OP_TFORLOOP
 	finishClose               // resume closing remaining TBC vars after __close returns
-	finishPairs               // normalize __pairs return arity to exactly 4 values
 	finishTailReturn          // finish OP_TAILCALL native yield when next insn is not matching OP_RETURN
+)
+
+const (
+	contFlagProtected  uint8 = 1 << iota // frameNative catches errors like pcall/xpcall (PCallCont)
+	contFlagHasErrFunc                   // protected frameNative has message handler in errFunc
+	contFlagYielded                      // frameNative yielded via Yield / YieldCont (awaiting resume args)
+	contFlagEphemeral                    // frameNative pushed on demand for unframed native (FastFn)
+	contFlagPairs                        // frameNative is pairs() awaiting __pairs return (pairscont -> 4 values)
+	contFlagCCallCost                    // frame carries +1 C-stack nesting cost (metamethod/tforcall/pairs)
 )
 
 // callFrame is a zero-pointer (noscan, ptrdata == 0) entry on a Thread's flat Arena call stack.
@@ -112,45 +121,85 @@ type callFrame struct {
 	nextraargs   int          // hidden vararg count (Lua 5.5 PF_VAHID)
 
 	// Protected call / native hook metadata (framePCall / frameXPCall / frameNative).
-	errFunc  Value // message handler for xpcall
+	errFunc  Value // message handler for xpcall / protected frameNative
 	nativeFn Value // native func value for frameNative debug hooks
 	oldTop   int
 
-	// Continuation metadata for yieldable metamethods & TBC closing.
-	finish     finishKind
-	finishReg  uint8
-	finishFlag bool
-	// Concat continuation state
-	concatStart int
-	concatIdx   int
-	// Close continuation state
-	closeLevel  int
-	closeErr    Value
-	closeHasErr bool
-	closeResume uint8 // 0=continue pc, 1=resume OP_RETURN, 2=resume error unwind, 3=coroutine.close
-	closeRetSrc int
-	closeRetN   int
-	closeEntry  int
+	// Continuation metadata for yieldable metamethods, native continuations & TBC closing.
+	finish       finishKind     // +96 (1B)
+	finishReg    uint8          // +97 (1B)
+	finishFlag   bool           // +98 (1B)
+	closeHasErr  bool           // +99 (1B)
+	closeResume  uint8          // +100 (1B): 0=pc, 1=OP_RETURN, 2=pcall err unwind, 3=native return, 4=native pcall err unwind
+	protErrKind  ErrorKind      // +101 (1B): caught error status for protected frames
+	contFlags    uint8          // +102 (1B): contFlag*
+	_            uint8          // +103 (1B)
+	concatStart  int32          // +104 (4B)
+	concatIdx    int32          // +108 (4B)
+	closeLevel   int32          // +112 (4B)
+	closeRetSrc  int32          // +116 (4B)
+	closeRetN    int32          // +120 (4B)
+	closeEntry   int32          // +124 (4B): frame-level TBC floor for native TBC close
+	closeErr     Value          // +128 (16B)
+	contRef      arena.GoHandle // +144 (8B): GoRefs handle for ContFunc (allocated ONLY on yield)
+	contResStart int32          // +152 (4B): stack slot where CallCont/PCallCont/YieldCont/pairs results sit
+	contResCount int32          // +156 (4B): result count for Yield/YieldCont resume
+	contOldTop   int32          // +160 (4B): saved th.top before CallCont/PCallCont
+	_            [12]byte       // +164 (12B) -> dirty at +176
 
 	// Debug metadata
-	dirty        bool // true if any non-fast-path field was written (cleared lazily on next fast OP_CALL)
-	isTailCall   bool
-	isHook       bool
-	isFinalizer  bool // true when frame was invoked as a __gc finalizer (CIST_FIN -> db.lua:920)
-	atCurrentPC  bool // true during line/count hook before instruction executes (db.lua:696)
-	topProtected bool // true for host CallProtected frames (rendered as "[C]: in ?" in tracebacks)
-	errHandling  bool // true while this frameXPCall's message handler is actively running
+	dirty        bool // +176: true if any non-fast-path field was written (cleared lazily on next fast OP_CALL)
+	isTailCall   bool // +177
+	isHook       bool // +178
+	isFinalizer  bool // +179: true when frame was invoked as a __gc finalizer (CIST_FIN -> db.lua:920)
+	atCurrentPC  bool // +180: true during line/count hook before instruction executes (db.lua:696)
+	topProtected bool // +181: true for host CallProtected frames (rendered as "[C]: in ?" in tracebacks)
+	_            bool // +182: reserved
 	extraArgs    uint8
-	oldPC        int // per-frame last traced PC (-1 = fresh frame)
+	oldPC        int // +184: per-frame last traced PC (-1 = fresh frame)
 	ftransfer    uint16
 	ntransfer    uint16
 }
+
+func (cf *callFrame) isProtectedFrame() bool {
+	return cf.kind == framePCall || cf.kind == frameXPCall ||
+		(cf.kind == frameNative && cf.contFlags&contFlagProtected != 0)
+}
+
+func (cf *callFrame) hasErrFunc() bool {
+	return cf.kind == frameXPCall ||
+		(cf.kind == frameNative && cf.contFlags&contFlagHasErrFunc != 0)
+}
+
+func (cf *callFrame) hasActiveCont() bool {
+	return cf.kind == frameNative && (cf.contRef != arena.NullGoHandle || cf.contFlags&(contFlagYielded|contFlagPairs) != 0)
+}
+
+func (cf *callFrame) hasCCallCost() bool {
+	return cf.kind == framePCall || cf.kind == frameXPCall ||
+		cf.contFlags&(contFlagProtected|contFlagCCallCost) != 0
+}
+
+// nativeTBCEntry is a 32-byte zero-pointer (noscan) per-Thread Arena entry for a Go-registered
+// to-be-closed (<close>) variable.
+type nativeTBCEntry struct {
+	frameIdx int32 // 0-based owning frame index in th.frames
+	stackPos int32 // thread stack floor at registration time (for exact LIFO interleaving with Lua TBC)
+	slot     int32 // caller-chosen logical slot index (for CloseSlot)
+	_        int32
+	val      Value // to-be-closed Lua Value
+}
+
+const (
+	_ = uint(32 - unsafe.Sizeof(nativeTBCEntry{}))
+	_ = uint(unsafe.Sizeof(nativeTBCEntry{}) - 32)
+)
 
 // Thread is a zero-pointer (noscan, ptrdata == 0) Lua 5.5 coroutine / execution thread
 // stored in State.arena (ZERO Go goroutines, ZERO Go GC pointer scanning!).
 type Thread struct {
 	hdr            arena.GCHeader // 8B: Kind=gcKindThread, Flags=thFlag*
-	self           arena.ObjRef   // 4B: own ObjRef inside State.arena
+	self           arena.ObjRef   // 4B: own ObjRef inside State.arena (TH_SELF=8)
 	callerRef      arena.ObjRef   // 4B: resuming parent Thread ObjRef (NullRef if none)
 	stackRef       arena.ObjRef   // 4B: raw Arena []Value
 	framesRef      arena.ObjRef   // 4B: raw Arena []callFrame
@@ -160,12 +209,12 @@ type Thread struct {
 	syncCloseRef   arena.ObjRef   // 4B: raw Arena []Value
 	uncaughtErrRef arena.GoHandle // 8B: GoRefs handle for replacement error escaping protected call
 
-	stackLen      int
-	top           int
-	highStack     int // high-water mark of written stack slots since last top-level clear
-	framesCap     int
-	nframe        int
-	highFrames    int // high-water mark of written frame slots since last top-level clear
+	stackLen      int // +48 (TH_STACKLEN)
+	top           int // +56 (TH_TOP)
+	highStack     int // +64 (TH_HIGHSTACK): high-water mark of written stack slots since last top-level clear
+	framesCap     int // +72 (TH_FRAMESCAP)
+	nframe        int // +80 (TH_NFRAME)
+	highFrames    int // +88 (TH_HIGHFRAMES): high-water mark of written frame slots since last top-level clear
 	openUpvalsLen int32
 	openUpvalsCap int32
 	tbcLen        int32
@@ -175,32 +224,35 @@ type Thread struct {
 	syncCloseLen  int32
 	syncCloseCap  int32
 
-	yieldDst      int
-	yieldNRes     int
 	baseHookCount int
 	hookCount     int
 	stackGen      uint32 // window generation counter for -tags moeluaregcheck verification
 
-	errObj        Value // last error object when dead due to error
-	lastErrNative Value // native function that raised an uncaught error on this thread
-	yieldNativeFn Value // yielded native callee (for HookMaskRet frameNative on resume)
-	hook          Value          // active Lua debug hook function
-	hostHookRef   arena.GoHandle // GoRefs handle for Go-level HostHookFunc (NullGoHandle if none)
+	errObj      Value          // last error object when dead due to error
+	hook        Value          // active Lua debug hook function
+	hostHookRef arena.GoHandle // GoRefs handle for Go-level HostHookFunc (NullGoHandle if none)
 
 	// Number of non-yieldable C/Go calls active on this thread (matching Lua 5.5 L->nny).
 	// mainThread starts with nny=1; new coroutines start with nny=0.
 	nny                uint16
 	nativeArgsDepth    uint16 // >0 while Go native args slice borrows th.stackRef
+	pcallDepth         uint16 // number of active protected frames on th
+	cCallFrames        uint16 // number of active flat frames carrying +1 C-stack nesting cost
 	status             ThreadStatus
-	hookMask           HookMask // bit 0=call, 1=ret, 2=line, 3=count
-	yieldedNative      bool     // true if suspended inside a native call (for HookMaskRet on resume)
-	hookYielded        bool     // true while suspended via CIST_HOOKYIELD (cleared on resumed instruction)
+	errKind            ErrorKind // error kind from last uncaught error on this thread
+	hookMask           HookMask  // bit 0=call, 1=ret, 2=line, 3=count
+	hookYielded        bool      // true while suspended via CIST_HOOKYIELD (cleared on resumed instruction)
 	inHook             bool
-	inCCallback        bool // true while a native callee is running directly inside callOnThread
+	inNativeCallback   bool // true while a native callee is running directly inside callOnThread
 	suppressHook       bool // true inside __gc finalizers (matching L->allowhook = 0 without clobbering hookMask)
 	inErrHandler       bool // true while running xpcall message handler (allows extra frame headroom)
 	closing            bool // true while coroutine.close(co) is actively closing TBC vars on co
 	nextFrameFinalizer bool // consumed by next pushLuaFrame to tag __gc finalizer frame (CIST_FIN)
+
+	// Per-Thread noscan Arena native <close> (TBC) stack.
+	nativeTBCRef arena.ObjRef // raw Arena []nativeTBCEntry
+	nativeTBCLen int32
+	nativeTBCCap int32
 }
 
 // Hook mask bits matching Lua 5.5 lua.h.
@@ -215,9 +267,29 @@ func (th *Thread) hasHook() bool {
 	return !th.hook.IsNil() || th.hostHookRef != arena.NullGoHandle
 }
 
+// inheritHook copies hook configuration from parent onto a newly created coroutine
+// (matching PUC-Rio lstate.c:291-294 lua_newthread). Lua hooks copy the hookf sentinel
+// (th.hook) without copying registry._HOOKKEY[parent], while HostHookFunc allocates
+// an independent GoRefs handle so parent and child lifetimes remain decoupled.
+func (th *Thread) inheritHook(s *State, parent *Thread) {
+	if parent == nil {
+		return
+	}
+	th.hookMask = parent.hookMask
+	th.baseHookCount = parent.baseHookCount
+	th.hookCount = parent.baseHookCount
+	th.hook = parent.hook
+	if parent.hostHookRef != arena.NullGoHandle && s.goRefs != nil {
+		if fn, ok := s.goRefs.GetAs[HostHookFunc](parent.hostHookRef); ok && fn != nil {
+			th.hostHookRef = s.goRefs.Alloc(fn)
+		}
+	}
+}
+
 const (
 	defaultFrameCap = 32
-	maxStackSlots   = 2_000_000
+	maxStackSlots   = 1_000_000           // LUAI_MAXSTACK (luaconf.h)
+	errorStackSize  = maxStackSlots + 200 // ERRORSTACKSIZE (lstate.h)
 )
 
 func arenaRoundedBytes(n int) int64 {
@@ -255,8 +327,6 @@ func (s *State) newThread(stackCap, frameCap int) (*Thread, error) {
 	th.self = ref
 	th.status = ThreadOK
 	th.errObj = NilValue()
-	th.lastErrNative = NilValue()
-	th.yieldNativeFn = NilValue()
 	th.hook = NilValue()
 
 	sref, err := s.arena.Alloc(stackCap * int(unsafe.Sizeof(Value{})))
@@ -320,6 +390,165 @@ func (th *Thread) syncCloseSlice(a *arena.Arena) []Value {
 	return arena.SliceFast[Value](a, th.syncCloseRef, 0, int(th.syncCloseLen))
 }
 
+func (th *Thread) nativeTBCSlice(a *arena.Arena) []nativeTBCEntry {
+	if th.nativeTBCRef == arena.NullRef || th.nativeTBCLen == 0 {
+		return nil
+	}
+	return arena.SliceFast[nativeTBCEntry](a, th.nativeTBCRef, 0, int(th.nativeTBCLen))
+}
+
+func (th *Thread) hasNativeTBCAtFrame(a *arena.Arena, frameLevel int) bool {
+	if th.nativeTBCLen <= 0 || th.nativeTBCRef == arena.NullRef {
+		return false
+	}
+	return int(th.nativeTBCSlice(a)[th.nativeTBCLen-1].frameIdx) >= frameLevel
+}
+
+func (th *Thread) hasAnyTBCAtOrAbove(a *arena.Arena, stackLevel, frameLevel int) bool {
+	if th.hasTBCAtOrAbove(a, stackLevel) {
+		return true
+	}
+	if th.nativeTBCLen <= 0 || th.nativeTBCRef == arena.NullRef {
+		return false
+	}
+	top := th.nativeTBCSlice(a)[th.nativeTBCLen-1]
+	if frameLevel >= 0 {
+		return int(top.frameIdx) >= frameLevel
+	}
+	return int(top.stackPos) >= stackLevel
+}
+
+// pushNativeTBC registers a Go-owned <close> variable in th's per-Thread noscan Arena stack.
+// Caller (State.ToClose) has already filtered falsy values and verified TMClose exists.
+func (th *Thread) pushNativeTBC(s *State, frameIdx, stackPos, slot int, v Value) error {
+	n := int(th.nativeTBCLen)
+	if n >= int(th.nativeTBCCap) {
+		newCap := max(int(th.nativeTBCCap)*2, 4)
+		if s.memCtrl {
+			var oldBytes int64
+			if th.nativeTBCRef != arena.NullRef {
+				oldBytes = int64(s.arena.SlotSize(th.nativeTBCRef))
+			}
+			delta := max(arenaRoundedBytes(newCap*int(unsafe.Sizeof(nativeTBCEntry{})))-oldBytes, 0)
+			if err := s.checkMemWithRoots(delta, ThreadValue(th), v, NilValue()); err != nil {
+				return err
+			}
+		}
+		ref, err := s.arena.Alloc(newCap * int(unsafe.Sizeof(nativeTBCEntry{})))
+		if err != nil {
+			return s.memError()
+		}
+		s.collector.AddDebt(int64(s.arena.SlotSize(ref)))
+		dst := arena.SliceFast[nativeTBCEntry](s.arena, ref, 0, newCap)
+		if n > 0 {
+			copy(dst, th.nativeTBCSlice(s.arena))
+		}
+		if th.nativeTBCRef != arena.NullRef {
+			s.freeArenaAux(th.nativeTBCRef)
+		}
+		th.nativeTBCRef = ref
+		th.nativeTBCCap = int32(newCap)
+	}
+	arena.SliceFast[nativeTBCEntry](s.arena, th.nativeTBCRef, 0, int(th.nativeTBCCap))[n] = nativeTBCEntry{
+		frameIdx: int32(frameIdx),
+		stackPos: int32(stackPos),
+		slot:     int32(slot),
+		val:      v,
+	}
+	th.nativeTBCLen = int32(n + 1)
+	return nil
+}
+
+// popNextTBC pops the next to-be-closed value in strict interleaved LIFO order across
+// Lua stack TBC slots (>= stackLevel) and native TBC entries (>= frameLevel, or stackPos >= stackLevel when frameLevel < 0).
+// Returns (obj, stackIdx, isNative, ok).
+func (th *Thread) popNextTBC(a *arena.Arena, stackLevel, frameLevel int, clearLuaSlot bool) (Value, int, bool, bool) {
+	hasLua := th.tbcLen > 0 && th.tbcRef != arena.NullRef
+	var luaIdx int
+	if hasLua {
+		luaIdx = int(th.tbcSlice(a)[th.tbcLen-1])
+		if luaIdx < stackLevel {
+			hasLua = false
+		}
+	}
+	hasNat := th.nativeTBCLen > 0 && th.nativeTBCRef != arena.NullRef
+	var nat nativeTBCEntry
+	if hasNat {
+		nat = th.nativeTBCSlice(a)[th.nativeTBCLen-1]
+		if frameLevel >= 0 {
+			if int(nat.frameIdx) < frameLevel {
+				hasNat = false
+			}
+		} else if int(nat.stackPos) < stackLevel {
+			hasNat = false
+		}
+	}
+	if !hasLua && !hasNat {
+		return NilValue(), 0, false, false
+	}
+	if hasLua && (!hasNat || luaIdx >= int(nat.stackPos)) {
+		th.tbcLen--
+		stack := th.stackSlice(a)
+		obj := stack[luaIdx]
+		if clearLuaSlot {
+			stack[luaIdx] = NilValue()
+		}
+		return obj, luaIdx, false, true
+	}
+	th.nativeTBCLen--
+	buf := arena.SliceFast[nativeTBCEntry](a, th.nativeTBCRef, 0, int(th.nativeTBCCap))
+	buf[th.nativeTBCLen] = nativeTBCEntry{}
+	return nat.val, int(nat.stackPos), true, true
+}
+
+// setFrameCCallCost marks frames[cfIdx] as charging +1 C-stack nesting level.
+func (th *Thread) setFrameCCallCost(a *arena.Arena, cfIdx int) {
+	cf := &th.framesSlice(a)[cfIdx]
+	if !cf.hasCCallCost() {
+		th.cCallFrames++
+	}
+	cf.contFlags |= contFlagCCallCost
+	cf.dirty = true
+}
+
+// popTopFrame tears down frames[th.nframe-1], balancing pcallDepth/cCallFrames and freeing any contRef.
+func (th *Thread) popTopFrame(s *State) {
+	if th.nframe <= 0 {
+		return
+	}
+	th.abortNativeConts(s, th.nframe-1)
+}
+
+// abortNativeConts frees all pending ContFunc GoRefs handles on frames [targetNFrame .. th.nframe),
+// balances th.pcallDepth and th.cCallFrames, and lowers th.nframe to targetNFrame.
+func (th *Thread) abortNativeConts(s *State, targetNFrame int) {
+	if targetNFrame < 0 {
+		targetNFrame = 0
+	}
+	if th.nframe <= targetNFrame {
+		return
+	}
+	frames := th.framesSlice(s.arena)
+	for i := th.nframe - 1; i >= targetNFrame; i-- {
+		cf := &frames[i]
+		if cf.contRef != arena.NullGoHandle {
+			if s.goRefs != nil {
+				s.goRefs.Free(cf.contRef)
+			}
+			cf.contRef = arena.NullGoHandle
+		}
+		if cf.isProtectedFrame() && th.pcallDepth > 0 {
+			th.pcallDepth--
+		}
+		if cf.hasCCallCost() && th.cCallFrames > 0 {
+			th.cCallFrames--
+		}
+		cf.contFlags = 0
+		cf.protErrKind = ErrOK
+	}
+	th.nframe = targetNFrame
+}
+
 func (th *Thread) setYieldVals(s *State, vals []Value) error {
 	if len(vals) == 0 {
 		th.yieldValsLen = 0
@@ -336,7 +565,13 @@ func (th *Thread) setYieldVals(s *State, vals []Value) error {
 			if delta < 0 {
 				delta = 0
 			}
-			if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
+			mark := s.PinTempMark()
+			for _, v := range vals {
+				s.PinTemp(v)
+			}
+			err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue())
+			s.UnpinTemp(mark)
+			if err != nil {
 				return err
 			}
 		}
@@ -462,7 +697,7 @@ func (th *Thread) ensureStack(s *State, need int) error {
 	}
 	limit := maxStackSlots
 	if th.inErrHandler {
-		limit = maxStackSlots + 8192
+		limit = errorStackSize + 8192
 	}
 	return th.growStack(s, need, limit, true)
 }
@@ -539,14 +774,15 @@ func (th *Thread) growStack(s *State, need, limit int, allowGC bool) error {
 	if minSize <= th.stackLen {
 		return nil
 	}
-	if need < 0 || minSize > limit || th.stackLen > limit {
+	allocLimit := limit + stackSlack
+	if need < 0 || need > limit || th.stackLen > allocLimit {
 		if allowGC {
-			return fmt.Errorf("stack overflow")
+			return errStackOverflow
 		}
 		return errNoGrow
 	}
 	const valueSize = int(unsafe.Sizeof(Value{}))
-	newSize := growCap(th.stackLen, 128, minSize, limit)
+	newSize := growCap(th.stackLen, 128, minSize, allocLimit)
 	if s.memCtrl {
 		var oldBytes int64
 		if th.nativeArgsDepth == 0 && th.stackRef != arena.NullRef {
@@ -803,7 +1039,21 @@ func (th *Thread) markTBC(s *State, idx int) error {
 	}
 	tm := s.getTMByObj(v, TMClose)
 	if tm.IsNil() {
-		return &LuaError{Val: StringValue(s.intern.Intern("variable '?' got a non-closable value"))}
+		vname := "?"
+		if th.nframe > 0 {
+			cf := &th.framesSlice(s.arena)[th.nframe-1]
+			if cf.kind == frameLua && cf.clRef != arena.NullRef {
+				p := s.boundProtoOf(s.frameClosure(cf)).proto
+				pc := cf.pc
+				if !cf.atCurrentPC && pc > 0 {
+					pc--
+				}
+				if localName, ok := findLocalName(p, idx-cf.base+1, pc); ok {
+					vname = localName
+				}
+			}
+		}
+		return s.runErrorf("variable '%s' got a non-closable value", vname)
 	}
 	n := int(th.tbcLen)
 	if n >= int(th.tbcCap) {
@@ -830,7 +1080,7 @@ func (th *Thread) markTBC(s *State, idx int) error {
 			copy(dst, th.tbcSlice(s.arena))
 		}
 		if th.tbcRef != arena.NullRef {
-			s.arena.Free(th.tbcRef)
+			s.freeArenaAux(th.tbcRef)
 		}
 		th.tbcRef = ref
 		th.tbcCap = int32(newCap)
@@ -851,31 +1101,90 @@ func (th *Thread) hasTBCAtOrAbove(a *arena.Arena, level int) bool {
 // discardTBCAtOrAbove removes pending <close> entries >= level without executing user Lua
 // __close callbacks (used when unwinding after an uncatchable context/instruction-limit abort).
 func (th *Thread) discardTBCAtOrAbove(s *State, level int) {
-	th.closeUpvals(s, level)
-	if th.tbcLen == 0 {
-		return
+	th.discardTBCAtFrame(s, level, -1)
+}
+
+func (th *Thread) discardTBCAtFrame(s *State, stackLevel, frameLevel int) {
+	th.closeUpvals(s, stackLevel)
+	if th.tbcLen > 0 && th.tbcRef != arena.NullRef {
+		tbc := th.tbcSlice(s.arena)
+		stack := th.stackSlice(s.arena)
+		for th.tbcLen > 0 && int(tbc[th.tbcLen-1]) >= stackLevel {
+			idx := int(tbc[th.tbcLen-1])
+			th.tbcLen--
+			if idx < len(stack) {
+				stack[idx] = NilValue()
+			}
+		}
 	}
-	tbc := th.tbcSlice(s.arena)
-	stack := th.stackSlice(s.arena)
-	for th.tbcLen > 0 && int(tbc[th.tbcLen-1]) >= level {
-		idx := int(tbc[th.tbcLen-1])
-		th.tbcLen--
-		if idx < len(stack) {
-			stack[idx] = NilValue()
+	if th.nativeTBCLen > 0 && th.nativeTBCRef != arena.NullRef {
+		buf := arena.SliceFast[nativeTBCEntry](s.arena, th.nativeTBCRef, 0, int(th.nativeTBCCap))
+		for th.nativeTBCLen > 0 {
+			top := buf[th.nativeTBCLen-1]
+			if frameLevel >= 0 {
+				if int(top.frameIdx) < frameLevel {
+					break
+				}
+			} else if int(top.stackPos) < stackLevel {
+				break
+			}
+			th.nativeTBCLen--
+			buf[th.nativeTBCLen] = nativeTBCEntry{}
 		}
 	}
 }
 
-// closeAllSync closes upvalues and all <close> variables >= level synchronously (used on unwind/close).
-func (th *Thread) closeAllSync(s *State, level int, errVal Value, hasErr bool) (Value, bool, bool) {
-	ev, he, raised, _ := th.closeAllSyncWithKind(s, level, errVal, hasErr, false)
-	return ev, he, raised
+// closeErr carries the active error object and ErrorKind through synchronous TBC closing.
+type closeErr struct {
+	val  Value
+	kind ErrorKind
+	set  bool
 }
 
-// closeAllSyncWithKind closes upvalues and all <close> variables >= level synchronously,
-// also tracking whether the resulting error is a memory error (matching ldo.c:luaD_closeprotected).
-func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr bool, errIsMem bool) (Value, bool, bool, bool) {
-	th.closeUpvals(s, level)
+// closeResult reports the resulting error state after closeAllSyncAtFrame completes.
+type closeResult struct {
+	closeErr
+	raised bool // true if a __close metamethod raised a new error
+}
+
+// closeAllSync closes upvalues >= level and all Lua + native <close> variables synchronously.
+// When xpIdx >= 0, mirrors PUC-Rio ldo.c:1061-1099 (luaD_closeprotected with L->errfunc active):
+// every non-ErrMem/non-ErrErr error raised inside __close invokes xpIdx's message handler
+// immediately BEFORE closing outer <close> variables.
+func (th *Thread) closeAllSync(s *State, level int, in closeErr, xpIdx int) closeResult {
+	frameLevel := -1
+	if level == 0 {
+		frameLevel = 0
+	}
+	return th.closeAllSyncAtFrame(s, level, frameLevel, in, xpIdx)
+}
+
+// closeNativeTBCWithRoots closes all TBC variables owned by frameLevel synchronously
+// while keeping Go-slice return values res rooted against GC triggered inside __close.
+func (th *Thread) closeNativeTBCWithRoots(s *State, stackLevel, frameLevel int, res []Value, xpIdx int) closeResult {
+	if len(res) == 0 {
+		return th.closeAllSyncAtFrame(s, stackLevel, frameLevel, closeErr{}, xpIdx)
+	}
+	mark := s.PinTempMark()
+	for _, v := range res {
+		s.PinTemp(v)
+	}
+	cres := th.closeAllSyncAtFrame(s, stackLevel, frameLevel, closeErr{}, xpIdx)
+	s.UnpinTemp(mark)
+	return cres
+}
+
+// closeAllSyncAtFrame closes upvalues >= stackLevel and all Lua + native <close> variables
+// at/above (stackLevel, frameLevel) in strict interleaved LIFO order.
+func (th *Thread) closeAllSyncAtFrame(s *State, stackLevel, frameLevel int, in closeErr, xpIdx int) closeResult {
+	th.closeUpvals(s, stackLevel)
+	if !th.hasAnyTBCAtOrAbove(s.arena, stackLevel, frameLevel) {
+		return closeResult{closeErr: in}
+	}
+	cur := in
+	if cur.set && cur.kind == ErrOK {
+		cur.kind = ErrRun
+	}
 	raised := false
 	prevCurRef := s.curRef
 	var prevStatus ThreadStatus
@@ -888,7 +1197,7 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 	}
 	s.curRef = th.self
 	savedTop := th.top
-	errSlot := th.pushSyncCloseErr(s, errVal)
+	errSlot := th.pushSyncCloseErr(s, cur.val)
 	var fallbackErrPin int
 	setErrPin := func(v Value) {
 		if errSlot >= 0 {
@@ -905,13 +1214,11 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 	}
 	if errSlot < 0 && s.memExceeded {
 		s.memExceeded = false
-		if !errIsMem {
-			errVal = StringValue(s.intern.Intern("not enough memory"))
-			hasErr = true
+		if cur.kind != ErrMem {
+			cur = closeErr{val: StringValue(s.intern.Intern("not enough memory")), kind: ErrMem, set: true}
 			raised = true
-			errIsMem = true
 		}
-		setErrPin(errVal)
+		setErrPin(cur.val)
 	}
 	defer func() {
 		if fallbackErrPin != 0 {
@@ -927,42 +1234,54 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 			s.Unref(prevCurPin)
 		}
 	}()
-	for th.tbcLen > 0 {
-		tbc := th.tbcSlice(s.arena)
-		if int(tbc[th.tbcLen-1]) < level {
+	for {
+		obj, idx, isNat, ok := th.popNextTBC(s.arena, stackLevel, frameLevel, true)
+		if !ok {
 			break
 		}
-		idx := int(tbc[th.tbcLen-1])
-		th.tbcLen--
-		stack := th.stackSlice(s.arena)
-		obj := stack[idx]
-		stack[idx] = NilValue()
 		if obj.IsFalsy() {
 			continue
 		}
 		tm := s.getTMByObj(obj, TMClose)
 		if tm.IsNil() {
-			errVal = StringValue(s.intern.Intern("attempt to call a nil value (metamethod 'close')"))
-			setErrPin(errVal)
-			hasErr = true
+			rawVal := StringValue(s.intern.Intern("attempt to call a nil value (metamethod 'close')"))
+			if xpIdx >= 0 && xpIdx < th.nframe {
+				frames := th.framesSlice(s.arena)
+				if frames[xpIdx].hasErrFunc() {
+					hv, hk, uerr := s.callXPCallHandler(th, xpIdx, frames[xpIdx].errFunc, rawVal)
+					if uerr != nil {
+						s.abortErr = uerr
+						return closeResult{closeErr: cur, raised: raised}
+					}
+					cur = closeErr{val: hv, kind: hk, set: true}
+					setErrPin(cur.val)
+					raised = true
+					continue
+				}
+			}
+			cur = closeErr{val: rawVal, kind: ErrRun, set: true}
+			setErrPin(cur.val)
 			raised = true
-			errIsMem = false
 			continue
 		}
+		var argsBuf [2]Value
 		var args []Value
-		if hasErr {
-			args = []Value{obj, errVal}
+		if cur.set {
+			argsBuf[0] = obj
+			argsBuf[1] = cur.val
+			args = argsBuf[:2]
 		} else {
-			args = []Value{obj}
+			argsBuf[0] = obj
+			args = argsBuf[:1]
 		}
 		// Keep th.top >= idx so callOnThread pushes the __close frame at or above idx
 		// and never overwrites surviving outer slots or lower pending <close> variables (lfunc.c:151).
-		if th.top < idx {
+		if !isNat && th.top < idx {
 			th.top = idx
 		}
 		if _, err := s.callOnThread(th, tm, args); err != nil {
-			if errors.Is(err, errYieldSentinel) {
-				return errVal, hasErr, raised, errIsMem
+			if IsYieldError(err) {
+				return closeResult{closeErr: cur, raised: raised}
 			}
 			if errors.Is(err, errCoroCloseSelf) {
 				if th.closing {
@@ -972,25 +1291,38 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 					continue
 				}
 				s.abortErr = err
-				return errVal, hasErr, raised, errIsMem
+				return closeResult{closeErr: cur, raised: raised}
 			}
 			if isUncatchableErr(err) {
 				s.abortErr = err
-				th.discardTBCAtOrAbove(s, level)
-				return errVal, hasErr, raised, errIsMem
+				th.discardTBCAtFrame(s, stackLevel, frameLevel)
+				return closeResult{closeErr: cur, raised: raised}
 			}
-			errVal = errorToLuaValue(s, err)
-			setErrPin(errVal)
-			hasErr = true
-			errIsMem = isMemError(err)
-			if le, ok := err.(*LuaError); ok && le.xpHandled {
-				raised = false
-			} else {
-				raised = true
+			kind := errKindOf(err)
+			if kind == ErrOK {
+				kind = ErrRun
 			}
+			le, isLE := err.(*LuaError)
+			alreadyHandled := isLE && le.xpHandled
+			ev := errorToLuaValue(s, err)
+			if !alreadyHandled && kind == ErrRun && xpIdx >= 0 && xpIdx < th.nframe {
+				frames := th.framesSlice(s.arena)
+				if frames[xpIdx].hasErrFunc() {
+					hv, hk, uerr := s.callXPCallHandler(th, xpIdx, frames[xpIdx].errFunc, ev)
+					if uerr != nil {
+						s.abortErr = uerr
+						return closeResult{closeErr: cur, raised: raised}
+					}
+					ev = hv
+					kind = hk
+				}
+			}
+			cur = closeErr{val: ev, kind: kind, set: true}
+			setErrPin(cur.val)
+			raised = true
 		}
 	}
-	return errVal, hasErr, raised, errIsMem
+	return closeResult{closeErr: cur, raised: raised}
 }
 
 // pushLuaFrame pushes a Lua closure frame onto th's flat call stack (zero Go recursion!).
@@ -1081,6 +1413,7 @@ func (th *Thread) IsYieldable() bool {
 // dead coroutine stacks are reclaimed immediately (including under emergency GC).
 func (th *Thread) clearDeadRefs(s *State) {
 	a := s.arena
+	th.abortNativeConts(s, 0)
 	if th.self != s.mainThreadRef {
 		if th.stackRef != arena.NullRef {
 			if th.stackLen > 8 {
@@ -1117,6 +1450,8 @@ func (th *Thread) clearDeadRefs(s *State) {
 	th.top = 0
 	th.highStack = 0
 	th.highFrames = 0
+	th.pcallDepth = 0
+	th.cCallFrames = 0
 	if th.openUpvalsRef != arena.NullRef {
 		a.Free(th.openUpvalsRef)
 		th.openUpvalsRef = arena.NullRef
@@ -1129,6 +1464,12 @@ func (th *Thread) clearDeadRefs(s *State) {
 	}
 	th.tbcLen = 0
 	th.tbcCap = 0
+	if th.nativeTBCRef != arena.NullRef {
+		a.Free(th.nativeTBCRef)
+		th.nativeTBCRef = arena.NullRef
+	}
+	th.nativeTBCLen = 0
+	th.nativeTBCCap = 0
 	if th.yieldValsRef != arena.NullRef {
 		a.Free(th.yieldValsRef)
 		th.yieldValsRef = arena.NullRef
@@ -1141,10 +1482,7 @@ func (th *Thread) clearDeadRefs(s *State) {
 	}
 	th.syncCloseLen = 0
 	th.syncCloseCap = 0
-	th.yieldedNative = false
 	th.hookYielded = false
-	th.yieldNativeFn = NilValue()
-	th.lastErrNative = NilValue()
 	th.setUncaughtErr(s, nil)
 }
 
@@ -1191,9 +1529,7 @@ func (th *Thread) clearUnusedRefs(s *State) {
 	}
 	th.yieldValsLen = 0
 	th.yieldValsCap = 0
-	th.yieldedNative = false
 	th.hookYielded = false
-	th.yieldNativeFn = NilValue()
 	th.setUncaughtErr(s, nil)
 }
 

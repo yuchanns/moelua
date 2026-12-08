@@ -1,7 +1,6 @@
 package vm
 
 import (
-	"fmt"
 	"math"
 	"math/bits"
 	"unsafe"
@@ -2215,7 +2214,7 @@ func (t *Table) RawSet(s *State, key, val Value) error {
 	case key.IsFloat():
 		f := key.Float()
 		if math.IsNaN(f) {
-			return fmt.Errorf("table index is NaN")
+			return s.runError("table index is NaN")
 		}
 		if i, ok := FloatToIntExact(f); ok {
 			t.RawSetInt(s, i, val)
@@ -2241,7 +2240,7 @@ func (t *Table) RawSet(s *State, key, val Value) error {
 		}
 		return nil
 	case key.IsNoneOrNil():
-		return fmt.Errorf("table index is nil")
+		return s.runError("table index is nil")
 	default:
 		if t.isProto() {
 			s.onProtoMutate(t)
@@ -2438,7 +2437,7 @@ func (t *Table) Next(s *State, key Value) (Value, Value, error) {
 			if !ls.IsShort() && ls.Len <= maxShortStringLen {
 				shortK, ok := s.intern.lookupExistingShort(s.StringOf(ls))
 				if !ok {
-					return NilValue(), NilValue(), fmt.Errorf("invalid key to 'next'")
+					return NilValue(), NilValue(), s.runError("invalid key to 'next'")
 				}
 				ls = shortK
 				key = StringValue(shortK)
@@ -2459,7 +2458,7 @@ func (t *Table) Next(s *State, key Value) (Value, Value, error) {
 			}
 		}
 		if !found {
-			return NilValue(), NilValue(), fmt.Errorf("invalid key to 'next'")
+			return NilValue(), NilValue(), s.runError("invalid key to 'next'")
 		}
 	}
 

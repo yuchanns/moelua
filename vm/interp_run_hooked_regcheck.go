@@ -50,7 +50,7 @@ reloadFrame:
 	for {
 		regcheckVerifyWindow(th, ev.base, winGen, ev.bp.proto.MaxStackSize, pc, len(ev.bp.proto.Code))
 		regs = nonNilWindow(regs)
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if th.hookMask != 0 || s.hasInterruptControl() {
 			ev.frames[ev.ci].pc = pc
 			reload, err := s.checkInstructionHook(th, &ev, pc, entryDepth)
 			if err != nil {
@@ -913,7 +913,7 @@ reloadFrame:
 				}
 			}
 			ev.frames[ev.ci].pc = pc
-			pushed, err = s.tforCallSlow(th, &ev, a, c)
+			pc, pushed, err = s.tforCallSlow(th, &ev, pc, a, c)
 			goto slowFinish
 
 		case bytecode.OP_TFORLOOP:

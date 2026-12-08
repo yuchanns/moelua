@@ -558,9 +558,9 @@ func (c *a64Baseline) emitOp(ipc int, w bytecode.Instruction) {
 	case bytecode.OP_TAILCALL:
 		c.emitTailCall(ipc, w)
 	case bytecode.OP_RETURN0:
-		c.emitReturn0()
+		c.emitReturn0(ipc)
 	case bytecode.OP_RETURN1:
-		c.emitReturn1(a)
+		c.emitReturn1(ipc, a)
 	case bytecode.OP_RETURN:
 		c.emitReturn(ipc, w)
 
@@ -2255,12 +2255,14 @@ func (c *a64Baseline) emitTailCall(ipc int, w bytecode.Instruction) {
 	c.a.BR(arm64.X16)
 }
 
-func (c *a64Baseline) emitReturn0() {
+func (c *a64Baseline) emitReturn0(ipc int) {
 	c.a.LDR(arm64.X2, a64Ctx, jitCtxCI)
 	c.a.MOVZ(arm64.X3, uint16(jitCFSize), 0)
 	c.a.MUL(arm64.X4, arm64.X2, arm64.X3)
 	c.a.LDR(arm64.X5, a64Ctx, jitCtxFrames)
 	c.a.ADD(arm64.X4, arm64.X5, arm64.X4)
+	c.a.LDRB(arm64.X10, arm64.X4, jitCFContFlags)
+	c.a.CBNZ(arm64.X10, c.cold(ipc))
 	c.a.LDR(arm64.X6, arm64.X4, jitCFNResults)
 	c.a.LDR(arm64.X7, arm64.X4, jitCFFuncIdx)
 	c.a.LDR(arm64.X8, a64Ctx, jitCtxTh)
@@ -2288,13 +2290,15 @@ func (c *a64Baseline) emitReturn0() {
 	c.a.B(c.retRestoreLabel())
 }
 
-func (c *a64Baseline) emitReturn1(a int) {
+func (c *a64Baseline) emitReturn1(ipc, a int) {
 	c.loadReg(a, arm64.X14, arm64.X15)
 	c.a.LDR(arm64.X2, a64Ctx, jitCtxCI)
 	c.a.MOVZ(arm64.X3, uint16(jitCFSize), 0)
 	c.a.MUL(arm64.X4, arm64.X2, arm64.X3)
 	c.a.LDR(arm64.X5, a64Ctx, jitCtxFrames)
 	c.a.ADD(arm64.X4, arm64.X5, arm64.X4)
+	c.a.LDRB(arm64.X10, arm64.X4, jitCFContFlags)
+	c.a.CBNZ(arm64.X10, c.cold(ipc))
 	c.a.LDR(arm64.X6, arm64.X4, jitCFNResults)
 	c.a.LDR(arm64.X7, arm64.X4, jitCFFuncIdx)
 	c.a.LDR(arm64.X8, a64Ctx, jitCtxTh)
@@ -2337,11 +2341,11 @@ func (c *a64Baseline) emitReturn(ipc int, w bytecode.Instruction) {
 	}
 	b := w.B()
 	if b == 1 {
-		c.emitReturn0()
+		c.emitReturn0(ipc)
 		return
 	}
 	if b == 2 {
-		c.emitReturn1(w.A())
+		c.emitReturn1(ipc, w.A())
 		return
 	}
 	c.a.B(c.cold(ipc))

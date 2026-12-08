@@ -239,6 +239,8 @@ const (
 	_ = uint(48 - unsafe.Offsetof(callFrame{}.nextraargs))
 	_ = uint(unsafe.Offsetof(callFrame{}.finish) - 96)
 	_ = uint(96 - unsafe.Offsetof(callFrame{}.finish))
+	_ = uint(unsafe.Offsetof(callFrame{}.contFlags) - 102)
+	_ = uint(102 - unsafe.Offsetof(callFrame{}.contFlags))
 	_ = uint(unsafe.Offsetof(callFrame{}.dirty) - 176)
 	_ = uint(176 - unsafe.Offsetof(callFrame{}.dirty))
 	_ = uint(unsafe.Offsetof(callFrame{}.isTailCall) - 177)

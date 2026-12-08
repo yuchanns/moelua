@@ -187,13 +187,13 @@ func TestP1FinalizerDeferredOnCStackLimit(t *testing.T) {
 	`)
 
 	// Simulate near-exhausted C-call stack during CollectFull: finalizer must be deferred, not lost.
-	savedCCalls := s.nCcalls
-	s.nCcalls = maxCCalls - 2
+	savedCCalls := s.nesting
+	s.nesting = maxNesting - 2
 	s.CollectFull()
-	s.nCcalls = savedCCalls
+	s.nesting = savedCCalls
 
 	if got := s.GetGlobal("FIN_COUNT").Int(); got != 0 {
-		t.Fatalf("expected finalizer deferred at nCcalls=%d, got FIN_COUNT=%d", maxCCalls-2, got)
+		t.Fatalf("expected finalizer deferred at nesting=%d, got FIN_COUNT=%d", maxNesting-2, got)
 	}
 
 	// Once C stack unwinds, the queued finalizer must still run!

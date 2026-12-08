@@ -377,7 +377,7 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 	}
 	if !res[0].IsString() && !res[0].IsNumber() {
 		r.eof = true
-		return 0, fmt.Errorf("reader function must return a string")
+		return 0, r.s.handleProtectedParserErr(r.s.auxError("reader function must return a string"))
 	}
 	piece := r.s.FormatValue(res[0])
 	if piece == "" {
@@ -421,6 +421,63 @@ func (s *State) setChunkEnv(cl *Closure, env Value) error {
 	return nil
 }
 
+// parserNestingLimiter shares State's LUAI_MAXCCALLS budget with compiler.Compile /
+// compiler.CompileReader (matching PUC-Rio lparser.c:570 enterlevel -> luaE_incCstack).
+type parserNestingLimiter struct {
+	s  *State
+	th *Thread
+}
+
+func (p parserNestingLimiter) Enter() error {
+	p.s.nesting++
+	cframes := 0
+	if p.th != nil {
+		cframes = int(p.th.cCallFrames)
+	}
+	if err := p.s.checkNesting(p.s.nesting + cframes); err != nil {
+		return p.s.handleProtectedParserErr(err)
+	}
+	return nil
+}
+
+func (p parserNestingLimiter) Leave() {
+	if p.s.nesting > 0 {
+		p.s.nesting--
+	}
+}
+
+// handleProtectedParserErr mirrors PUC-Rio ldo.c:1183 (luaD_protectedparser using
+// luaD_pcall(..., L->errfunc)): runtime errors raised inside the parser or generic
+// reader (e.g. C stack overflow, non-string reader return) invoke any enclosing
+// message handler while the load() C frame is still on the stack.
+func (s *State) handleProtectedParserErr(err error) error {
+	if err == nil || isUncatchableErr(err) || errors.Is(err, errCoroCloseSelf) {
+		return err
+	}
+	kind := errKindOf(err)
+	if kind != ErrRun {
+		return err
+	}
+	th := s.cur()
+	if th == nil {
+		return err
+	}
+	if outerCatch := s.outerXPCatchIdx(th, th.nframe); outerCatch >= 0 {
+		frames := th.framesSlice(s.arena)
+		rawVal := errorToLuaValue(s, err)
+		hv, hk, uerr := s.callXPCallHandler(th, outerCatch, frames[outerCatch].errFunc, rawVal)
+		if uerr != nil {
+			s.abortErr = uerr
+			return uerr
+		}
+		return &LuaError{Val: hv, Kind: hk, xpHandled: true}
+	}
+	if _, ok := err.(*LuaError); !ok {
+		return &LuaError{Val: errorToLuaValue(s, err), Kind: ErrRun}
+	}
+	return err
+}
+
 func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (Value, error) {
 	cancelFn := s.nativeCancelFunc()
 	isBin := len(src) > 0 && src[0] == 0x1b
@@ -462,8 +519,13 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 	var err error
 	if s.compileReaderFunc() != nil {
 		// Default compiler: preserve string fast path while honoring memCtrl, execution controls,
-		// and exact Lua 5.5 file-header stripping policy (load(str) does NOT strip BOM/#!).
-		opts := []compiler.Option{compiler.SkipFileHeader(stripFileHeader)}
+		// shared LUAI_MAXCCALLS nesting budget, and exact Lua 5.5 file-header stripping policy.
+		savedNesting := s.nesting
+		defer func() { s.nesting = savedNesting }()
+		opts := []compiler.Option{
+			compiler.SkipFileHeader(stripFileHeader),
+			compiler.WithNestingLimiter(parserNestingLimiter{s: s, th: s.cur()}),
+		}
 		if s.memCtrl {
 			opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
 				return s.checkMem(n)
@@ -631,7 +693,12 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	}
 	var p *bytecode.Proto
 	if compReaderFn := s.compileReaderFunc(); compReaderFn != nil {
-		opts := []compiler.Option{compiler.SkipFileHeader(false)}
+		savedNesting := s.nesting
+		defer func() { s.nesting = savedNesting }()
+		opts := []compiler.Option{
+			compiler.SkipFileHeader(false),
+			compiler.WithNestingLimiter(parserNestingLimiter{s: s, th: s.cur()}),
+		}
 		if checkMem != nil {
 			opts = append(opts, compiler.WithMemoryCheck(checkMem))
 		}

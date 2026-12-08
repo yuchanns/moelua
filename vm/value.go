@@ -217,13 +217,13 @@ func (an *ArenaNative) isCollectable() bool {
 
 // LuaError wraps any Lua Value raised via error(v) so pcall/xpcall preserve non-string errors verbatim.
 type LuaError struct {
-	Val       Value
-	Kind      ErrorKind
-	Cause     error
-	msg       string // pre-formatted Go string cached when escaping to Go host (safe across GC / State.Close)
-	hasMsg    bool
-	xpHandled bool // true once an enclosing xpcall message handler has already run for this error
-	isMemErr  bool // true for LUA_ERRMEM allocation failures (bypass xpcall message handlers per Lua 5.5 §2.3)
+	Val        Value
+	Kind       ErrorKind
+	Cause      error
+	msg        string // pre-formatted Go string cached when escaping to Go host (safe across GC / State.Close)
+	hasMsg     bool
+	xpHandled  bool // true once an enclosing xpcall message handler has already run for this error
+	cstackBump bool // true when raised by a flat-stack checkNesting before bumping nesting to maxNesting
 }
 
 func (e *LuaError) Error() string {
@@ -242,9 +242,6 @@ func (e *LuaError) Unwrap() error {
 func (e *LuaError) ErrorKind() ErrorKind {
 	if e.Kind != ErrOK {
 		return e.Kind
-	}
-	if e.isMemErr {
-		return ErrMem
 	}
 	return ErrRun
 }

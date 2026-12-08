@@ -166,6 +166,7 @@
 #define CF_NRESULTS      40
 #define CF_NEXTRAARGS    48
 #define CF_FINISH        96
+#define CF_CONTFLAGS     102
 #define CF_DIRTY         176
 #define CF_ISTAILCALL    177
 #define CF_EXTRAARGS     183
