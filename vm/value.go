@@ -311,13 +311,6 @@ func tableRefValue(ref arena.ObjRef) Value {
 	return Value{bits: uint64(ref), tag: tagTable}
 }
 
-func closureRefValue(ref arena.ObjRef) Value {
-	if ref == arena.NullRef {
-		return NilValue()
-	}
-	return Value{bits: uint64(ref), tag: tagClosure}
-}
-
 func threadRefValue(ref arena.ObjRef) Value {
 	if ref == arena.NullRef {
 		return NilValue()
@@ -330,16 +323,6 @@ func userdataRefValue(ref arena.ObjRef) Value {
 		return NilValue()
 	}
 	return Value{bits: uint64(ref), tag: tagUserdata}
-}
-
-func stringRefValue(ref arena.ObjRef, frozen bool) Value {
-	if ref == arena.NullRef {
-		return NilValue()
-	}
-	if frozen {
-		return Value{bits: uint64(ref), tag: tagFrozenString}
-	}
-	return Value{bits: uint64(ref), tag: tagString}
 }
 
 func LightUDValue(p unsafe.Pointer) Value {

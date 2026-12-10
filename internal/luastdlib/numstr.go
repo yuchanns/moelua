@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	maxIntBy10  = uint64(math.MaxInt64 / 10)
-	maxIntLastD = uint64(math.MaxInt64 % 10)
+	maxIntBy10         = uint64(math.MaxInt64 / 10)
+	maxIntLastD        = uint64(math.MaxInt64 % 10)
+	numeralCancelChunk = 4096
 )
 
 // StrToInt converts a Lua integer numeral string to int64, matching l_str2int
@@ -67,16 +68,22 @@ func StrToInt(s string) (int64, bool) {
 	return int64(a), true
 }
 
-// StrToIntBase converts a string in base [2..36] to int64, matching b_str2int
-// in Lua 5.5.1 lbaselib.c (unsigned wraparound).
-func StrToIntBase(s string, base int) (int64, bool) {
+// StrToIntBaseWithCancel converts a string in base [2..36] to int64, polling
+// cancelFn every 4096 bytes when cancelFn != nil.
+func StrToIntBaseWithCancel(s string, base int, cancelFn func() error) (int64, bool, error) {
 	if base < 2 || base > 36 {
-		return 0, false
+		return 0, false, nil
 	}
+	poll := cancelFn != nil && len(s) > numeralCancelChunk
 	i := 0
 	n := len(s)
 	for i < n && isSpace(s[i]) {
 		i++
+		if poll && (i&(numeralCancelChunk-1)) == 0 {
+			if err := cancelFn(); err != nil {
+				return 0, false, err
+			}
+		}
 	}
 	neg := false
 	if i < n {
@@ -98,22 +105,32 @@ func StrToIntBase(s string, base int) (int64, bool) {
 			d = toLowerASCII(s[i]) - 'a' + 10
 		}
 		if int(d) >= base {
-			return 0, false
+			return 0, false, nil
 		}
 		a = a*ub + uint64(d)
 		empty = false
 		i++
+		if poll && (i&(numeralCancelChunk-1)) == 0 {
+			if err := cancelFn(); err != nil {
+				return 0, false, err
+			}
+		}
 	}
 	for i < n && isSpace(s[i]) {
 		i++
+		if poll && (i&(numeralCancelChunk-1)) == 0 {
+			if err := cancelFn(); err != nil {
+				return 0, false, err
+			}
+		}
 	}
 	if empty || i != n {
-		return 0, false
+		return 0, false, nil
 	}
 	if neg {
 		a = 0 - a
 	}
-	return int64(a), true
+	return int64(a), true, nil
 }
 
 // StrToFloat converts a Lua numeric string (decimal or hexadecimal float) to
@@ -149,7 +166,8 @@ func StrToFloat(s string) (float64, bool) {
 
 	// Hexadecimal floating-point numeral: 0x... / 0X...
 	if pos+1 < len(trimmed) && trimmed[pos] == '0' && (trimmed[pos+1] == 'x' || trimmed[pos+1] == 'X') {
-		return parseHexFloat(trimmed[pos+2:], neg)
+		f, ok, _ := parseHexFloatWithCancel(trimmed[pos+2:], neg, nil)
+		return f, ok
 	}
 
 	// Decimal floating-point numeral: validate strict Lua/C decimal syntax first
@@ -195,10 +213,12 @@ func StrToFloat(s string) (float64, bool) {
 	return f, true
 }
 
-// parseHexFloat parses a C99 hexadecimal floating-point body (after optional
-// sign and "0x"/"0X") with exact IEEE-754 binary64 round-to-nearest-even.
-func parseHexFloat(s string, neg bool) (float64, bool) {
+// parseHexFloatWithCancel parses a C99 hexadecimal floating-point body (after
+// optional sign and "0x"/"0X") with exact IEEE-754 binary64 round-to-nearest-even,
+// optionally polling cancelFn every 4096 bytes.
+func parseHexFloatWithCancel(s string, neg bool, cancelFn func() error) (float64, bool, error) {
 	const expClamp = 1_000_000_000
+	poll := cancelFn != nil && len(s) > numeralCancelChunk
 
 	var signBit uint64
 	if neg {
@@ -216,10 +236,15 @@ func parseHexFloat(s string, neg bool) (float64, bool) {
 	var leadingFracZeros int64
 
 	for p < n {
+		if poll && p > 0 && (p&(numeralCancelChunk-1)) == 0 {
+			if err := cancelFn(); err != nil {
+				return 0, false, err
+			}
+		}
 		c := s[p]
 		if c == '.' {
 			if hasDot {
-				return 0, false
+				return 0, false, nil
 			}
 			hasDot = true
 			p++
@@ -269,13 +294,13 @@ func parseHexFloat(s string, neg bool) (float64, bool) {
 	}
 
 	if !hasDigits {
-		return 0, false
+		return 0, false, nil
 	}
 
 	var expPart int64
 	if p < n {
 		if s[p] != 'p' && s[p] != 'P' {
-			return 0, false
+			return 0, false, nil
 		}
 		p++
 		expNeg := false
@@ -288,16 +313,21 @@ func parseHexFloat(s string, neg bool) (float64, bool) {
 			}
 		}
 		if p >= n || !isDigit(s[p]) {
-			return 0, false
+			return 0, false, nil
 		}
 		for p < n && isDigit(s[p]) {
 			if expPart < expClamp {
 				expPart = expPart*10 + int64(s[p]-'0')
 			}
 			p++
+			if poll && (p&(numeralCancelChunk-1)) == 0 {
+				if err := cancelFn(); err != nil {
+					return 0, false, err
+				}
+			}
 		}
 		if p != n {
-			return 0, false
+			return 0, false, nil
 		}
 		if expNeg {
 			expPart = -expPart
@@ -306,7 +336,7 @@ func parseHexFloat(s string, neg bool) (float64, bool) {
 
 	// Zero value preserves sign regardless of exponent.
 	if sigBits == 0 {
-		return math.Float64frombits(signBit), true
+		return math.Float64frombits(signBit), true, nil
 	}
 
 	bitExp += expPart
@@ -314,7 +344,7 @@ func parseHexFloat(s string, neg bool) (float64, bool) {
 	mant <<= (60 - sigBits)
 
 	if bitExp > 1023 {
-		return math.Float64frombits(signBit | (0x7FF << 52)), true
+		return math.Float64frombits(signBit | (0x7FF << 52)), true, nil
 	}
 
 	if bitExp >= -1022 {
@@ -327,17 +357,17 @@ func parseHexFloat(s string, neg bool) (float64, bool) {
 				sig >>= 1
 				bitExp++
 				if bitExp > 1023 {
-					return math.Float64frombits(signBit | (0x7FF << 52)), true
+					return math.Float64frombits(signBit | (0x7FF << 52)), true, nil
 				}
 			}
 		}
-		return math.Float64frombits(signBit | (uint64(bitExp+1023) << 52) | (sig & ((1 << 52) - 1))), true
+		return math.Float64frombits(signBit | (uint64(bitExp+1023) << 52) | (sig & ((1 << 52) - 1))), true, nil
 	}
 
 	// Subnormal or underflow.
 	shift := (-1022 - bitExp) + 7
 	if shift > 60 {
-		return math.Float64frombits(signBit), true
+		return math.Float64frombits(signBit), true, nil
 	}
 	uShift := uint(shift)
 	var sig uint64
@@ -350,7 +380,7 @@ func parseHexFloat(s string, neg bool) (float64, bool) {
 	if rem > half || (rem == half && (sticky || (sig&1) != 0)) {
 		sig++
 	}
-	return math.Float64frombits(signBit | sig), true
+	return math.Float64frombits(signBit | sig), true, nil
 }
 
 // StrToNum converts a string to a Lua integer or float, mirroring luaO_str2num
@@ -365,21 +395,278 @@ func StrToNum(s string) (i int64, f float64, isInt bool, ok bool) {
 	return 0, 0, false, false
 }
 
-// floatToInt implements lua_numbertointeger from Lua 5.5.1 llimits.h for exact
-// integral floats (no truncation).
-func floatToInt(f float64) (int64, bool) {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, false
+// StrToNumWithCancel converts a Lua numeral string to int64 or float64 (matching luaO_str2num),
+// polling cancelFn every 4096 bytes for long inputs.
+func StrToNumWithCancel(str string, cancelFn func() error) (iv int64, fv float64, isInt bool, ok bool, err error) {
+	if cancelFn == nil || len(str) <= numeralCancelChunk {
+		i, f, ii, o := StrToNum(str)
+		return i, f, ii, o, nil
 	}
-	if math.Floor(f) != f {
-		return 0, false
+	i := 0
+	n := len(str)
+	for i < n && isSpace(str[i]) {
+		i++
+		if (i & (numeralCancelChunk - 1)) == 0 {
+			if cerr := cancelFn(); cerr != nil {
+				return 0, 0, false, false, cerr
+			}
+		}
 	}
-	const minIntF = float64(math.MinInt64)
-	const maxBoundF = -minIntF
-	if f >= minIntF && f < maxBoundF {
-		return int64(f), true
+	trailingScanned := 0
+	for n > i && isSpace(str[n-1]) {
+		n--
+		trailingScanned++
+		if (trailingScanned & (numeralCancelChunk - 1)) == 0 {
+			if cerr := cancelFn(); cerr != nil {
+				return 0, 0, false, false, cerr
+			}
+		}
 	}
-	return 0, false
+	if i == n {
+		return 0, 0, false, false, nil
+	}
+	trimmed := str[i:n]
+	if len(trimmed) <= numeralCancelChunk {
+		ri, rf, rii, rok := StrToNum(trimmed)
+		return ri, rf, rii, rok, nil
+	}
+
+	pos := 0
+	neg := false
+	if trimmed[pos] == '-' {
+		neg = true
+		pos++
+	} else if trimmed[pos] == '+' {
+		pos++
+	}
+	if pos >= len(trimmed) {
+		return 0, 0, false, false, nil
+	}
+
+	// Hexadecimal integer or hexadecimal float (0x... / 0X...).
+	if pos+1 < len(trimmed) && trimmed[pos] == '0' && (trimmed[pos+1] == 'x' || trimmed[pos+1] == 'X') {
+		body := trimmed[pos+2:]
+		var acc uint64
+		empty := true
+		isHexFloat := false
+		for p := 0; p < len(body); p++ {
+			if p > 0 && (p&(numeralCancelChunk-1)) == 0 {
+				if cerr := cancelFn(); cerr != nil {
+					return 0, 0, false, false, cerr
+				}
+			}
+			c := body[p]
+			if isXDigit(c) {
+				acc = acc*16 + uint64(hexValue(c))
+				empty = false
+				continue
+			}
+			if c == '.' || c == 'p' || c == 'P' {
+				isHexFloat = true
+				break
+			}
+			return 0, 0, false, false, nil
+		}
+		if !isHexFloat {
+			if empty {
+				return 0, 0, false, false, nil
+			}
+			if neg {
+				acc = 0 - acc
+			}
+			return int64(acc), 0, true, true, nil
+		}
+		f, fok, ferr := parseHexFloatWithCancel(body, neg, cancelFn)
+		if ferr != nil {
+			return 0, 0, false, false, ferr
+		}
+		if !fok {
+			return 0, 0, false, false, nil
+		}
+		return 0, f, false, true, nil
+	}
+
+	// Decimal integer or decimal float: validate syntax in one pass with cancel polling,
+	// condensing arbitrarily many leading/trailing/insignificant digits before ParseFloat.
+	const (
+		maxSigDec = 800
+		expClamp  = int64(1_000_000_000_000)
+	)
+	intLimit := maxIntLastD
+	if neg {
+		intLimit++
+	}
+	var intAcc uint64
+	intOverflow := false
+	hasDigits := false
+	hasDot := false
+	hasExp := false
+
+	var sigBuf [maxSigDec + 2]byte
+	sigLen := 0
+	sticky := false
+	var sigExp int64
+
+	p := pos
+	tn := len(trimmed)
+	for p < tn && isDigit(trimmed[p]) {
+		c := trimmed[p]
+		hasDigits = true
+		d := uint64(c - '0')
+		if !intOverflow {
+			if intAcc >= maxIntBy10 && (intAcc > maxIntBy10 || d > intLimit) {
+				intOverflow = true
+			} else {
+				intAcc = intAcc*10 + d
+			}
+		}
+		if sigLen == 0 {
+			if c != '0' {
+				sigBuf[0] = c
+				sigLen = 1
+			}
+		} else if sigLen < maxSigDec {
+			sigBuf[sigLen] = c
+			sigLen++
+		} else {
+			if sigExp < expClamp {
+				sigExp++
+			}
+			if c != '0' {
+				sticky = true
+			}
+		}
+		p++
+		if (p & (numeralCancelChunk - 1)) == 0 {
+			if cerr := cancelFn(); cerr != nil {
+				return 0, 0, false, false, cerr
+			}
+		}
+	}
+	if p < tn && trimmed[p] == '.' {
+		hasDot = true
+		p++
+		for p < tn && isDigit(trimmed[p]) {
+			c := trimmed[p]
+			hasDigits = true
+			if sigLen == 0 {
+				if c != '0' {
+					sigBuf[0] = c
+					sigLen = 1
+					if sigExp > -expClamp {
+						sigExp--
+					}
+				} else if sigExp > -expClamp {
+					sigExp--
+				}
+			} else if sigLen < maxSigDec {
+				sigBuf[sigLen] = c
+				sigLen++
+				if sigExp > -expClamp {
+					sigExp--
+				}
+			} else if c != '0' {
+				sticky = true
+			}
+			p++
+			if (p & (numeralCancelChunk - 1)) == 0 {
+				if cerr := cancelFn(); cerr != nil {
+					return 0, 0, false, false, cerr
+				}
+			}
+		}
+	}
+	if !hasDigits {
+		return 0, 0, false, false, nil
+	}
+	var expPart int64
+	if p < tn && (trimmed[p] == 'e' || trimmed[p] == 'E') {
+		hasExp = true
+		p++
+		expNeg := false
+		if p < tn {
+			if trimmed[p] == '-' {
+				expNeg = true
+				p++
+			} else if trimmed[p] == '+' {
+				p++
+			}
+		}
+		expDigits := false
+		for p < tn && isDigit(trimmed[p]) {
+			expDigits = true
+			if expPart < expClamp {
+				expPart = expPart*10 + int64(trimmed[p]-'0')
+			}
+			p++
+			if (p & (numeralCancelChunk - 1)) == 0 {
+				if cerr := cancelFn(); cerr != nil {
+					return 0, 0, false, false, cerr
+				}
+			}
+		}
+		if !expDigits {
+			return 0, 0, false, false, nil
+		}
+		if expNeg {
+			expPart = -expPart
+		}
+	}
+	if p != tn {
+		return 0, 0, false, false, nil
+	}
+	if !hasDot && !hasExp && !intOverflow {
+		if neg {
+			intAcc = 0 - intAcc
+		}
+		return int64(intAcc), 0, true, true, nil
+	}
+	if sigLen == 0 {
+		z := 0.0
+		if neg {
+			z = math.Copysign(0, -1)
+		}
+		return 0, z, false, true, nil
+	}
+	if sticky {
+		sigBuf[sigLen] = '1'
+		sigLen++
+		sigExp--
+	}
+	for sigLen > 1 && sigBuf[sigLen-1] == '0' {
+		sigLen--
+		sigExp++
+	}
+	totalExp := sigExp + expPart
+	magExp := totalExp + int64(sigLen-1)
+	if magExp > 310 {
+		if neg {
+			return 0, math.Inf(-1), false, true, nil
+		}
+		return 0, math.Inf(1), false, true, nil
+	}
+	if magExp < -330 {
+		z := 0.0
+		if neg {
+			z = math.Copysign(0, -1)
+		}
+		return 0, z, false, true, nil
+	}
+	var compact [maxSigDec + 32]byte
+	out := compact[:0]
+	if neg {
+		out = append(out, '-')
+	}
+	out = append(out, sigBuf[:sigLen]...)
+	if totalExp != 0 {
+		out = append(out, 'e')
+		out = strconv.AppendInt(out, totalExp, 10)
+	}
+	f, perr := strconv.ParseFloat(string(out), 64)
+	if perr != nil && !errors.Is(perr, strconv.ErrRange) {
+		return 0, 0, false, false, nil
+	}
+	return 0, f, false, true, nil
 }
 
 // FormatFloat implements Lua 5.5.1 tostringbuffFloat from lobject.c:

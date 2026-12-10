@@ -64,8 +64,6 @@ type Template struct {
 	stdinRef       arena.ObjRef
 	stdoutRef      arena.ObjRef
 	stderrRef      arena.ObjRef
-	defaultInput   Value
-	defaultOutput  Value
 	typeMetaRefs   [9]arena.ObjRef
 	openedLibs     LibMask
 	pkgAllowOS     bool
@@ -383,8 +381,6 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		stdinRef:         stdinRef,
 		stdoutRef:        stdoutRef,
 		stderrRef:        stderrRef,
-		defaultInput:     b.defaultInput,
-		defaultOutput:    b.defaultOutput,
 		typeMetaRefs:     b.typeMetaRefs,
 		openedLibs:       b.openedLibs,
 		pkgAllowOS:       b.pkgAllowOS,
@@ -587,8 +583,6 @@ func (tmpl *Template) CloneInto(s *State, noEnv bool) {
 		u.dataRef = s.goRefs.Alloc(&luaFile{f: os.Stderr, isStd: true})
 		u.hdr.Flags |= udFlagFile
 	}
-	s.defaultInput = tmpl.defaultInput
-	s.defaultOutput = tmpl.defaultOutput
 	s.noEnv = tmpl.noEnv || noEnv
 
 	if !s.noEnv && !tmpl.pkgEnvBaked && !s.isNoEnv() {
@@ -627,8 +621,8 @@ func cloneFromStdTemplate(mask LibMask, noEnv bool) *State {
 }
 
 const (
-	defaultLuaPath  = "./?.lua;./?/init.lua"
-	defaultLuaCPath = "./?.so;/usr/local/lib/lua/5.5/?.so"
+	defaultLuaPath  = "/usr/local/share/lua/5.5/?.lua;/usr/local/share/lua/5.5/?/init.lua;/usr/local/lib/lua/5.5/?.lua;/usr/local/lib/lua/5.5/?/init.lua;./?.lua;./?/init.lua"
+	defaultLuaCPath = "/usr/local/lib/lua/5.5/?.so;/usr/local/lib/lua/5.5/loadall.so;./?.so"
 )
 
 // applyPackageEnv applies LUA_PATH_5_5 / LUA_PATH and LUA_CPATH_5_5 / LUA_CPATH

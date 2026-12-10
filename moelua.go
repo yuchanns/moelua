@@ -560,8 +560,8 @@ func (s *State) PreloadLibs(mask LibMask) error {
 }
 
 // RequireLib mirrors PUC-Rio Lua 5.5's luaL_requiref: if package.loaded[name] is absent or
-// falsy, invokes loader(s, [String(name)]), caches the returned module (defaulting to true
-// if nil/false) in package.loaded[name], and optionally sets global _G[name] when global is true.
+// falsy, invokes loader(s, [String(name)]), stores its return value verbatim in
+// package.loaded[name], and optionally sets global _G[name] when global is true.
 func (s *State) RequireLib(name string, loader GoFunc, global bool) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed

@@ -281,16 +281,12 @@ func (s *State) emitWarningParts(parts ...string) error {
 }
 
 func nativeWarn(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		got := "no value"
-		if len(args) > 0 {
-			got = s.objTypeName(args[0])
-		}
-		return nil, fmt.Errorf("bad argument #1 to 'warn' (string expected, got %s)", got)
+	if _, err := s.CheckString(args, 1); err != nil {
+		return nil, err
 	}
-	for i := 1; i < len(args); i++ {
-		if !args[i].IsString() && !args[i].IsNumber() {
-			return nil, fmt.Errorf("bad argument #%d to 'warn' (string expected, got %s)", i+1, s.objTypeName(args[i]))
+	for i := 2; i <= len(args); i++ {
+		if _, err := s.CheckString(args, i); err != nil {
+			return nil, err
 		}
 	}
 	cancelFn := s.nativeCancelFunc()
@@ -327,16 +323,27 @@ func (e loadFileReadErr) Error() string { return e.err.Error() }
 
 func (e loadFileReadErr) Unwrap() error { return e.err }
 
-type fileErrReader struct {
-	r io.Reader
+// fileErrBufReader wraps an existing *bufio.Reader without adding a second buffer
+// (implementing both io.Reader and io.ByteReader for compiler/undumper streaming)
+// so any mid-stream file/stdin read failure is classified as loadFileReadErr.
+type fileErrBufReader struct {
+	br *bufio.Reader
 }
 
-func (f fileErrReader) Read(p []byte) (int, error) {
-	n, err := f.r.Read(p)
+func (f fileErrBufReader) Read(p []byte) (int, error) {
+	n, err := f.br.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return n, loadFileReadErr{err: err}
 	}
 	return n, err
+}
+
+func (f fileErrBufReader) ReadByte() (byte, error) {
+	b, err := f.br.ReadByte()
+	if err != nil && !errors.Is(err, io.EOF) {
+		return b, loadFileReadErr{err: err}
+	}
+	return b, err
 }
 
 // luaFuncReader adapts a Lua reader function passed to load(reader, ...) into a lazy,
@@ -392,18 +399,15 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (s *State) undumpBytes(data []byte) (*bytecode.Proto, error) {
+func (s *State) undumpBytes(data []byte, chunkName string) (*bytecode.Proto, error) {
 	cancelFn := s.nativeCancelFunc()
-	if s.memCtrl || cancelFn != nil {
-		var checkMem func(int64) error
-		if s.memCtrl {
-			checkMem = func(n int64) error {
-				return s.checkMem(n)
-			}
+	var checkMem func(int64) error
+	if s.memCtrl {
+		checkMem = func(n int64) error {
+			return s.checkMem(n)
 		}
-		return bytecode.UndumpWithControls(data, checkMem, cancelFn)
 	}
-	return bytecode.Undump(data)
+	return bytecode.UndumpWithName(data, chunkName, checkMem, cancelFn)
 }
 
 func (s *State) setChunkEnv(cl *Closure, env Value) error {
@@ -479,6 +483,8 @@ func (s *State) handleProtectedParserErr(err error) error {
 }
 
 func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (Value, error) {
+	chunkName = CutAtNUL(chunkName)
+	mode = CutAtNUL(mode)
 	cancelFn := s.nativeCancelFunc()
 	isBin := len(src) > 0 && src[0] == 0x1b
 	if isBin {
@@ -489,7 +495,7 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 		if !allowBin {
 			return NilValue(), fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode)
 		}
-		p, err := s.undumpBytes(unsafe.Slice(unsafe.StringData(src), len(src)))
+		p, err := s.undumpBytes(unsafe.Slice(unsafe.StringData(src), len(src)), chunkName)
 		if err != nil {
 			return NilValue(), err
 		}
@@ -554,6 +560,8 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 }
 
 func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, hasEnv bool) (Value, error) {
+	chunkName = CutAtNUL(chunkName)
+	mode = CutAtNUL(mode)
 	isBin := len(data) > 0 && data[0] == 0x1b
 	if isBin {
 		allowBin, cerr := containsByteWithCancel(mode, 'b', s.nativeCancelFunc())
@@ -563,7 +571,7 @@ func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, h
 		if !allowBin {
 			return NilValue(), fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode)
 		}
-		p, err := s.undumpBytes(data)
+		p, err := s.undumpBytes(data, chunkName)
 		if err != nil {
 			return NilValue(), err
 		}
@@ -582,6 +590,8 @@ func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, h
 }
 
 func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (Value, error) {
+	chunkName = CutAtNUL(chunkName)
+	mode = CutAtNUL(mode)
 	br, ok := r.(*bufio.Reader)
 	if !ok {
 		br = bufio.NewReaderSize(r, 4096)
@@ -652,6 +662,10 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 		return NilValue(), err
 	}
 	isBin := len(b0) == 1 && b0[0] == 0x1b
+	var src io.Reader = br
+	if stripFileHeader {
+		src = fileErrBufReader{br: br}
+	}
 	tm := s.beginTempMem()
 	defer tm.release()
 	checkMem := tm.limitFunc(0)
@@ -664,7 +678,7 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 		if !allowBin {
 			return NilValue(), fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode)
 		}
-		p, uerr := bytecode.UndumpReaderWithControls(br, checkMem, cancelFn)
+		p, uerr := bytecode.UndumpReaderWithName(src, chunkName, checkMem, cancelFn)
 		if uerr != nil {
 			return NilValue(), uerr
 		}
@@ -705,13 +719,13 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 		if cancelFn != nil {
 			opts = append(opts, compiler.WithCancel(cancelFn))
 		}
-		p, err = compReaderFn(chunkName, br, opts...)
+		p, err = compReaderFn(chunkName, src, opts...)
 		if err != nil {
 			return NilValue(), err
 		}
 	} else {
 		// Custom host compiler registered via SetCompiler: read bounded stream and delegate.
-		data, rerr := s.readBoundedStream(br)
+		data, rerr := s.readBoundedStream(src)
 		if rerr != nil {
 			return NilValue(), rerr
 		}
@@ -778,37 +792,38 @@ func (s *State) internErrStr(msg string) Value {
 }
 
 func nativeLoad(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'load' (string or function expected, got no value)")
+	// Exact Lua 5.5 lbaselib.c:luaB_load order:
+	// 1) probe arg #1 as string/number (no error yet), 2) check mode (#3),
+	// 3) check chunkname (#2), 4) if not string/number, checktype(#1, function).
+	isStr := len(args) > 0 && (args[0].IsString() || args[0].IsNumber())
+	mode, err := s.OptString(args, 3, "bt")
+	if err != nil {
+		return nil, err
 	}
-	chunkName := "=(load)"
-	isStr := args[0].IsString() || args[0].IsNumber()
+	mode = CutAtNUL(mode)
+	// Lua 5.5 rejects fixed-buffer mode 'B' from Lua scripts (lbaselib.c:342-349).
+	hasB, cerr := containsByteWithCancel(mode, 'B', s.nativeCancelFunc())
+	if cerr != nil {
+		return nil, cerr
+	}
+	if err := s.ArgCheck(!hasB, 3, "invalid mode"); err != nil {
+		return nil, err
+	}
 	var strSrc string
+	var chunkName string
 	if isStr {
 		strSrc = s.FormatValue(args[0])
-		chunkName = strSrc
-	} else if !args[0].IsFunction() {
-		return nil, fmt.Errorf("bad argument #1 to 'load' (string or function expected, got %s)", s.objTypeName(args[0]))
-	}
-	if len(args) >= 2 && !args[1].IsNil() {
-		if !args[1].IsString() && !args[1].IsNumber() {
-			return nil, fmt.Errorf("bad argument #2 to 'load' (string expected, got %s)", s.objTypeName(args[1]))
+		chunkName, err = s.OptString(args, 2, strSrc)
+		if err != nil {
+			return nil, err
 		}
-		chunkName = s.FormatValue(args[1])
-	}
-	mode := "bt"
-	if len(args) >= 3 && !args[2].IsNil() {
-		if !args[2].IsString() && !args[2].IsNumber() {
-			return nil, fmt.Errorf("bad argument #3 to 'load' (string expected, got %s)", s.objTypeName(args[2]))
+	} else {
+		chunkName, err = s.OptString(args, 2, "=(load)")
+		if err != nil {
+			return nil, err
 		}
-		mode = s.FormatValue(args[2])
-		// Lua 5.5 rejects fixed-buffer mode 'B' from Lua scripts (lbaselib.c:342-349).
-		hasB, cerr := containsByteWithCancel(mode, 'B', s.nativeCancelFunc())
-		if cerr != nil {
-			return nil, cerr
-		}
-		if hasB {
-			return nil, fmt.Errorf("bad argument #3 to 'load' (invalid mode)")
+		if err := s.CheckType(args, 1, TypeFunction); err != nil {
+			return nil, err
 		}
 	}
 	hasEnv := len(args) >= 4
@@ -817,7 +832,6 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 		env = args[3]
 	}
 	var fn Value
-	var err error
 	if isStr {
 		fn, err = s.loadChunkString(strSrc, chunkName, mode, env, hasEnv, false)
 	} else {
@@ -936,41 +950,44 @@ func stripBOMAndShebang(data []byte) []byte {
 }
 
 func nativeLoadFile(s *State, args []Value) ([]Value, error) {
-	mode := "bt"
-	if len(args) >= 2 && !args[1].IsNil() {
-		if !args[1].IsString() && !args[1].IsNumber() {
-			return nil, fmt.Errorf("bad argument #2 to 'loadfile' (string expected, got %s)", s.objTypeName(args[1]))
+	var fname string
+	hasFile := len(args) > 0 && !args[0].IsNil()
+	if hasFile {
+		var err error
+		fname, err = s.CheckString(args, 1)
+		if err != nil {
+			return nil, err
 		}
-		mode = s.FormatValue(args[1])
-		hasB, cerr := containsByteWithCancel(mode, 'B', s.nativeCancelFunc())
-		if cerr != nil {
-			return nil, cerr
-		}
-		if hasB {
-			return nil, fmt.Errorf("bad argument #2 to 'loadfile' (invalid mode)")
-		}
+		fname = CutAtNUL(fname)
+	}
+	mode, err := s.OptString(args, 2, "bt")
+	if err != nil {
+		return nil, err
+	}
+	mode = CutAtNUL(mode)
+	hasB, cerr := containsByteWithCancel(mode, 'B', s.nativeCancelFunc())
+	if cerr != nil {
+		return nil, cerr
+	}
+	if err := s.ArgCheck(!hasB, 2, "invalid mode"); err != nil {
+		return nil, err
 	}
 	chunkName := "=stdin"
-	var fname string
 	var r io.Reader
 	var f *os.File
-	if len(args) == 0 || args[0].IsNil() {
+	if !hasFile {
 		// Pass io.stdin's *bufio.Reader directly so loadChunkReader reuses its buffer without
 		// creating a second read-ahead buffer that would consume bytes past the chunk.
 		r = s.StdinReader()
 	} else {
-		if !args[0].IsString() && !args[0].IsNumber() {
-			return nil, fmt.Errorf("bad argument #1 to 'loadfile' (string expected, got %s)", s.objTypeName(args[0]))
-		}
-		fname = s.FormatValue(args[0])
 		chunkName = "@" + fname
-		var err error
 		f, err = os.Open(fname)
 		if err != nil {
-			return []Value{NilValue(), s.internErrStr(fmt.Sprintf("cannot open %s", formatOSErr(err)))}, nil
+			reason, _ := formatOSReason(err)
+			return []Value{NilValue(), s.internErrStr("cannot open " + fname + ": " + reason)}, nil
 		}
 		defer f.Close()
-		r = fileErrReader{r: f}
+		r = f
 	}
 	hasEnv := len(args) >= 3
 	env := NilValue()
@@ -989,10 +1006,11 @@ func nativeLoadFile(s *State, args []Value) ([]Value, error) {
 		var fre loadFileReadErr
 		if errors.As(err, &fre) {
 			target := "stdin"
-			if fname != "" {
+			if hasFile {
 				target = fname
 			}
-			return []Value{NilValue(), s.internErrStr(fmt.Sprintf("cannot read %s: %s", target, fre.err.Error()))}, nil
+			// lauxlib.c:853 clears errno before fclose; read failure reports "cannot read <name>".
+			return []Value{NilValue(), s.internErrStr("cannot read " + target)}, nil
 		}
 		return []Value{NilValue(), s.internErrStr(err.Error())}, nil
 	}
@@ -1022,9 +1040,17 @@ func nativeDoFile(s *State, args []Value) ([]Value, error) {
 // --- io library ---
 
 func (s *State) initIOLib() *Table {
-	fileMT := s.newLibTable(0, 12)
-	if fileMT == nil {
-		return nil
+	reg := s.registry()
+	var fileMT *Table
+	createdMT := false
+	if existing := reg.RawGetGoString(s, "FILE*"); existing.IsTable() {
+		fileMT = s.asTable(existing)
+	} else {
+		fileMT = s.newLibTable(0, 12)
+		if fileMT == nil {
+			return nil
+		}
+		createdMT = true
 	}
 	pinMT := s.pinRuntime(TableValue(fileMT))
 	defer s.unpinRuntime(pinMT)
@@ -1058,6 +1084,12 @@ func (s *State) initIOLib() *Table {
 	if s.memExceeded {
 		return nil
 	}
+	if createdMT {
+		reg.RawSetStr(s, s.intern.Intern("FILE*"), TableValue(fileMT))
+		if s.memExceeded {
+			return nil
+		}
+	}
 	prevFileMeta := s.fileMetaRef
 	s.fileMetaRef = fileMT.self
 	fileMT.markProto(s)
@@ -1071,6 +1103,15 @@ func (s *State) initIOLib() *Table {
 	stderrUD := s.newFileUD(&luaFile{f: os.Stderr, isStd: true})
 	pinErr := s.pinRuntime(stderrUD)
 	defer s.unpinRuntime(pinErr)
+	if s.memExceeded {
+		s.fileMetaRef = prevFileMeta
+		return nil
+	}
+
+	reg.RawSetStr(s, s.intern.Intern("_IO_input"), stdinUD)
+	if !s.memExceeded {
+		reg.RawSetStr(s, s.intern.Intern("_IO_output"), stdoutUD)
+	}
 	if s.memExceeded {
 		s.fileMetaRef = prevFileMeta
 		return nil
@@ -1109,8 +1150,6 @@ func (s *State) initIOLib() *Table {
 	s.stdoutRef = stdoutUD.Ref()
 	s.stderrRef = stderrUD.Ref()
 	s.stdinInput = stdinUD
-	s.defaultInput = stdinUD
-	s.defaultOutput = stdoutUD
 	return ioTbl
 }
 
@@ -1216,8 +1255,10 @@ func (s *State) flushOpenFiles() {
 			_ = s.ext.openFiles[i].flush()
 		}
 	}
-	if lf, ok := s.asLuaFile(s.defaultOutput); ok && !lf.closed {
-		_ = lf.flushWriter()
+	if reg := s.registry(); reg != nil {
+		if lf, ok := s.asLuaFile(reg.RawGetGoString(s, "_IO_output")); ok && !lf.closed {
+			_ = lf.flushWriter()
+		}
 	}
 	if env := s.GlobalEnv(); env != nil {
 		if ioVal := env.RawGetStr(s, s.intern.Intern("io")); ioVal.IsTable() {
@@ -1229,10 +1270,6 @@ func (s *State) flushOpenFiles() {
 			}
 		}
 	}
-}
-
-func (s *State) closeOpenFiles() {
-	_ = s.closeOpenFilesWithErr()
 }
 
 func (s *State) closeOpenFilesWithErr() error {
@@ -1256,37 +1293,45 @@ func (s *State) asLuaFile(v Value) (*luaFile, bool) {
 	return s.UserdataData[*luaFile](s.asUserdata(v))
 }
 
-// formatOSErr strips Go's *os.PathError / *os.LinkError operation verb prefix ("open ", "remove ", etc.)
-// to match PUC-Rio Lua's luaL_fileresult ("filename: strerror").
-func formatOSErr(err error) string {
-	var pe *os.PathError
-	if errors.As(err, &pe) {
-		if pe.Path != "" {
-			return fmt.Sprintf("%s: %s", pe.Path, pe.Err.Error())
-		}
-		return pe.Err.Error()
+func (s *State) toFileStream(args []Value, narg int) (*luaFile, error) {
+	u, err := s.CheckUserdataRaw(args, narg, "FILE*")
+	if err != nil {
+		return nil, err
 	}
-	var le *os.LinkError
-	if errors.As(err, &le) {
-		if le.Old != "" {
-			return fmt.Sprintf("%s: %s", le.Old, le.Err.Error())
-		}
-		return le.Err.Error()
+	lf, ok := s.UserdataData[*luaFile](u)
+	if !ok {
+		return nil, s.TypeErrorVal(narg, argAt(args, narg), "FILE*")
 	}
-	return err.Error()
+	return lf, nil
 }
 
-func ioFail(s *State, err error) ([]Value, error) {
-	code := int64(1)
-	var errno syscall.Errno
-	if errors.As(err, &errno) && errno != 0 {
-		code = int64(errno)
+func (s *State) toOpenFile(args []Value, narg int) (*luaFile, error) {
+	lf, err := s.toFileStream(args, narg)
+	if err != nil {
+		return nil, err
 	}
-	ls, ierr := s.TryIntern(formatOSErr(err))
-	if ierr != nil {
-		return nil, ierr
+	if lf.closed {
+		return nil, s.auxError("attempt to use a closed file")
 	}
-	return []Value{NilValue(), StringValue(ls), IntValue(code)}, nil
+	return lf, nil
+}
+
+func (s *State) getIOFile(regKey, label string) (Value, *luaFile, error) {
+	v := s.registry().RawGetGoString(s, regKey)
+	lf, ok := s.asLuaFile(v)
+	if !ok || lf.closed {
+		return NilValue(), nil, s.auxErrorf("default %s file is closed", label)
+	}
+	return v, lf, nil
+}
+
+func (s *State) setIOFile(regKey string, v Value) error {
+	k, err := s.TryIntern(regKey)
+	if err != nil {
+		return err
+	}
+	s.registry().RawSetStr(s, k, v)
+	return s.ConsumeMemErr()
 }
 
 func isValidIOMode(mode string) bool {
@@ -1300,14 +1345,14 @@ func isValidIOMode(mode string) bool {
 	if len(rest) > 0 && rest[0] == '+' {
 		rest = rest[1:]
 	}
-	if len(rest) > 0 && rest[0] == 'b' {
+	for len(rest) > 0 && rest[0] == 'b' {
 		rest = rest[1:]
 	}
 	return len(rest) == 0
 }
 
 func openFileWithMode(filename, mode string) (*luaFile, error) {
-	m := strings.TrimSuffix(mode, "b")
+	m := strings.TrimRight(mode, "b")
 	var flag int
 	switch m {
 	case "r":
@@ -1341,23 +1386,22 @@ func openFileWithMode(filename, mode string) (*luaFile, error) {
 }
 
 func nativeIOOpen(s *State, args []Value) ([]Value, error) {
-	filename, err := s.checkStringArg(args, 0, "open")
+	filename, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	mode := "r"
-	if len(args) >= 2 && !args[1].IsNil() {
-		if !args[1].IsString() && !args[1].IsNumber() {
-			return nil, fmt.Errorf("bad argument #2 to 'open' (string expected, got %s)", s.objTypeName(args[1]))
-		}
-		mode = s.FormatValue(args[1])
+	filename = CutAtNUL(filename)
+	mode, err := s.OptString(args, 2, "r")
+	if err != nil {
+		return nil, err
 	}
-	if !isValidIOMode(mode) {
-		return nil, fmt.Errorf("bad argument #2 to 'open' (invalid mode)")
+	mode = CutAtNUL(mode)
+	if err := s.ArgCheck(isValidIOMode(mode), 2, "invalid mode"); err != nil {
+		return nil, err
 	}
 	lf, err := openFileWithMode(filename, mode)
 	if err != nil {
-		return ioFail(s, err)
+		return s.fileResultNamed(false, err, filename)
 	}
 	ud, err := s.tryNewFileUD(lf)
 	if err != nil {
@@ -1368,95 +1412,76 @@ func nativeIOOpen(s *State, args []Value) ([]Value, error) {
 
 func nativeIOClose(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
-		return nativeFileClose(s, []Value{s.defaultOutput})
+		return nativeFileClose(s, []Value{s.registry().RawGetGoString(s, "_IO_output")})
 	}
-	return nativeFileClose(s, []Value{args[0]})
+	return nativeFileClose(s, args)
+}
+
+func gIOFile(s *State, args []Value, regKey, mode string) ([]Value, error) {
+	if len(args) > 0 && !args[0].IsNil() {
+		if args[0].IsString() || args[0].IsNumber() {
+			fname := CutAtNUL(s.FormatValue(args[0]))
+			lf, err := openFileWithMode(fname, mode)
+			if err != nil {
+				reason, _ := formatOSReason(err)
+				return nil, s.auxErrorf("cannot open file '%s' (%s)", fname, reason)
+			}
+			ud, err := s.tryNewFileUD(lf)
+			if err != nil {
+				return nil, err
+			}
+			if err := s.setIOFile(regKey, ud); err != nil {
+				return nil, err
+			}
+			return []Value{ud}, nil
+		}
+		if _, err := s.toOpenFile(args, 1); err != nil {
+			return nil, err
+		}
+		if err := s.setIOFile(regKey, args[0]); err != nil {
+			return nil, err
+		}
+		return []Value{args[0]}, nil
+	}
+	return []Value{s.registry().RawGetGoString(s, regKey)}, nil
 }
 
 func nativeIOInput(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || args[0].IsNil() {
-		return []Value{s.defaultInput}, nil
-	}
-	if args[0].IsString() || args[0].IsNumber() {
-		fname := s.FormatValue(args[0])
-		lf, err := openFileWithMode(fname, "r")
-		if err != nil {
-			return nil, fmt.Errorf("cannot open file '%s' (%v)", fname, err)
-		}
-		ud, err := s.tryNewFileUD(lf)
-		if err != nil {
-			return nil, err
-		}
-		s.defaultInput = ud
-		return []Value{s.defaultInput}, nil
-	}
-	lf, ok := s.asLuaFile(args[0])
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'input' (FILE* expected, got %s)", s.objTypeName(args[0]))
-	}
-	if lf.closed {
-		return nil, fmt.Errorf("attempt to use a closed file")
-	}
-	s.defaultInput = args[0]
-	return []Value{s.defaultInput}, nil
+	return gIOFile(s, args, "_IO_input", "r")
 }
 
 func nativeIOOutput(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || args[0].IsNil() {
-		return []Value{s.defaultOutput}, nil
-	}
-	if args[0].IsString() || args[0].IsNumber() {
-		fname := s.FormatValue(args[0])
-		lf, err := openFileWithMode(fname, "w")
-		if err != nil {
-			return nil, fmt.Errorf("cannot open file '%s' (%v)", fname, err)
-		}
-		ud, err := s.tryNewFileUD(lf)
-		if err != nil {
-			return nil, err
-		}
-		s.defaultOutput = ud
-		return []Value{s.defaultOutput}, nil
-	}
-	lf, ok := s.asLuaFile(args[0])
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'output' (FILE* expected, got %s)", s.objTypeName(args[0]))
-	}
-	if lf.closed {
-		return nil, fmt.Errorf("attempt to use a closed file")
-	}
-	s.defaultOutput = args[0]
-	return []Value{s.defaultOutput}, nil
+	return gIOFile(s, args, "_IO_output", "w")
 }
 
 func nativeIORead(s *State, args []Value) ([]Value, error) {
-	if lf, ok := s.asLuaFile(s.defaultInput); !ok || lf.closed {
-		return nil, fmt.Errorf("default input file is closed")
+	_, lf, err := s.getIOFile("_IO_input", "input")
+	if err != nil {
+		return nil, err
 	}
-	all := make([]Value, 1+len(args))
-	all[0] = s.defaultInput
-	copy(all[1:], args)
-	return nativeFileRead(s, all)
+	return gRead(s, lf, args, 1)
 }
 
 func nativeIOWrite(s *State, args []Value) ([]Value, error) {
-	if lf, ok := s.asLuaFile(s.defaultOutput); !ok || lf.closed {
-		return nil, fmt.Errorf("default output file is closed")
+	fileVal, lf, err := s.getIOFile("_IO_output", "output")
+	if err != nil {
+		return nil, err
 	}
-	all := make([]Value, 1+len(args))
-	all[0] = s.defaultOutput
-	copy(all[1:], args)
-	return nativeFileWrite(s, all)
+	return gWrite(s, lf, fileVal, args, 1)
 }
 
 func nativeIOFlush(s *State, _ []Value) ([]Value, error) {
-	return nativeFileFlush(s, []Value{s.defaultOutput})
+	_, lf, err := s.getIOFile("_IO_output", "output")
+	if err != nil {
+		return nil, err
+	}
+	return s.auxFlush(lf)
 }
 
 func nativeIOTmpfile(s *State, _ []Value) ([]Value, error) {
 	f, err := os.CreateTemp("", "moelua-tmp-*")
 	if err != nil {
-		return ioFail(s, err)
+		return s.FileResult(false, err, "")
 	}
 	var remPath string
 	if os.Remove(f.Name()) != nil {
@@ -1477,10 +1502,14 @@ func nativeIOTmpfile(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativeIOType(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'io.type'")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
-	lf, ok := s.asLuaFile(args[0])
+	u, ok := s.TestUserdataRaw(args[0], "FILE*")
+	if !ok {
+		return []Value{NilValue()}, nil
+	}
+	lf, ok := s.UserdataData[*luaFile](u)
 	if !ok {
 		return []Value{NilValue()}, nil
 	}
@@ -1491,6 +1520,8 @@ func nativeIOType(s *State, args []Value) ([]Value, error) {
 }
 
 func shellCommand(ctx context.Context, cmdStr string) *exec.Cmd {
+	// Clone cmdStr so persistent exec.Cmd handles (io.popen) never retain Arena string slices.
+	cmdStr = strings.Clone(cmdStr)
 	var cmd *exec.Cmd
 	if ctx != nil {
 		if runtime.GOOS == "windows" {
@@ -1521,17 +1552,6 @@ func (s *State) inheritedStdStreams(cmd *exec.Cmd) {
 	}
 }
 
-func execResult(s *State, err error) []Value {
-	if err == nil {
-		return []Value{TrueValue(), StringValue(s.intern.Intern("exit")), IntValue(0)}
-	}
-	if ee, ok := err.(*exec.ExitError); ok {
-		kind, code := execExitInfo(ee)
-		return []Value{NilValue(), StringValue(s.intern.Intern(kind)), IntValue(code)}
-	}
-	return []Value{NilValue(), StringValue(s.intern.Intern("exit")), IntValue(1)}
-}
-
 func validPopenMode(mode string) bool {
 	if runtime.GOOS == "windows" {
 		switch mode {
@@ -1544,19 +1564,18 @@ func validPopenMode(mode string) bool {
 }
 
 func nativeIOPopen(s *State, args []Value) ([]Value, error) {
-	prog, err := s.checkStringArg(args, 0, "popen")
+	prog, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	mode := "r"
-	if len(args) >= 2 && !args[1].IsNil() {
-		if !args[1].IsString() && !args[1].IsNumber() {
-			return nil, fmt.Errorf("bad argument #2 to 'popen' (string expected, got %s)", s.objTypeName(args[1]))
-		}
-		mode = s.FormatValue(args[1])
-		if !validPopenMode(mode) {
-			return nil, fmt.Errorf("bad argument #2 to 'popen' (invalid mode)")
-		}
+	prog = CutAtNUL(prog)
+	mode, err := s.OptString(args, 2, "r")
+	if err != nil {
+		return nil, err
+	}
+	mode = CutAtNUL(mode)
+	if err := s.ArgCheck(validPopenMode(mode), 2, "invalid mode"); err != nil {
+		return nil, err
 	}
 	if err := s.checkPreCancel(); err != nil {
 		return nil, err
@@ -1582,26 +1601,26 @@ func nativeIOPopen(s *State, args []Value) ([]Value, error) {
 	if mode[0] == 'w' {
 		pr, pw, perr := os.Pipe()
 		if perr != nil {
-			return ioFail(s, perr)
+			return s.fileResultNamed(false, perr, prog)
 		}
 		cmd.Stdin = pr
 		if err = cmd.Start(); err != nil {
 			_ = pr.Close()
 			_ = pw.Close()
-			return ioFail(s, err)
+			return s.fileResultNamed(false, err, prog)
 		}
 		_ = pr.Close()
 		f = pw
 	} else {
 		pr, pw, perr := os.Pipe()
 		if perr != nil {
-			return ioFail(s, perr)
+			return s.fileResultNamed(false, perr, prog)
 		}
 		cmd.Stdout = pw
 		if err = cmd.Start(); err != nil {
 			_ = pr.Close()
 			_ = pw.Close()
-			return ioFail(s, err)
+			return s.fileResultNamed(false, err, prog)
 		}
 		_ = pw.Close()
 		f = pr
@@ -1615,16 +1634,9 @@ func nativeIOPopen(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeFileToString(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to '__tostring' (FILE* expected)")
-	}
-	lf, ok := s.asLuaFile(args[0])
-	if !ok {
-		ls, err := s.TryIntern(s.FormatValue(args[0]))
-		if err != nil {
-			return nil, err
-		}
-		return []Value{StringValue(ls)}, nil
+	lf, err := s.toFileStream(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	if lf.closed {
 		return []Value{StringValue(s.intern.Intern("file (closed)"))}, nil
@@ -1637,15 +1649,9 @@ func nativeFileToString(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeFileClose(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'close' (FILE* expected, got no value)")
-	}
-	lf, ok := s.asLuaFile(args[0])
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'close' (FILE* expected)")
-	}
-	if lf.closed {
-		return nil, fmt.Errorf("attempt to use a closed file")
+	lf, err := s.toOpenFile(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	if lf.isStd {
 		// Per Lua 5.5 liolib.c:io_noclose: returns exactly 2 values (fail, "cannot close standard file").
@@ -1653,7 +1659,7 @@ func nativeFileClose(s *State, args []Value) ([]Value, error) {
 	}
 	freed := lf.memBytes()
 	isPipe := lf.cmd != nil
-	err := lf.closeFile()
+	err = lf.closeFile()
 	if freed > 0 {
 		s.subExtraMem(freed)
 	}
@@ -1664,21 +1670,15 @@ func nativeFileClose(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	if isPipe {
-		return execResult(s, err), nil
+		return s.ExecResult(err)
 	}
-	if err != nil {
-		return ioFail(s, err)
-	}
-	return []Value{TrueValue()}, nil
+	return s.FileResult(err == nil, err, "")
 }
 
 func nativeFileGCClose(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to '__gc' (FILE* expected, got no value)")
-	}
-	lf, ok := s.asLuaFile(args[0])
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to '__gc' (FILE* expected, got %s)", s.objTypeName(args[0]))
+	lf, err := s.toFileStream(args, 1)
+	if err != nil {
+		return nil, err
 	}
 	if !lf.closed && !lf.isStd {
 		freed := lf.memBytes()
@@ -1690,19 +1690,9 @@ func nativeFileGCClose(s *State, args []Value) ([]Value, error) {
 	return nil, nil
 }
 
-func nativeFileFlush(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'flush' (FILE* expected)")
-	}
-	lf, ok := s.asLuaFile(args[0])
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'flush' (FILE* expected, got %s)", s.objTypeName(args[0]))
-	}
-	if lf.closed {
-		return nil, fmt.Errorf("attempt to use a closed file")
-	}
+func (s *State) auxFlush(lf *luaFile) ([]Value, error) {
 	if err := lf.flushWriter(); err != nil {
-		return ioFail(s, err)
+		return s.FileResult(false, err, "")
 	}
 	if lf.r != nil {
 		// Synchronize the underlying fd offset with the logical reader position
@@ -1716,86 +1706,97 @@ func nativeFileFlush(s *State, args []Value) ([]Value, error) {
 	return []Value{TrueValue()}, nil
 }
 
-func nativeFileSetvbuf(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'setvbuf' (FILE* expected)")
+func nativeFileFlush(s *State, args []Value) ([]Value, error) {
+	lf, err := s.toOpenFile(args, 1)
+	if err != nil {
+		return nil, err
 	}
-	lf, ok := s.asLuaFile(args[0])
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'setvbuf' (FILE* expected, got %s)", s.objTypeName(args[0]))
+	return s.auxFlush(lf)
+}
+
+func tryNewBufioWriter(w io.Writer, size int64) (bw *bufio.Writer, ok bool) {
+	if size > int64(math.MaxInt) {
+		return nil, false
 	}
-	if lf.closed {
-		return nil, fmt.Errorf("attempt to use a closed file")
-	}
-	if len(args) < 2 || (!args[1].IsString() && !args[1].IsNumber()) {
-		got := "no value"
-		if len(args) >= 2 {
-			got = s.objTypeName(args[1])
-		}
-		return nil, fmt.Errorf("bad argument #2 to 'setvbuf' (string expected, got %s)", got)
-	}
-	mode := s.FormatValue(args[1])
-	switch mode {
-	case "no", "full", "line":
-	default:
-		return nil, fmt.Errorf("bad argument #2 to 'setvbuf' (invalid option '%s')", mode)
-	}
-	sz := int64(4096)
-	if len(args) >= 3 && !args[2].IsNil() {
-		v, ok, nonInt, err := s.coerceIntKind(args[2])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			if nonInt {
-				return nil, fmt.Errorf("bad argument #3 to 'setvbuf' (number has no integer representation)")
+	defer func() {
+		if r := recover(); r != nil {
+			if _, isRT := r.(runtime.Error); isRT {
+				bw = nil
+				ok = false
+				return
 			}
-			return nil, fmt.Errorf("bad argument #3 to 'setvbuf' (number expected, got %s)", s.objTypeName(args[2]))
+			panic(r)
 		}
-		if v > 0 {
-			sz = v
-		}
+	}()
+	return bufio.NewWriterSize(w, int(size)), true
+}
+
+var setvbufModeNames = []string{"no", "full", "line"}
+
+func nativeFileSetvbuf(s *State, args []Value) ([]Value, error) {
+	lf, err := s.toOpenFile(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	op, err := s.CheckOption(args, 2, "", setvbufModeNames)
+	if err != nil {
+		return nil, err
+	}
+	sz, err := s.OptInt(args, 3, int64(luaLBufferSize))
+	if err != nil {
+		return nil, err
 	}
 	if err := lf.flushWriter(); err != nil {
-		return ioFail(s, err)
+		return s.FileResult(false, err, "")
 	}
-	const maxSetVBufSize = int64(1 << 28)
 	oldSz := int64(0)
 	if lf.w != nil {
 		oldSz = int64(lf.w.Size())
 	}
-	switch mode {
-	case "no":
+	switch op {
+	case 0: // "no"
 		lf.bufMode = bufModeNo
 		lf.w = nil
 		if oldSz > 0 {
 			s.subExtraMem(oldSz)
 		}
-	case "full", "line":
-		if sz > maxSetVBufSize {
+	case 1, 2: // "full", "line"
+		if sz < 0 {
 			if s.memCtrl {
 				return nil, s.memError()
 			}
-			return nil, fmt.Errorf("bad argument #3 to 'setvbuf' (buffer size too large)")
+			return s.FileResult(false, syscall.ENOMEM, "")
 		}
-		delta := sz - oldSz
+		effSz := sz
+		if effSz == 0 {
+			effSz = 4096
+		}
+		delta := effSz - oldSz
 		if delta > 0 && s.memCtrl {
 			if err := s.checkMem(delta); err != nil {
 				return nil, err
 			}
 		}
-		if mode == "full" {
+		bw, ok := tryNewBufioWriter(lf.f, effSz)
+		if !ok {
+			if s.memCtrl {
+				return nil, s.memError()
+			}
+			return s.FileResult(false, syscall.ENOMEM, "")
+		}
+		if op == 1 {
 			lf.bufMode = bufModeFull
 		} else {
 			lf.bufMode = bufModeLine
 		}
-		lf.w = nil
-		lf.w = bufio.NewWriterSize(lf.f, int(sz))
-		if delta > 0 {
-			s.extraMemBytes += delta
-			s.collector.AddDebt(delta)
-		} else if delta < 0 {
-			s.subExtraMem(-delta)
+		lf.w = bw
+		actualSz := int64(bw.Size())
+		actualDelta := actualSz - oldSz
+		if actualDelta > 0 {
+			s.extraMemBytes += actualDelta
+			s.collector.AddDebt(actualDelta)
+		} else if actualDelta < 0 {
+			s.subExtraMem(-actualDelta)
 		}
 	}
 	if lf.inner != nil {
@@ -1806,60 +1807,26 @@ func nativeFileSetvbuf(s *State, args []Value) ([]Value, error) {
 	return []Value{TrueValue()}, nil
 }
 
-func (s *State) methodArgNum(n int) int {
-	th := s.cur()
-	if th != nil && th.nframe > 0 {
-		frames := th.framesSlice(s.arena)
-		idx := th.nframe - 1
-		if frames[idx].kind == frameNative && idx > 0 {
-			idx--
-		}
-		if frames[idx].kind == frameLua {
-			if _, nw := s.funcNameFromCallerFrame(&frames[idx]); nw == "method" {
-				return n - 1
-			}
-		}
-	}
-	return n
-}
+var seekModeNames = []string{"set", "cur", "end"}
+var seekModeVals = [3]int{io.SeekStart, io.SeekCurrent, io.SeekEnd}
 
 func nativeFileSeek(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'seek' (FILE* expected, got no value)")
+	lf, err := s.toOpenFile(args, 1)
+	if err != nil {
+		return nil, err
 	}
-	lf, ok := s.asLuaFile(args[0])
-	if !ok || lf.closed {
-		return nil, fmt.Errorf("attempt to use a closed file")
+	op, err := s.CheckOption(args, 2, "cur", seekModeNames)
+	if err != nil {
+		return nil, err
+	}
+	offset, err := s.OptInt(args, 3, 0)
+	if err != nil {
+		return nil, err
 	}
 	if err := lf.flushWriter(); err != nil {
-		return ioFail(s, err)
+		return s.FileResult(false, err, "")
 	}
-	whence := io.SeekCurrent
-	offset := int64(0)
-	if len(args) >= 2 && !args[1].IsNil() {
-		opt := s.FormatValue(args[1])
-		switch opt {
-		case "set":
-			whence = io.SeekStart
-		case "cur":
-			whence = io.SeekCurrent
-		case "end":
-			whence = io.SeekEnd
-		default:
-			return nil, fmt.Errorf("bad argument #%d to 'seek' (invalid option '%s')", s.methodArgNum(2), opt)
-		}
-	}
-	if len(args) >= 3 && !args[2].IsNil() {
-		var ok bool
-		var err error
-		offset, ok, err = s.coerceInt(args[2])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #%d to 'seek' (number expected)", s.methodArgNum(3))
-		}
-	}
+	whence := seekModeVals[op]
 	seekOffset := offset
 	if lf.r != nil && whence == io.SeekCurrent {
 		// Adjust underlying file position for buffered reader before seeking.
@@ -1867,7 +1834,7 @@ func nativeFileSeek(s *State, args []Value) ([]Value, error) {
 	}
 	pos, err := lf.f.Seek(seekOffset, whence)
 	if err != nil {
-		return ioFail(s, err)
+		return s.FileResult(false, err, "")
 	}
 	// Only discard buffered input after the underlying seek succeeds; reuse the
 	// existing bufio.Reader buffer so repeated seek/read cycles do not re-charge memLimit.
@@ -1944,39 +1911,41 @@ type ioReadErr struct{ err error }
 
 func (e ioReadErr) Error() string { return e.err.Error() }
 
-// readBoundedLine reads one line in bufio-sized fragments, checking each fragment against the
-// memory limit (when set) and polling execution controls (context deadline / instruction limit).
-func readBoundedLine(s *State, r *bufio.Reader, keepNL bool) (string, bool, error) {
-	var buf bytes.Buffer
+// readLineBuf reads one line into a vm.Buffer, honoring memLimit and cooperative cancellation
+// (matching liolib.c:read_line).
+func readLineBuf(s *State, r *bufio.Reader, keepNL bool) (Value, bool, error) {
+	var b Buffer
+	b.init(s)
+	defer b.Close()
 	cancelFn := s.nativeCancelFunc()
 	for {
 		// Poll only once a line spans multiple fragments so short-line reads are not charged.
-		if cancelFn != nil && buf.Len() > 0 {
+		if cancelFn != nil && b.Len() > 0 {
 			if cerr := cancelFn(); cerr != nil {
-				return "", false, cerr
+				return NilValue(), false, cerr
 			}
 		}
 		frag, err := r.ReadSlice('\n')
 		if len(frag) > 0 {
-			if s.memCtrl {
-				if merr := s.checkMem(int64(buf.Len()) + int64(len(frag)) + 64); merr != nil {
-					return "", false, merr
-				}
+			if _, werr := b.Write(frag); werr != nil {
+				return NilValue(), false, werr
 			}
-			buf.Write(frag)
 		}
 		if err == nil {
 			if s.ctx != nil {
 				if cerr := s.ctx.Err(); cerr != nil {
 					s.abortErr = cerr
-					return "", false, cerr
+					return NilValue(), false, cerr
 				}
 			}
-			line := buf.String()
-			if !keepNL {
-				line = strings.TrimSuffix(line, "\n")
+			if !keepNL && b.Len() > 0 && b.Bytes()[b.Len()-1] == '\n' {
+				b.Sub(1)
 			}
-			return line, true, nil
+			v, rerr := b.Result()
+			if rerr != nil {
+				return NilValue(), false, rerr
+			}
+			return v, true, nil
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
@@ -1985,239 +1954,179 @@ func readBoundedLine(s *State, r *bufio.Reader, keepNL bool) (string, bool, erro
 			if s.ctx != nil {
 				if cerr := s.ctx.Err(); cerr != nil {
 					s.abortErr = cerr
-					return "", false, cerr
+					return NilValue(), false, cerr
 				}
 			}
-			if buf.Len() == 0 {
-				return "", false, nil
+			if b.Len() == 0 {
+				return NilValue(), false, nil
 			}
-			line := buf.String()
-			if !keepNL {
-				line = strings.TrimSuffix(line, "\n")
+			v, rerr := b.Result()
+			if rerr != nil {
+				return NilValue(), false, rerr
 			}
-			return line, true, nil
+			return v, true, nil
 		}
 		if s.ctx != nil {
 			if cerr := s.ctx.Err(); cerr != nil {
 				s.abortErr = cerr
-				return "", false, cerr
+				return NilValue(), false, cerr
 			}
 		}
-		return "", false, ioReadErr{err}
+		return NilValue(), false, ioReadErr{err}
 	}
 }
 
-// readBoundedAll reads to EOF in chunks, checking each chunk against the memory limit (when set)
-// and polling execution controls (context deadline / instruction limit).
-func readBoundedAll(s *State, r *bufio.Reader) (string, error) {
-	var buf bytes.Buffer
-	var chunk [32768]byte
+// readAllBuf reads to EOF incrementally into a vm.Buffer (matching liolib.c:read_all).
+func readAllBuf(s *State, r *bufio.Reader) (Value, error) {
+	var b Buffer
+	b.init(s)
+	defer b.Close()
 	cancelFn := s.nativeCancelFunc()
 	for {
-		if cancelFn != nil && buf.Len() > 0 {
+		if cancelFn != nil && b.Len() > 0 {
 			if cerr := cancelFn(); cerr != nil {
-				return "", cerr
+				return NilValue(), cerr
 			}
 		}
-		n, err := r.Read(chunk[:])
+		dst, perr := b.PrepSize(4096)
+		if perr != nil {
+			return NilValue(), perr
+		}
+		n, err := r.Read(dst)
 		if n > 0 {
-			if s.memCtrl {
-				if merr := s.checkMem(int64(buf.Len()) + int64(n) + 64); merr != nil {
-					return "", merr
-				}
-			}
-			buf.Write(chunk[:n])
+			b.CommitSize(n)
 		}
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			if s.ctx != nil {
 				if cerr := s.ctx.Err(); cerr != nil {
 					s.abortErr = cerr
-					return "", cerr
+					return NilValue(), cerr
 				}
 			}
-			return buf.String(), nil
+			return b.Result()
 		}
 		if err != nil {
 			if s.ctx != nil {
 				if cerr := s.ctx.Err(); cerr != nil {
 					s.abortErr = cerr
-					return "", cerr
+					return NilValue(), cerr
 				}
 			}
-			return "", ioReadErr{err}
+			return NilValue(), ioReadErr{err}
 		}
 	}
 }
 
-func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
-	r, rerr := s.ensureFileReader(lf)
-	if rerr != nil {
-		return NilValue(), false, rerr
-	}
-	if fmtArg.IsNumber() {
-		n, ok := fmtArg.ToInt()
-		if !ok {
-			return NilValue(), false, fmt.Errorf("number has no integer representation")
-		}
-		if n == 0 {
-			_, err := r.Peek(1)
-			if err != nil {
-				if s.ctx != nil {
-					if cerr := s.ctx.Err(); cerr != nil {
-						s.abortErr = cerr
-						return NilValue(), false, cerr
-					}
-				}
-				if errors.Is(err, io.EOF) {
-					return NilValue(), false, nil
-				}
-				return NilValue(), false, ioReadErr{err}
-			}
-			return StringValue(s.intern.Intern("")), true, nil
-		}
-		if n < 0 {
-			return NilValue(), false, fmt.Errorf("invalid read count")
-		}
-		const maxReadBytes = int64(1 << 30)
-		if n > maxReadBytes {
-			if s.memCtrl {
-				return NilValue(), false, s.memError()
-			}
-			return NilValue(), false, fmt.Errorf("resulting string too large")
-		}
-		if s.memCtrl {
-			if err := s.checkMem(n + 64); err != nil {
-				return NilValue(), false, err
-			}
-		}
-		if n <= 65536 {
-			buf := make([]byte, n)
-			got, err := io.ReadFull(r, buf)
+// readCharsBuf reads up to n bytes incrementally into a vm.Buffer without up-front huge
+// allocation, enforcing memLimit / MAX_SIZE / cooperative cancellation per chunk.
+func readCharsBuf(s *State, r *bufio.Reader, n int64) (Value, bool, error) {
+	if n == 0 {
+		_, err := r.Peek(1)
+		if err != nil {
 			if s.ctx != nil {
 				if cerr := s.ctx.Err(); cerr != nil {
 					s.abortErr = cerr
 					return NilValue(), false, cerr
 				}
 			}
-			if got == 0 && err != nil {
-				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-					return NilValue(), false, nil
-				}
-				return NilValue(), false, ioReadErr{err}
-			}
-			v, ierr := s.tryBufferBytes(buf[:got])
-			if ierr != nil {
-				return NilValue(), false, ierr
-			}
-			return v, true, nil
-		}
-		var out bytes.Buffer
-		tm := s.beginTempMem()
-		defer tm.release()
-		var chunk [32768]byte
-		rem := n
-		cancelFn := s.nativeCancelFunc()
-		for rem > 0 {
-			if cancelFn != nil && rem < n {
-				if cerr := cancelFn(); cerr != nil {
-					return NilValue(), false, cerr
-				}
-			}
-			want := min(rem, int64(len(chunk)))
-			got, err := r.Read(chunk[:want])
-			if got > 0 {
-				if merr := tm.reserve(int64(out.Len()+got), 0); merr != nil {
-					return NilValue(), false, merr
-				}
-				out.Write(chunk[:got])
-				rem -= int64(got)
-			}
-			if err != nil {
-				if s.ctx != nil {
-					if cerr := s.ctx.Err(); cerr != nil {
-						s.abortErr = cerr
-						return NilValue(), false, cerr
-					}
-				}
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				if out.Len() == 0 {
-					return NilValue(), false, ioReadErr{err}
-				}
-				break
-			}
-		}
-		if out.Len() == 0 {
-			return NilValue(), false, nil
-		}
-		tm.release()
-		v, ierr := s.tryBufferBytes(out.Bytes())
-		if ierr != nil {
-			return NilValue(), false, ierr
-		}
-		return v, true, nil
-	}
-	if !fmtArg.IsString() {
-		return NilValue(), false, fmt.Errorf("string expected, got %s", s.objTypeName(fmtArg))
-	}
-	spec := strings.TrimPrefix(s.strOf(fmtArg), "*")
-	if len(spec) == 0 {
-		return NilValue(), false, fmt.Errorf("invalid format")
-	}
-	switch spec[0] {
-	case 'l', 'L':
-		if s.memCtrl || s.nativeCancelFunc() != nil {
-			line, ok, err := readBoundedLine(s, r, spec[0] == 'L')
-			if err != nil || !ok {
-				return NilValue(), false, err
-			}
-			v, ierr := s.tryBufferString(line)
-			if ierr != nil {
-				return NilValue(), false, ierr
-			}
-			return v, true, nil
-		}
-		line, err := r.ReadString('\n')
-		if len(line) == 0 && err != nil {
 			if errors.Is(err, io.EOF) {
 				return NilValue(), false, nil
 			}
 			return NilValue(), false, ioReadErr{err}
 		}
-		if spec[0] == 'l' {
-			line = strings.TrimSuffix(line, "\n")
+		return StringValue(s.intern.Intern("")), true, nil
+	}
+	if n < 0 || uint64(n) >= uint64(maxLuaSize) {
+		return NilValue(), false, s.auxError("resulting string too large")
+	}
+	if s.memCtrl {
+		if err := s.checkMem(n); err != nil {
+			return NilValue(), false, err
 		}
-		v, ierr := s.tryBufferString(line)
-		if ierr != nil {
-			return NilValue(), false, ierr
-		}
-		return v, true, nil
-	case 'a':
-		if s.memCtrl || s.nativeCancelFunc() != nil {
-			all, err := readBoundedAll(s, r)
-			if err != nil {
-				return NilValue(), false, err
+	}
+	var b Buffer
+	b.init(s)
+	defer b.Close()
+	rem := n
+	cancelFn := s.nativeCancelFunc()
+	for rem > 0 {
+		if cancelFn != nil && rem < n {
+			if cerr := cancelFn(); cerr != nil {
+				return NilValue(), false, cerr
 			}
-			v, ierr := s.tryBufferString(all)
-			if ierr != nil {
-				return NilValue(), false, ierr
-			}
-			return v, true, nil
 		}
-		all, err := io.ReadAll(r)
+		want := int(min(rem, 32768))
+		dst, perr := b.PrepSize(want)
+		if perr != nil {
+			return NilValue(), false, perr
+		}
+		got, err := r.Read(dst)
+		if got > 0 {
+			b.CommitSize(got)
+			rem -= int64(got)
+		}
 		if err != nil {
+			if s.ctx != nil {
+				if cerr := s.ctx.Err(); cerr != nil {
+					s.abortErr = cerr
+					return NilValue(), false, cerr
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				break
+			}
 			return NilValue(), false, ioReadErr{err}
 		}
-		v, ierr := s.tryBufferBytes(all)
-		if ierr != nil {
-			return NilValue(), false, ierr
+	}
+	if b.Len() == 0 {
+		return NilValue(), false, nil
+	}
+	v, rerr := b.Result()
+	if rerr != nil {
+		return NilValue(), false, rerr
+	}
+	return v, true, nil
+}
+
+func readOneItem(s *State, lf *luaFile, args []Value, narg int) (Value, bool, error) {
+	r, rerr := s.ensureFileReader(lf)
+	if rerr != nil {
+		return NilValue(), false, rerr
+	}
+	fmtArg := args[narg-1]
+	if fmtArg.IsNumber() {
+		n, err := s.CheckInt(args, narg)
+		if err != nil {
+			return NilValue(), false, err
+		}
+		return readCharsBuf(s, r, n)
+	}
+	p, err := s.CheckString(args, narg)
+	if err != nil {
+		return NilValue(), false, err
+	}
+	p = CutAtNUL(p)
+	if len(p) > 0 && p[0] == '*' {
+		p = p[1:]
+	}
+	if len(p) == 0 {
+		return NilValue(), false, s.ArgError(narg, "invalid format")
+	}
+	switch p[0] {
+	case 'l':
+		return readLineBuf(s, r, false)
+	case 'L':
+		return readLineBuf(s, r, true)
+	case 'a':
+		v, rerr := readAllBuf(s, r)
+		if rerr != nil {
+			return NilValue(), false, rerr
 		}
 		return v, true, nil
 	case 'n':
 		return readLuaNumber(s, r)
 	default:
-		return NilValue(), false, fmt.Errorf("invalid format '%s'", spec)
+		return NilValue(), false, s.ArgError(narg, "invalid format")
 	}
 }
 
@@ -2375,45 +2284,39 @@ func readLuaNumber(s *State, r *bufio.Reader) (Value, bool, error) {
 	return NilValue(), false, nil
 }
 
-func nativeFileRead(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'read' (FILE* expected, got no value)")
-	}
-	lf, ok := s.asLuaFile(args[0])
-	if !ok || lf.closed {
-		return nil, fmt.Errorf("attempt to use a closed file")
-	}
+func gRead(s *State, lf *luaFile, args []Value, firstArg int) ([]Value, error) {
 	if lf.w != nil && lf.w.Buffered() > 0 {
 		if err := lf.flushWriter(); err != nil {
-			return ioFail(s, err)
+			return s.FileResult(false, err, "")
 		}
 	}
-	if _, err := s.ensureFileReader(lf); err != nil {
+	r, err := s.ensureFileReader(lf)
+	if err != nil {
 		return nil, err
 	}
-	fmts := args[1:]
-	if len(fmts) == 0 {
-		v, _, err := readOneItem(s, lf, StringValue(s.intern.Intern("l")))
+	nargs := len(args) - (firstArg - 1)
+	if nargs <= 0 {
+		v, _, err := readLineBuf(s, r, false)
 		if err != nil {
 			if re, ok := err.(ioReadErr); ok {
-				return ioFail(s, re.err)
+				return s.FileResult(false, re.err, "")
 			}
 			return nil, err
 		}
 		return []Value{v}, nil
 	}
-	if len(fmts) == 1 {
-		v, _, err := readOneItem(s, lf, fmts[0])
+	if nargs == 1 {
+		v, _, err := readOneItem(s, lf, args, firstArg)
 		if err != nil {
 			if re, ok := err.(ioReadErr); ok {
-				return ioFail(s, re.err)
+				return s.FileResult(false, re.err, "")
 			}
 			return nil, err
 		}
 		return []Value{v}, nil
 	}
 	if s.memCtrl {
-		if err := s.checkMem(int64(len(fmts)) * 16); err != nil {
+		if err := s.checkMem(int64(nargs) * 16); err != nil {
 			return nil, err
 		}
 	}
@@ -2431,7 +2334,7 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 			}
 		}
 	}
-	if err := th.ensureStack(s, baseTop+len(fmts)+2); err != nil {
+	if err := th.ensureStack(s, baseTop+nargs+2); err != nil {
 		return nil, err
 	}
 	written := 0
@@ -2442,16 +2345,16 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 		th.top = savedTop
 	}()
 	cancelFn := s.nativeCancelFunc()
-	for idx, f := range fmts {
-		if cancelFn != nil && idx > 0 && (idx&1023) == 0 {
+	for i := range nargs {
+		if cancelFn != nil && i > 0 && (i&1023) == 0 {
 			if err := cancelFn(); err != nil {
 				return nil, err
 			}
 		}
-		v, ok, err := readOneItem(s, lf, f)
+		v, ok, err := readOneItem(s, lf, args, firstArg+i)
 		if err != nil {
 			if re, ok := err.(ioReadErr); ok {
-				return ioFail(s, re.err)
+				return s.FileResult(false, re.err, "")
 			}
 			return nil, err
 		}
@@ -2467,14 +2370,15 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 	return out, nil
 }
 
-func nativeFileWrite(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'write' (FILE* expected, got no value)")
+func nativeFileRead(s *State, args []Value) ([]Value, error) {
+	lf, err := s.toOpenFile(args, 1)
+	if err != nil {
+		return nil, err
 	}
-	lf, ok := s.asLuaFile(args[0])
-	if !ok || lf.closed {
-		return nil, fmt.Errorf("attempt to use a closed file")
-	}
+	return gRead(s, lf, args, 2)
+}
+
+func gWrite(s *State, lf *luaFile, retFile Value, args []Value, firstArg int) ([]Value, error) {
 	const writeCancelChunk = 64 * 1024
 	cancelFn := s.nativeCancelFunc()
 	if cancelFn != nil {
@@ -2491,7 +2395,7 @@ func nativeFileWrite(s *State, args []Value) ([]Value, error) {
 			if err != nil {
 				written := max(int64(0), totalBytes-int64(lf.w.Buffered()))
 				lf.w.Reset(lf.f)
-				res, ferr := ioFail(s, err)
+				res, ferr := s.FileResult(false, err, "")
 				if ferr != nil {
 					return nil, ferr
 				}
@@ -2501,11 +2405,11 @@ func nativeFileWrite(s *State, args []Value) ([]Value, error) {
 				if err := lf.w.Flush(); err != nil {
 					written := max(int64(0), totalBytes-int64(lf.w.Buffered()))
 					lf.w.Reset(lf.f)
-					res, ferr := ioFail(s, err)
-				if ferr != nil {
-					return nil, ferr
-				}
-				return append(res, IntValue(written)), nil
+					res, ferr := s.FileResult(false, err, "")
+					if ferr != nil {
+						return nil, ferr
+					}
+					return append(res, IntValue(written)), nil
 				}
 			}
 			return nil, nil
@@ -2513,7 +2417,7 @@ func nativeFileWrite(s *State, args []Value) ([]Value, error) {
 		n, err := lf.f.WriteString(chunk)
 		totalBytes += int64(n)
 		if err != nil {
-			res, ferr := ioFail(s, err)
+			res, ferr := s.FileResult(false, err, "")
 			if ferr != nil {
 				return nil, ferr
 			}
@@ -2521,16 +2425,16 @@ func nativeFileWrite(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, nil
 	}
-	for i, a := range args[1:] {
-		if !a.IsString() && !a.IsNumber() {
-			return nil, fmt.Errorf("bad argument #%d to 'write' (string expected, got %s)", s.methodArgNum(i+2), s.objTypeName(a))
-		}
-		if cancelFn != nil && i > 0 && (i&1023) == 0 {
+	for narg := firstArg; narg <= len(args); narg++ {
+		if cancelFn != nil && narg > firstArg && ((narg-firstArg)&1023) == 0 {
 			if err := cancelFn(); err != nil {
 				return nil, err
 			}
 		}
-		str := s.FormatValue(a)
+		str, err := s.CheckString(args, narg)
+		if err != nil {
+			return nil, err
+		}
 		if cancelFn == nil || (len(str) < writeCancelChunk && bytesSincePoll+len(str) < writeCancelChunk) {
 			if cancelFn != nil {
 				bytesSincePoll += len(str)
@@ -2556,8 +2460,18 @@ func nativeFileWrite(s *State, args []Value) ([]Value, error) {
 			off = end
 		}
 	}
-	return []Value{args[0]}, nil
+	return []Value{retFile}, nil
 }
+
+func nativeFileWrite(s *State, args []Value) ([]Value, error) {
+	lf, err := s.toOpenFile(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	return gWrite(s, lf, args[0], args, 2)
+}
+
+const maxArgLine = 250
 
 func makeLinesIter(s *State, fileVal Value, fmts []Value, autoClose bool) ([]Value, error) {
 	// Match Lua 5.5 liolib.c:aux_lines upvalue layout:
@@ -2583,28 +2497,31 @@ func makeLinesIter(s *State, fileVal Value, fmts []Value, autoClose bool) ([]Val
 			curFmts := uvs[3:]
 			lf, ok := s.asLuaFile(curFileVal)
 			if !ok || lf.closed {
-				return nil, fmt.Errorf("file is already closed")
+				return nil, s.auxError("file is already closed")
 			}
-			callArgs := make([]Value, 1+len(curFmts))
-			callArgs[0] = curFileVal
-			copy(callArgs[1:], curFmts)
-			res, err := nativeFileRead(s, callArgs)
+			// Match liolib.c:io_readline: format arguments start at stack slot 2 so
+			// g_read reports bad format argument indices starting at #2.
+			readArgs := make([]Value, 1+len(curFmts))
+			readArgs[0] = NilValue()
+			copy(readArgs[1:], curFmts)
+			res, err := gRead(s, lf, readArgs, 2)
 			if err != nil {
 				return nil, err
 			}
-			if len(res) >= 2 && res[0].IsNil() && res[1].IsString() {
-				// Propagate I/O error from f:lines() iterator (files.lua:386)!
-				return nil, fmt.Errorf("%s", s.strOf(res[1]))
+			if len(res) > 0 && !res[0].IsFalsy() {
+				return res, nil
 			}
-			if len(res) == 0 || res[0].IsNil() {
-				if curAutoClose && !lf.closed && !lf.isStd {
-					freed := lf.memBytes()
-					_ = lf.closeFile()
-					s.subExtraMem(freed)
-				}
-				return []Value{NilValue()}, nil
+			if len(res) > 1 && res[1].IsString() {
+				// Propagate I/O error from f:lines() iterator (liolib.c:647-649).
+				return nil, s.auxError(s.strOf(res[1]))
 			}
-			return res, nil
+			if curAutoClose && !lf.closed && !lf.isStd {
+				freed := lf.memBytes()
+				_ = lf.closeFile()
+				s.subExtraMem(freed)
+			}
+			// liolib.c:656 returns 0 values at EOF (select('#', it()) == 0).
+			return nil, nil
 		},
 	}
 	iterVal, err := s.TryAllocNative(nf)
@@ -2620,45 +2537,50 @@ func makeLinesIter(s *State, fileVal Value, fmts []Value, autoClose bool) ([]Val
 }
 
 func nativeFileLines(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'lines' (FILE* expected, got no value)")
+	if _, err := s.toOpenFile(args, 1); err != nil {
+		return nil, err
 	}
-	lf, ok := s.asLuaFile(args[0])
-	if !ok || lf.closed {
-		return nil, fmt.Errorf("attempt to use a closed file")
-	}
-	if len(args)-1 > 250 {
-		return nil, fmt.Errorf("too many arguments")
+	n := len(args) - 1
+	if err := s.ArgCheck(n <= maxArgLine, maxArgLine+2, "too many arguments"); err != nil {
+		return nil, err
 	}
 	return makeLinesIter(s, args[0], args[1:], false)
 }
 
 func nativeIOLines(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || args[0].IsNil() {
-		if lf, ok := s.asLuaFile(s.defaultInput); !ok || lf.closed {
-			return nil, fmt.Errorf("default input file is closed")
+		fileVal := s.registry().RawGetGoString(s, "_IO_input")
+		// Match liolib.c:392-394: io.lines() validates default input via tofile -> "attempt to use a closed file".
+		if _, err := s.toOpenFile([]Value{fileVal}, 1); err != nil {
+			return nil, err
 		}
 		var fmts []Value
 		if len(args) > 1 {
 			fmts = args[1:]
 		}
-		if len(fmts) > 250 {
-			return nil, fmt.Errorf("too many arguments")
+		if err := s.ArgCheck(len(fmts) <= maxArgLine, maxArgLine+2, "too many arguments"); err != nil {
+			return nil, err
 		}
-		return makeLinesIter(s, s.defaultInput, fmts, false)
+		return makeLinesIter(s, fileVal, fmts, false)
 	}
-	if !args[0].IsString() && !args[0].IsNumber() {
-		return nil, fmt.Errorf("bad argument #1 to 'lines' (string expected, got %s)", s.objTypeName(args[0]))
-	}
-	if len(args)-1 > 250 {
-		return nil, fmt.Errorf("too many arguments")
-	}
-	lf, err := openFileWithMode(s.FormatValue(args[0]), "r")
+	fname, err := s.CheckString(args, 1)
 	if err != nil {
-		return nil, fmt.Errorf("cannot open file '%s' (%v)", s.FormatValue(args[0]), err)
+		return nil, err
+	}
+	fname = CutAtNUL(fname)
+	lf, err := openFileWithMode(fname, "r")
+	if err != nil {
+		reason, _ := formatOSReason(err)
+		return nil, s.auxErrorf("cannot open file '%s' (%s)", fname, reason)
 	}
 	ud, err := s.tryNewFileUD(lf)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.ArgCheck(len(args)-1 <= maxArgLine, maxArgLine+2, "too many arguments"); err != nil {
+		freed := lf.memBytes()
+		_ = lf.closeFile()
+		s.subExtraMem(freed)
 		return nil, err
 	}
 	mark := s.PinTempMark()
@@ -2701,8 +2623,8 @@ func nativeOSTime(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || args[0].IsNil() {
 		return []Value{IntValue(time.Now().Unix())}, nil
 	}
-	if !args[0].IsTable() {
-		return nil, fmt.Errorf("bad argument #1 to 'os.time' (table expected)")
+	if err := s.CheckType(args, 1, TypeTable); err != nil {
+		return nil, err
 	}
 	tblVal := args[0]
 	t := s.asTable(tblVal)
@@ -2721,7 +2643,7 @@ func nativeOSTime(s *State, args []Value) ([]Value, error) {
 		}
 		if v.IsNil() {
 			if req {
-				return 0, fmt.Errorf("field '%s' missing in date table", name)
+				return 0, s.auxErrorf("field '%s' missing in date table", name)
 			}
 			return def, nil
 		}
@@ -2730,10 +2652,10 @@ func nativeOSTime(s *State, args []Value) ([]Value, error) {
 			return 0, err
 		}
 		if !ok {
-			return 0, fmt.Errorf("field '%s' is not an integer", name)
+			return 0, s.auxErrorf("field '%s' is not an integer", name)
 		}
 		if iv < int64(math.MinInt32)+delta || iv > int64(math.MaxInt32)+delta {
-			return 0, fmt.Errorf("field '%s' is out-of-bound", name)
+			return 0, s.auxErrorf("field '%s' is out-of-bound", name)
 		}
 		return int(iv), nil
 	}
@@ -2867,30 +2789,12 @@ func findLocalOffsetForDST(base time.Time, wantDST bool) (int, bool) {
 	return 0, false
 }
 
-func checkTimeArg(s *State, args []Value, idx int, fnName string) (int64, error) {
-	if idx >= len(args) {
-		return 0, fmt.Errorf("bad argument #%d to '%s' (number expected, got no value)", idx+1, fnName)
-	}
-	a := args[idx]
-	i, ok, nonInt, err := s.coerceIntKind(a)
-	if err != nil {
-		return 0, err
-	}
-	if ok {
-		return i, nil
-	}
-	if nonInt {
-		return 0, fmt.Errorf("bad argument #%d to '%s' (number has no integer representation)", idx+1, fnName)
-	}
-	return 0, fmt.Errorf("bad argument #%d to '%s' (number expected, got %s)", idx+1, fnName, s.objTypeName(a))
-}
-
 func nativeOSDiffTime(s *State, args []Value) ([]Value, error) {
-	t1, err := checkTimeArg(s, args, 0, "os.difftime")
+	t1, err := s.CheckInt(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	t2, err := checkTimeArg(s, args, 1, "os.difftime")
+	t2, err := s.CheckInt(args, 2)
 	if err != nil {
 		return nil, err
 	}
@@ -2904,24 +2808,15 @@ func nativeOSDiffTime(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeOSDate(s *State, args []Value) ([]Value, error) {
-	fmtStr := "%c"
-	if len(args) >= 1 && !args[0].IsNil() {
-		if !args[0].IsString() && !args[0].IsNumber() {
-			return nil, fmt.Errorf("bad argument #1 to 'date' (string expected, got %s)", s.objTypeName(args[0]))
-		}
-		fmtStr = s.FormatValue(args[0])
+	fmtStr, err := s.OptString(args, 1, "%c")
+	if err != nil {
+		return nil, err
 	}
 	tm := time.Now()
 	if len(args) >= 2 && !args[1].IsNil() {
-		sec, ok, nonInt, err := s.coerceIntKind(args[1])
+		sec, err := s.CheckInt(args, 2)
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			if nonInt {
-				return nil, fmt.Errorf("bad argument #2 to 'date' (number has no integer representation)")
-			}
-			return nil, fmt.Errorf("bad argument #2 to 'date' (number expected, got %s)", s.objTypeName(args[1]))
 		}
 		// Match POSIX struct tm.tm_year (int32) representable range in loslib.c:os_date.
 		const (
@@ -2929,18 +2824,18 @@ func nativeOSDate(s *State, args []Value) ([]Value, error) {
 			maxRepresentableUnix = 67768036191676799
 		)
 		if sec < minRepresentableUnix || sec > maxRepresentableUnix {
-			return nil, fmt.Errorf("date result cannot be represented in this installation")
+			return nil, s.auxError("date result cannot be represented in this installation")
 		}
 		tm = time.Unix(sec, 0)
 		if y := int64(tm.Year()) - 1900; y < math.MinInt32 || y > math.MaxInt32 {
-			return nil, fmt.Errorf("date result cannot be represented in this installation")
+			return nil, s.auxError("date result cannot be represented in this installation")
 		}
 	}
 	if strings.HasPrefix(fmtStr, "!") {
 		tm = tm.UTC()
 		fmtStr = fmtStr[1:]
 	}
-	if fmtStr == "*t" {
+	if CutAtNUL(fmtStr) == "*t" {
 		tbl, err := s.TryNewTable(0, 10)
 		if err != nil {
 			return nil, err
@@ -2963,36 +2858,9 @@ func nativeOSDate(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{TableValue(tbl)}, nil
 	}
-	var sb strings.Builder
-	checkGrow := func(add int) error {
-		if s.memCtrl {
-			nextLen := sb.Len() + add
-			need := stringAllocBytes(int64(nextLen))
-			if sb.Cap() < nextLen {
-				if doubled := sb.Cap() * 2; doubled > nextLen {
-					need = stringAllocBytes(int64(doubled))
-				}
-			}
-			if err := s.checkMem(need); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	writeByte := func(b byte) error {
-		if err := checkGrow(1); err != nil {
-			return err
-		}
-		sb.WriteByte(b)
-		return nil
-	}
-	writeStr := func(chunk string) error {
-		if err := checkGrow(len(chunk)); err != nil {
-			return err
-		}
-		sb.WriteString(chunk)
-		return nil
-	}
+	var b Buffer
+	b.init(s)
+	defer b.Close()
 	cancelFn := s.nativeCancelFunc()
 	var steps int64
 	for i := 0; i < len(fmtStr); i++ {
@@ -3003,20 +2871,21 @@ func nativeOSDate(s *State, args []Value) ([]Value, error) {
 			}
 		}
 		if fmtStr[i] != '%' {
-			if err := writeByte(fmtStr[i]); err != nil {
+			if err := b.WriteByte(fmtStr[i]); err != nil {
 				return nil, err
 			}
 			continue
 		}
 		i++
 		if i >= len(fmtStr) {
-			return nil, fmt.Errorf("bad argument #1 to 'date' (invalid conversion specifier '%%')")
+			return nil, s.ArgError(1, "invalid conversion specifier '%'")
 		}
+		convStart := i
 		spec := fmtStr[i]
 		// Support POSIX/C99 two-character %E / %O modifiers (loslib.c:LUA_STRFTIMEOPTIONS).
 		if spec == 'E' || spec == 'O' {
 			if i+1 >= len(fmtStr) {
-				return nil, fmt.Errorf("bad argument #1 to 'date' (invalid conversion specifier '%%%c')", spec)
+				return nil, s.ArgError(1, fmt.Sprintf("invalid conversion specifier '%%%s'", CutAtNUL(fmtStr[convStart:])))
 			}
 			next := fmtStr[i+1]
 			validMod := false
@@ -3032,106 +2901,106 @@ func nativeOSDate(s *State, args []Value) ([]Value, error) {
 				}
 			}
 			if !validMod {
-				return nil, fmt.Errorf("bad argument #1 to 'date' (invalid conversion specifier '%%%c%c')", spec, next)
+				return nil, s.ArgError(1, fmt.Sprintf("invalid conversion specifier '%%%s'", CutAtNUL(fmtStr[convStart:])))
 			}
 			i++
 			spec = next
 		}
-		var err error
+		var werr error
 		switch spec {
 		case '%':
-			err = writeByte('%')
+			werr = b.WriteByte('%')
 		case 'Y':
-			err = writeStr(fmt.Sprintf("%04d", tm.Year()))
+			_, werr = b.WriteString(fmt.Sprintf("%04d", tm.Year()))
 		case 'y':
-			err = writeStr(fmt.Sprintf("%02d", tm.Year()%100))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", tm.Year()%100))
 		case 'C':
-			err = writeStr(fmt.Sprintf("%02d", tm.Year()/100))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", tm.Year()/100))
 		case 'm':
-			err = writeStr(fmt.Sprintf("%02d", tm.Month()))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", tm.Month()))
 		case 'd':
-			err = writeStr(fmt.Sprintf("%02d", tm.Day()))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", tm.Day()))
 		case 'e':
-			err = writeStr(fmt.Sprintf("%2d", tm.Day()))
+			_, werr = b.WriteString(fmt.Sprintf("%2d", tm.Day()))
 		case 'H':
-			err = writeStr(fmt.Sprintf("%02d", tm.Hour()))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", tm.Hour()))
 		case 'I':
 			h12 := tm.Hour() % 12
 			if h12 == 0 {
 				h12 = 12
 			}
-			err = writeStr(fmt.Sprintf("%02d", h12))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", h12))
 		case 'p':
 			if tm.Hour() < 12 {
-				err = writeStr("AM")
+				_, werr = b.WriteString("AM")
 			} else {
-				err = writeStr("PM")
+				_, werr = b.WriteString("PM")
 			}
 		case 'M':
-			err = writeStr(fmt.Sprintf("%02d", tm.Minute()))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", tm.Minute()))
 		case 'S':
-			err = writeStr(fmt.Sprintf("%02d", tm.Second()))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", tm.Second()))
 		case 'a':
-			err = writeStr(tm.Format("Mon"))
+			_, werr = b.WriteString(tm.Format("Mon"))
 		case 'A':
-			err = writeStr(tm.Format("Monday"))
+			_, werr = b.WriteString(tm.Format("Monday"))
 		case 'b', 'h':
-			err = writeStr(tm.Format("Jan"))
+			_, werr = b.WriteString(tm.Format("Jan"))
 		case 'B':
-			err = writeStr(tm.Format("January"))
+			_, werr = b.WriteString(tm.Format("January"))
 		case 'c':
-			err = writeStr(tm.Format("Mon Jan _2 15:04:05 2006"))
+			_, werr = b.WriteString(tm.Format("Mon Jan _2 15:04:05 2006"))
 		case 'D', 'x':
-			err = writeStr(tm.Format("01/02/06"))
+			_, werr = b.WriteString(tm.Format("01/02/06"))
 		case 'F':
-			err = writeStr(fmt.Sprintf("%04d-%02d-%02d", tm.Year(), tm.Month(), tm.Day()))
+			_, werr = b.WriteString(fmt.Sprintf("%04d-%02d-%02d", tm.Year(), tm.Month(), tm.Day()))
 		case 'r':
-			err = writeStr(tm.Format("03:04:05 PM"))
+			_, werr = b.WriteString(tm.Format("03:04:05 PM"))
 		case 'R':
-			err = writeStr(fmt.Sprintf("%02d:%02d", tm.Hour(), tm.Minute()))
+			_, werr = b.WriteString(fmt.Sprintf("%02d:%02d", tm.Hour(), tm.Minute()))
 		case 'T', 'X':
-			err = writeStr(tm.Format("15:04:05"))
+			_, werr = b.WriteString(tm.Format("15:04:05"))
 		case 'j':
-			err = writeStr(fmt.Sprintf("%03d", tm.YearDay()))
+			_, werr = b.WriteString(fmt.Sprintf("%03d", tm.YearDay()))
 		case 'w':
-			err = writeStr(fmt.Sprintf("%d", tm.Weekday()))
+			_, werr = b.WriteString(fmt.Sprintf("%d", tm.Weekday()))
 		case 'u':
 			u := int(tm.Weekday())
 			if u == 0 {
 				u = 7
 			}
-			err = writeStr(fmt.Sprintf("%d", u))
+			_, werr = b.WriteString(fmt.Sprintf("%d", u))
 		case 'U':
-			err = writeStr(fmt.Sprintf("%02d", (tm.YearDay()-1+7-int(tm.Weekday()))/7))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", (tm.YearDay()-1+7-int(tm.Weekday()))/7))
 		case 'W':
 			monWday := (int(tm.Weekday()) + 6) % 7
-			err = writeStr(fmt.Sprintf("%02d", (tm.YearDay()-1+7-monWday)/7))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", (tm.YearDay()-1+7-monWday)/7))
 		case 'g':
 			isoY, _ := tm.ISOWeek()
-			err = writeStr(fmt.Sprintf("%02d", isoY%100))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", isoY%100))
 		case 'G':
 			isoY, _ := tm.ISOWeek()
-			err = writeStr(fmt.Sprintf("%04d", isoY))
+			_, werr = b.WriteString(fmt.Sprintf("%04d", isoY))
 		case 'V':
 			_, isoW := tm.ISOWeek()
-			err = writeStr(fmt.Sprintf("%02d", isoW))
+			_, werr = b.WriteString(fmt.Sprintf("%02d", isoW))
 		case 'n':
-			err = writeByte('\n')
+			werr = b.WriteByte('\n')
 		case 't':
-			err = writeByte('\t')
+			werr = b.WriteByte('\t')
 		case 'Z':
 			zone, _ := tm.Zone()
-			err = writeStr(zone)
+			_, werr = b.WriteString(zone)
 		case 'z':
-			err = writeStr(tm.Format("-0700"))
+			_, werr = b.WriteString(tm.Format("-0700"))
 		default:
-			return nil, fmt.Errorf("bad argument #1 to 'date' (invalid conversion specifier '%%%c')", fmtStr[i])
+			return nil, s.ArgError(1, fmt.Sprintf("invalid conversion specifier '%%%s'", CutAtNUL(fmtStr[convStart:])))
 		}
-		if err != nil {
-			return nil, err
+		if werr != nil {
+			return nil, werr
 		}
 	}
-	v, err := s.tryBufferString(sb.String())
+	v, err := b.Result()
 	if err != nil {
 		return nil, err
 	}
@@ -3139,11 +3008,11 @@ func nativeOSDate(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeOSGetEnv(s *State, args []Value) ([]Value, error) {
-	key, err := s.checkStringArg(args, 0, "getenv")
+	key, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	v, ok := os.LookupEnv(key)
+	v, ok := os.LookupEnv(CutAtNUL(key))
 	if !ok {
 		return []Value{NilValue()}, nil
 	}
@@ -3155,27 +3024,28 @@ func nativeOSGetEnv(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeOSRemove(s *State, args []Value) ([]Value, error) {
-	fname, err := s.checkStringArg(args, 0, "remove")
+	fname, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
+	fname = CutAtNUL(fname)
 	if err := os.Remove(fname); err != nil {
-		return ioFail(s, err)
+		return s.fileResultNamed(false, err, fname)
 	}
 	return []Value{TrueValue()}, nil
 }
 
 func nativeOSRename(s *State, args []Value) ([]Value, error) {
-	oldName, err := s.checkStringArg(args, 0, "rename")
+	oldName, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	newName, err := s.checkStringArg(args, 1, "rename")
+	newName, err := s.CheckString(args, 2)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Rename(oldName, newName); err != nil {
-		return ioFail(s, err)
+	if err := os.Rename(CutAtNUL(oldName), CutAtNUL(newName)); err != nil {
+		return s.FileResult(false, err, "")
 	}
 	return []Value{TrueValue()}, nil
 }
@@ -3183,7 +3053,7 @@ func nativeOSRename(s *State, args []Value) ([]Value, error) {
 func nativeOSTmpName(s *State, _ []Value) ([]Value, error) {
 	f, err := os.CreateTemp("", "moelua_name_*")
 	if err != nil {
-		return nil, err
+		return nil, s.auxError("unable to generate a unique filename")
 	}
 	name := f.Name()
 	if err := f.Close(); err != nil {
@@ -3202,25 +3072,21 @@ func nativeOSTmpName(s *State, _ []Value) ([]Value, error) {
 	return []Value{StringValue(ls)}, nil
 }
 
+var localeCategoryNames = []string{"all", "collate", "ctype", "monetary", "numeric", "time"}
+
 func nativeOSSetLocale(s *State, args []Value) ([]Value, error) {
 	hasLoc := len(args) >= 1 && !args[0].IsNil()
 	var loc string
 	if hasLoc {
-		if !args[0].IsString() && !args[0].IsNumber() {
-			return nil, fmt.Errorf("bad argument #1 to 'setlocale' (string expected, got %s)", s.objTypeName(args[0]))
+		var err error
+		loc, err = s.CheckString(args, 1)
+		if err != nil {
+			return nil, err
 		}
-		loc = s.FormatValue(args[0])
+		loc = CutAtNUL(loc)
 	}
-	if len(args) >= 2 && !args[1].IsNil() {
-		if !args[1].IsString() && !args[1].IsNumber() {
-			return nil, fmt.Errorf("bad argument #2 to 'setlocale' (string expected, got %s)", s.objTypeName(args[1]))
-		}
-		cat := s.FormatValue(args[1])
-		switch cat {
-		case "all", "collate", "ctype", "monetary", "numeric", "time":
-		default:
-			return nil, fmt.Errorf("bad argument #2 to 'setlocale' (invalid option '%s')", cat)
-		}
+	if _, err := s.CheckOption(args, 2, "all", localeCategoryNames); err != nil {
+		return nil, err
 	}
 	if hasLoc {
 		if loc == "C" || loc == "" || loc == "POSIX" {
@@ -3235,9 +3101,11 @@ func nativeOSExecute(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || args[0].IsNil() {
 		return []Value{TrueValue()}, nil
 	}
-	if !args[0].IsString() && !args[0].IsNumber() {
-		return nil, fmt.Errorf("bad argument #1 to 'os.execute' (string expected, got %s)", s.objTypeName(args[0]))
+	cmdStr, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
+	cmdStr = CutAtNUL(cmdStr)
 	if err := s.checkPreCancel(); err != nil {
 		return nil, err
 	}
@@ -3246,40 +3114,35 @@ func nativeOSExecute(s *State, args []Value) ([]Value, error) {
 			return nil, cerr
 		}
 	}
-	cmd := shellCommand(s.ctx, s.FormatValue(args[0]))
+	// Flush buffered output streams before spawning the child process.
+	s.flushOpenFiles()
+	cmd := shellCommand(s.ctx, cmdStr)
 	s.inheritedStdStreams(cmd)
 	s.childExecDepth.Add(1)
 	defer s.childExecDepth.Add(-1)
-	err := cmd.Run()
+	err = cmd.Run()
 	if s.ctx != nil {
 		if cerr := s.ctx.Err(); cerr != nil {
 			s.abortErr = cerr
 			return nil, cerr
 		}
 	}
-	return execResult(s, err), nil
+	return s.ExecResult(err)
 }
 
 func nativeOSExit(s *State, args []Value) ([]Value, error) {
 	code := 0
 	if len(args) >= 1 && !args[0].IsNil() {
-		a := args[0]
-		if a.IsBool() {
-			if a.IsFalse() {
+		if args[0].IsBool() {
+			if args[0].IsFalse() {
 				code = 1
 			}
 		} else {
-			i, ok, nonInt, err := s.coerceIntKind(a)
+			v, err := s.OptInt(args, 1, 0)
 			if err != nil {
 				return nil, err
 			}
-			if ok {
-				code = int(i)
-			} else if nonInt {
-				return nil, fmt.Errorf("bad argument #1 to 'os.exit' (number has no integer representation)")
-			} else {
-				return nil, fmt.Errorf("bad argument #1 to 'os.exit' (number expected, got %s)", s.objTypeName(a))
-			}
+			code = int(v)
 		}
 	}
 	s.flushOpenFiles()
@@ -3293,8 +3156,11 @@ func nativeOSExit(s *State, args []Value) ([]Value, error) {
 // --- package library & require ---
 
 func (s *State) pkgField(name string) (Value, error) {
-	pkg := s.pkgTbl()
 	key := s.intern.Intern(name)
+	if uv := s.ClosureUpvalue(1); !uv.IsNone() {
+		return s.tableGetStrAny(uv, key)
+	}
+	pkg := s.pkgTbl()
 	v := pkg.RawGetStr(s, key)
 	if v.IsNil() && pkg.hasMeta() {
 		return s.finishGet(TableValue(pkg), StringValue(key))
@@ -3327,19 +3193,15 @@ func (s *State) tableGetStrAny(obj Value, key *LuaString) (Value, error) {
 }
 
 func nativeSearcherPreload(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return nil, fmt.Errorf("bad argument #1 to 'searcher_preload' (string expected)")
+	name, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
-	var (
-		name string
-		key  *LuaString
-		err  error
-	)
-	if args[0].IsString() {
+	name = CutAtNUL(name)
+	var key *LuaString
+	if args[0].IsString() && len(s.strOf(args[0])) == len(name) {
 		key = s.asString(args[0])
-		name = s.StringOf(key)
 	} else {
-		name = s.FormatValue(args[0])
 		key, err = s.TryIntern(name)
 		if err != nil {
 			return nil, err
@@ -3368,16 +3230,17 @@ func nativeSearcherPreload(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeSearcherLua(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return nil, fmt.Errorf("bad argument #1 to 'searcher_lua' (string expected)")
+	name, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
-	name := s.FormatValue(args[0])
+	name = CutAtNUL(name)
 	pathVal, err := s.pkgField("path")
 	if err != nil {
 		return nil, err
 	}
 	if !pathVal.IsString() && !pathVal.IsNumber() {
-		return nil, fmt.Errorf("'package.path' must be a string")
+		return nil, s.auxError("'package.path' must be a string")
 	}
 	fname, errmsg, err := s.searchPath(name, s.FormatValue(pathVal), ".", string(filepath.Separator))
 	if err != nil {
@@ -3406,22 +3269,23 @@ func nativeSearcherLua(s *State, args []Value) ([]Value, error) {
 		if jerr != nil {
 			return nil, jerr
 		}
-		return nil, errors.New(msg)
+		return nil, s.auxError(msg)
 	}
 	return []Value{res[0], StringValue(fnameLS)}, nil
 }
 
 func nativeSearcherC(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return nil, fmt.Errorf("bad argument #1 to 'searcher_C' (string expected)")
+	name, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
-	name := s.FormatValue(args[0])
+	name = CutAtNUL(name)
 	cpathVal, err := s.pkgField("cpath")
 	if err != nil {
 		return nil, err
 	}
 	if !cpathVal.IsString() && !cpathVal.IsNumber() {
-		return nil, fmt.Errorf("'package.cpath' must be a string")
+		return nil, s.auxError("'package.cpath' must be a string")
 	}
 	fname, errmsg, err := s.searchPath(name, s.FormatValue(cpathVal), ".", string(filepath.Separator))
 	if err != nil {
@@ -3432,7 +3296,7 @@ func nativeSearcherC(s *State, args []Value) ([]Value, error) {
 		if jerr != nil {
 			return nil, jerr
 		}
-		return nil, errors.New(msg)
+		return nil, s.auxError(msg)
 	}
 	ls, ierr := s.TryIntern(errmsg)
 	if ierr != nil {
@@ -3442,10 +3306,11 @@ func nativeSearcherC(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeSearcherCroot(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return nil, fmt.Errorf("bad argument #1 to 'searcher_Croot' (string expected)")
+	name, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
-	name := s.FormatValue(args[0])
+	name = CutAtNUL(name)
 	dot := strings.IndexByte(name, '.')
 	if dot < 0 {
 		return nil, nil // root module: nothing to do (matching loadlib.c:searcher_Croot)
@@ -3456,7 +3321,7 @@ func nativeSearcherCroot(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	if !cpathVal.IsString() && !cpathVal.IsNumber() {
-		return nil, fmt.Errorf("'package.cpath' must be a string")
+		return nil, s.auxError("'package.cpath' must be a string")
 	}
 	fname, errmsg, err := s.searchPath(root, s.FormatValue(cpathVal), ".", string(filepath.Separator))
 	if err != nil {
@@ -3467,7 +3332,7 @@ func nativeSearcherCroot(s *State, args []Value) ([]Value, error) {
 		if jerr != nil {
 			return nil, jerr
 		}
-		return nil, errors.New(msg)
+		return nil, s.auxError(msg)
 	}
 	ls, ierr := s.TryIntern(errmsg)
 	if ierr != nil {
@@ -3477,19 +3342,15 @@ func nativeSearcherCroot(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeRequire(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return nil, fmt.Errorf("bad argument #1 to 'require' (string expected)")
+	name, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
-	var (
-		name string
-		key  *LuaString
-		err  error
-	)
-	if args[0].IsString() {
+	name = CutAtNUL(name)
+	var key *LuaString
+	if args[0].IsString() && len(s.strOf(args[0])) == len(name) {
 		key = s.asString(args[0])
-		name = s.StringOf(key)
 	} else {
-		name = s.FormatValue(args[0])
 		key, err = s.TryIntern(name)
 		if err != nil {
 			return nil, err
@@ -3542,7 +3403,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	if !sv.IsTable() {
-		return nil, fmt.Errorf("'package.searchers' must be a table")
+		return nil, s.auxError("'package.searchers' must be a table")
 	}
 	st := s.asTable(sv)
 	th.stackSlice(s.arena)[baseTop+1] = sv
@@ -3587,7 +3448,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 			if cerr := ensureErrPrefix(); cerr != nil {
 				return nil, cerr
 			}
-			return nil, errors.New(errs.String())
+			return nil, s.auxError(errs.String())
 		}
 		syncErrBuf()
 		res, err := s.Call(searcher, StringValue(key))
@@ -3779,6 +3640,10 @@ func (s *State) forEachSearchCandidate(path, name string, cancelFn func() error,
 }
 
 func (s *State) searchPath(name, path, sep, rep string) (string, string, error) {
+	name = CutAtNUL(name)
+	path = CutAtNUL(path)
+	sep = CutAtNUL(sep)
+	rep = CutAtNUL(rep)
 	cancelFn := s.nativeCancelFunc()
 	if sep != "" {
 		if _, err := s.checkedReplaceSize(name, sep, rep); err != nil {
@@ -3839,27 +3704,21 @@ func (s *State) searchPath(name, path, sep, rep string) (string, string, error) 
 }
 
 func nativePackageSearchPath(s *State, args []Value) ([]Value, error) {
-	name, err := s.checkStringArg(args, 0, "searchpath")
+	name, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	path, err := s.checkStringArg(args, 1, "searchpath")
+	path, err := s.CheckString(args, 2)
 	if err != nil {
 		return nil, err
 	}
-	sep := "."
-	if len(args) >= 3 && !args[2].IsNil() {
-		if !args[2].IsString() && !args[2].IsNumber() {
-			return nil, fmt.Errorf("bad argument #3 to 'searchpath' (string expected, got %s)", s.objTypeName(args[2]))
-		}
-		sep = s.FormatValue(args[2])
+	sep, err := s.OptString(args, 3, ".")
+	if err != nil {
+		return nil, err
 	}
-	rep := string(filepath.Separator)
-	if len(args) >= 4 && !args[3].IsNil() {
-		if !args[3].IsString() && !args[3].IsNumber() {
-			return nil, fmt.Errorf("bad argument #4 to 'searchpath' (string expected, got %s)", s.objTypeName(args[3]))
-		}
-		rep = s.FormatValue(args[3])
+	rep, err := s.OptString(args, 4, string(filepath.Separator))
+	if err != nil {
+		return nil, err
 	}
 	fname, errmsg, err := s.searchPath(name, path, sep, rep)
 	if err != nil {
@@ -3880,10 +3739,10 @@ func nativePackageSearchPath(s *State, args []Value) ([]Value, error) {
 }
 
 func nativePackageLoadLib(s *State, args []Value) ([]Value, error) {
-	if _, err := s.checkStringArg(args, 0, "loadlib"); err != nil {
+	if _, err := s.CheckString(args, 1); err != nil {
 		return nil, err
 	}
-	if _, err := s.checkStringArg(args, 1, "loadlib"); err != nil {
+	if _, err := s.CheckString(args, 2); err != nil {
 		return nil, err
 	}
 	return []Value{
@@ -3983,10 +3842,11 @@ func (s *State) AddSearcherValue(fn Value) error {
 }
 
 func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'searcher_fs' (string expected)")
+	name, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
-	name := s.FormatValue(args[0])
+	name = CutAtNUL(name)
 	pathStr := defaultLuaPath
 	if pkg := s.pkgTbl(); pkg != nil {
 		if pv := pkg.RawGetStr(s, s.intern.Intern("path")); pv.IsString() {
@@ -4065,7 +3925,7 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 			}
 			return false, errors.New(msg)
 		}
-		fn, err := s.LoadChunkReader(fileErrReader{r: f}, "@"+cand)
+		fn, err := s.LoadChunkReader(f, "@"+cand)
 		_ = f.Close()
 		if err != nil {
 			if errors.Is(err, errCoroCloseSelf) || isUncatchableErr(err) {

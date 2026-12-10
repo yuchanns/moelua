@@ -82,30 +82,11 @@ func (s *State) barrierBackTable(t *Table) {
 func (th *Thread) framesLen() int { return th.framesCap }
 func (th *Thread) stackSize() int { return th.stackLen }
 
-func (th *Thread) popTBCAtOrAbove(a *arena.Arena, level int) (int, bool) {
-	if th.tbcLen <= 0 {
-		return 0, false
-	}
-	idx := int(th.tbcSlice(a)[th.tbcLen-1])
-	if idx < level {
-		return 0, false
-	}
-	th.tbcLen--
-	return idx, true
-}
-
 func (th *Thread) topTBCIndex(a *arena.Arena) (int, bool) {
 	if th.tbcLen <= 0 {
 		return 0, false
 	}
 	return int(th.tbcSlice(a)[th.tbcLen-1]), true
-}
-
-func (th *Thread) callerThread(s *State) *Thread {
-	if th.callerRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Thread](s.arena, th.callerRef)
 }
 
 func (th *Thread) setCallerThread(_ *State, c *Thread) {
@@ -135,13 +116,6 @@ func (s *State) setFrameClosure(cf *callFrame, cl *Closure) {
 		return
 	}
 	cf.clRef = cl.self
-}
-
-func (s *State) frameVarargTab(cf *callFrame) *Table {
-	if cf.varargTabRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Table](s.arena, cf.varargTabRef)
 }
 
 func (s *State) setFrameVarargTab(cf *callFrame, t *Table) {
@@ -186,13 +160,6 @@ func (s *State) getCrossThreadUpval(uv *Upvalue) Value {
 //go:noinline
 func (s *State) setCrossThreadUpval(uv *Upvalue, val Value) {
 	arena.AsSmall[Thread](s.arena, uv.ownerRef).stackSlice(s.arena)[uv.stackIdx] = val
-}
-
-func (s *State) upvalOwner(uv *Upvalue) *Thread {
-	if uv.ownerRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Thread](s.arena, uv.ownerRef)
 }
 
 //go:noinline

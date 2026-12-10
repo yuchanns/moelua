@@ -525,15 +525,8 @@ func (ms *matchState) collectCaptures(s, e int, includeWhole bool) ([]CaptureVal
 	return res, nil
 }
 
-// Find implements Lua 5.5.1 string.find(s, pattern [, init [, plain]]).
-// init is a 1-based Lua index (negative counts from end; 0 clips to 1).
-// Returns 1-based inclusive start and end byte positions, any explicit captures,
-// whether a match was found, and any pattern error.
-func Find(s, pattern string, init int, plain bool) (start, end int, captures []CaptureVal, found bool, err error) {
-	return FindWithCancel(s, pattern, init, plain, nil)
-}
-
-// FindWithCancel is Find with an optional cooperative cancellation callback polled during backtracking.
+// FindWithCancel implements Lua 5.5.1 string.find(s, pattern [, init [, plain]])
+// with an optional cooperative cancellation callback polled during backtracking.
 func FindWithCancel(s, pattern string, init int, plain bool, checkCancel func() error) (start, end int, captures []CaptureVal, found bool, err error) {
 	init0 := posrelatI(int64(init), len(s)) - 1
 	if init0 > len(s) {
@@ -606,14 +599,8 @@ func FindWithCancel(s, pattern string, init int, plain bool, checkCancel func() 
 	return 0, 0, nil, false, nil
 }
 
-// Match implements Lua 5.5.1 string.match(s, pattern [, init]).
-// init is a 1-based Lua index (negative counts from end; 0 clips to 1).
-// If the pattern specifies no captures, the single returned capture is the whole match.
-func Match(s, pattern string, init int) (captures []CaptureVal, found bool, err error) {
-	return MatchWithCancel(s, pattern, init, nil)
-}
-
-// MatchWithCancel is Match with an optional cooperative cancellation callback polled during backtracking.
+// MatchWithCancel implements Lua 5.5.1 string.match(s, pattern [, init])
+// with an optional cooperative cancellation callback polled during backtracking.
 func MatchWithCancel(s, pattern string, init int, checkCancel func() error) (captures []CaptureVal, found bool, err error) {
 	init0 := posrelatI(int64(init), len(s)) - 1
 	if init0 > len(s) {
@@ -656,13 +643,8 @@ type GMatchIter struct {
 	ms        matchState
 }
 
-// GMatch implements Lua 5.5.1 string.gmatch(s, pattern [, init]).
-// Note: like Lua 5.4/5.5, leading '^' is treated literally rather than as an anchor.
-func GMatch(s, pattern string, init int) *GMatchIter {
-	return GMatchWithCancel(s, pattern, init, nil)
-}
-
-// GMatchWithCancel is GMatch with an optional cooperative cancellation callback polled during backtracking.
+// GMatchWithCancel implements Lua 5.5.1 string.gmatch(s, pattern [, init])
+// with an optional cooperative cancellation callback polled during backtracking.
 func GMatchWithCancel(s, pattern string, init int, checkCancel func() error) *GMatchIter {
 	init0 := posrelatI(int64(init), len(s)) - 1
 	if init0 > len(s) {
@@ -724,22 +706,10 @@ func (it *GMatchIter) Next() (captures []CaptureVal, ok bool, err error) {
 	return nil, false, nil
 }
 
-// GSub implements Lua 5.5.1 string.gsub with a function replacement callback.
-// For each match, repl receives all captures (or a single capture holding the
-// whole match if the pattern has no captures). If repl returns changed=false,
-// the original matched text is preserved.
-// If maxRepl < 0, all matches are replaced (up to len(s)+1); if maxRepl == 0,
-// no replacements are performed.
-func GSub(s, pattern string, repl func(captures []CaptureVal) (string, bool, error), maxRepl int) (string, int, error) {
-	return GSubWithCancel(s, pattern, repl, maxRepl, nil)
-}
-
-func GSubWithCancel(s, pattern string, repl func(captures []CaptureVal) (string, bool, error), maxRepl int, checkCancel func() error) (string, int, error) {
-	return GSubWithLimits(s, pattern, repl, maxRepl, checkCancel, nil)
-}
-
-func GSubWithLimits(s, pattern string, repl func(captures []CaptureVal) (string, bool, error), maxRepl int, checkCancel func() error, checkSize func(int64) error) (string, int, error) {
-	return gsubCore(s, pattern, maxRepl, checkCancel, checkSize, func(ms *matchState, b *strings.Builder, start, end int) (bool, error) {
+// GSubTo streams Lua 5.5.1 string.gsub with a function replacement callback into w.
+// When changed is false, the caller should return the original subject unchanged.
+func GSubTo(w FormatWriter, s, pattern string, repl func(captures []CaptureVal) (string, bool, error), maxRepl int, checkCancel func() error) (int, bool, error) {
+	return gsubCoreTo(w, s, pattern, maxRepl, checkCancel, func(ms *matchState, w FormatWriter, start, end int) (bool, error) {
 		caps, err := ms.collectCaptures(start, end, true)
 		if err != nil {
 			return false, err
@@ -749,52 +719,31 @@ func GSubWithLimits(s, pattern string, repl func(captures []CaptureVal) (string,
 			return false, err
 		}
 		if !ok {
-			if err := writeCheckedString(b, s[start:end], checkSize); err != nil {
+			if _, err := w.WriteString(s[start:end]); err != nil {
 				return false, err
 			}
 			return false, nil
 		}
-		if err := writeCheckedString(b, rep, checkSize); err != nil {
+		if _, err := w.WriteString(rep); err != nil {
 			return false, err
 		}
 		return true, nil
 	})
 }
 
-// GSubString implements Lua 5.5.1 string.gsub with a replacement string template
-// supporting %0 (whole match), %1..%9 (captures), and %% (literal '%').
-// If maxRepl < 0, all matches are replaced; if maxRepl == 0, no replacements occur.
-func GSubString(s, pattern, repl string, maxRepl int) (string, int, error) {
-	return GSubStringWithCancel(s, pattern, repl, maxRepl, nil)
-}
-
-func GSubStringWithCancel(s, pattern, repl string, maxRepl int, checkCancel func() error) (string, int, error) {
-	return GSubStringWithLimits(s, pattern, repl, maxRepl, checkCancel, nil)
-}
-
-func GSubStringWithLimits(s, pattern, repl string, maxRepl int, checkCancel func() error, checkSize func(int64) error) (string, int, error) {
-	return gsubCore(s, pattern, maxRepl, checkCancel, checkSize, func(ms *matchState, b *strings.Builder, start, end int) (bool, error) {
-		if err := expandReplTemplate(ms, b, repl, start, end, checkSize); err != nil {
+// GSubStringTo streams Lua 5.5.1 string.gsub with a string replacement template into w.
+func GSubStringTo(w FormatWriter, s, pattern, repl string, maxRepl int, checkCancel func() error) (int, bool, error) {
+	return gsubCoreTo(w, s, pattern, maxRepl, checkCancel, func(ms *matchState, w FormatWriter, start, end int) (bool, error) {
+		if err := expandReplTemplateTo(ms, w, repl, start, end); err != nil {
 			return false, err
 		}
 		return true, nil
 	})
 }
 
-// GSubTable implements Lua 5.5.1 string.gsub with table-style lookup.
-// The first capture (or the whole match if there are no captures) is passed
-// to lookup. If lookup returns ok=false, the original match text is preserved.
-// If maxRepl < 0, all matches are replaced; if maxRepl == 0, no replacements occur.
-func GSubTable(s, pattern string, lookup func(key CaptureVal) (string, bool, error), maxRepl int) (string, int, error) {
-	return GSubTableWithCancel(s, pattern, lookup, maxRepl, nil)
-}
-
-func GSubTableWithCancel(s, pattern string, lookup func(key CaptureVal) (string, bool, error), maxRepl int, checkCancel func() error) (string, int, error) {
-	return GSubTableWithLimits(s, pattern, lookup, maxRepl, checkCancel, nil)
-}
-
-func GSubTableWithLimits(s, pattern string, lookup func(key CaptureVal) (string, bool, error), maxRepl int, checkCancel func() error, checkSize func(int64) error) (string, int, error) {
-	return gsubCore(s, pattern, maxRepl, checkCancel, checkSize, func(ms *matchState, b *strings.Builder, start, end int) (bool, error) {
+// GSubTableTo streams Lua 5.5.1 string.gsub with table lookup into w.
+func GSubTableTo(w FormatWriter, s, pattern string, lookup func(key CaptureVal) (string, bool, error), maxRepl int, checkCancel func() error) (int, bool, error) {
+	return gsubCoreTo(w, s, pattern, maxRepl, checkCancel, func(ms *matchState, w FormatWriter, start, end int) (bool, error) {
 		key, err := ms.getOneCapture(0, start, end)
 		if err != nil {
 			return false, err
@@ -804,63 +753,32 @@ func GSubTableWithLimits(s, pattern string, lookup func(key CaptureVal) (string,
 			return false, err
 		}
 		if !ok {
-			if err := writeCheckedString(b, s[start:end], checkSize); err != nil {
+			if _, err := w.WriteString(s[start:end]); err != nil {
 				return false, err
 			}
 			return false, nil
 		}
-		if err := writeCheckedString(b, rep, checkSize); err != nil {
+		if _, err := w.WriteString(rep); err != nil {
 			return false, err
 		}
 		return true, nil
 	})
 }
 
-// Sentinel errors matching official PUC-Rio Lua 5.5.1 lauxlib.c / lstrlib.c messages.
-var (
-	ErrStringTooLarge = errors.New("resulting string too large")
-	ErrResultTooLong  = errors.New("result too long")
-	ErrOutOfMemory    = errors.New("not enough memory")
-)
+// ErrStringTooLarge matches official PUC-Rio Lua 5.5.1 lauxlib.c buffer overflow error.
+var ErrStringTooLarge = errors.New("resulting string too large")
 
-func writeCheckedString(b *strings.Builder, str string, checkSize func(int64) error) error {
-	if len(str) > 0 {
-		next := int64(b.Len()) + int64(len(str))
-		if next < 0 {
-			return ErrStringTooLarge
-		}
-		if checkSize != nil {
-			if err := checkSize(next); err != nil {
-				return err
-			}
-		}
-	}
-	b.WriteString(str)
-	return nil
-}
-
-func writeCheckedByte(b *strings.Builder, c byte, checkSize func(int64) error) error {
-	next := int64(b.Len()) + 1
-	if next < 0 {
-		return ErrStringTooLarge
-	}
-	if checkSize != nil {
-		if err := checkSize(next); err != nil {
-			return err
-		}
-	}
-	b.WriteByte(c)
-	return nil
-}
-
-func expandReplTemplate(ms *matchState, b *strings.Builder, news string, s, e int, checkSize func(int64) error) error {
+func expandReplTemplateTo(ms *matchState, w FormatWriter, news string, s, e int) error {
 	for len(news) > 0 {
 		idx := strings.IndexByte(news, lEsc)
 		if idx < 0 {
-			return writeCheckedString(b, news, checkSize)
-		}
-		if err := writeCheckedString(b, news[:idx], checkSize); err != nil {
+			_, err := w.WriteString(news)
 			return err
+		}
+		if idx > 0 {
+			if _, err := w.WriteString(news[:idx]); err != nil {
+				return err
+			}
 		}
 		if idx+1 >= len(news) {
 			return errInvalidReplEsc
@@ -868,11 +786,11 @@ func expandReplTemplate(ms *matchState, b *strings.Builder, news string, s, e in
 		ch := news[idx+1]
 		switch {
 		case ch == lEsc:
-			if err := writeCheckedByte(b, lEsc, checkSize); err != nil {
+			if err := w.WriteByte(lEsc); err != nil {
 				return err
 			}
 		case ch == '0':
-			if err := writeCheckedString(b, ms.src[s:e], checkSize); err != nil {
+			if _, err := w.WriteString(ms.src[s:e]); err != nil {
 				return err
 			}
 		case isDigit(ch):
@@ -881,11 +799,11 @@ func expandReplTemplate(ms *matchState, b *strings.Builder, news string, s, e in
 				return err
 			}
 			if cv.IsPos {
-				if err := writeCheckedString(b, strconv.FormatInt(cv.Pos, 10), checkSize); err != nil {
+				if _, err := w.WriteString(strconv.FormatInt(cv.Pos, 10)); err != nil {
 					return err
 				}
 			} else {
-				if err := writeCheckedString(b, cv.Str, checkSize); err != nil {
+				if _, err := w.WriteString(cv.Str); err != nil {
 					return err
 				}
 			}
@@ -897,7 +815,7 @@ func expandReplTemplate(ms *matchState, b *strings.Builder, news string, s, e in
 	return nil
 }
 
-func gsubCore(s, pattern string, maxRepl int, checkCancel func() error, checkSize func(int64) error, apply func(ms *matchState, b *strings.Builder, start, end int) (bool, error)) (string, int, error) {
+func gsubCoreTo(w FormatWriter, s, pattern string, maxRepl int, checkCancel func() error, apply func(ms *matchState, w FormatWriter, start, end int) (bool, error)) (int, bool, error) {
 	if maxRepl < 0 {
 		maxRepl = len(s) + 1
 	}
@@ -910,7 +828,6 @@ func gsubCore(s, pattern string, maxRepl int, checkCancel func() error, checkSiz
 	ms.checkCancel = checkCancel
 	ms.prep(s, p)
 
-	var b strings.Builder
 	src := 0
 	lastMatch := -1
 	n := 0
@@ -920,13 +837,13 @@ func gsubCore(s, pattern string, maxRepl int, checkCancel func() error, checkSiz
 		ms.reprep()
 		e, err := ms.match(src, 0)
 		if err != nil {
-			return "", 0, err
+			return 0, false, err
 		}
 		if e >= 0 && e != lastMatch {
 			n++
-			didChange, err := apply(&ms, &b, src, e)
+			didChange, err := apply(&ms, w, src, e)
 			if err != nil {
-				return "", 0, err
+				return 0, false, err
 			}
 			if didChange {
 				changed = true
@@ -934,8 +851,8 @@ func gsubCore(s, pattern string, maxRepl int, checkCancel func() error, checkSiz
 			src = e
 			lastMatch = e
 		} else if src < len(s) {
-			if err := writeCheckedByte(&b, s[src], checkSize); err != nil {
-				return "", 0, err
+			if err := w.WriteByte(s[src]); err != nil {
+				return 0, false, err
 			}
 			src++
 		} else {
@@ -946,10 +863,12 @@ func gsubCore(s, pattern string, maxRepl int, checkCancel func() error, checkSiz
 		}
 	}
 	if !changed {
-		return s, n, nil
+		return n, false, nil
 	}
-	if err := writeCheckedString(&b, s[src:], checkSize); err != nil {
-		return "", 0, err
+	if src < len(s) {
+		if _, err := w.WriteString(s[src:]); err != nil {
+			return 0, false, err
+		}
 	}
-	return b.String(), n, nil
+	return n, true, nil
 }

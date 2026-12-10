@@ -948,7 +948,7 @@ func (s *State) runErrorf(format string, args ...any) error {
 // prepends luaL_where(1) (which is "short_src:line: " ONLY if level 1 is a Lua
 // frame with currentline > 0, and "" otherwise — never "?:?: ").
 func (s *State) auxError(msg string) error {
-	if where := s.errorWhere(1); where != "" {
+	if where := s.Where(1); where != "" {
 		msg = where + msg
 	}
 	ls, err := s.TryIntern(msg)

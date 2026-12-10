@@ -3,14 +3,13 @@ package compiler
 import (
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/yuchanns/moelua/bytecode"
+	"github.com/yuchanns/moelua/internal/luastdlib"
 )
 
 const (
 	defaultMaxRecursion = 200
-	luaIDSize           = 60
 	maxShortStrLen      = 40
 	luaEnv              = "_ENV"
 )
@@ -106,7 +105,7 @@ func (e *SyntaxError) Error() string {
 	if e.Source == "" {
 		base = fmt.Sprintf("[string \"\"]:%d: %s", e.Line, e.Msg)
 	} else {
-		base = fmt.Sprintf("%s:%d: %s", chunkID(e.Source), e.Line, e.Msg)
+		base = fmt.Sprintf("%s:%d: %s", luastdlib.ChunkID(e.Source), e.Line, e.Msg)
 	}
 	if e.Near != "" {
 		return fmt.Sprintf("%s near %s", base, e.Near)
@@ -192,49 +191,4 @@ func CompileReader(name string, r io.Reader, opts ...Option) (proto *bytecode.Pr
 		return nil, verr
 	}
 	return p, nil
-}
-
-// chunkID formats a chunk source name identically to PUC-Rio lobject.c:luaO_chunkid.
-func chunkID(source string) string {
-	const (
-		rets = "..."
-		pre  = `[string "`
-		pos  = `"]`
-	)
-	if len(source) == 0 {
-		return pre + pos
-	}
-	bufflen := luaIDSize
-	switch source[0] {
-	case '=':
-		rest := source[1:]
-		if len(rest) < bufflen {
-			return rest
-		}
-		return rest[:bufflen-1]
-	case '@':
-		rest := source[1:]
-		if len(rest) < bufflen {
-			return rest
-		}
-		keep := bufflen - len(rets) - 1
-		if keep < 0 {
-			keep = 0
-		}
-		return rets + rest[len(rest)-keep:]
-	default:
-		nl := strings.IndexByte(source, '\n')
-		maxBody := bufflen - len(pre) - len(rets) - len(pos) - 1
-		if len(source) < maxBody && nl < 0 {
-			return pre + source + pos
-		}
-		body := source
-		if nl >= 0 {
-			body = body[:nl]
-		}
-		if len(body) > maxBody {
-			body = body[:maxBody]
-		}
-		return pre + body + rets + pos
-	}
 }

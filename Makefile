@@ -6,14 +6,12 @@ LUA55_TESTES ?= $(if $(wildcard third_party/lua/testes/all.lua),third_party/lua/
 BUILD_DIR := build
 
 UNAME_S := $(shell uname -s)
+LUA_PLAT_CFLAGS := -DLUA_USE_POSIX
+LUA_PLAT_LIBS   := -lm
 ifeq ($(UNAME_S),Darwin)
-  LUA_PLAT_CFLAGS := -DLUA_USE_MACOSX
-  LUA_PLAT_LIBS   := -lm -lreadline
-  LUA_O3_MCPU     := -mcpu=apple-m1
+  LUA_O3_MCPU := -mcpu=apple-m1
 else
-  LUA_PLAT_CFLAGS := -DLUA_USE_LINUX
-  LUA_PLAT_LIBS   := -lm -ldl
-  LUA_O3_MCPU     := -march=native
+  LUA_O3_MCPU := -march=native
 endif
 
 .PHONY: tools generate test test-compare pgo bench bench-pgo bench-compare cli clean

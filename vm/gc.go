@@ -232,8 +232,6 @@ func (s *State) gcMarkRoots(c *arena.Collector) {
 		c.MarkObject(s.pinnedShapeRef)
 	}
 	s.markValue(c, s.stdinInput)
-	s.markValue(c, s.defaultInput)
-	s.markValue(c, s.defaultOutput)
 	if s.mainThreadRef != arena.NullRef {
 		c.MarkObject(s.mainThreadRef)
 	}
@@ -1877,25 +1875,28 @@ func (s *State) SetGCParam(p GCParamKind, val int) int {
 	return int(s.collector.SetParam(int(p), uint64(val), true))
 }
 
-var gcParamNames = map[string]GCParamKind{
-	"minormul":   GCParamMinorMul,
-	"majorminor": GCParamMajorMinor,
-	"minormajor": GCParamMinorMajor,
-	"pause":      GCParamPause,
-	"stepmul":    GCParamStepMul,
-	"stepsize":   GCParamStepSize,
-}
+var (
+	gcOptionNames = []string{
+		"stop", "restart", "collect", "count", "step",
+		"isrunning", "generational", "incremental", "param",
+	}
+	gcParamOptionNames = []string{
+		"minormul", "majorminor", "minormajor",
+		"pause", "stepmul", "stepsize",
+	}
+	gcParamOptionKinds = []GCParamKind{
+		GCParamMinorMul, GCParamMajorMinor, GCParamMinorMajor,
+		GCParamPause, GCParamStepMul, GCParamStepSize,
+	}
+)
 
 func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
-	opt := "collect"
-	if len(args) >= 1 && !args[0].IsNil() {
-		if !args[0].IsString() {
-			return nil, fmt.Errorf("bad argument #1 to 'collectgarbage' (string expected, got %s)", s.objTypeName(args[0]))
-		}
-		opt = s.strOf(args[0])
+	optIdx, err := s.CheckOption(args, 1, "collect", gcOptionNames)
+	if err != nil {
+		return nil, err
 	}
 	inFin := s.collector.InFinalizer()
-	switch opt {
+	switch gcOptionNames[optIdx] {
 	case "collect":
 		if inFin {
 			return []Value{NilValue()}, nil
@@ -1924,21 +1925,13 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{FloatValue(float64(k) + float64(b)/1024.0)}, nil
 	case "step":
+		n, err := s.OptInt(args, 2, 0)
+		if err != nil {
+			return nil, err
+		}
 		var stepBytes int64
-		if len(args) >= 2 && !args[1].IsNil() {
-			n, ok, nonInt, err := s.coerceIntKind(args[1])
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				if nonInt {
-					return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (number has no integer representation)")
-				}
-				return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (number expected, got %s)", s.objTypeName(args[1]))
-			}
-			if n > 0 {
-				stepBytes = n
-			}
+		if n > 0 {
+			stepBytes = n
 		}
 		if inFin {
 			return []Value{NilValue()}, nil
@@ -1978,41 +1971,21 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		s.collector.SetMode(arena.ModeGenMinor)
 		return []Value{StringValue(s.intern.Intern(prev))}, nil
 	case "param":
-		if len(args) < 2 || !args[1].IsString() {
-			got := "no value"
-			if len(args) >= 2 {
-				got = s.objTypeName(args[1])
-			}
-			return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (string expected, got %s)", got)
+		pIdx, err := s.CheckOption(args, 2, "", gcParamOptionNames)
+		if err != nil {
+			return nil, err
 		}
-		name := s.strOf(args[1])
-		idx, ok := gcParamNames[name]
-		if !ok {
-			return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (invalid option '%s')", name)
-		}
-		nv := int64(-1)
-		if len(args) >= 3 && !args[2].IsNil() {
-			var ok, nonInt bool
-			var err error
-			nv, ok, nonInt, err = s.coerceIntKind(args[2])
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				if nonInt {
-					return nil, fmt.Errorf("bad argument #3 to 'collectgarbage' (number has no integer representation)")
-				}
-				return nil, fmt.Errorf("bad argument #3 to 'collectgarbage' (number expected, got %s)", s.objTypeName(args[2]))
-			}
+		nv, err := s.OptInt(args, 3, -1)
+		if err != nil {
+			return nil, err
 		}
 		// Match Lua 5.5 lbaselib.c:245 + lapi.c:1175-1176: LUA_GCPARAM pushes lua_gc's
 		// raw integer return value (-1 when called inside a finalizer), not nil.
 		if inFin {
 			return []Value{IntValue(-1)}, nil
 		}
-		prev := s.SetGCParam(idx, int(nv))
+		prev := s.SetGCParam(gcParamOptionKinds[pIdx], int(nv))
 		return []Value{IntValue(int64(prev))}, nil
-	default:
-		return nil, fmt.Errorf("bad argument #1 to 'collectgarbage' (invalid option '%s')", opt)
 	}
+	return nil, nil
 }

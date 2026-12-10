@@ -142,14 +142,9 @@ var (
 	stdBuiltinUTF8Codes     = initStaticNative(&NativeFunc{Name: "codes", Fn: nativeUTF8Codes})
 	stdBuiltinUTF8Offset    = initStaticNative(&NativeFunc{Name: "offset", Fn: nativeUTF8Offset})
 
-	// Package library & searchers
-	stdBuiltinSearcherPreload   = initStaticNative(&NativeFunc{Name: "searcher_preload", Fn: nativeSearcherPreload})
-	stdBuiltinSearcherLua       = initStaticNative(&NativeFunc{Name: "searcher_lua", Fn: nativeSearcherLua})
-	stdBuiltinSearcherC         = initStaticNative(&NativeFunc{Name: "searcher_c", Fn: nativeSearcherC})
-	stdBuiltinSearcherCRoot     = initStaticNative(&NativeFunc{Name: "searcher_croot", Fn: nativeSearcherCroot})
+	// Package library (searchers and require bind package as upvalue #1 in initPackageLibWithMode)
 	stdBuiltinPackageSearchPath = initStaticNative(&NativeFunc{Name: "searchpath", Fn: nativePackageSearchPath})
 	stdBuiltinPackageLoadLib    = initStaticNative(&NativeFunc{Name: "loadlib", Fn: nativePackageLoadLib})
-	stdBuiltinRequire           = initStaticNative(&NativeFunc{Name: "require", Fn: nativeRequire})
 
 	// Coroutine library
 	stdBuiltinCoroCreate      = initStaticNative(&NativeFunc{Name: "create", Fn: nativeCoroCreate})

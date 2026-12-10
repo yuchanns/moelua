@@ -280,12 +280,25 @@ func TestRequireLib(t *testing.T) {
 		t.Fatalf("cached RequireLib: calls=%d err=%v same=%v", calls, err, modVal2 == modVal)
 	}
 
-	// Loader returning nil defaults to true; global=false must not pollute _G.
-	flagVal, err := s.RequireLib("flagmod", func(st *State, args []Value) ([]Value, error) {
+	// Matching PUC-Rio luaL_requiref, falsy returns (nil/false) are stored and returned verbatim;
+	// explicit true is cached in package.loaded without polluting _G when global=false.
+	nilVal, err := s.RequireLib("nilmod", func(st *State, args []Value) ([]Value, error) {
 		return nil, nil
 	}, false)
+	if err != nil || !nilVal.IsNil() {
+		t.Fatalf("RequireLib nil-return = (%v, %v), want (nil, nil)", nilVal, err)
+	}
+	falseVal, err := s.RequireLib("falsemod", func(st *State, args []Value) ([]Value, error) {
+		return []Value{Bool(false)}, nil
+	}, false)
+	if err != nil || !falseVal.IsFalse() {
+		t.Fatalf("RequireLib false-return = (%v, %v), want (false, nil)", falseVal, err)
+	}
+	flagVal, err := s.RequireLib("flagmod", func(st *State, args []Value) ([]Value, error) {
+		return []Value{Bool(true)}, nil
+	}, false)
 	if err != nil || !flagVal.IsTrue() {
-		t.Fatalf("RequireLib nil-return = (%v, %v), want (true, nil)", flagVal, err)
+		t.Fatalf("RequireLib true-return = (%v, %v), want (true, nil)", flagVal, err)
 	}
 	if !s.GetGlobal("flagmod").IsNil() {
 		t.Fatalf("global=false leaked flagmod into _G")
@@ -300,6 +313,8 @@ func TestRequireLib(t *testing.T) {
 		assert(require("svc") == svc)
 		assert(flagmod == nil)
 		assert(require("flagmod") == true)
+		assert(package.loaded.nilmod == nil)
+		assert(package.loaded.falsemod == false)
 		return svc.answer
 	`)
 	if err != nil || len(res) != 1 || res[0].Int() != 42 {

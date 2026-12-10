@@ -1590,8 +1590,12 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 		s2.SetMemoryLimit(65536)
 		cl2, err := s2.LoadChunk([]byte(`
 			local f = assert(io.tmpfile())
-			local ok, e = pcall(function() return f:read(math.maxinteger) end)
-			assert(not ok and tostring(e):find("not enough memory", 1, true), tostring(e))
+			local ok1, e1 = pcall(function() return f:read(math.maxinteger) end)
+			assert(not ok1 and tostring(e1):find("resulting string too large", 1, true), tostring(e1))
+			local ok2, e2 = pcall(function() return f:read(math.maxinteger - 1) end)
+			assert(not ok2 and tostring(e2):find("not enough memory", 1, true), tostring(e2))
+			local ok3, e3 = pcall(function() return f:read(1 << 28) end)
+			assert(not ok3 and tostring(e3):find("not enough memory", 1, true), tostring(e3))
 			f:close()
 			return "ok"
 		`), "=read_maxint_memlimit")
@@ -3531,7 +3535,7 @@ func TestStreamingLoadAndDump(t *testing.T) {
 		corrupt := append([]byte(nil), wantBytes[:46]...)
 		// Append varint encoding of 1<<28 (268,435,456 instructions = 1 GiB) + 1 byte align-to-4 pad.
 		corrupt = append(corrupt, 0x81, 0x80, 0x80, 0x80, 0x00, 0x00)
-		if _, err := bytecode.UndumpReader(bytes.NewReader(corrupt)); err == nil || !strings.Contains(err.Error(), "truncated chunk reading 268435456 instructions") {
+		if _, err := bytecode.UndumpReader(bytes.NewReader(corrupt)); err == nil || !strings.Contains(err.Error(), "truncated chunk") {
 			t.Fatalf("expected truncated instruction stream error on huge ncode, got %v", err)
 		}
 	})
@@ -3683,10 +3687,19 @@ func TestStreamingLoadAndDump(t *testing.T) {
 }
 
 func TestCodexReviewRound16VMRegressions(t *testing.T) {
-	// 1. os.date enforces memLimit while building output and accounts for the interned result.
+	// 1. os.date enforces memLimit while building output and accounts retained external string
+	// payloads in MemoryUsage() (matching PUC-Rio loslib.c:os_date -> luaL_pushresult ->
+	// lua_pushexternalstring, where payload bytes are tracked by lua_Alloc rather than
+	// collectgarbage("count")).
 	t.Run("os_date_memory_budget_and_accounting", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
+		s.SetGlobal("mem_usage", s.NativeValue(&NativeFunc{
+			Name: "mem_usage",
+			Fn: func(st *State, _ []Value) ([]Value, error) {
+				return []Value{IntValue(st.MemoryUsage())}, nil
+			},
+		}))
 		s.SetMemoryLimit(131072)
 
 		cl1, err := s.LoadChunk([]byte(`
@@ -3701,13 +3714,15 @@ func TestCodexReviewRound16VMRegressions(t *testing.T) {
 				end
 			end)
 			local nkept = #kept
-			local memPeak = collectgarbage("count") * 1024
+			local memPeak = mem_usage()
 			kept = nil
 			collectgarbage("collect")
+			local memAfter = mem_usage()
 			assert(not ok and string.find(tostring(err), "not enough memory", 1, true),
 				"expected OOM retaining os.date results, got " .. tostring(ok) .. "," .. tostring(err))
 			assert(nkept > 0 and nkept < 10, "expected 1..9 retained 24KB results under 128KiB limit, got " .. tostring(nkept))
 			assert(memPeak >= nkept * 20000, "expected accounted memory >= retained os.date bytes, got " .. tostring(memPeak))
+			assert(memPeak - memAfter >= nkept * 20000, "expected GC to release retained os.date bytes, peak=" .. tostring(memPeak) .. " after=" .. tostring(memAfter))
 			return "ok"
 		`), "=os_date_retain_oom")
 		if err != nil {
@@ -6737,4 +6752,54 @@ return n`)
 			t.Fatalf("weakly held table.pack results = %v, want automatic collection to clear some", res)
 		}
 	})
+}
+
+func TestIOOpenClonesArenaFilename(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "arena_open_test.txt")
+	if err := os.WriteFile(path, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewState()
+	defer s.Close()
+	s.SetGlobal("test_dir", StringValue(s.Intern(dir)))
+	s.SetGlobal("test_sep", StringValue(s.Intern(string(filepath.Separator))))
+
+	cl, err := s.LoadChunk([]byte(`
+		local p = test_dir .. test_sep .. "arena_open_test.txt"
+		local plen = #p
+		local f, oerr = io.open(p, "r")
+		assert(f, oerr)
+		p = nil
+		collectgarbage("collect")
+		-- Allocate equal-length dynamic strings to overwrite freed Arena slots.
+		for i = 1, 128 do
+			local _ = string.rep("X", plen - 3) .. string.format("%03d", i)
+		end
+		local ok, werr = f:write("fail")
+		assert(not ok, "expected write to read-only file to fail")
+		return f, werr
+	`), "=io_open_clone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.Call(cl)
+	if err != nil || len(res) != 2 || !res[1].IsString() {
+		t.Fatalf("io.open test failed: res=%v err=%v", res, err)
+	}
+	lf, ok := s.asLuaFile(res[0])
+	if !ok || lf.f == nil {
+		t.Fatalf("expected open luaFile userdata, got %v", res[0])
+	}
+	defer lf.closeFile()
+	if gotName := lf.f.Name(); gotName != path {
+		t.Fatalf("expected underlying os.File.Name() to retain real path %q, got %q", path, gotName)
+	}
+	if strings.Contains(lf.f.Name(), "XXXXX") {
+		t.Fatalf("file handle path was overwritten by reused Arena slot: %q", lf.f.Name())
+	}
+	if gotErr := s.FormatValue(res[1]); gotErr == "" || strings.Contains(gotErr, path) {
+		t.Fatalf("expected Lua 5.5 write error without path prefix, got %q", gotErr)
+	}
 }

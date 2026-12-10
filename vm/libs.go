@@ -1,7 +1,6 @@
 package vm
 
 import (
-	"fmt"
 	"math"
 	"path/filepath"
 
@@ -457,65 +456,54 @@ func (s *State) LoadedTable() *Table {
 // RequireLib implements Lua 5.5 luaL_requiref(L, modname, openf, glb): if package.loaded[name]
 // is absent or falsy, invokes loader(name), caches the returned module (defaulting to true
 // when nil/false) in registry._LOADED[name], and sets _G[name] when global is true.
+// RequireLib implements Lua 5.5 lauxlib.c:luaL_requiref(L, modname, openf, glb):
+// obtains registry._LOADED via GetSubTable, reads _LOADED[name] via Field, and if
+// falsy calls loader(name), stores the returned value verbatim into _LOADED[name]
+// via SetField, and when global is true assigns _G[name] via SetGlobalMM.
 func (s *State) RequireLib(name string, loader *NativeFunc, global bool) (Value, error) {
-	if loader == nil {
-		return NilValue(), fmt.Errorf("moelua: RequireLib %q requires a non-nil loader", name)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if loader != nil {
+		for _, uv := range loader.upvals {
+			s.PinTemp(uv)
+		}
 	}
-	nameLS, err := s.TryIntern(name)
+	loaded, _, err := s.GetSubTable(s.registry(), "_LOADED")
 	if err != nil {
 		return NilValue(), err
 	}
-	nameID := s.Ref(StringValue(nameLS))
-	defer s.Unref(nameID)
+	loadedVal := TableValue(loaded)
+	s.PinTemp(loadedVal)
 
-	loaded := s.LoadedTable()
-	if err := s.ConsumeMemErr(); err != nil {
+	mod, err := s.Field(loadedVal, name)
+	if err != nil {
 		return NilValue(), err
 	}
-	if loaded == nil {
-		return NilValue(), fmt.Errorf("moelua: registry unavailable")
-	}
-
-	mod := loaded.RawGetStr(s, nameLS)
 	if mod.IsFalsy() {
+		nameLS, err := s.TryIntern(name)
+		if err != nil {
+			return NilValue(), err
+		}
+		s.PinTemp(StringValue(nameLS))
 		fnVal, err := s.TryAllocNative(loader)
 		if err != nil {
 			return NilValue(), err
 		}
-		fnID := s.Ref(fnVal)
-		rets, callErr := s.Call(fnVal, StringValue(nameLS))
-		s.Unref(fnID)
-		if callErr != nil {
-			return NilValue(), callErr
-		}
-		if len(rets) > 0 && !rets[0].IsFalsy() {
-			mod = rets[0]
-		} else {
-			mod = TrueValue()
-		}
-		modID := s.Ref(mod)
-		defer s.Unref(modID)
-		loaded = s.LoadedTable()
-		if err := s.ConsumeMemErr(); err != nil {
+		s.PinTemp(fnVal)
+		mod, err = s.Call1(fnVal, StringValue(nameLS))
+		if err != nil {
 			return NilValue(), err
 		}
-		if loaded == nil {
-			return NilValue(), fmt.Errorf("moelua: registry unavailable")
-		}
-		loaded.RawSetStr(s, nameLS, mod)
-		if err := s.ConsumeMemErr(); err != nil {
+		s.PinTemp(mod)
+		if err := s.SetField(loadedVal, name, mod); err != nil {
 			return NilValue(), err
 		}
+	} else {
+		s.PinTemp(mod)
 	}
-
 	if global {
-		modID := s.Ref(mod)
-		defer s.Unref(modID)
-		if env := s.GlobalEnv(); env != nil {
-			env.RawSetStr(s, nameLS, mod)
-			if err := s.ConsumeMemErr(); err != nil {
-				return NilValue(), err
-			}
+		if err := s.SetGlobalMM(name, mod); err != nil {
+			return NilValue(), err
 		}
 	}
 	return mod, nil
@@ -678,8 +666,37 @@ func (s *State) initUTF8Lib() *Table {
 	return utf8Tbl
 }
 
+func (s *State) allocPkgClosure(name string, fn func(*State, []Value) ([]Value, error), pkg Value) (Value, bool) {
+	nf := &NativeFunc{
+		Name:        name,
+		Fn:          fn,
+		NumUpvals:   1,
+		Collectable: true,
+		upvals:      []Value{pkg},
+	}
+	v, err := s.TryAllocNative(nf)
+	nf.upvals = nil
+	if err != nil {
+		s.memExceeded = true
+		return NilValue(), false
+	}
+	return v, true
+}
+
 func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 	reg := s.registry()
+	if cv := reg.RawGetStr(s, s.intern.Intern("_CLIBS")); !cv.IsTable() {
+		clibs := s.newLibTable(0, 0)
+		if clibs == nil {
+			return nil
+		}
+		pinClibs := s.pinRuntime(TableValue(clibs))
+		reg.RawSetStr(s, s.intern.Intern("_CLIBS"), TableValue(clibs))
+		s.unpinRuntime(pinClibs)
+		if s.memExceeded {
+			return nil
+		}
+	}
 	var loaded, preload *Table
 	if lv := reg.RawGetStr(s, s.intern.Intern("_LOADED")); lv.IsTable() {
 		loaded = s.asTable(lv)
@@ -742,6 +759,7 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 		return nil
 	}
 
+	pkgVal := TableValue(pkg)
 	var searchers *Table
 	if sv := pkg.RawGetStr(s, s.intern.Intern("searchers")); sv.IsTable() {
 		searchers = s.asTable(sv)
@@ -752,7 +770,13 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 		}
 		pinSearchers := s.pinRuntime(TableValue(searchers))
 		defer s.unpinRuntime(pinSearchers)
-		searchers.RawSetInt(s, 1, staticNativeValue(stdBuiltinSearcherPreload.staticIdx))
+		sPreload, ok := s.allocPkgClosure("searcher_preload", nativeSearcherPreload, pkgVal)
+		if !ok {
+			return nil
+		}
+		pinSPreload := s.pinRuntime(sPreload)
+		searchers.RawSetInt(s, 1, sPreload)
+		s.unpinRuntime(pinSPreload)
 		if !s.memExceeded {
 			pkg.RawSetStr(s, s.intern.Intern("searchers"), TableValue(searchers))
 		}
@@ -766,11 +790,33 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 		addedOS := false
 		var osStartIdx int64
 		if !s.pkgAllowOS {
-			// Append OS searchers after preload (+ any host AddFS searchers already installed).
+			// Append OS searchers after preload (+ any host AddFS searchers already installed),
+			// each binding 'package' as upvalue #1 (matching loadlib.c:createsearcherstable).
 			osStartIdx = searchers.Len(s) + 1
-			searchers.RawSetInt(s, osStartIdx, staticNativeValue(stdBuiltinSearcherLua.staticIdx))
-			searchers.RawSetInt(s, osStartIdx+1, staticNativeValue(stdBuiltinSearcherC.staticIdx))
-			searchers.RawSetInt(s, osStartIdx+2, staticNativeValue(stdBuiltinSearcherCRoot.staticIdx))
+			sLua, ok1 := s.allocPkgClosure("searcher_lua", nativeSearcherLua, pkgVal)
+			if !ok1 {
+				return nil
+			}
+			pinSLua := s.pinRuntime(sLua)
+			sC, ok2 := s.allocPkgClosure("searcher_c", nativeSearcherC, pkgVal)
+			if !ok2 {
+				s.unpinRuntime(pinSLua)
+				return nil
+			}
+			pinSC := s.pinRuntime(sC)
+			sCRoot, ok3 := s.allocPkgClosure("searcher_croot", nativeSearcherCroot, pkgVal)
+			if !ok3 {
+				s.unpinRuntime(pinSC)
+				s.unpinRuntime(pinSLua)
+				return nil
+			}
+			pinSCRoot := s.pinRuntime(sCRoot)
+			searchers.RawSetInt(s, osStartIdx, sLua)
+			searchers.RawSetInt(s, osStartIdx+1, sC)
+			searchers.RawSetInt(s, osStartIdx+2, sCRoot)
+			s.unpinRuntime(pinSCRoot)
+			s.unpinRuntime(pinSC)
+			s.unpinRuntime(pinSLua)
 			addedOS = true
 		}
 		s.registerStdFunc(pkg, stdBuiltinPackageSearchPath)
@@ -786,12 +832,18 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 		s.pkgAllowOS = true
 	}
 
-	loaded.RawSetStr(s, s.intern.Intern("package"), TableValue(pkg))
+	loaded.RawSetStr(s, s.intern.Intern("package"), pkgVal)
 	reg.RawSetStr(s, s.intern.Intern("_LOADED"), TableValue(loaded))
 	reg.RawSetStr(s, s.intern.Intern("_PRELOAD"), TableValue(preload))
-	s.registerStdFunc(s.GlobalEnv(), stdBuiltinRequire)
+	reqVal, ok := s.allocPkgClosure("require", nativeRequire, pkgVal)
+	if !ok {
+		return nil
+	}
+	pinReq := s.pinRuntime(reqVal)
+	s.GlobalEnv().RawSetStr(s, s.intern.Intern("require"), reqVal)
+	s.unpinRuntime(pinReq)
 	if setGlobal {
-		s.SetGlobal("package", TableValue(pkg))
+		s.SetGlobal("package", pkgVal)
 	}
 	if s.memExceeded {
 		return nil

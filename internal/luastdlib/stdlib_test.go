@@ -2,13 +2,13 @@ package luastdlib
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -55,76 +55,112 @@ func encodeCaps(caps []CaptureVal) string {
 	return strings.Join(parts, ",")
 }
 
+func testGSub(s, pat string, repl func([]CaptureVal) (string, bool, error), maxRepl int) (string, int, error) {
+	var sb strings.Builder
+	n, changed, err := GSubTo(&sb, s, pat, repl, maxRepl, nil)
+	if err != nil {
+		return "", 0, err
+	}
+	if !changed {
+		return s, n, nil
+	}
+	return sb.String(), n, nil
+}
+
+func testGSubString(s, pat, repl string, maxRepl int) (string, int, error) {
+	var sb strings.Builder
+	n, changed, err := GSubStringTo(&sb, s, pat, repl, maxRepl, nil)
+	if err != nil {
+		return "", 0, err
+	}
+	if !changed {
+		return s, n, nil
+	}
+	return sb.String(), n, nil
+}
+
+func testGSubTable(s, pat string, lookup func(CaptureVal) (string, bool, error), maxRepl int) (string, int, error) {
+	var sb strings.Builder
+	n, changed, err := GSubTableTo(&sb, s, pat, lookup, maxRepl, nil)
+	if err != nil {
+		return "", 0, err
+	}
+	if !changed {
+		return s, n, nil
+	}
+	return sb.String(), n, nil
+}
+
 // =============================================================================
 // 1. Pattern Matching Tests (pm.go)
 // =============================================================================
 
 func TestPMBasicAndOfficial(t *testing.T) {
 	// Empty patterns and embedded NULs (pm.lua lines 22-40)
-	s, e, caps, ok, err := Find("", "", 1, false)
+	s, e, caps, ok, err := FindWithCancel("", "", 1, false, nil)
 	if err != nil || !ok || s != 1 || e != 0 || len(caps) != 0 {
 		t.Fatalf("Find('', '') = (%d,%d,%v,%v,%v)", s, e, caps, ok, err)
 	}
-	s, e, _, ok, err = Find("alo", "", 1, false)
+	s, e, _, ok, err = FindWithCancel("alo", "", 1, false, nil)
 	if err != nil || !ok || s != 1 || e != 0 {
 		t.Fatalf("Find('alo', '') = (%d,%d,%v,%v)", s, e, ok, err)
 	}
-	s, e, _, ok, err = Find("a\x00o a\x00o a\x00o", "a\x00o", 2, false)
+	s, e, _, ok, err = FindWithCancel("a\x00o a\x00o a\x00o", "a\x00o", 2, false, nil)
 	if err != nil || !ok || s != 5 || e != 7 {
 		t.Fatalf("Find embedded nul = (%d,%d,%v,%v)", s, e, ok, err)
 	}
-	s, e, _, ok, err = Find("a\x00a\x00a\x00a\x00\x00ab", "\x00ab", 2, false)
+	s, e, _, ok, err = FindWithCancel("a\x00a\x00a\x00a\x00\x00ab", "\x00ab", 2, false, nil)
 	if err != nil || !ok || s != 9 || e != 11 {
 		t.Fatalf("Find nul at end = (%d,%d,%v,%v)", s, e, ok, err)
 	}
-	_, _, _, ok, err = Find("a\x00a\x00a\x00a\x00\x00ab", "b\x00", 1, false)
+	_, _, _, ok, err = FindWithCancel("a\x00a\x00a\x00a\x00\x00ab", "b\x00", 1, false, nil)
 	if err != nil || ok {
 		t.Fatalf("Find('...ab', 'b\\0') expected not found")
 	}
-	_, _, _, ok, err = Find("", "\x00", 1, false)
+	_, _, _, ok, err = FindWithCancel("", "\x00", 1, false, nil)
 	if err != nil || ok {
 		t.Fatalf("Find('', '\\0') expected not found")
 	}
-	s, e, _, ok, err = Find("alo(.)alo", "(.)", 1, true)
+	s, e, _, ok, err = FindWithCancel("alo(.)alo", "(.)", 1, true, nil)
 	if err != nil || !ok || s != 4 || e != 6 {
 		t.Fatalf("Find plain = (%d,%d,%v,%v)", s, e, ok, err)
 	}
-	s, _, _, ok, err = Find("abc\x00\x00", "\x00.", 1, false)
+	s, _, _, ok, err = FindWithCancel("abc\x00\x00", "\x00.", 1, false, nil)
 	if err != nil || !ok || s != 4 {
 		t.Fatalf("Find magic char after nul = (%d,%v,%v)", s, ok, err)
 	}
-	s, _, _, ok, err = Find("b$a", "$\x00?", 1, false)
+	s, _, _, ok, err = FindWithCancel("b$a", "$\x00?", 1, false, nil)
 	if err != nil || !ok || s != 2 {
 		t.Fatalf("Find $\\0? = (%d,%v,%v)", s, ok, err)
 	}
 
 	// Big strings without stack/complexity overflow (pm.lua lines 264-267)
 	bigA := strings.Repeat("a", 300000)
-	_, _, _, ok, err = Find(bigA, "^a*.?$", 1, false)
+	_, _, _, ok, err = FindWithCancel(bigA, "^a*.?$", 1, false, nil)
 	if err != nil || !ok {
 		t.Fatalf("big ^a*.?$ failed: ok=%v err=%v", ok, err)
 	}
-	_, _, _, ok, err = Find(bigA, "^a*.?b$", 1, false)
+	_, _, _, ok, err = FindWithCancel(bigA, "^a*.?b$", 1, false, nil)
 	if err != nil || ok {
 		t.Fatalf("big ^a*.?b$ expected false: ok=%v err=%v", ok, err)
 	}
-	_, _, _, ok, err = Find(bigA, "^a-.?$", 1, false)
+	_, _, _, ok, err = FindWithCancel(bigA, "^a-.?$", 1, false, nil)
 	if err != nil || !ok {
 		t.Fatalf("big ^a-.?$ failed: ok=%v err=%v", ok, err)
 	}
 
 	// Recursion depth cap MAXCCALLS = 200 (cstack.lua lines 35-44)
-	c80, ok, err := Match(strings.Repeat("a", 80), strings.Repeat(".?", 80), 1)
+	c80, ok, err := MatchWithCancel(strings.Repeat("a", 80), strings.Repeat(".?", 80), 1, nil)
 	if err != nil || !ok || len(c80) != 1 || len(c80[0].Str) != 80 {
 		t.Fatalf("depth 80 failed: ok=%v err=%v", ok, err)
 	}
-	_, _, err = Match(strings.Repeat("a", 2000), strings.Repeat(".?", 2000), 1)
+	_, _, err = MatchWithCancel(strings.Repeat("a", 2000), strings.Repeat(".?", 2000), 1, nil)
 	if err == nil || !strings.Contains(err.Error(), "pattern too complex") {
 		t.Fatalf("expected 'pattern too complex', got %v", err)
 	}
 
 	// GMatch repeated call after pattern-too-complex error (pm.lua lines 350-357)
-	it := GMatch(strings.Repeat("a", 20000), strings.Repeat("a?", 20000), 1)
+	it := GMatchWithCancel(strings.Repeat("a", 20000), strings.Repeat("a?", 20000), 1, nil)
 	_, _, err1 := it.Next()
 	_, _, err2 := it.Next()
 	if err1 == nil || !strings.Contains(err1.Error(), "too complex") ||
@@ -134,12 +170,12 @@ func TestPMBasicAndOfficial(t *testing.T) {
 
 	// MaxCaptures = 32 limit
 	pat32 := strings.Repeat("(a)", 32)
-	caps32, ok, err := Match(strings.Repeat("a", 32), pat32, 1)
+	caps32, ok, err := MatchWithCancel(strings.Repeat("a", 32), pat32, 1, nil)
 	if err != nil || !ok || len(caps32) != 32 {
 		t.Fatalf("32 captures failed: len=%d ok=%v err=%v", len(caps32), ok, err)
 	}
 	pat33 := strings.Repeat("(a)", 33)
-	_, _, err = Match(strings.Repeat("a", 33), pat33, 1)
+	_, _, err = MatchWithCancel(strings.Repeat("a", 33), pat33, 1, nil)
 	if err == nil || !strings.Contains(err.Error(), "too many captures") {
 		t.Fatalf("expected 'too many captures', got %v", err)
 	}
@@ -164,14 +200,14 @@ func TestPMBasicAndOfficial(t *testing.T) {
 		{"(%1)", "invalid capture index %1"},
 	}
 	for _, tc := range malformed {
-		_, _, _, _, err := Find("a", tc.pat, 1, false)
+		_, _, _, _, err := FindWithCancel("a", tc.pat, 1, false, nil)
 		if err == nil || !strings.Contains(err.Error(), tc.sub) {
 			t.Errorf("Find('a', %q): expected error containing %q, got %v", tc.pat, tc.sub, err)
 		}
 	}
 
 	// GSub function and table replacements + maxRepl + unchanged optimization
-	res, n, err := GSub("um (dois) tres (quatro)", "(%(%w+%))", func(caps []CaptureVal) (string, bool, error) {
+	res, n, err := testGSub("um (dois) tres (quatro)", "(%(%w+%))", func(caps []CaptureVal) (string, bool, error) {
 		return strings.ToUpper(caps[0].Str), true, nil
 	}, -1)
 	if err != nil || res != "um (DOIS) tres (QUATRO)" || n != 2 {
@@ -180,7 +216,7 @@ func TestPMBasicAndOfficial(t *testing.T) {
 
 	// GSub with callback returning changed=false keeps original text while counting matches
 	var seen []string
-	res, n, err = GSub("first second word", "%w+", func(caps []CaptureVal) (string, bool, error) {
+	res, n, err = testGSub("first second word", "%w+", func(caps []CaptureVal) (string, bool, error) {
 		seen = append(seen, caps[0].Str)
 		return "", false, nil
 	}, 2)
@@ -189,14 +225,14 @@ func TestPMBasicAndOfficial(t *testing.T) {
 	}
 
 	// GSub with maxRepl == 0 performs 0 replacements
-	res, n, err = GSubString("abc", ".", "x", 0)
+	res, n, err = testGSubString("abc", ".", "x", 0)
 	if err != nil || res != "abc" || n != 0 {
 		t.Fatalf("GSub maxRepl=0 = (%q, %d, %v)", res, n, err)
 	}
 
 	// GSubTable with position capture and substring capture (pm.lua lines 284-290)
 	tbl := map[string]string{"a": "AA", "l": ""}
-	res, n, err = GSubTable("alo alo", "(.)", func(key CaptureVal) (string, bool, error) {
+	res, n, err = testGSubTable("alo alo", "(.)", func(key CaptureVal) (string, bool, error) {
 		v, ok := tbl[key.Str]
 		return v, ok, nil
 	}, -1)
@@ -204,7 +240,7 @@ func TestPMBasicAndOfficial(t *testing.T) {
 		t.Fatalf("GSubTable = (%q, %d, %v)", res, n, err)
 	}
 	posTbl := map[int64]string{1: "x", 2: "yy", 3: "zzz"}
-	res, _, err = GSubTable("alo alo", "().", func(key CaptureVal) (string, bool, error) {
+	res, _, err = testGSubTable("alo alo", "().", func(key CaptureVal) (string, bool, error) {
 		if !key.IsPos {
 			t.Fatalf("expected position key")
 		}
@@ -224,7 +260,7 @@ func TestPMBasicAndOfficial(t *testing.T) {
 		{"a", "%", "invalid use of '%'"},
 		{"(a", "%1", "unfinished capture"},
 	} {
-		_, _, err := GSubString("alo", tc.pat, tc.repl, -1)
+		_, _, err := testGSubString("alo", tc.pat, tc.repl, -1)
 		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 			t.Errorf("GSubString(%q, %q): want err %q, got %v", tc.pat, tc.repl, tc.wantErr, err)
 		}
@@ -418,7 +454,7 @@ end
 	}
 
 	for i, tc := range findCases {
-		st, en, caps, ok, err := Find(tc.s, tc.pat, tc.init, tc.plain)
+		st, en, caps, ok, err := FindWithCancel(tc.s, tc.pat, tc.init, tc.plain, nil)
 		if err != nil {
 			t.Fatalf("Find case %d unexpected err: %v", i, err)
 		}
@@ -435,7 +471,7 @@ end
 	}
 
 	for i, tc := range matchCases {
-		caps, ok, err := Match(tc.s, tc.pat, tc.init)
+		caps, ok, err := MatchWithCancel(tc.s, tc.pat, tc.init, nil)
 		if err != nil {
 			t.Fatalf("Match case %d unexpected err: %v", i, err)
 		}
@@ -452,7 +488,7 @@ end
 	}
 
 	for i, tc := range gmatchCases {
-		it := GMatch(tc.s, tc.pat, tc.init)
+		it := GMatchWithCancel(tc.s, tc.pat, tc.init, nil)
 		var items []string
 		for {
 			caps, ok, err := it.Next()
@@ -472,7 +508,7 @@ end
 	}
 
 	for i, tc := range gsubCases {
-		r, n, err := GSubString(tc.s, tc.pat, tc.repl, tc.maxRepl)
+		r, n, err := testGSubString(tc.s, tc.pat, tc.repl, tc.maxRepl)
 		if err != nil {
 			t.Fatalf("GSubString case %d unexpected err: %v", i, err)
 		}
@@ -485,11 +521,10 @@ end
 }
 
 // =============================================================================
-// 2. Binary Pack / Unpack / PackSize Tests (pack.go)
+// 2. Binary Pack Primitive Tests (pack.go)
 // =============================================================================
 
-func TestPackOfficialAndEdgeCases(t *testing.T) {
-	// LP64 platform sizes (tpack.lua lines 13-22)
+func TestPackPrimitives(t *testing.T) {
 	wantSizes := map[string]int64{
 		"b": 1, "B": 1, "h": 2, "H": 2, "i": 4, "I": 4,
 		"l": 8, "L": 8, "j": 8, "J": 8, "T": 8,
@@ -497,271 +532,66 @@ func TestPackOfficialAndEdgeCases(t *testing.T) {
 		"!xXi16": 8, "!8 xXi8": 8, "!8 xXi2": 2, "!2 xXi2": 2, "!2 xXi8": 2, "!16 xXi16": 16,
 		" b b Xd b Xb x": 4,
 		"<! c3":          3,
+		"B\x00B":         1, // NUL-terminated format
 	}
 	for f, want := range wantSizes {
-		got, err := PackSize(f)
+		got, err := PackSizeWithCancel(f, nil)
 		if err != nil || got != want {
-			t.Errorf("PackSize(%q) = (%d, %v), want %d", f, got, err, want)
+			t.Errorf("PackSizeWithCancel(%q) = (%d, %v), want %d", f, got, err, want)
 		}
 	}
 
-	// Huge packsize / overflow checks (tpack.lua lines 135-144)
 	maxSize := int64(math.MaxInt64)
-	gotSz, err := PackSize(fmt.Sprintf("c%d", maxSize-9))
-	if err != nil || gotSz != maxSize-9 {
-		t.Fatalf("PackSize(c(max-9)) = (%d, %v)", gotSz, err)
+	if gotSz, err := PackSizeWithCancel(fmt.Sprintf("c%d", maxSize-9), nil); err != nil || gotSz != maxSize-9 {
+		t.Fatalf("PackSizeWithCancel(c(max-9)) = (%d, %v)", gotSz, err)
 	}
-	if _, err := PackSize(fmt.Sprintf("c%dc10", maxSize-9)); err == nil || !strings.Contains(err.Error(), "too large") {
+	if _, err := PackSizeWithCancel(fmt.Sprintf("c%dc10", maxSize-9), nil); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("expected 'too large', got %v", err)
 	}
-	if _, err := Pack(fmt.Sprintf("xxxxxxxxxx c%d", maxSize-9), PackStringVal("")); err == nil || !strings.Contains(err.Error(), "too long") {
-		t.Fatalf("expected 'too long', got %v", err)
-	}
-	if _, err := PackSize("c1" + strings.Repeat("0", 40)); err == nil || !strings.Contains(err.Error(), "invalid format") {
+	if _, err := PackSizeWithCancel("c1"+strings.Repeat("0", 40), nil); err == nil || !strings.Contains(err.Error(), "invalid format") {
 		t.Fatalf("expected 'invalid format', got %v", err)
 	}
-
-	// Sign extension & arbitrary integer sizes 1..16 (tpack.lua lines 58-112)
-	for i := 1; i <= 16; i++ {
-		wantFF := strings.Repeat("\xff", i)
-		p, err := Pack(fmt.Sprintf("i%d", i), PackIntVal(-1))
-		if err != nil || p != wantFF {
-			t.Fatalf("Pack(i%d, -1) = (%x, %v)", i, p, err)
-		}
-		vals, nextPos, err := Unpack(fmt.Sprintf("i%d", i), wantFF, 1)
-		if err != nil || len(vals) != 1 || vals[0].Int != -1 || nextPos != int64(i+1) {
-			t.Fatalf("Unpack(i%d, 0xff...) = (%v, %d, %v)", i, vals, nextPos, err)
-		}
-
-		wantAA := "\xaa" + strings.Repeat("\x00", i-1)
-		pLE, err := Pack(fmt.Sprintf("<I%d", i), PackIntVal(0xAA))
-		if err != nil || pLE != wantAA {
-			t.Fatalf("Pack(<I%d, 0xAA) = (%x, %v)", i, pLE, err)
-		}
-		vals, _, err = Unpack(fmt.Sprintf("<I%d", i), wantAA, 1)
-		if err != nil || vals[0].Int != 0xAA {
-			t.Fatalf("Unpack(<I%d) = (%v, %v)", i, vals, err)
-		}
-		revAA := strings.Repeat("\x00", i-1) + "\xaa"
-		pBE, err := Pack(fmt.Sprintf(">I%d", i), PackIntVal(0xAA))
-		if err != nil || pBE != revAA {
-			t.Fatalf("Pack(>I%d, 0xAA) = (%x, %v)", i, pBE, err)
-		}
-		vals, _, err = Unpack(fmt.Sprintf(">I%d", i), revAA, 1)
-		if err != nil || vals[0].Int != 0xAA {
-			t.Fatalf("Unpack(>I%d) = (%v, %v)", i, vals, err)
-		}
-	}
-
-	// Pack integer overflow boundaries (tpack.lua lines 148-163)
-	for i := 1; i <= 7; i++ {
-		umax := int64((uint64(1) << (i * 8)) - 1)
-		maxS := umax >> 1
-		minS := ^maxS
-		for _, tc := range []struct {
-			f string
-			v int64
-		}{
-			{fmt.Sprintf("<I%d", i), -1},
-			{fmt.Sprintf("<I%d", i), minS},
-			{fmt.Sprintf(">I%d", i), umax + 1},
-			{fmt.Sprintf(">i%d", i), umax},
-			{fmt.Sprintf(">i%d", i), maxS + 1},
-			{fmt.Sprintf("<i%d", i), minS - 1},
-		} {
-			if _, err := Pack(tc.f, PackIntVal(tc.v)); err == nil || !strings.Contains(err.Error(), "overflow") {
-				t.Errorf("Pack(%q, %d) expected overflow, got %v", tc.f, tc.v, err)
-			}
-		}
-		// Exact boundary values succeed and roundtrip
-		for _, tc := range []struct {
-			f string
-			v int64
-		}{
-			{fmt.Sprintf(">i%d", i), maxS},
-			{fmt.Sprintf("<i%d", i), minS},
-			{fmt.Sprintf(">I%d", i), umax},
-		} {
-			p, err := Pack(tc.f, PackIntVal(tc.v))
-			if err != nil {
-				t.Fatalf("Pack(%q, %d) failed: %v", tc.f, tc.v, err)
-			}
-			u, _, err := Unpack(tc.f, p, 1)
-			if err != nil || u[0].Int != tc.v {
-				t.Fatalf("Unpack(%q) = (%v, %v), want %d", tc.f, u, err, tc.v)
-			}
-		}
-	}
-
-	// Unpack >8-byte integer overflow & valid sign/zero extensions (tpack.lua lines 80-91)
-	lnum := int64(0x0807060504030201)
-	sNeg, err := Pack("<j", PackIntVal(-lnum))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 9; i <= 16; i++ {
-		u, _, err := Unpack(fmt.Sprintf("<i%d", i), sNeg+strings.Repeat("\xff", i-8), 1)
-		if err != nil || u[0].Int != -lnum {
-			t.Fatalf("Unpack(<i%d, -lnum) = (%v, %v)", i, u, err)
-		}
-		u, _, err = Unpack(fmt.Sprintf("<I%d", i), sNeg+strings.Repeat("\x00", i-8), 1)
-		if err != nil || u[0].Int != -lnum {
-			t.Fatalf("Unpack(<I%d, -lnum) = (%v, %v)", i, u, err)
-		}
-		if _, _, err := Unpack(fmt.Sprintf("<I%d", i), strings.Repeat("\x00", i-1)+"\x01", 1); err == nil || !strings.Contains(err.Error(), "does not fit") {
-			t.Fatalf("expected 'does not fit' for <I%d", i)
-		}
-		if _, _, err := Unpack(fmt.Sprintf(">i%d", i), "\x01"+strings.Repeat("\x00", i-1), 1); err == nil || !strings.Contains(err.Error(), "does not fit") {
-			t.Fatalf("expected 'does not fit' for >i%d", i)
-		}
-	}
-
-	// Invalid formats & runtime errors (tpack.lua lines 124-134, 203-290)
-	packErrs := []struct {
-		f    string
-		args []PackValue
-		want string
-	}{
-		{"i0", []PackValue{PackIntVal(0)}, "out of limits"},
-		{"i17", []PackValue{PackIntVal(0)}, "out of limits"},
-		{"!17", []PackValue{PackIntVal(0)}, "out of limits"},
-		{"Xi17", nil, "(17) out of limits [1,16]"},
-		{"i3r", []PackValue{PackIntVal(0)}, "invalid format option 'r'"},
-		{"!4i3", []PackValue{PackIntVal(0)}, "not power of 2"},
-		{"c", []PackValue{PackStringVal("")}, "missing size"},
-		{"s1", []PackValue{PackStringVal(strings.Repeat("a", 300))}, "does not fit"},
-		{"z", []PackValue{PackStringVal("alo\x00")}, "contains zeros"},
-		{"s100", []PackValue{PackStringVal("alo")}, "out of limits"},
-		{"c3", []PackValue{PackStringVal("1234")}, "longer than"},
-		{"X", nil, "invalid next option"},
-		{"Xc1", nil, "invalid next option"},
-	}
-	for _, tc := range packErrs {
-		if _, err := Pack(tc.f, tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("Pack(%q) expected err %q, got %v", tc.f, tc.want, err)
-		}
-	}
 	for _, f := range []string{"s", "z", "s4"} {
-		if _, err := PackSize(f); err == nil || !strings.Contains(err.Error(), "variable-length format") {
-			t.Errorf("PackSize(%q) expected variable-length error, got %v", f, err)
-		}
-	}
-	unpackErrs := []struct {
-		f, data string
-		pos     int64
-		want    string
-	}{
-		{"i16", strings.Repeat("\x03", 16), 1, "16-byte integer"},
-		{"zc10000000", "alo", 1, "unfinished string"},
-		{"c5", "abcd", 1, "too short"},
-		{"XXi", "", 1, "invalid next option"},
-		{"X i", "", 1, "invalid next option"},
-		{"c0", "1234", 6, "out of string"},
-	}
-	for _, tc := range unpackErrs {
-		if _, _, err := Unpack(tc.f, tc.data, tc.pos); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("Unpack(%q) expected err %q, got %v", tc.f, tc.want, err)
-		}
-	}
-}
-
-func TestPackDifferential(t *testing.T) {
-	type packCase struct {
-		fmtStr string
-		args   []PackValue
-		luaExp string
-	}
-	cases := []packCase{
-		{">i2 <i2", []PackValue{PackIntVal(10), PackIntVal(20)}, `string.pack(">i2 <i2", 10, 20)`},
-		{"<b h b f d f n i", []PackValue{
-			PackIntVal(1), PackIntVal(2), PackIntVal(3), PackFloatVal(4),
-			PackFloatVal(5), PackFloatVal(6), PackFloatVal(7), PackIntVal(8),
-		}, `string.pack("<b h b f d f n i", 1, 2, 3, 4, 5, 6, 7, 8)`},
-		{">!8 b Xh i4 i8 c1 Xi8", []PackValue{
-			PackIntVal(-12), PackIntVal(100), PackIntVal(200), PackStringVal("\xec"),
-		}, `string.pack(">!8 b Xh i4 i8 c1 Xi8", -12, 100, 200, "\xEC")`},
-		{">!4 c3 c4 c2 z i4 c5 c2 Xi4", []PackValue{
-			PackStringVal("abc"), PackStringVal("abcd"), PackStringVal("xz"),
-			PackStringVal("hello"), PackIntVal(5), PackStringVal("world"), PackStringVal("xy"),
-		}, `string.pack(">!4 c3 c4 c2 z i4 c5 c2 Xi4", "abc", "abcd", "xz", "hello", 5, "world", "xy")`},
-		{"<j >J <i12 >i12 <I12", []PackValue{
-			PackIntVal(math.MinInt64), PackIntVal(-1), PackIntVal(-1234567890123),
-			PackIntVal(-1234567890123), PackIntVal(-1),
-		}, `string.pack("<j >J <i12 >i12 <I12", math.mininteger, -1, -1234567890123, -1234567890123, -1)`},
-		{"<f >f <d >d <n >n", []PackValue{
-			PackFloatVal(-1.5), PackFloatVal(math.Inf(1)), PackFloatVal(math.Pi),
-			PackFloatVal(math.Copysign(0, -1)), PackFloatVal(1e-300), PackFloatVal(-1e200),
-		}, `string.pack("<f >f <d >d <n >n", -1.5, 1/0, math.pi, -0.0, 1e-300, -1e200)`},
-		{"s1 s2 s4 s8 s12 z c8", []PackValue{
-			PackStringVal("hi"), PackStringVal("hello"), PackStringVal("world"),
-			PackStringVal(""), PackStringVal("12bytes"), PackStringVal("zstr"), PackStringVal("123456"),
-		}, `string.pack("s1 s2 s4 s8 s12 z c8", "hi", "hello", "world", "", "12bytes", "zstr", "123456")`},
-		{" b b Xd b Xb x", []PackValue{
-			PackIntVal(1), PackIntVal(2), PackIntVal(3),
-		}, `string.pack(" b b Xd b Xb x", 1, 2, 3)`},
-	}
-
-	var script strings.Builder
-	script.WriteString(`
-local function tohex(s)
-  return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
-end
-`)
-	for i, tc := range cases {
-		fmt.Fprintf(&script, "print('P%d='..tohex(%s))\n", i, tc.luaExp)
-	}
-	out := runLua55(t, script.String())
-	luaMap := map[string]string{}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		k, v, ok := strings.Cut(line, "=")
-		if ok {
-			luaMap[k] = v
+		if _, err := PackSizeWithCancel(f, nil); err == nil || !strings.Contains(err.Error(), "variable-length format") {
+			t.Errorf("PackSizeWithCancel(%q) expected variable-length error, got %v", f, err)
 		}
 	}
 
-	for i, tc := range cases {
-		packed, err := Pack(tc.fmtStr, tc.args...)
-		if err != nil {
-			t.Fatalf("Pack[%d] (%q) err: %v", i, tc.fmtStr, err)
+	// Sign extension & arbitrary integer sizes 1..16 (LE & BE) via EncodePackInt / DecodePackInt
+	for sz := 1; sz <= 16; sz++ {
+		var buf [PackMaxIntSize]byte
+		EncodePackInt(buf[:sz], ^uint64(0), true, sz, true)
+		if string(buf[:sz]) != strings.Repeat("\xff", sz) {
+			t.Fatalf("EncodePackInt(i%d, -1, LE) = %x", sz, buf[:sz])
 		}
-		gotHex := hex.EncodeToString([]byte(packed))
-		wantHex := luaMap[fmt.Sprintf("P%d", i)]
-		if gotHex != wantHex {
-			t.Errorf("Pack[%d] (%q) mismatch:\n  got:   %s\n  lua55: %s", i, tc.fmtStr, gotHex, wantHex)
+		if v, err := DecodePackInt(string(buf[:sz]), true, sz, true); err != nil || v != -1 {
+			t.Fatalf("DecodePackInt(i%d, 0xff..., LE) = (%d, %v)", sz, v, err)
 		}
 
-		// Roundtrip Unpack check
-		unpacked, nextPos, err := Unpack(tc.fmtStr, packed, 1)
-		if err != nil {
-			t.Fatalf("Unpack[%d] (%q) err: %v", i, tc.fmtStr, err)
+		EncodePackInt(buf[:sz], 0xAA, true, sz, false)
+		wantLE := "\xaa" + strings.Repeat("\x00", sz-1)
+		if string(buf[:sz]) != wantLE {
+			t.Fatalf("EncodePackInt(I%d, 0xAA, LE) = %x", sz, buf[:sz])
 		}
-		if nextPos != int64(len(packed)+1) {
-			t.Errorf("Unpack[%d] nextPos=%d, want %d", i, nextPos, len(packed)+1)
+		if v, err := DecodePackInt(wantLE, true, sz, false); err != nil || v != 0xAA {
+			t.Fatalf("DecodePackInt(I%d, LE) = (%d, %v)", sz, v, err)
 		}
-		if len(unpacked) != len(tc.args) {
-			t.Errorf("Unpack[%d] count=%d, want %d", i, len(unpacked), len(tc.args))
+
+		EncodePackInt(buf[:sz], 0xAA, false, sz, false)
+		wantBE := strings.Repeat("\x00", sz-1) + "\xaa"
+		if string(buf[:sz]) != wantBE {
+			t.Fatalf("EncodePackInt(I%d, 0xAA, BE) = %x", sz, buf[:sz])
+		}
+		if v, err := DecodePackInt(wantBE, false, sz, false); err != nil || v != 0xAA {
+			t.Fatalf("DecodePackInt(I%d, BE) = (%d, %v)", sz, v, err)
 		}
 	}
 
-	// Unpack with non-default initial positions and alignment (tpack.lua lines 293-319)
-	x, err := Pack("i4i4i4i4", PackIntVal(1), PackIntVal(2), PackIntVal(3), PackIntVal(4))
-	if err != nil {
-		t.Fatal(err)
+	if _, err := DecodePackInt(strings.Repeat("\xff", 8)+"\x01", true, 9, true); err == nil || !strings.Contains(err.Error(), "does not fit") {
+		t.Fatalf("expected 9-byte signed overflow, got %v", err)
 	}
-	for pos := int64(0); pos <= 12; pos++ {
-		vals, np, err := Unpack("!4 i4", x, pos+1)
-		wantVal := (pos+3)/4 + 1
-		if err != nil || vals[0].Int != wantVal || np != wantVal*4+1 {
-			t.Errorf("Unpack(!4 i4, pos=%d) = (%v, %d, %v), want (%d, %d)", pos+1, vals, np, err, wantVal, wantVal*4+1)
-		}
-	}
-	vals, np, err := Unpack("!4 i4", x, -7)
-	if err != nil || vals[0].Int != 4 || np != 17 {
-		t.Errorf("Unpack(!4 i4, -7) = (%v, %d, %v)", vals, np, err)
-	}
-	vals, np, err = Unpack("c0", x, int64(len(x)+1))
-	if err != nil || vals[0].Str != "" || np != int64(len(x)+1) {
-		t.Errorf("Unpack(c0, #x+1) = (%v, %d, %v)", vals, np, err)
+	if _, err := DecodePackInt(strings.Repeat("\x00", 8)+"\x01", true, 9, false); err == nil || !strings.Contains(err.Error(), "does not fit") {
+		t.Fatalf("expected 9-byte unsigned overflow, got %v", err)
 	}
 }
 
@@ -770,21 +600,15 @@ end
 // =============================================================================
 
 func TestUTF8OfficialAndDifferential(t *testing.T) {
-	// Strict vs lax Char checks
-	if _, err := Char([]int64{0x7FFFFFFF + 1}, true); err == nil || !strings.Contains(err.Error(), "value out of range") {
-		t.Fatalf("expected out of range for 0x80000000 lax=true, got %v", err)
+	encodeCPs := func(cps []int64) string {
+		var buf []byte
+		for _, cp := range cps {
+			buf = AppendUTF8Esc(buf, uint32(cp))
+		}
+		return string(buf)
 	}
-	if _, err := Char([]int64{-1}, true); err == nil || !strings.Contains(err.Error(), "value out of range") {
-		t.Fatalf("expected out of range for -1, got %v", err)
-	}
-	if _, err := Char([]int64{0xD800}, false); err == nil || !strings.Contains(err.Error(), "value out of range") {
-		t.Fatalf("expected out of range for surrogate with lax=false, got %v", err)
-	}
-	if _, err := Char([]int64{0x110000}, false); err == nil || !strings.Contains(err.Error(), "value out of range") {
-		t.Fatalf("expected out of range for 0x110000 with lax=false, got %v", err)
-	}
-	if s, err := Char([]int64{0x4000000, 0x7FFFFFFF}, true); err != nil || s != "\xfc\x84\x80\x80\x80\x80\xfd\xbf\xbf\xbf\xbf\xbf" {
-		t.Fatalf("Char extended UTF-8 = (%x, %v)", s, err)
+	if s := encodeCPs([]int64{0x4000000, 0x7FFFFFFF}); s != "\xfc\x84\x80\x80\x80\x80\xfd\xbf\xbf\xbf\xbf\xbf" {
+		t.Fatalf("AppendUTF8Esc extended UTF-8 = %x", s)
 	}
 
 	// Verify CharPattern matches every single character of strict and extended strings
@@ -803,62 +627,53 @@ func TestUTF8OfficialAndDifferential(t *testing.T) {
 	}
 
 	for _, tc := range samples {
-		// Char roundtrip
-		encoded, err := Char(tc.cps, true)
-		if err != nil || encoded != tc.s {
-			t.Fatalf("Char(%v) = (%x, %v), want %x", tc.cps, encoded, err, tc.s)
-		}
-		if !tc.lax {
-			encodedStrict, err := Char(tc.cps, false)
-			if err != nil || encodedStrict != tc.s {
-				t.Fatalf("Char strict(%v) = (%x, %v)", tc.cps, encodedStrict, err)
-			}
+		if encoded := encodeCPs(tc.cps); encoded != tc.s {
+			t.Fatalf("AppendUTF8Esc(%v) = %x, want %x", tc.cps, encoded, tc.s)
 		}
 
-		// Len
-		cnt, errPos, err := Len(tc.s, 1, -1, tc.lax)
+		cnt, errPos, err := LenWithCancel(tc.s, 1, -1, tc.lax, nil)
 		if err != nil || errPos != 0 || cnt != int64(len(tc.cps)) {
-			t.Fatalf("Len(%x) = (%d, %d, %v), want %d", tc.s, cnt, errPos, err, len(tc.cps))
+			t.Fatalf("LenWithCancel(%x) = (%d, %d, %v), want %d", tc.s, cnt, errPos, err, len(tc.cps))
 		}
 
-		// Codepoint
-		gotCPs, err := Codepoint(tc.s, 1, -1, tc.lax)
-		if err != nil || len(gotCPs) != len(tc.cps) {
-			t.Fatalf("Codepoint(%x) = (%v, %v), want %v", tc.s, gotCPs, err, tc.cps)
+		var gotCPs []int64
+		if err := CodepointEach(tc.s, 1, -1, tc.lax, func(cp int64) error {
+			gotCPs = append(gotCPs, cp)
+			return nil
+		}); err != nil || len(gotCPs) != len(tc.cps) {
+			t.Fatalf("CodepointEach(%x) = (%v, %v), want %v", tc.s, gotCPs, err, tc.cps)
 		}
 		for i := range tc.cps {
 			if gotCPs[i] != tc.cps[i] {
-				t.Fatalf("Codepoint[%d] = %d, want %d", i, gotCPs[i], tc.cps[i])
+				t.Fatalf("CodepointEach[%d] = %d, want %d", i, gotCPs[i], tc.cps[i])
 			}
 		}
 
-		// Next (utf8.codes)
-		if err := ValidCodesInit(tc.s); err != nil {
-			t.Fatalf("ValidCodesInit(%x) err: %v", tc.s, err)
+		if len(tc.s) > 0 && IsUTF8Cont(tc.s[0]) {
+			t.Fatalf("sample %x unexpectedly starts with continuation byte", tc.s)
 		}
 		var pos int64
 		idx := 0
 		for {
-			np, cp, ok, err := Next(tc.s, pos, tc.lax)
+			np, cp, ok, err := NextWithCancel(tc.s, pos, tc.lax, nil)
 			if err != nil {
-				t.Fatalf("Next(%x, %d) err: %v", tc.s, pos, err)
+				t.Fatalf("NextWithCancel(%x, %d) err: %v", tc.s, pos, err)
 			}
 			if !ok {
 				break
 			}
-			offStart, _, offOk, offErr := OffsetDefault(tc.s, int64(idx+1))
+			offStart, _, offOk, offErr := OffsetWithCancel(tc.s, int64(idx+1), 1, nil)
 			if offErr != nil || !offOk || offStart != np || cp != tc.cps[idx] {
-				t.Fatalf("Next mismatch at %d: np=%d cp=%d offStart=%d", idx, np, cp, offStart)
+				t.Fatalf("NextWithCancel mismatch at %d: np=%d cp=%d offStart=%d", idx, np, cp, offStart)
 			}
 			pos = np
 			idx++
 		}
 		if idx != len(tc.cps) {
-			t.Fatalf("Next yielded %d items, want %d", idx, len(tc.cps))
+			t.Fatalf("NextWithCancel yielded %d items, want %d", idx, len(tc.cps))
 		}
 
-		// CharPattern via GMatch
-		it := GMatch(tc.s, CharPattern, 1)
+		it := GMatchWithCancel(tc.s, CharPattern, 1, nil)
 		idx = 0
 		for {
 			caps, ok, err := it.Next()
@@ -868,7 +683,7 @@ func TestUTF8OfficialAndDifferential(t *testing.T) {
 			if !ok {
 				break
 			}
-			wantChar, _ := Char([]int64{tc.cps[idx]}, true)
+			wantChar := encodeCPs([]int64{tc.cps[idx]})
 			if caps[0].Str != wantChar {
 				t.Fatalf("GMatch(CharPattern)[%d] = %x, want %x", idx, caps[0].Str, wantChar)
 			}
@@ -878,18 +693,17 @@ func TestUTF8OfficialAndDifferential(t *testing.T) {
 			t.Fatalf("GMatch(CharPattern) count = %d, want %d", idx, len(tc.cps))
 		}
 
-		// Lua 5.5.1 two-return Offset invariant (utf8.lua lines 56-85)
 		expected := int64(1)
 		for i := int64(1); i <= cnt+1; i++ {
-			p, e, ok, err := OffsetDefault(tc.s, i)
+			p, e, ok, err := OffsetWithCancel(tc.s, i, 1, nil)
 			if err != nil || !ok || p != expected {
-				t.Fatalf("OffsetDefault(%x, %d) = (%d,%d,%v,%v), want p=%d", tc.s, i, p, e, ok, err, expected)
+				t.Fatalf("OffsetWithCancel(%x, %d, 1) = (%d,%d,%v,%v), want p=%d", tc.s, i, p, e, ok, err, expected)
 			}
 			if i <= cnt {
 				for j := p; j <= e; j++ {
-					o1, o2, ok0, err0 := Offset(tc.s, 0, j)
+					o1, o2, ok0, err0 := OffsetWithCancel(tc.s, 0, j, nil)
 					if err0 != nil || !ok0 || o1 != p || o2 != e {
-						t.Fatalf("Offset(%x, 0, %d) = (%d,%d,%v,%v), want (%d,%d)", tc.s, j, o1, o2, ok0, err0, p, e)
+						t.Fatalf("OffsetWithCancel(%x, 0, %d) = (%d,%d,%v,%v), want (%d,%d)", tc.s, j, o1, o2, ok0, err0, p, e)
 					}
 				}
 			}
@@ -992,7 +806,7 @@ func TestUTF8OfficialAndDifferential(t *testing.T) {
 	}
 
 	for i, tc := range offsetCases {
-		st, en, ok, err := Offset(tc.s, tc.n, tc.i)
+		st, en, ok, err := OffsetWithCancel(tc.s, tc.n, tc.i, nil)
 		var got string
 		if err != nil {
 			got = "ERR"
@@ -1003,12 +817,12 @@ func TestUTF8OfficialAndDifferential(t *testing.T) {
 		}
 		want := luaMap[fmt.Sprintf("O%d", i)]
 		if got != want {
-			t.Errorf("Offset[%d] (%x, n=%d, i=%d): got %q (err=%v), lua55 %q", i, tc.s, tc.n, tc.i, got, err, want)
+			t.Errorf("OffsetWithCancel[%d] (%x, n=%d, i=%d): got %q (err=%v), lua55 %q", i, tc.s, tc.n, tc.i, got, err, want)
 		}
 	}
 
 	for i, tc := range lenCases {
-		cnt, errPos, err := Len(tc.s, tc.i, tc.j, tc.lax)
+		cnt, errPos, err := LenWithCancel(tc.s, tc.i, tc.j, tc.lax, nil)
 		var got string
 		if err != nil {
 			got = "ERR"
@@ -1019,22 +833,34 @@ func TestUTF8OfficialAndDifferential(t *testing.T) {
 		}
 		want := luaMap[fmt.Sprintf("L%d", i)]
 		if got != want {
-			t.Errorf("Len[%d] (%x, %d, %d, lax=%v): got %q (err=%v), lua55 %q", i, tc.s, tc.i, tc.j, tc.lax, got, err, want)
+			t.Errorf("LenWithCancel[%d] (%x, %d, %d, lax=%v): got %q (err=%v), lua55 %q", i, tc.s, tc.i, tc.j, tc.lax, got, err, want)
 		}
 	}
 
-	// Next edge cases (utf8.lua lines 125-145)
-	if err := ValidCodesInit("\x80"); err == nil {
-		t.Fatalf("ValidCodesInit('\\x80') expected error")
+	// NextWithCancel & CodepointEach edge cases (utf8.lua lines 125-145)
+	if !IsUTF8Cont(0x80) {
+		t.Fatalf("IsUTF8Cont(0x80) expected true")
 	}
-	if _, _, _, err := Next("a\x80", 0, false); err == nil || !strings.Contains(err.Error(), "invalid UTF-8 code") {
-		t.Fatalf("Next('a\\x80', 0) expected invalid UTF-8 error, got %v", err)
+	if _, _, _, err := NextWithCancel("a\x80", 0, false, nil); err == nil || !strings.Contains(err.Error(), "invalid UTF-8 code") {
+		t.Fatalf("NextWithCancel('a\\x80', 0) expected invalid UTF-8 error, got %v", err)
 	}
 	for _, badPos := range []int64{2, -1, math.MinInt64} {
-		_, _, ok, err := Next("", badPos, false)
+		_, _, ok, err := NextWithCancel("", badPos, false, nil)
 		if err != nil || ok {
-			t.Fatalf("Next('', %d) = (%v, %v), want (false, nil)", badPos, ok, err)
+			t.Fatalf("NextWithCancel('', %d) = (%v, %v), want (false, nil)", badPos, ok, err)
 		}
+	}
+	if err := CodepointEach("abc", 3, 2, false, func(int64) error { t.Fatal("unexpected emit"); return nil }); err != nil {
+		t.Fatalf("CodepointEach empty interval err: %v", err)
+	}
+	if err := CodepointEach("abc", -4, 1, false, func(int64) error { return nil }); err == nil || !strings.Contains(err.Error(), "out of bounds") {
+		t.Fatalf("CodepointEach low bound: got %v", err)
+	}
+	if err := CodepointEach("abc", 1, 4, false, func(int64) error { return nil }); err == nil || !strings.Contains(err.Error(), "out of bounds") {
+		t.Fatalf("CodepointEach high bound: got %v", err)
+	}
+	if err := CodepointEach("\x80", 1, 1, false, func(int64) error { return nil }); err == nil || !strings.Contains(err.Error(), "invalid UTF-8 code") {
+		t.Fatalf("CodepointEach invalid utf8: got %v", err)
 	}
 }
 
@@ -1167,8 +993,9 @@ end
 		} else if isInt {
 			got = fmt.Sprintf("I:%d", iv)
 		} else {
-			p, _ := Pack("<d", PackFloatVal(fv))
-			got = "F:" + hex.EncodeToString([]byte(p))
+			var b [8]byte
+			binary.LittleEndian.PutUint64(b[:], math.Float64bits(fv))
+			got = "F:" + hex.EncodeToString(b[:])
 		}
 		want := luaMap[fmt.Sprintf("N%d", i)]
 		if got != want {
@@ -1185,15 +1012,24 @@ end
 	}
 
 	for i, bc := range baseCases {
-		iv, ok := StrToIntBase(bc.s, bc.base)
+		iv, ok, err := StrToIntBaseWithCancel(bc.s, bc.base, nil)
+		if err != nil {
+			t.Fatalf("StrToIntBaseWithCancel[%d] unexpected err: %v", i, err)
+		}
 		got := "NIL"
 		if ok {
 			got = fmt.Sprintf("I:%d", iv)
 		}
 		want := luaMap[fmt.Sprintf("B%d", i)]
 		if got != want {
-			t.Errorf("StrToIntBase[%d] (%q, %d): got %s, lua55 %s", i, bc.s, bc.base, got, want)
+			t.Errorf("StrToIntBaseWithCancel[%d] (%q, %d): got %s, lua55 %s", i, bc.s, bc.base, got, want)
 		}
+	}
+	if _, ok, _ := StrToIntBaseWithCancel("10", 1, nil); ok {
+		t.Fatalf("StrToIntBaseWithCancel invalid base 1 should fail")
+	}
+	if _, ok, _ := StrToIntBaseWithCancel("10", 37, nil); ok {
+		t.Fatalf("StrToIntBaseWithCancel invalid base 37 should fail")
 	}
 }
 
@@ -1207,362 +1043,101 @@ func normalizeNaNOutput(s string) string {
 	return s
 }
 
-func hexFloatFieldsEqual(a, b string) bool {
-	fa := strings.Split(a, "|")
-	fb := strings.Split(b, "|")
-	if len(fa) != len(fb) {
-		return false
-	}
-	for i := range fa {
-		if !strings.HasPrefix(fa[i], "0x") || !strings.HasPrefix(fb[i], "0x") {
-			return false
-		}
-		va, ea := strconv.ParseFloat(fa[i], 64)
-		vb, eb := strconv.ParseFloat(fb[i], 64)
-		if ea != nil || eb != nil || math.Float64bits(va) != math.Float64bits(vb) {
-			return false
-		}
-	}
-	return true
-}
-
 // =============================================================================
-// 5. string.format Tests (format.go)
+// 5. Format Primitives & Cooperative Cancellation Tests
 // =============================================================================
 
-func TestFormatDifferential(t *testing.T) {
-	type fmtCase struct {
-		fmtStr string
-		args   []FormatArg
-		luaExp string
-	}
-
-	longPct := strings.Repeat("%", 2000)
-	cases := []fmtCase{
-		{"", nil, `string.format("")`},
-		{"%%%d %010d", []FormatArg{IntArg(10), IntArg(23)}, `string.format("%%%d %010d", 10, 23)`},
-		{"%#12o", []FormatArg{IntArg(10)}, `string.format("%#12o", 10)`},
-		{"%#10x", []FormatArg{IntArg(100)}, `string.format("%#10x", 100)`},
-		{"%#-17X", []FormatArg{IntArg(100)}, `string.format("%#-17X", 100)`},
-		{"%013i", []FormatArg{IntArg(-100)}, `string.format("%013i", -100)`},
-		{"%2.5d", []FormatArg{IntArg(-100)}, `string.format("%2.5d", -100)`},
-		{"%.u", []FormatArg{IntArg(0)}, `string.format("%.u", 0)`},
-		{"%.0d", []FormatArg{IntArg(0)}, `string.format("%.0d", 0)`},
-		{"%#.0o", []FormatArg{IntArg(0)}, `string.format("%#.0o", 0)`},
-		{"%#o", []FormatArg{IntArg(0)}, `string.format("%#o", 0)`},
-		{"%#.4o", []FormatArg{IntArg(8)}, `string.format("%#.4o", 8)`},
-		{"%#x", []FormatArg{IntArg(0)}, `string.format("%#x", 0)`},
-		{"%#.0x", []FormatArg{IntArg(0)}, `string.format("%#.0x", 0)`},
-		{"%05.3d", []FormatArg{IntArg(42)}, `string.format("%05.3d", 42)`},
-		{"%05.0d", []FormatArg{IntArg(0)}, `string.format("%05.0d", 0)`},
-		{"%+05.3d", []FormatArg{IntArg(42)}, `string.format("%+05.3d", 42)`},
-		{"% 05d", []FormatArg{IntArg(42)}, `string.format("% 05d", 42)`},
-		{"%#08x", []FormatArg{IntArg(42)}, `string.format("%#08x", 42)`},
-		{"%+08d", []FormatArg{IntArg(31501)}, `string.format("%+08d", 31501)`},
-		{"%+08d", []FormatArg{IntArg(-30927)}, `string.format("%+08d", -30927)`},
-		{"%d %d %u %x %X", []FormatArg{
-			IntArg(math.MaxInt64), IntArg(math.MinInt64), IntArg(-1), IntArg(math.MinInt64), IntArg(0x8f000003),
-		}, `string.format("%d %d %u %x %X", math.maxinteger, math.mininteger, -1, math.mininteger, 0x8f000003)`},
-		{"%x %02x", []FormatArg{FloatArg(0.0), FloatArg(0.0)}, `string.format("%x %02x", 0.0, 0.0)`},
-		{"%d", []FormatArg{FloatArg(float64(int64(1) << 53))}, `string.format("%d", 2^53)`},
-		{"%+#014.0f", []FormatArg{FloatArg(100)}, `string.format("%+#014.0f", 100)`},
-		{"%+.3G", []FormatArg{FloatArg(1.5)}, `string.format("%+.3G", 1.5)`},
-		{"% 1.0E", []FormatArg{FloatArg(100)}, `string.format("% 1.0E", 100)`},
-		{"% .1g", []FormatArg{FloatArg(1024)}, `string.format("% .1g", 2^10)`},
-		{"%#g|%#g|%#.0g|%#.3g|%.0g|%#.0g|%#g|%#g", []FormatArg{
-			FloatArg(1.0), FloatArg(100.0), FloatArg(1.0), FloatArg(1.0),
-			FloatArg(0.0), FloatArg(0.0), FloatArg(1e6), FloatArg(1e-5),
-		}, `string.format("%#g|%#g|%#.0g|%#.3g|%.0g|%#.0g|%#g|%#g", 1.0, 100.0, 1.0, 1.0, 0.0, 0.0, 1e6, 1e-5)`},
-		{"%f|%f|%f|%E|%G|%010f|%+10f", []FormatArg{
-			FloatArg(math.Inf(1)), FloatArg(math.Inf(-1)), FloatArg(math.NaN()),
-			FloatArg(math.Inf(1)), FloatArg(math.NaN()), FloatArg(math.Inf(1)), FloatArg(math.Inf(1)),
-		}, `string.format("%f|%f|%f|%E|%G|%010f|%+10f", 1/0, -1/0, 0/0, 1/0, 0/0, 1/0, 1/0)`},
-		{"%.99f", []FormatArg{FloatArg(-1e308)}, `string.format("%.99f", -1e308)`},
-		{"%.0e|%#.0e", []FormatArg{FloatArg(1.5), FloatArg(1.5)}, `string.format("%.0e|%#.0e", 1.5, 1.5)`},
-		// %a / %A (exact hex float formatting)
-		{"%a|%A|%a|%A", []FormatArg{FloatArg(0.0), FloatArg(0.0), FloatArg(math.Copysign(0, -1)), FloatArg(math.Copysign(0, -1))},
-			`string.format("%a|%A|%a|%A", 0.0, 0.0, -0.0, -0.0)`},
-		{"%a|%A|%a|%A", []FormatArg{FloatArg(0.1), FloatArg(-0.1), FloatArg(1.0 / 3.0), FloatArg(math.Pi)},
-			`string.format("%a|%A|%a|%A", 0.1, -0.1, 1/3, math.pi)`},
-		{"%a|%a|%a", []FormatArg{FloatArg(2.2250738585072014e-308), FloatArg(1.1125369292536007e-308), FloatArg(5e-324)},
-			`string.format("%a|%a|%a", 2^-1022, 2^-1023, 5e-324)`},
-		{"%+.2A|%.4A|%010a|%-10a|%#a|%#.0a|% a", []FormatArg{
-			FloatArg(12.0), FloatArg(-12.0), FloatArg(-1.5), FloatArg(1.5), FloatArg(1.0), FloatArg(1.0), FloatArg(1.5),
-		}, `string.format("%+.2A|%.4A|%010a|%-10a|%#a|%#.0a|% a", 12, -12, -1.5, 1.5, 1.0, 1.0, 1.5)`},
-		{"%a|%A|%a|%010a|%+10a|%010A", []FormatArg{
-			FloatArg(math.Inf(1)), FloatArg(math.Inf(-1)), FloatArg(math.NaN()),
-			FloatArg(math.Inf(1)), FloatArg(math.Inf(1)), FloatArg(math.NaN()),
-		}, `string.format("%a|%A|%a|%010a|%+10a|%010A", 1/0, -1/0, 0/0, 1/0, 1/0, 0/0)`},
-		// %c
-		{"\x00%c\x00%c%x\x00", []FormatArg{IntArg(0xe4), IntArg('b'), IntArg(140)},
-			`string.format("\0%c\0%c%x\0", 0xe4, string.byte("b"), 140)`},
-		{"%-16c|%5c|%5c", []FormatArg{IntArg(97), IntArg(65), IntArg(0)},
-			`string.format("%-16c|%5c|%5c", 97, 65, 0)`},
-		// %s
-		{"%s %s %.4s %.3s %.0s %.s", []FormatArg{
-			NilArg(), BoolArg(true), BoolArg(false), BoolArg(true), StringArg("alo"), StringArg("alo"),
-		}, `string.format("%s %s %.4s %.3s %.0s %.s", nil, true, false, true, "alo", "alo")`},
-		{"\x00%s\x00", []FormatArg{StringArg("\x00\x00\x01")}, `string.format("\0%s\0", "\0\0\1")`},
-		{`"%-50s"`, []FormatArg{StringArg("a")}, `string.format('"%-50s"', 'a')`},
-		{"-%.20s.20s", []FormatArg{StringArg(longPct)}, `string.format("-%.20s.20s", string.rep("%", 2000))`},
-		{`"-%20s.20s"`, []FormatArg{StringArg(longPct)}, `string.format('"-%20s.20s"', string.rep("%", 2000))`},
-		// %p
-		{"%p|%10p|%-12p", []FormatArg{NilArg(), BoolArg(false), FloatArg(1.5)},
-			`string.format("%p|%10p|%-12p", nil, false, 1.5)`},
-		// %q
-		{"%q%s", []FormatArg{StringArg("\"ílo\"\n\\"), StringArg("\"ílo\"\n\\")},
-			`string.format('%q%s', '"ílo"\n\\', '"ílo"\n\\')`},
-		{"%q|%q|%q", []FormatArg{
-			StringArg("\x00"),
-			StringArg("\x00\x01\x023\x05\x009\x7f0\x7fa\r\t\n\"\\"),
-			StringArg("\x00\x00\x01\xff\u0234"),
-		}, `string.format("%q|%q|%q", "\0", "\0\1\0023\5\0009\1270\127a\r\t\n\"\\", "\0\0\1\255\u{234}")`},
-		{"%q|%q|%q|%q|%q|%q|%q|%q|%q|%q", []FormatArg{
-			IntArg(math.MaxInt64), IntArg(math.MinInt64), IntArg(0),
-			FloatArg(math.Pi), FloatArg(0.1), FloatArg(math.Inf(1)), FloatArg(math.Inf(-1)), FloatArg(math.NaN()),
-			BoolArg(true), NilArg(),
-		}, `string.format("%q|%q|%q|%q|%q|%q|%q|%q|%q|%q", math.maxinteger, math.mininteger, 0, math.pi, 0.1, math.huge, -math.huge, 0/0, true, nil)`},
-	}
-
-	var script strings.Builder
-	script.WriteString(`
-local function tohex(s)
-  return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
-end
-`)
-	for i, tc := range cases {
-		fmt.Fprintf(&script, "print('F%d='..tohex(%s))\n", i, tc.luaExp)
-	}
-	out := runLua55(t, script.String())
-	luaMap := map[string]string{}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		k, v, ok := strings.Cut(line, "=")
-		if ok {
-			luaMap[k] = v
-		}
-	}
-
-	for i, tc := range cases {
-		got, err := Format(tc.fmtStr, tc.args)
-		if err != nil {
-			t.Fatalf("Format[%d] (%q) err: %v", i, tc.fmtStr, err)
-		}
-		gotHex := hex.EncodeToString([]byte(got))
-		wantHex := luaMap[fmt.Sprintf("F%d", i)]
-		if gotHex != wantHex {
-			wantBytes, _ := hex.DecodeString(wantHex)
-			wantStr := string(wantBytes)
-			if normalizeNaNOutput(got) == normalizeNaNOutput(wantStr) {
-				continue
-			}
-			if tc.fmtStr == "%a|%a|%a" && hexFloatFieldsEqual(got, wantStr) {
-				continue
-			}
-			t.Errorf("Format[%d] (%q) mismatch:\n  got:   %q\n  lua55: %q", i, tc.fmtStr, got, wantStr)
-		}
-	}
-
-	// Non-null %p formatting check
-	pRes, err := Format("%20p|%-20p", []FormatArg{PointerArg(0x1234abcd), PointerArg(0x1234abcd)})
-	if err != nil || pRes != "          0x1234abcd|0x1234abcd          " {
-		t.Fatalf("Format(%%p non-null) = (%q, %v)", pRes, err)
-	}
-
-	// Exact ISO C99 round-to-nearest-even for %a precision rounding
-	hexRoundCases := []struct {
-		fmtStr string
-		val    float64
-		want   string
-	}{
-		{"%.0a", 1.5, "0x2p+0"},        // 0x1.8p+0 -> ties to even 2
-		{"%.0a", 1.4999999, "0x1p+0"},  // < 1.5 -> 1
-		{"%.0a", 1.5000001, "0x2p+0"},  // > 1.5 -> 2
-		{"%.1a", 0x1.ffp0, "0x2.0p+0"}, // carry into leading digit
-		{"%.0a", 0x1.ffp0, "0x2p+0"},
-		{"%.1a", 0x1.08p0, "0x1.0p+0"}, // ties to even (0 is even)
-		{"%.1a", 0x1.18p0, "0x1.2p+0"}, // ties to even (1 is odd -> 2)
-		{"%.1a", 0x1.080001p0, "0x1.1p+0"},
-	}
-	for _, tc := range hexRoundCases {
-		got, err := Format(tc.fmtStr, []FormatArg{FloatArg(tc.val)})
-		if err != nil || got != tc.want {
-			t.Errorf("Format(%q, %x) = (%q, %v), want %q", tc.fmtStr, tc.val, got, err, tc.want)
-		}
-	}
-
-	// Verify all %q outputs roundtrip via lua55_o2 load("return " .. s)()
-	var qCheck strings.Builder
-	qArgs := []FormatArg{
-		StringArg("\x00\x00\x01\xff\u0234\n\"\\\r\t0123"),
-		IntArg(math.MaxInt64),
-		IntArg(math.MinInt64),
-		FloatArg(math.Pi),
-		FloatArg(0.1),
-		FloatArg(math.Copysign(0, -1)),
-		FloatArg(5e-324),
-		FloatArg(math.Inf(1)),
-		FloatArg(math.Inf(-1)),
-		BoolArg(true),
-		BoolArg(false),
-		NilArg(),
-	}
-	for i, a := range qArgs {
-		s, err := Format("%q", []FormatArg{a})
-		if err != nil {
-			t.Fatalf("Format(%%q) err: %v", err)
-		}
-		fmt.Fprintf(&qCheck, "local v%d = assert(load('return ' .. %s))()\n", i, luaQuote(s))
-	}
-	qCheck.WriteString("assert(v1 == math.maxinteger and math.type(v1) == 'integer')\n")
-	qCheck.WriteString("assert(v2 == math.mininteger and math.type(v2) == 'integer')\n")
-	qCheck.WriteString("assert(v3 == math.pi and v4 == 0.1 and 1/v5 == -math.huge and v6 == 5e-324)\n")
-	qCheck.WriteString("assert(v7 == math.huge and v8 == -math.huge and v9 == true and v10 == false and v11 == nil)\n")
-	qCheck.WriteString("print('OK')\n")
-	if strings.TrimSpace(runLua55(t, qCheck.String())) != "OK" {
-		t.Fatalf("%%q roundtrip in lua55_o2 failed")
-	}
-
-	// All error cases from strings.lua lines 370-392 & 242, 246
-	aux := strings.Repeat("0", 600)
-	errCases := []struct {
-		fmtStr string
-		args   []FormatArg
-		want   string
-	}{
-		{"%100.3d", []FormatArg{IntArg(10)}, "invalid conversion"},
-		{"%1" + aux + ".3d", []FormatArg{IntArg(10)}, "too long"},
-		{"%1.100d", []FormatArg{IntArg(10)}, "invalid conversion"},
-		{"%10.1" + aux + "004d", []FormatArg{IntArg(10)}, "too long"},
-		{"%t", []FormatArg{IntArg(10)}, "invalid conversion"},
-		{"%" + aux + "d", []FormatArg{IntArg(10)}, "too long"},
-		{"%d %d", []FormatArg{IntArg(10)}, "no value"},
-		{"%010c", []FormatArg{IntArg(10)}, "invalid conversion"},
-		{"%.10c", []FormatArg{IntArg(10)}, "invalid conversion"},
-		{"%0.34s", []FormatArg{StringArg("a")}, "invalid conversion"},
-		{"%#i", []FormatArg{IntArg(10)}, "invalid conversion"},
-		{"%3.1p", []FormatArg{NilArg()}, "invalid conversion"},
-		{"%0.s", []FormatArg{StringArg("a")}, "invalid conversion"},
-		{"%10q", []FormatArg{IntArg(10)}, "cannot have modifiers"},
-		{"%F", []FormatArg{FloatArg(10)}, "invalid conversion"},
-		{"%q", []FormatArg{PointerArg(1)}, "no literal"},
-		{"%10s", []FormatArg{StringArg("\x00")}, "contains zeros"},
-		{"%", []FormatArg{IntArg(1)}, "invalid conversion"},
-		{"%d", []FormatArg{FloatArg(1.5)}, "no integer representation"},
-		{"%d", []FormatArg{StringArg("notanumber")}, "number expected"},
-	}
-	for _, tc := range errCases {
-		if _, err := Format(tc.fmtStr, tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("Format(%q): expected error containing %q, got %v", tc.fmtStr, tc.want, err)
-		}
-	}
-}
-
-func TestCoercionsAndEdgePaths(t *testing.T) {
-	// Pack coercions: float->int, string->int, int->float, string->float, int/float->string, missing args
-	s, err := Pack("=i4 f d c5 z",
-		PackFloatVal(42.0),
-		PackIntVal(3),
-		PackStringVal("2.5"),
-		PackIntVal(12345),
-		PackFloatVal(1.5),
-	)
-	if err != nil {
-		t.Fatalf("Pack coercions failed: %v", err)
-	}
-	vals, _, err := Unpack("=i4 f d c5 z", s, 1)
-	if err != nil || vals[0].Int != 42 || vals[1].Flt != 3 || vals[2].Flt != 2.5 || vals[3].Str != "12345" || vals[4].Str != "1.5" {
-		t.Fatalf("Unpack coerced values = (%v, %v)", vals, err)
-	}
-	s2, err := Pack("i2 i2 f", PackStringVal("10"), PackStringVal("20.0"), PackStringVal("0x1.8p+1"))
-	if err != nil {
-		t.Fatalf("Pack string-to-num failed: %v", err)
-	}
-	vals2, _, err := Unpack("i2 i2 f", s2, 1)
-	if err != nil || vals2[0].Int != 10 || vals2[1].Int != 20 || vals2[2].Flt != 3.0 {
-		t.Fatalf("Unpack string-to-num = (%v, %v)", vals2, err)
-	}
+func TestFormatPrimitives(t *testing.T) {
+	// Exact ISO C99 round-to-nearest-even for FormatHexFloat
 	for _, tc := range []struct {
-		f    string
-		args []PackValue
+		spec string
+		val  float64
 		want string
 	}{
-		{"i4", nil, "value expected"},
-		{"i4", []PackValue{PackFloatVal(1.5)}, "no integer representation"},
-		{"i4", []PackValue{PackStringVal("1.5")}, "no integer representation"},
-		{"i4", []PackValue{PackStringVal("abc")}, "number expected"},
-		{"f", []PackValue{PackStringVal("abc")}, "number expected"},
-		{"d", []PackValue{PackStringVal("abc")}, "number expected"},
+		{"%.0a", 1.5, "0x2p+0"},
+		{"%.0a", 1.4999999, "0x1p+0"},
+		{"%.0a", 1.5000001, "0x2p+0"},
+		{"%.1a", 0x1.ffp0, "0x2.0p+0"},
+		{"%.0a", 0x1.ffp0, "0x2p+0"},
+		{"%.1a", 0x1.08p0, "0x1.0p+0"},
+		{"%.1a", 0x1.18p0, "0x1.2p+0"},
+		{"%.1a", 0x1.080001p0, "0x1.1p+0"},
 	} {
-		if _, err := Pack(tc.f, tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("Pack(%q) want err %q, got %v", tc.f, tc.want, err)
+		pf, err := CheckAndParseFormat(tc.spec, FmtFlagsF, true)
+		if err != nil {
+			t.Fatalf("CheckAndParseFormat(%q) err: %v", tc.spec, err)
+		}
+		var sb strings.Builder
+		FormatHexFloat(&sb, pf, tc.val)
+		if sb.String() != tc.want {
+			t.Errorf("FormatHexFloat(%q, %x) = %q, want %q", tc.spec, tc.val, sb.String(), tc.want)
 		}
 	}
 
-	// Format coercions & edge cases
-	out, err := Format("%d|%d|%f|%f|%f|%s|%s|%s|%s|%#.0G|%020a", []FormatArg{
-		StringArg("123"), StringArg("45.0"),
-		IntArg(7), StringArg("8"), StringArg("0x1.8p+0"),
-		IntArg(99), FloatArg(1.5), PointerArg(0xab), PointerArg(0),
-		FloatArg(1e6), FloatArg(1.0),
-	})
+	// NaN sign/space/width formatting
+	nan := math.NaN()
+	for _, tc := range []struct {
+		spec string
+		hex  bool
+		want string
+	}{
+		{"%+f", false, "+nan"},
+		{"% f", false, " nan"},
+		{"%+a", true, "+nan"},
+		{"% G", false, " NAN"},
+		{"%+10f", false, "      +nan"},
+		{"% 10A", true, "       NAN"},
+	} {
+		pf, err := CheckAndParseFormat(tc.spec, FmtFlagsF, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sb strings.Builder
+		if tc.hex {
+			FormatHexFloat(&sb, pf, nan)
+		} else {
+			FormatDecFloat(&sb, pf, nan)
+		}
+		if sb.String() != tc.want {
+			t.Errorf("NaN %q = %q, want %q", tc.spec, sb.String(), tc.want)
+		}
+	}
+
+	// FormatInteger + WriteQuotedString + HasZeroByteChunked + ScanFormatSpec
+	pfHex, err := CheckAndParseFormat("%#08x", FmtFlagsX, true)
 	if err != nil {
-		t.Fatalf("Format coercions err: %v", err)
+		t.Fatal(err)
 	}
-	want := "123|45|7.000000|8.000000|1.500000|99|1.5|0xab|(null)|1.E+06|0x000000000000001p+0"
-	if out != want {
-		t.Fatalf("Format coercions:\n  got:  %q\n  want: %q", out, want)
-	}
-	if _, err := Format("%d", []FormatArg{StringArg("1.5")}); err == nil || !strings.Contains(err.Error(), "no integer representation") {
-		t.Fatalf("Format string float to %%d: got %v", err)
-	}
-	if _, err := Format("%f", []FormatArg{StringArg("nope")}); err == nil || !strings.Contains(err.Error(), "number expected") {
-		t.Fatalf("Format bad string to %%f: got %v", err)
-	}
-	if _, err := Format("%d", []FormatArg{NilArg()}); err == nil || !strings.Contains(err.Error(), "number expected") {
-		t.Fatalf("Format nil to %%d: got %v", err)
-	}
-	if _, err := Format("%f", []FormatArg{NilArg()}); err == nil || !strings.Contains(err.Error(), "number expected") {
-		t.Fatalf("Format nil to %%f: got %v", err)
+	var sb strings.Builder
+	FormatInteger(&sb, pfHex, 42)
+	if sb.String() != "0x00002a" {
+		t.Fatalf("FormatInteger(%%#08x, 42) = %q", sb.String())
 	}
 
-	// UTF-8 Codepoint bounds, empty interval, invalid UTF-8, OffsetDefault negative n
-	if cps, err := Codepoint("abc", 3, 2, false); err != nil || len(cps) != 0 {
-		t.Fatalf("Codepoint empty interval = (%v, %v)", cps, err)
+	sb.Reset()
+	if err := WriteQuotedString(&sb, "a\x001\n\"\\", nil); err != nil || sb.String() != "\"a\\0001\\\n\\\"\\\\\"" {
+		t.Fatalf("WriteQuotedString = (%q, %v)", sb.String(), err)
 	}
-	if _, err := Codepoint("abc", -4, 1, false); err == nil || !strings.Contains(err.Error(), "out of bounds") {
-		t.Fatalf("Codepoint low bound: got %v", err)
+	if has, err := HasZeroByteChunked("abc\x00def", nil); err != nil || !has {
+		t.Fatalf("HasZeroByteChunked = (%v, %v)", has, err)
 	}
-	if _, err := Codepoint("abc", 1, 4, false); err == nil || !strings.Contains(err.Error(), "out of bounds") {
-		t.Fatalf("Codepoint high bound: got %v", err)
-	}
-	if _, err := Codepoint("\x80", 1, 1, false); err == nil || !strings.Contains(err.Error(), "invalid UTF-8 code") {
-		t.Fatalf("Codepoint invalid utf8: got %v", err)
-	}
-	st, en, ok, err := OffsetDefault("汉字", -1)
-	if err != nil || !ok || st != 4 || en != 6 {
-		t.Fatalf("OffsetDefault('汉字', -1) = (%d, %d, %v, %v)", st, en, ok, err)
-	}
-
-	// PM callback error propagation and Match init > len
-	sentinel := fmt.Errorf("boom")
-	if _, _, err := GSub("abc", ".", func([]CaptureVal) (string, bool, error) { return "", false, sentinel }, -1); err != sentinel {
-		t.Fatalf("GSub err propagation = %v", err)
-	}
-	if _, _, err := GSubTable("abc", ".", func(CaptureVal) (string, bool, error) { return "", false, sentinel }, -1); err != sentinel {
-		t.Fatalf("GSubTable err propagation = %v", err)
-	}
-	if _, ok, err := Match("abc", "a", 10); err != nil || ok {
-		t.Fatalf("Match init>len = (%v, %v)", ok, err)
-	}
-	if _, ok := StrToIntBase("10", 1); ok {
-		t.Fatalf("StrToIntBase invalid base 1 should fail")
-	}
-	if _, ok := StrToIntBase("10", 37); ok {
-		t.Fatalf("StrToIntBase invalid base 37 should fail")
+	if _, _, err := ScanFormatSpec("%"+strings.Repeat("0", 600)+"d", 1); err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Fatalf("ScanFormatSpec overflow expected error, got %v", err)
 	}
 }
 
-func TestMatchWithCancelExpensiveLoops(t *testing.T) {
+func TestMatchWithCancelAndErrorPropagation(t *testing.T) {
+	sentinel := fmt.Errorf("boom")
+	if _, _, err := testGSub("abc", ".", func([]CaptureVal) (string, bool, error) { return "", false, sentinel }, -1); err != sentinel {
+		t.Fatalf("GSubTo err propagation = %v", err)
+	}
+	if _, _, err := testGSubTable("abc", ".", func(CaptureVal) (string, bool, error) { return "", false, sentinel }, -1); err != sentinel {
+		t.Fatalf("GSubTableTo err propagation = %v", err)
+	}
+	if _, ok, err := MatchWithCancel("abc", "a", 10, nil); err != nil || ok {
+		t.Fatalf("MatchWithCancel init>len = (%v, %v)", ok, err)
+	}
+
 	cancelErr := fmt.Errorf("cancelled")
 	polls := 0
 	check := func() error {
@@ -1572,100 +1147,13 @@ func TestMatchWithCancelExpensiveLoops(t *testing.T) {
 		}
 		return nil
 	}
-	// Bracket-class + greedy expansion loop inside a single match() call.
 	_, _, err := MatchWithCancel(strings.Repeat("a", 10000), "^["+strings.Repeat("b", 10000)+"a]*$", 1, check)
 	if err != cancelErr {
 		t.Fatalf("expected cancelErr from expensive bracket loop, got %v (polls=%d)", err, polls)
 	}
-
-	// Balance scan loop inside a single match() call.
 	polls = 0
 	_, _, err = MatchWithCancel("("+strings.Repeat("x", 10000)+")", "^%b()$", 1, check)
 	if err != cancelErr {
 		t.Fatalf("expected cancelErr from expensive balance loop, got %v (polls=%d)", err, polls)
-	}
-}
-
-func TestFormatNaNSignFlags(t *testing.T) {
-	nan := math.NaN()
-	got, err := Format("%+f|% f|%+a|% G|%+10f|% 10A", []FormatArg{
-		FloatArg(nan), FloatArg(nan), FloatArg(nan), FloatArg(nan), FloatArg(nan), FloatArg(nan),
-	})
-	if err != nil {
-		t.Fatalf("Format NaN sign flags err: %v", err)
-	}
-	want := "+nan| nan|+nan| NAN|      +nan|       NAN"
-	if got != want {
-		t.Fatalf("Format NaN sign flags:\n  got:  %q\n  want: %q", got, want)
-	}
-}
-
-func TestGSubWithLimitsBoundsOutput(t *testing.T) {
-	limitErr := fmt.Errorf("size limit exceeded")
-	checkSize := func(n int64) error {
-		if n > 2048 {
-			return limitErr
-		}
-		return nil
-	}
-	src := strings.Repeat("x", 1000)
-	if _, _, err := GSubStringWithLimits(src, ".", src, -1, nil, checkSize); err != limitErr {
-		t.Fatalf("GSubStringWithLimits expected limitErr, got %v", err)
-	}
-	if _, _, err := GSubTableWithLimits(src, ".", func(CaptureVal) (string, bool, error) {
-		return src, true, nil
-	}, -1, nil, checkSize); err != limitErr {
-		t.Fatalf("GSubTableWithLimits expected limitErr, got %v", err)
-	}
-	if _, _, err := GSubWithLimits(src, ".", func([]CaptureVal) (string, bool, error) {
-		return src, true, nil
-	}, -1, nil, checkSize); err != limitErr {
-		t.Fatalf("GSubWithLimits expected limitErr, got %v", err)
-	}
-}
-
-func TestFormatLazyToString(t *testing.T) {
-	called := 0
-	arg := FormatArg{
-		Kind: ArgPointer,
-		Ptr:  0x1234,
-		ToString: func() (string, error) {
-			called++
-			return "custom", nil
-		},
-	}
-	if got, err := Format("plain", []FormatArg{arg}); err != nil || got != "plain" || called != 0 {
-		t.Fatalf("plain format invoked ToString: got=%q err=%v called=%d", got, err, called)
-	}
-	if got, err := Format("%p", []FormatArg{arg}); err != nil || got != "0x1234" || called != 0 {
-		t.Fatalf("%%p format invoked ToString: got=%q err=%v called=%d", got, err, called)
-	}
-	if got, err := Format("%s", []FormatArg{arg}); err != nil || got != "custom" || called != 1 {
-		t.Fatalf("%%s format failed lazy ToString: got=%q err=%v called=%d", got, err, called)
-	}
-}
-
-func TestPackNULTerminationAndSizeLimit(t *testing.T) {
-	packed, err := Pack("B\x00B", PackIntVal(42), PackIntVal(99))
-	if err != nil || packed != "\x2a" {
-		t.Fatalf("Pack NUL termination = (%x, %v), want 2a", packed, err)
-	}
-	sz, err := PackSize("B\x00B")
-	if err != nil || sz != 1 {
-		t.Fatalf("PackSize NUL termination = (%d, %v), want 1", sz, err)
-	}
-	vals, nextPos, err := Unpack("B\x00B", "\x2a\x63", 1)
-	if err != nil || len(vals) != 1 || vals[0].Int != 42 || nextPos != 2 {
-		t.Fatalf("Unpack NUL termination = (%v, %d, %v)", vals, nextPos, err)
-	}
-
-	limitErr := fmt.Errorf("pack limit exceeded")
-	if _, err := PackWithLimits("c1073741824", func(n int64) error {
-		if n > 4096 {
-			return limitErr
-		}
-		return nil
-	}, PackStringVal("")); err != limitErr {
-		t.Fatalf("PackWithLimits huge c-format expected limitErr, got %v", err)
 	}
 }

@@ -291,6 +291,15 @@ type pinnedSlot struct {
 	live     bool
 }
 
+// fastCallState tracks the active unframed FastFn (GoFunc1) call using pure noscan scalars
+// so Where/ArgError/TypeError work accurately inside GoFunc1 without allocating a frame.
+type fastCallState struct {
+	fn     Value
+	nframe int
+	thread arena.ObjRef
+	active bool
+}
+
 // stateExt holds rarely-used per-State fields allocated lazily on first use so idle States
 // stay compact with minimal Go GC scan area.
 type stateExt struct {
@@ -347,9 +356,8 @@ type State struct {
 	collectorVal arena.Collector // last pointer-bearing field: its noscan tail merges into State's noscan tail
 
 	// --- Pure noscan scalars below (invisible to Go GC) ---
-	stdinInput    Value
-	defaultInput  Value
-	defaultOutput Value
+	stdinInput Value
+	fastCall   fastCallState
 
 	// Lua 5.5 xoshiro256** PRNG state.
 	rng [4]uint64
@@ -510,20 +518,6 @@ func (s *State) asDynNative(v Value) *NativeFunc {
 //go:noinline
 func (s *State) barrierBackRef(ref arena.ObjRef) {
 	s.collector.BarrierBack(ref)
-}
-
-func (s *State) asShape(ref arena.ObjRef) *Shape {
-	if ref == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Shape](s.arena, ref)
-}
-
-func (s *State) asUpvalue(ref arena.ObjRef) *Upvalue {
-	if ref == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Upvalue](s.arena, ref)
 }
 
 func (s *State) asProto(ref arena.ObjRef) *ArenaProto {
@@ -1163,7 +1157,13 @@ func (s *State) SetGCGenerational() {
 
 // ToStringValue converts v to a Go string honoring __tostring / __name metamethods
 // (matching PUC-Rio luaL_tolstring without consulting global _G.tostring).
-func (s *State) ToStringValue(v Value) (string, error) { return s.toStringValue(v) }
+func (s *State) ToStringValue(v Value) (string, error) {
+	sv, err := s.ToStringMeta(v)
+	if err != nil {
+		return "", err
+	}
+	return strings.Clone(s.strOf(sv)), nil
+}
 
 // TracebackFromNative formats a Lua 5.5 stack traceback starting just below the given
 // native function (skipping self if a frameNative was pushed by debug hooks).
@@ -1912,7 +1912,7 @@ func (s *State) Load(p *bytecode.Proto) (*Closure, error) {
 
 // UndumpAndLoad decodes, verifies, and loads a Lua 5.5.1 binary chunk.
 func (s *State) UndumpAndLoad(chunk []byte) (*Closure, error) {
-	p, err := s.undumpBytes(chunk)
+	p, err := s.undumpBytes(chunk, "\x1b")
 	if err != nil {
 		return nil, err
 	}
@@ -2850,6 +2850,8 @@ func (s *State) getTM(mt *Table, tm TM) Value {
 
 func (s *State) getMetatableOf(v Value) *Table {
 	switch {
+	case v.IsNone():
+		return nil
 	case v.IsTable():
 		return s.asTable(v).Metatable(s)
 	case v.IsUserdata():
@@ -2911,7 +2913,7 @@ func (s *State) GetMetatableOf(v Value) *Table { return s.getMetatableOf(v) }
 func (s *State) SetMetatableOf(v Value, mt *Table) { s.setMetatableOf(v, mt) }
 
 // TableLen evaluates the Lua length operation `#v` (honoring `__len` metamethods).
-func (s *State) TableLen(v Value) (int64, error) { return s.tableLen(v) }
+func (s *State) TableLen(v Value) (int64, error) { return s.LenInt(v) }
 
 // TableGetInt evaluates `v[i]` (honoring `__index` metamethods).
 func (s *State) TableGetInt(v Value, i int64) (Value, error) { return s.tableGetInt(v, i) }
@@ -2919,14 +2921,7 @@ func (s *State) TableGetInt(v Value, i int64) (Value, error) { return s.tableGet
 // GetGlobalMM retrieves a global from registry[LUA_RIDX_GLOBALS], honoring `__index`
 // metamethods (matching PUC-Rio `lua_getglobal`).
 func (s *State) GetGlobalMM(name string) (Value, error) {
-	ls, err := s.TryIntern(name)
-	if err != nil {
-		return NilValue(), err
-	}
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
-	s.PinTemp(StringValue(ls))
-	return s.tableGetStrAny(s.globalEnvValue(), ls)
+	return s.Field(s.globalEnvValue(), name)
 }
 
 // TryAllocNative checks a dynamically allocated native closure against the State's memory
@@ -3036,18 +3031,7 @@ func (s *State) TryNewUserdataBytes(size, nUValues int) (Value, []byte, error) {
 // SetGlobalMM assigns a global in registry[LUA_RIDX_GLOBALS], honoring `__newindex`
 // metamethods (matching PUC-Rio `lua_setglobal`).
 func (s *State) SetGlobalMM(name string, val Value) error {
-	if val.IsNone() {
-		val = NilValue()
-	}
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
-	s.PinTemp(val)
-	ls, err := s.TryIntern(name)
-	if err != nil {
-		return err
-	}
-	s.PinTemp(StringValue(ls))
-	return s.tableSetStr(s.globalEnvValue(), ls, val)
+	return s.SetField(s.globalEnvValue(), name, val)
 }
 
 // tableSetStr assigns keyStr = val on a Lua table honoring `__newindex` metamethods
@@ -3063,44 +3047,7 @@ func (s *State) tableSetStr(tblVal Value, keyStr *LuaString, val Value) error {
 			return s.ConsumeMemErr()
 		}
 	}
-	cur := tblVal
-	key := StringValue(keyStr)
-	for range maxTagLoop {
-		var tm Value
-		if cur.IsTable() {
-			t := s.asTable(cur)
-			tm = s.getTM(t.Metatable(s), TMNewIndex)
-			if tm.IsNil() {
-				if err := t.RawSet(s, key, val); err != nil {
-					return err
-				}
-				return s.ConsumeMemErr()
-			}
-		} else {
-			tm = s.getTMByObj(cur, TMNewIndex)
-			if tm.IsNil() {
-				return fmt.Errorf("attempt to index a %s value", cur.TypeName())
-			}
-		}
-		if tm.IsFunction() {
-			_, err := s.Call(tm, cur, key, val)
-			return err
-		}
-		cur = tm
-		if cur.IsTable() {
-			t := s.asTable(cur)
-			if err := s.ensureLookupKeyHash(t, key); err != nil {
-				return err
-			}
-			if !t.RawGet(s, key).IsNil() {
-				if err := t.RawSet(s, key, val); err != nil {
-					return err
-				}
-				return s.ConsumeMemErr()
-			}
-		}
-	}
-	return fmt.Errorf("'__newindex' chain too long; possible loop")
+	return s.finishSet(tblVal, StringValue(keyStr), val)
 }
 
 func (s *State) getTMByObj(v Value, tm TM) Value {

@@ -2,7 +2,6 @@ package vm
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/internal/arena"
-	"github.com/yuchanns/moelua/internal/luastdlib"
 )
 
 func runLuaP1(t *testing.T, s *State, name, src string) []Value {
@@ -443,19 +441,19 @@ func TestP1ToStringAndStringOpsNoPreCloneOOM(t *testing.T) {
 	}
 }
 
-// TestP1PackMemLimitAndStdinAccounting verifies:
-//   - PackWithControls enforces checkSize cleanly when configured (and respects MAX_SIZE),
+// TestP1PackHardGuardAndStdinAccounting verifies:
+//   - string.pack enforces SetMemoryLimit cleanly via vm.Buffer (and respects MAX_SIZE),
 //   - ensureFileReader accounts the 4 KiB bufio.Reader buffer for io.stdin.
 func TestP1PackHardGuardAndStdinAccounting(t *testing.T) {
-	oomSentinel := errors.New("not enough memory")
-	_, err := luastdlib.PackWithControls("c1048576", func(n int64) error {
-		if n > 65536 {
-			return oomSentinel
-		}
-		return nil
-	}, nil, luastdlib.PackValue{Kind: luastdlib.PackString, Str: ""})
-	if !errors.Is(err, oomSentinel) {
-		t.Fatalf("PackWithControls(c1048576, checkSize<=64KiB) = %v, want %v", err, oomSentinel)
+	sPack := NewState()
+	defer sPack.Close()
+	clPack, err := sPack.LoadString("=pack_oom", `return string.pack("c1048576", "")`, LoadModeText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sPack.SetMemoryLimit(65536)
+	if _, err := sPack.Call(clPack); err == nil || !strings.Contains(sPack.FormatError(err), "not enough memory") {
+		t.Fatalf("string.pack(c1048576) under 64KiB limit = %v, want not enough memory", err)
 	}
 
 	s := NewState()

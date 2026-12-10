@@ -371,7 +371,7 @@ func (s *State) rawRuntimeErrorToValue(th *Thread, err error) Value {
 				}
 			}
 		} else if topCF.kind == frameNative && !errors.Is(err, errTableOverflow) && !errors.Is(err, errStackOverflow) {
-			prefix = s.errorWhere(1)
+			prefix = s.Where(1)
 		}
 		if prefix != "" {
 			joined, jerr := s.joinStringsWithCancel(prefix, msg)
@@ -1437,6 +1437,9 @@ func (s *State) tryDispatchYieldableIntrinsic(th *Thread, callerCI, funcIdx, nar
 		p, e := s.pushProtectedCall(th, funcIdx, nargs, nresults, entryDepth, protectedCall{xp: true})
 		return true, p, e
 	case intrDoFile:
+		if extraDepth > 0 || (nargs > 0 && !st[funcIdx+1].IsNil() && !st[funcIdx+1].IsString() && !st[funcIdx+1].IsNumber()) {
+			return false, false, nil
+		}
 		th.top = funcIdx + 1 + nargs
 		loaded, lerr := nativeLoadFile(s, dofileArgs(st[funcIdx+1:funcIdx+1+nargs]))
 		if lerr != nil {
@@ -1606,7 +1609,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 		nf := s.asNative(fn)
 		th.top = funcIdx + 1 + nargs
 		hookedNative := th.hookMask != 0 && th.hookMask&(HookMaskCall|HookMaskRet) != 0 && !th.inHook && !th.suppressHook
-		pushedFrame := hookedNative || nf.FastFn == nil
+		pushedFrame := hookedNative || nf.FastFn == nil || (fn.IsDynNative() && s.asArenaNative(fn).numUpvals > 0)
 		if pushedFrame {
 			if err := th.ensureFrameCap(s, th.nframe+1, maxFrames+128); err != nil {
 				return s.catchSlow(th, ev, false, err)
@@ -1645,7 +1648,10 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 		)
 		if nf.FastFn != nil && !pushedFrame {
 			th.nativeArgsDepth++
+			prevFast := s.fastCall
+			s.fastCall = fastCallState{fn: fn, nframe: th.nframe, thread: th.self, active: true}
 			rv, ferr := nf.FastFn(s, args)
+			s.fastCall = prevFast
 			th.finishNativeArgs(s, nil)
 			if ferr == nil && th.nframe == ev.ci+1 && (th.hookMask == 0 || th.hookMask&HookMaskRet == 0 || th.inHook || th.suppressHook) {
 				s.syncCallerOldPC(th)
@@ -3748,7 +3754,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		// Tailcall to native (check yieldable pcall/xpcall/dofile/pairs and coroutine.yield!)
 		nf := s.asNative(fn)
 		st := th.stackSlice(s.arena)
-		if nf.Intrinsic == intrDoFile {
+		if nf.Intrinsic == intrDoFile && extraDepth == 0 && (nargs == 0 || st[srcStart+1].IsNil() || st[srcStart+1].IsString() || st[srcStart+1].IsNumber()) {
 			nres := th.framesSlice(s.arena)[ev.ci].nresults
 			th.top = srcStart + 1 + nargs
 			loaded, lerr := nativeLoadFile(s, dofileArgs(st[srcStart+1:srcStart+1+nargs]))
@@ -3843,7 +3849,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		nres := th.framesSlice(s.arena)[ev.ci].nresults
 		th.top = srcStart + 1 + nargs
 		hookedNative := th.hookMask != 0 && th.hookMask&(HookMaskCall|HookMaskRet) != 0 && !th.inHook && !th.suppressHook
-		pushedFrame := hookedNative || nf.FastFn == nil
+		pushedFrame := hookedNative || nf.FastFn == nil || extraDepth > 0 || (fn.IsDynNative() && s.asArenaNative(fn).numUpvals > 0)
 		var nativeCI int
 		if pushedFrame {
 			if err := th.ensureFrameCap(s, th.nframe+1, maxFrames+128); err != nil {
@@ -3873,7 +3879,16 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		args := make([]Value, nargs)
 		copy(args, th.stackSlice(s.arena)[srcStart+1:srcStart+1+nargs])
 		th.nativeArgsDepth++
-		res, err := nf.callMulti(s, args)
+		var res []Value
+		var err error
+		if !pushedFrame {
+			prevFast := s.fastCall
+			s.fastCall = fastCallState{fn: fn, nframe: th.nframe, thread: th.self, active: true}
+			res, err = nf.callMulti(s, args)
+			s.fastCall = prevFast
+		} else {
+			res, err = nf.callMulti(s, args)
+		}
 		res = th.finishNativeArgs(s, res)
 		if !pushedFrame && th.nframe > ev.ci+1 {
 			if ef := &th.framesSlice(s.arena)[ev.ci+1]; ef.kind == frameNative && ef.contFlags&contFlagEphemeral != 0 {
@@ -4463,15 +4478,18 @@ func varInfo(p *bytecode.Proto, pc, reg int) string {
 }
 
 // objTypeName returns Lua 5.5's human-readable type name for library arg errors
-// (luaL_typeerror: honors mt.__name on any type and "light userdata").
+// (luaL_typeerror: honors mt.__name on any type first, then "light userdata").
 func (s *State) objTypeName(v Value) string {
-	if v.IsLightUD() {
-		return "light userdata"
+	if v.IsNone() {
+		return "no value"
 	}
 	if mt := s.getMetatableOf(v); mt != nil {
-		if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
+		if nm := mt.RawGetGoString(s, "__name"); nm.IsString() {
 			return s.strOf(nm)
 		}
+	}
+	if v.IsLightUD() {
+		return "light userdata"
 	}
 	return v.TypeName()
 }
@@ -4481,7 +4499,7 @@ func (s *State) objTypeName(v Value) string {
 func (s *State) vmObjTypeName(v Value) string {
 	if v.IsTable() || v.IsUserdata() {
 		if mt := s.getMetatableOf(v); mt != nil {
-			if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
+			if nm := mt.RawGetGoString(s, "__name"); nm.IsString() {
 				return s.strOf(nm)
 			}
 		}

@@ -6,12 +6,9 @@ import (
 	"math"
 	"math/bits"
 	"math/rand/v2"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/yuchanns/moelua/internal/luastdlib"
 )
 
 func (s *State) registerFunc(tbl *Table, name string, intr uint8, fn func(*State, []Value) ([]Value, error)) *NativeFunc {
@@ -22,10 +19,6 @@ func (s *State) registerFunc(tbl *Table, name string, intr uint8, fn func(*State
 	val := s.NativeValue(nf)
 	tbl.RawSetStr(s, s.intern.Intern(name), val)
 	return nf
-}
-
-func (s *State) initStdlib() {
-	s.OpenLibs(LibAll)
 }
 
 func strArithToNum(st *State, v Value) (Value, bool, error) {
@@ -45,27 +38,59 @@ func strArithToNum(st *State, v Value) (Value, bool, error) {
 	return res[0], true, nil
 }
 
+func strArithTryMT(st *State, a, b Value, tm TM, op string) ([]Value, error) {
+	// Per Lua 5.5 lstrlib.c:trymt — if the 2nd operand is NOT a string and has the metamethod, call it.
+	if !b.IsString() {
+		if other := st.getTMByObj(b, tm); !other.IsNil() {
+			res, err := st.Call(other, a, b)
+			if err != nil {
+				return nil, err
+			}
+			if len(res) == 0 {
+				return []Value{NilValue()}, nil
+			}
+			return []Value{res[0]}, nil
+		}
+	}
+	return nil, st.Errorf("attempt to %s a '%s' with a '%s'", op, a.TypeName(), b.TypeName())
+}
+
+// strArithOperands mirrors lstrlib.c:arith's `tonum(L, 1) && tonum(L, 2)` stack behavior:
+// missing arguments default to nil (per lua_settop(L, 2) in trymt), and when called directly
+// with only 1 argument and tonum(L, 1) succeeds, the pushed number lands in stack slot 2 so
+// tonum(L, 2) reads that same number.
+func strArithOperands(st *State, args []Value) (a, b, n1, n2 Value, ok bool, err error) {
+	a, b = NilValue(), NilValue()
+	if len(args) >= 1 {
+		a = args[0]
+	}
+	if len(args) >= 2 {
+		b = args[1]
+	}
+	var ok1 bool
+	n1, ok1, err = strArithToNum(st, a)
+	if err != nil || !ok1 {
+		return a, b, NilValue(), NilValue(), false, err
+	}
+	if len(args) == 1 {
+		return a, n1, n1, n1, true, nil
+	}
+	var ok2 bool
+	n2, ok2, err = strArithToNum(st, b)
+	if err != nil || !ok2 {
+		return a, b, NilValue(), NilValue(), false, err
+	}
+	return a, b, n1, n2, true, nil
+}
+
 func makeStrBinArith(tm TM, op string, iop func(int64, int64) (int64, error), fop func(float64, float64) float64, floatOnly bool) func(*State, []Value) ([]Value, error) {
 	return func(st *State, args []Value) ([]Value, error) {
-		if len(args) < 2 {
-			return nil, fmt.Errorf("attempt to %s", op)
+		a, b, n1, n2, ok, err := strArithOperands(st, args)
+		if err != nil {
+			return nil, err
 		}
-		n1, ok1, err1 := strArithToNum(st, args[0])
-		if err1 != nil {
-			return nil, err1
-		}
-		n2, ok2, err2 := strArithToNum(st, args[1])
-		if err2 != nil {
-			return nil, err2
-		}
-		if !ok1 || !ok2 {
-			// Per Lua 5.5 lstrlib.c:trymt — if the 2nd operand is NOT a string and has the metamethod, call it!
-			if !args[1].IsString() {
-				if other := st.getTMByObj(args[1], tm); !other.IsNil() {
-					return st.Call(other, args[0], args[1])
-				}
-			}
-			return nil, fmt.Errorf("attempt to %s a '%s' with a '%s'", op, args[0].TypeName(), args[1].TypeName())
+		if !ok {
+			return strArithTryMT(st, a, b, tm, op)
 		}
 		if !floatOnly && BothInt(n1, n2) {
 			r, err := iop(n1.Int(), n2.Int())
@@ -81,20 +106,17 @@ func makeStrBinArith(tm TM, op string, iop func(int64, int64) (int64, error), fo
 }
 
 func nativeStrUnm(st *State, args []Value) ([]Value, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("attempt to negate a 'nil' value")
-	}
-	n, ok, err := strArithToNum(st, args[0])
+	a, b, _, n2, ok, err := strArithOperands(st, args)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("attempt to negate a '%s' value", args[0].TypeName())
+		return strArithTryMT(st, a, b, TMUnm, "unm")
 	}
-	if n.IsInt() {
-		return []Value{IntValue(-n.Int())}, nil
+	if n2.IsInt() {
+		return []Value{IntValue(-n2.Int())}, nil
 	}
-	return []Value{FloatValue(-n.Float())}, nil
+	return []Value{FloatValue(-n2.Float())}, nil
 }
 
 // initStringArithMetamethods installs Lua 5.4/5.5 string-to-number arithmetic metamethods
@@ -118,11 +140,11 @@ func nativePrint(s *State, args []Value) ([]Value, error) {
 		if i > 0 {
 			_, _ = out.Write([]byte{'\t'})
 		}
-		str, err := s.toStringValue(a)
+		sv, err := s.ToStringMeta(a)
 		if err != nil {
 			return nil, err
 		}
-		if err := writeIOStringWithCancel(out, str, cancelFn, &work); err != nil {
+		if err := writeIOStringWithCancel(out, s.strOf(sv), cancelFn, &work); err != nil {
 			return nil, err
 		}
 	}
@@ -130,50 +152,9 @@ func nativePrint(s *State, args []Value) ([]Value, error) {
 	return nil, nil
 }
 
-// callToString runs v's __tostring metamethod as luaL_tolstring does
-// (lauxlib.c:937-941), returning its string or number result; ok is false when
-// v has no __tostring.
-func (s *State) callToString(v Value) (res Value, ok bool, err error) {
-	tm := s.getTMByObj(v, TMToString)
-	if tm.IsNil() {
-		return NilValue(), false, nil
-	}
-	out, err := s.Call(tm, v)
-	if err != nil {
-		return NilValue(), true, err
-	}
-	if len(out) == 0 || (!out[0].IsString() && !out[0].IsNumber()) {
-		return NilValue(), true, fmt.Errorf("'__tostring' must return a string")
-	}
-	return out[0], true, nil
-}
-
-func (s *State) toStringValue(v Value) (string, error) {
-	if res, ok, err := s.callToString(v); ok {
-		if err != nil {
-			return "", err
-		}
-		return s.FormatValue(res), nil
-	}
-	// Per Lua 5.5 lauxlib.c:luaL_tolstring, numbers, strings, booleans, and nil always
-	// format as their primitive representation even if their metatable defines __name.
-	if v.IsNumber() || v.IsString() || v.IsBool() || v.IsNil() {
-		return s.FormatValue(v), nil
-	}
-	if mt := s.getMetatableOf(v); mt != nil {
-		if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
-			if v.IsLightUD() {
-				return s.joinStringsWithCancel(s.strOf(nm), ": ", v.formatLightUDAddr())
-			}
-			return s.joinStringsWithCancel(s.strOf(nm), ": ", fmt.Sprintf("0x%x", s.valueAddr(v)))
-		}
-	}
-	return s.FormatValue(v), nil
-}
-
 func nativeAssert(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'assert' (value expected)")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
 	if args[0].IsFalsy() {
 		if len(args) == 1 {
@@ -182,40 +163,6 @@ func nativeAssert(s *State, args []Value) ([]Value, error) {
 		return nativeError(s, []Value{args[1]})
 	}
 	return args, nil
-}
-
-func (s *State) errorWhere(level int) string {
-	cur := s.cur()
-	if level <= 0 || cur == nil {
-		return ""
-	}
-	frames := cur.framesSlice(s.arena)
-	target := level - 1
-	if cur.nframe > 0 && frames[cur.nframe-1].kind == frameNative {
-		target = level
-	}
-	idx := cur.nframe - 1 - target
-	if idx < 0 || idx >= cur.nframe {
-		return ""
-	}
-	cf := &frames[idx]
-	if cf.kind != frameLua {
-		return ""
-	}
-	cl := s.frameClosure(cf)
-	if cl == nil {
-		return ""
-	}
-	p := s.boundProtoOf(cl).proto
-	pc := cf.pc
-	if !cf.atCurrentPC && pc > 0 {
-		pc--
-	}
-	line := getFuncLine(p, pc)
-	if line > 0 {
-		return fmt.Sprintf("%s:%d: ", shortSrc(p.Source), line)
-	}
-	return ""
 }
 
 func nativeError(s *State, args []Value) ([]Value, error) {
@@ -237,22 +184,13 @@ func nativeError(s *State, args []Value) ([]Value, error) {
 		setErrorFrameTop(NilValue())
 		return nil, &LuaError{Val: NilValue()}
 	}
-	level := 1
-	if len(args) >= 2 && !args[1].IsNil() {
-		lv, ok, nonInt, err := s.coerceIntKind(args[1])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			if nonInt {
-				return nil, fmt.Errorf("bad argument #2 to 'error' (number has no integer representation)")
-			}
-			return nil, fmt.Errorf("bad argument #2 to 'error' (number expected, got %s)", s.objTypeName(args[1]))
-		}
-		level = int(lv)
+	lv, err := s.OptInt(args, 2, 1)
+	if err != nil {
+		return nil, err
 	}
+	level := int(int32(lv))
 	if level > 0 && args[0].IsString() {
-		if where := s.errorWhere(level); where != "" {
+		if where := s.Where(level); where != "" {
 			msg := s.strOf(args[0])
 			joined, err := s.joinStringsWithCancel(where, msg)
 			if err != nil {
@@ -272,8 +210,8 @@ func nativeError(s *State, args []Value) ([]Value, error) {
 }
 
 func nativePCall(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'pcall' (value expected)")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
 	res, errVal, ok, abortErr := s.callProtectedMode(args[0], NilValue(), false, args[1:], false, NilValue())
 	if abortErr != nil {
@@ -289,8 +227,8 @@ func nativePCall(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeXPCall(s *State, args []Value) ([]Value, error) {
-	if len(args) < 2 || !args[1].IsFunction() {
-		return nil, fmt.Errorf("bad argument #2 to 'xpcall' (function expected)")
+	if err := s.CheckType(args, 2, TypeFunction); err != nil {
+		return nil, err
 	}
 	res, errVal, ok, abortErr := s.callProtectedMode(args[0], args[1], true, args[2:], false, NilValue())
 	if abortErr != nil {
@@ -306,51 +244,29 @@ func nativeXPCall(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeType(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'type' (value expected)")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
 	return []Value{StringValue(s.intern.Intern(args[0].TypeName()))}, nil
 }
 
 func nativeToString(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'tostring' (value expected)")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
-	if res, ok, err := s.callToString(args[0]); ok {
-		if err != nil {
-			return nil, err
-		}
-		if res.IsString() {
-			// Return the existing LuaString without re-interning (no spurious OOM
-			// on large cached strings).
-			return []Value{res}, nil
-		}
-		ls, err := s.TryIntern(s.FormatValue(res))
-		if err != nil {
-			return nil, err
-		}
-		return []Value{StringValue(ls)}, nil
-	}
-	if args[0].IsString() {
-		return []Value{args[0]}, nil
-	}
-	str, err := s.toStringValue(args[0])
+	sv, err := s.ToStringMeta(args[0])
 	if err != nil {
 		return nil, err
 	}
-	ls, err := s.TryIntern(str)
-	if err != nil {
-		return nil, err
-	}
-	return []Value{StringValue(ls)}, nil
+	return []Value{sv}, nil
 }
 
 func nativeToNumber(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'tonumber' (value expected)")
-	}
-	v := args[0]
-	if len(args) == 1 || args[1].IsNil() {
+	if len(args) <= 1 || args[1].IsNil() {
+		if err := s.CheckAny(args, 1); err != nil {
+			return nil, err
+		}
+		v := args[0]
 		if v.IsNumber() {
 			return []Value{v}, nil
 		}
@@ -371,23 +287,17 @@ func nativeToNumber(s *State, args []Value) ([]Value, error) {
 	}
 	// Exact Lua 5.5 lbaselib.c:102-105 order:
 	// 1) checkinteger(#2), 2) checktype(#1, string), 3) range check 2 <= base <= 36.
-	base, ok, nonInt, err := s.coerceIntKind(args[1])
+	base, err := s.CheckInt(args, 2)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		if nonInt {
-			return nil, fmt.Errorf("bad argument #2 to 'tonumber' (number has no integer representation)")
-		}
-		return nil, fmt.Errorf("bad argument #2 to 'tonumber' (number expected, got %s)", s.objTypeName(args[1]))
+	if err := s.CheckType(args, 1, TypeString); err != nil {
+		return nil, err
 	}
-	if !v.IsString() {
-		return nil, fmt.Errorf("bad argument #1 to 'tonumber' (string expected, got %s)", s.objTypeName(v))
+	if err := s.ArgCheck(2 <= base && base <= 36, 2, "base out of range"); err != nil {
+		return nil, err
 	}
-	if base < 2 || base > 36 {
-		return nil, fmt.Errorf("bad argument #2 to 'tonumber' (base out of range)")
-	}
-	iv, ok, err := s.strToIntBase(s.strOf(v), int(base))
+	iv, ok, err := s.strToIntBase(s.strOf(args[0]), int(base))
 	if err != nil {
 		return nil, err
 	}
@@ -398,25 +308,19 @@ func nativeToNumber(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeSelect(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'select'")
-	}
-	if args[0].IsString() && strings.HasPrefix(s.strOf(args[0]), "#") {
+	if len(args) > 0 && args[0].IsString() && strings.HasPrefix(s.strOf(args[0]), "#") {
 		return []Value{IntValue(int64(len(args) - 1))}, nil
 	}
-	idx, ok, err := s.coerceInt(args[0])
+	idx, err := s.CheckInt(args, 1)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'select' (number expected)")
 	}
 	n := int64(len(args) - 1)
 	if idx < 0 {
 		idx = n + idx + 1
 	}
-	if idx < 1 {
-		return nil, fmt.Errorf("bad argument #1 to 'select' (index out of range)")
+	if err := s.ArgCheck(idx >= 1, 1, "index out of range"); err != nil {
+		return nil, err
 	}
 	if idx > n {
 		return nil, nil
@@ -425,15 +329,11 @@ func nativeSelect(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeRawGet(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || !args[0].IsTable() {
-		got := "no value"
-		if len(args) >= 1 {
-			got = s.objTypeName(args[0])
-		}
-		return nil, fmt.Errorf("bad argument #1 to 'rawget' (table expected, got %s)", got)
+	if err := s.CheckType(args, 1, TypeTable); err != nil {
+		return nil, err
 	}
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad argument #2 to 'rawget' (value expected)")
+	if err := s.CheckAny(args, 2); err != nil {
+		return nil, err
 	}
 	t := s.asTable(args[0])
 	if err := s.ensureLookupKeyHash(t, args[1]); err != nil {
@@ -443,18 +343,14 @@ func nativeRawGet(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeRawSet(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || !args[0].IsTable() {
-		got := "no value"
-		if len(args) >= 1 {
-			got = s.objTypeName(args[0])
-		}
-		return nil, fmt.Errorf("bad argument #1 to 'rawset' (table expected, got %s)", got)
+	if err := s.CheckType(args, 1, TypeTable); err != nil {
+		return nil, err
 	}
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad argument #2 to 'rawset' (value expected)")
+	if err := s.CheckAny(args, 2); err != nil {
+		return nil, err
 	}
-	if len(args) < 3 {
-		return nil, fmt.Errorf("bad argument #3 to 'rawset' (value expected)")
+	if err := s.CheckAny(args, 3); err != nil {
+		return nil, err
 	}
 	if err := s.asTable(args[0]).RawSet(s, args[1], args[2]); err != nil {
 		return nil, err
@@ -463,8 +359,11 @@ func nativeRawSet(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeRawEqual(s *State, args []Value) ([]Value, error) {
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad argument to 'rawequal'")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
+	}
+	if err := s.CheckAny(args, 2); err != nil {
+		return nil, err
 	}
 	eq, err := s.rawEqual(args[0], args[1])
 	if err != nil {
@@ -474,46 +373,37 @@ func nativeRawEqual(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeRawLen(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'rawlen'")
+	v := argAt(args, 1)
+	if err := s.ArgExpected(v.IsTable() || v.IsString(), args, 1, "table or string"); err != nil {
+		return nil, err
 	}
-	if args[0].IsTable() {
-		return []Value{IntValue(s.asTable(args[0]).Len(s))}, nil
+	if v.IsTable() {
+		return []Value{IntValue(s.asTable(v).Len(s))}, nil
 	}
-	if args[0].IsString() {
-		return []Value{IntValue(int64(s.strLen(s.asString(args[0]))))}, nil
-	}
-	return nil, fmt.Errorf("bad argument #1 to 'rawlen' (table or string expected)")
+	return []Value{IntValue(int64(s.strLen(s.asString(v))))}, nil
 }
 
 func nativeSetMetatable(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || !args[0].IsTable() {
-		got := "no value"
-		if len(args) >= 1 {
-			got = s.objTypeName(args[0])
-		}
-		return nil, fmt.Errorf("bad argument #1 to 'setmetatable' (table expected, got %s)", got)
+	if err := s.CheckType(args, 1, TypeTable); err != nil {
+		return nil, err
 	}
 	// Per Lua 5.5 lbaselib.c:luaB_setmetatable: check argument #2 type BEFORE checking __metatable protection.
-	if len(args) < 2 || (!args[1].IsNil() && !args[1].IsTable()) {
-		got := "no value"
-		if len(args) >= 2 {
-			got = s.objTypeName(args[1])
-		}
-		return nil, fmt.Errorf("bad argument #2 to 'setmetatable' (nil or table expected, got %s)", got)
+	arg2 := argAt(args, 2)
+	if err := s.ArgExpected(arg2.IsNil() || arg2.IsTable(), args, 2, "nil or table"); err != nil {
+		return nil, err
 	}
 	t := s.asTable(args[0])
 	if mt := t.Metatable(s); mt != nil && !mt.RawGetStr(s, s.intern.Intern("__metatable")).IsNil() {
-		return nil, fmt.Errorf("cannot change a protected metatable")
+		return nil, s.Errorf("cannot change a protected metatable")
 	}
-	if args[1].IsNil() {
+	if arg2.IsNil() {
 		s.SetMetatable(t, nil)
 		if err := s.ConsumeMemErr(); err != nil {
 			return nil, err
 		}
 		return []Value{args[0]}, nil
 	}
-	s.SetMetatable(t, s.asTable(args[1]))
+	s.SetMetatable(t, s.asTable(arg2))
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -521,8 +411,8 @@ func nativeSetMetatable(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeGetMetatable(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'getmetatable'")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
 	mt := s.getMetatableOf(args[0])
 	if mt == nil {
@@ -535,8 +425,8 @@ func nativeGetMetatable(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeNext(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || !args[0].IsTable() {
-		return nil, fmt.Errorf("bad argument #1 to 'next' (table expected)")
+	if err := s.CheckType(args, 1, TypeTable); err != nil {
+		return nil, err
 	}
 	key := NilValue()
 	if len(args) >= 2 {
@@ -557,8 +447,8 @@ func nativeNext(s *State, args []Value) ([]Value, error) {
 }
 
 func nativePairs(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'pairs'")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
 	if tm := s.getTMByObj(args[0], TMPairs); !tm.IsNil() {
 		res, err := s.Call(tm, args[0])
@@ -573,31 +463,27 @@ func nativePairs(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeIPairsIter(s *State, args []Value) ([]Value, error) {
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad arguments to ipairs iterator")
-	}
-	i, ok, err := s.coerceInt(args[1])
+	i, err := s.CheckInt(args, 2)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #2 to ipairs iterator (integer expected)")
-	}
 	ni := i + 1
+	target := NilValue()
+	if len(args) >= 1 {
+		target = args[0]
+	}
 	var v Value
-	if args[0].IsTable() {
-		t := s.asTable(args[0])
+	if target.IsTable() {
+		t := s.asTable(target)
 		v = t.RawGetInt(s, ni)
 		if v.IsNil() && t.hasMeta() {
-			var err error
-			v, err = s.finishGet(args[0], IntValue(ni))
+			v, err = s.finishGet(target, IntValue(ni))
 			if err != nil {
 				return nil, err
 			}
 		}
 	} else {
-		var err error
-		v, err = s.finishGet(args[0], IntValue(ni))
+		v, err = s.finishGet(target, IntValue(ni))
 		if err != nil {
 			return nil, err
 		}
@@ -609,8 +495,8 @@ func nativeIPairsIter(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeIPairs(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'ipairs'")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
 	return []Value{staticNativeValue(stdBuiltinIPairsIter.staticIdx), args[0], IntValue(0)}, nil
 }
@@ -618,18 +504,12 @@ func nativeIPairs(s *State, args []Value) ([]Value, error) {
 // --- math ---
 
 func nativeMathFloor(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'floor' (number expected, got no value)")
-	}
-	if args[0].IsInt() {
+	if len(args) > 0 && args[0].IsInt() {
 		return []Value{args[0]}, nil
 	}
-	f, ok, err := s.coerceFloat(args[0])
+	f, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'floor' (number expected, got %s)", s.objTypeName(args[0]))
 	}
 	fl := math.Floor(f)
 	if i, ok := FloatToIntExact(fl); ok {
@@ -639,18 +519,12 @@ func nativeMathFloor(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathCeil(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'ceil' (number expected, got no value)")
-	}
-	if args[0].IsInt() {
+	if len(args) > 0 && args[0].IsInt() {
 		return []Value{args[0]}, nil
 	}
-	f, ok, err := s.coerceFloat(args[0])
+	f, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'ceil' (number expected, got %s)", s.objTypeName(args[0]))
 	}
 	cl := math.Ceil(f)
 	if i, ok := FloatToIntExact(cl); ok {
@@ -660,102 +534,63 @@ func nativeMathCeil(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathAbs(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'abs'")
-	}
-	if args[0].IsInt() {
+	if len(args) > 0 && args[0].IsInt() {
 		x := args[0].Int()
 		if x < 0 {
 			x = -x
 		}
 		return []Value{IntValue(x)}, nil
 	}
-	f, ok, err := s.coerceFloat(args[0])
+	f, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'abs' (number expected)")
 	}
 	return []Value{FloatValue(math.Abs(f))}, nil
 }
 
 func nativeMathSqrt(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'sqrt'")
-	}
-	f, ok, err := s.coerceFloat(args[0])
+	f, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'sqrt' (number expected)")
 	}
 	return []Value{FloatValue(math.Sqrt(f))}, nil
 }
 
 func nativeMathSin(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'sin' (number expected, got no value)")
-	}
-	f, ok, err := s.coerceFloat(args[0])
+	f, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'sin' (number expected, got %s)", s.objTypeName(args[0]))
 	}
 	return []Value{FloatValue(math.Sin(f))}, nil
 }
 
 func nativeMathCos(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'cos' (number expected, got no value)")
-	}
-	f, ok, err := s.coerceFloat(args[0])
+	f, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'cos' (number expected, got %s)", args[0].TypeName())
 	}
 	return []Value{FloatValue(math.Cos(f))}, nil
 }
 
 func nativeMathUnaryFloat(fn func(float64) float64) func(*State, []Value) ([]Value, error) {
 	return func(s *State, args []Value) ([]Value, error) {
-		if len(args) == 0 {
-			return nil, fmt.Errorf("bad argument #1 (number expected, got no value)")
-		}
-		f, ok, err := s.coerceFloat(args[0])
+		f, err := s.CheckNumber(args, 1)
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #1 (number expected, got %s)", args[0].TypeName())
 		}
 		return []Value{FloatValue(fn(f))}, nil
 	}
 }
 
 func nativeMathAtan(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'atan' (number expected, got no value)")
-	}
-	y, ok, err := s.coerceFloat(args[0])
+	y, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'atan' (number expected, got %s)", args[0].TypeName())
-	}
 	if len(args) >= 2 && !args[1].IsNil() {
-		x, ok, err := s.coerceFloat(args[1])
+		x, err := s.CheckNumber(args, 2)
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #2 to 'atan' (number expected, got %s)", args[1].TypeName())
 		}
 		return []Value{FloatValue(math.Atan2(y, x))}, nil
 	}
@@ -763,23 +598,14 @@ func nativeMathAtan(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathLog(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'log' (number expected, got no value)")
-	}
-	x, ok, err := s.coerceFloat(args[0])
+	x, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'log' (number expected, got %s)", s.objTypeName(args[0]))
-	}
 	if len(args) >= 2 && !args[1].IsNil() {
-		b, ok, err := s.coerceFloat(args[1])
+		b, err := s.CheckNumber(args, 2)
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #2 to 'log' (number expected, got %s)", s.objTypeName(args[1]))
 		}
 		if b == 2.0 {
 			return []Value{FloatValue(math.Log2(x))}, nil
@@ -799,52 +625,34 @@ func nativeMathLog(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathFmod(s *State, args []Value) ([]Value, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("bad argument #1 to 'fmod' (number expected, got no value)")
-	}
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad argument #2 to 'fmod' (number expected, got no value)")
-	}
-	if BothInt(args[0], args[1]) {
+	if len(args) >= 2 && BothInt(args[0], args[1]) {
 		b := args[1].Int()
-		if b == 0 {
-			return nil, fmt.Errorf("bad argument #2 to 'fmod' (zero)")
+		if err := s.ArgCheck(b != 0, 2, "zero"); err != nil {
+			return nil, err
 		}
 		if b == -1 {
 			return []Value{IntValue(0)}, nil
 		}
 		return []Value{IntValue(args[0].Int() % b)}, nil
 	}
-	x, ok1, err := s.coerceFloat(args[0])
+	x, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	if !ok1 {
-		return nil, fmt.Errorf("bad argument #1 to 'fmod' (number expected)")
-	}
-	y, ok2, err := s.coerceFloat(args[1])
+	y, err := s.CheckNumber(args, 2)
 	if err != nil {
 		return nil, err
-	}
-	if !ok2 {
-		return nil, fmt.Errorf("bad argument #2 to 'fmod' (number expected)")
 	}
 	return []Value{FloatValue(math.Mod(x, y))}, nil
 }
 
 func nativeMathModf(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'modf' (number expected, got no value)")
-	}
-	if args[0].IsInt() {
+	if len(args) > 0 && args[0].IsInt() {
 		return []Value{args[0], FloatValue(0)}, nil
 	}
-	f, ok, err := s.coerceFloat(args[0])
+	f, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'modf' (number expected)")
 	}
 	if math.IsInf(f, 0) {
 		return []Value{FloatValue(f), FloatValue(0)}, nil
@@ -860,47 +668,29 @@ func nativeMathModf(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathFrexp(s *State, args []Value) ([]Value, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("bad argument #1 to 'frexp' (number expected, got no value)")
-	}
-	f, ok, err := s.coerceFloat(args[0])
+	f, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'frexp' (number expected)")
 	}
 	m, e := math.Frexp(f)
 	return []Value{FloatValue(m), IntValue(int64(e))}, nil
 }
 
 func nativeMathLdexp(s *State, args []Value) ([]Value, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("bad argument #1 to 'ldexp' (number expected, got no value)")
-	}
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad argument #2 to 'ldexp' (number expected, got no value)")
-	}
-	m, ok, err := s.coerceFloat(args[0])
+	m, err := s.CheckNumber(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'ldexp' (number expected)")
-	}
-	e, ok, err := s.coerceInt(args[1])
+	e, err := s.CheckInt(args, 2)
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #2 to 'ldexp' (number expected)")
 	}
 	return []Value{FloatValue(math.Ldexp(m, int(e)))}, nil
 }
 
 func nativeMathMin(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'min' (value expected)")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
 	cancelFn := s.nativeCancelFunc()
 	best := args[0]
@@ -922,8 +712,8 @@ func nativeMathMin(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathMax(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'max' (value expected)")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
 	cancelFn := s.nativeCancelFunc()
 	best := args[0]
@@ -945,8 +735,8 @@ func nativeMathMax(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathToInteger(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'tointeger' (value expected)")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
 	if i, ok := args[0].ToInt(); ok {
 		return []Value{IntValue(i)}, nil
@@ -969,8 +759,8 @@ func nativeMathToInteger(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathType(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'math.type'")
+	if err := s.CheckAny(args, 1); err != nil {
+		return nil, err
 	}
 	if args[0].IsInt() {
 		return []Value{StringValue(s.intern.Intern("integer"))}, nil
@@ -982,25 +772,13 @@ func nativeMathType(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathUlt(s *State, args []Value) ([]Value, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("bad argument #1 to 'ult' (number expected, got no value)")
-	}
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad argument #2 to 'ult' (number expected, got no value)")
-	}
-	a, ok1, err := s.coerceInt(args[0])
+	a, err := s.CheckInt(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	if !ok1 {
-		return nil, fmt.Errorf("bad argument #1 to 'ult' (number expected)")
-	}
-	b, ok2, err := s.coerceInt(args[1])
+	b, err := s.CheckInt(args, 2)
 	if err != nil {
 		return nil, err
-	}
-	if !ok2 {
-		return nil, fmt.Errorf("bad argument #2 to 'ult' (number expected)")
 	}
 	return []Value{BoolValue(uint64(a) < uint64(b))}, nil
 }
@@ -1023,39 +801,32 @@ func nativeMathRandom(s *State, args []Value) ([]Value, error) {
 		// 53-bit double in [0, 1)
 		return []Value{FloatValue(float64(r>>11) * (1.0 / (1 << 53)))}, nil
 	}
-	if len(args) > 2 {
-		return nil, fmt.Errorf("wrong number of arguments to 'random'")
-	}
 	var lo, hi int64
-	if len(args) == 1 {
-		u, ok, err := s.coerceInt(args[0])
+	switch len(args) {
+	case 1:
+		u, err := s.CheckInt(args, 1)
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #1 to 'random'")
 		}
 		if u == 0 {
 			return []Value{IntValue(int64(r))}, nil
 		}
 		lo, hi = 1, u
-	} else {
-		var ok1, ok2 bool
+	case 2:
 		var err error
-		lo, ok1, err = s.coerceInt(args[0])
+		lo, err = s.CheckInt(args, 1)
 		if err != nil {
 			return nil, err
 		}
-		hi, ok2, err = s.coerceInt(args[1])
+		hi, err = s.CheckInt(args, 2)
 		if err != nil {
 			return nil, err
 		}
-		if !ok1 || !ok2 {
-			return nil, fmt.Errorf("bad arguments to 'random'")
-		}
+	default:
+		return nil, s.Errorf("wrong number of arguments")
 	}
-	if lo > hi {
-		return nil, fmt.Errorf("bad argument to 'random' (interval is empty)")
+	if err := s.ArgCheck(lo <= hi, 1, "interval is empty"); err != nil {
+		return nil, err
 	}
 	// Exact PUC-Rio Lua 5.5 lmathlib.c:project unbiased rejection sampling over [0..n].
 	n := uint64(hi) - uint64(lo)
@@ -1092,24 +863,16 @@ func nativeMathRandomSeed(s *State, args []Value) ([]Value, error) {
 		x = makeRandomSeed(s)
 		y = s.nextRand()
 	} else {
-		v, ok, err := s.coerceInt(args[0])
+		v, err := s.CheckInt(args, 1)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #1 to 'randomseed' (number expected, got %s)", args[0].TypeName())
+		v2, err := s.OptInt(args, 2, 0)
+		if err != nil {
+			return nil, err
 		}
 		x = uint64(v)
-		if len(args) >= 2 && !args[1].IsNil() {
-			v2, ok, err := s.coerceInt(args[1])
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				return nil, fmt.Errorf("bad argument #2 to 'randomseed' (number expected, got %s)", args[1].TypeName())
-			}
-			y = uint64(v2)
-		}
+		y = uint64(v2)
 	}
 	s.seedRNG(x, y)
 	return []Value{IntValue(int64(x)), IntValue(int64(y))}, nil
@@ -1118,32 +881,20 @@ func nativeMathRandomSeed(s *State, args []Value) ([]Value, error) {
 // --- table ---
 
 func nativeTableCreate(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'create' (number expected, got no value)")
-	}
 	const maxCInt = (1 << 31) - 1
-	nseq, ok, err := s.coerceInt(args[0])
+	nseq, err := s.CheckInt(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'create' (number expected)")
+	if err := s.ArgCheck(0 <= nseq && nseq <= maxCInt, 1, "out of range"); err != nil {
+		return nil, err
 	}
-	if nseq < 0 || nseq > maxCInt {
-		return nil, fmt.Errorf("bad argument #1 to 'create' (out of range)")
+	nrec, err := s.OptInt(args, 2, 0)
+	if err != nil {
+		return nil, err
 	}
-	nrec := int64(0)
-	if len(args) >= 2 && !args[1].IsNil() {
-		nrec, ok, err = s.coerceInt(args[1])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #2 to 'create' (number expected)")
-		}
-		if nrec < 0 || nrec > maxCInt {
-			return nil, fmt.Errorf("bad argument #2 to 'create' (out of range)")
-		}
+	if err := s.ArgCheck(0 <= nrec && nrec <= maxCInt, 2, "out of range"); err != nil {
+		return nil, err
 	}
 	if nrec > maxHashSize || nseq > maxArrSize {
 		return nil, errTableOverflow
@@ -1170,9 +921,10 @@ const (
 	tabRW = tabR | tabW
 )
 
-// checkTab mirrors Lua 5.5 ltablib.c:checktab, verifying that v is a table or
+// checkTab mirrors Lua 5.5 ltablib.c:checktab, verifying that args[narg-1] is a table or
 // has a metatable defining the required raw metamethods (strings satisfy tabL natively).
-func (s *State) checkTab(v Value, what int, argNum int, globalName string) error {
+func (s *State) checkTab(args []Value, narg int, what int) error {
+	v := argAt(args, narg)
 	if v.IsTable() {
 		return nil
 	}
@@ -1183,53 +935,7 @@ func (s *State) checkTab(v Value, what int, argNum int, globalName string) error
 		(what&tabL == 0 || v.IsString() || !s.getTM(mt, TMLen).IsNil()) {
 		return nil
 	}
-	return s.badArgErr(argNum, globalName, fmt.Sprintf("table expected, got %s", s.objTypeName(v)))
-}
-
-func (s *State) tableLen(v Value) (int64, error) {
-	if v.IsString() {
-		return int64(s.strLen(s.asString(v))), nil
-	}
-	if v.IsTable() {
-		t := s.asTable(v)
-		if !t.hasMeta() {
-			return t.Len(s), nil
-		}
-		if tm := s.getTM(t.Metatable(s), TMLen); !tm.IsNil() {
-			res, err := s.Call(tm, v, v)
-			if err != nil {
-				return 0, err
-			}
-			if len(res) > 0 {
-				n, ok, err := s.coerceInt(res[0])
-				if err != nil {
-					return 0, err
-				}
-				if ok {
-					return n, nil
-				}
-			}
-			return 0, fmt.Errorf("object length is not an integer")
-		}
-		return t.Len(s), nil
-	}
-	if tm := s.getTMByObj(v, TMLen); !tm.IsNil() {
-		res, err := s.Call(tm, v, v)
-		if err != nil {
-			return 0, err
-		}
-		if len(res) > 0 {
-			n, ok, err := s.coerceInt(res[0])
-			if err != nil {
-				return 0, err
-			}
-			if ok {
-				return n, nil
-			}
-		}
-		return 0, fmt.Errorf("object length is not an integer")
-	}
-	return 0, s.runErrorf("attempt to get length of a %s value", s.vmObjTypeName(v))
+	return s.TypeErrorVal(narg, v, "table")
 }
 
 func (s *State) tableGetInt(v Value, idx int64) (Value, error) {
@@ -1251,44 +957,13 @@ func (s *State) tableSetInt(v Value, idx int64, val Value) error {
 			return s.ConsumeMemErr()
 		}
 	}
-	cur := v
-	key := IntValue(idx)
-	for range maxTagLoop {
-		var tm Value
-		if cur.IsTable() {
-			t := s.asTable(cur)
-			tm = s.getTM(t.Metatable(s), TMNewIndex)
-			if tm.IsNil() {
-				return t.RawSet(s, key, val)
-			}
-		} else {
-			tm = s.getTMByObj(cur, TMNewIndex)
-			if tm.IsNil() {
-				return s.runErrorf("attempt to index a %s value", s.vmObjTypeName(cur))
-			}
-		}
-		if tm.IsFunction() {
-			_, err := s.Call(tm, cur, key, val)
-			return err
-		}
-		cur = tm
-		if cur.IsTable() {
-			t := s.asTable(cur)
-			if !t.RawGet(s, key).IsNil() {
-				return t.RawSet(s, key, val)
-			}
-		}
-	}
-	return s.runError("'__newindex' chain too long; possible loop")
+	return s.finishSet(v, IntValue(idx), val)
 }
 
 func nativeTableInsert(s *State, args []Value) ([]Value, error) {
-	if len(args) < 1 {
-		return nil, s.badArgErr(1, "table.insert", "table expected, got no value")
-	}
-	if args[0].IsTable() && !s.asTable(args[0]).hasMeta() {
+	if len(args) > 0 && args[0].IsTable() && !s.asTable(args[0]).hasMeta() {
 		if len(args) < 2 || len(args) > 3 {
-			return nil, fmt.Errorf("wrong number of arguments to 'insert'")
+			return nil, s.Errorf("wrong number of arguments to 'insert'")
 		}
 		t := s.asTable(args[0])
 		e := t.Len(s) + 1
@@ -1296,18 +971,12 @@ func nativeTableInsert(s *State, args []Value) ([]Value, error) {
 			t.RawSetInt(s, e, args[1])
 			return nil, s.ConsumeMemErr()
 		}
-		pos, ok, nonInt, err := s.coerceIntKind(args[1])
+		pos, err := s.CheckInt(args, 2)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			if nonInt {
-				return nil, fmt.Errorf("bad argument #2 to 'insert' (number has no integer representation)")
-			}
-			return nil, fmt.Errorf("bad argument #2 to 'insert' (number expected, got %s)", s.objTypeName(args[1]))
-		}
-		if uint64(pos-1) >= uint64(e) {
-			return nil, fmt.Errorf("bad argument #2 to 'insert' (position out of bounds)")
+		if err := s.ArgCheck(uint64(pos-1) < uint64(e), 2, "position out of bounds"); err != nil {
+			return nil, err
 		}
 		cancelFn := s.nativeCancelFunc()
 		var steps int64
@@ -1326,32 +995,26 @@ func nativeTableInsert(s *State, args []Value) ([]Value, error) {
 		t.RawSetInt(s, pos, args[2])
 		return nil, s.ConsumeMemErr()
 	}
-	if err := s.checkTab(args[0], tabRW|tabL, 1, "table.insert"); err != nil {
+	if err := s.checkTab(args, 1, tabRW|tabL); err != nil {
 		return nil, err
 	}
-	n, err := s.tableLen(args[0])
+	n, err := s.LenInt(args[0])
 	if err != nil {
 		return nil, err
 	}
 	if len(args) < 2 || len(args) > 3 {
-		return nil, fmt.Errorf("wrong number of arguments to 'insert'")
+		return nil, s.Errorf("wrong number of arguments to 'insert'")
 	}
 	e := n + 1
 	if len(args) == 2 {
 		return nil, s.tableSetInt(args[0], e, args[1])
 	}
-	pos, ok, nonInt, err := s.coerceIntKind(args[1])
+	pos, err := s.CheckInt(args, 2)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		if nonInt {
-			return nil, fmt.Errorf("bad argument #2 to 'insert' (number has no integer representation)")
-		}
-		return nil, fmt.Errorf("bad argument #2 to 'insert' (number expected, got %s)", s.objTypeName(args[1]))
-	}
-	if uint64(pos-1) >= uint64(e) {
-		return nil, fmt.Errorf("bad argument #2 to 'insert' (position out of bounds)")
+	if err := s.ArgCheck(uint64(pos-1) < uint64(e), 2, "position out of bounds"); err != nil {
+		return nil, err
 	}
 	cancelFn := s.nativeCancelFunc()
 	var steps int64
@@ -1374,27 +1037,18 @@ func nativeTableInsert(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeTableRemove(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, s.badArgErr(1, "table.remove", "table expected, got no value")
-	}
 	cancelFn := s.nativeCancelFunc()
-	if args[0].IsTable() && !s.asTable(args[0]).hasMeta() {
+	if len(args) > 0 && args[0].IsTable() && !s.asTable(args[0]).hasMeta() {
 		t := s.asTable(args[0])
 		size := t.Len(s)
-		pos := size
-		if len(args) >= 2 && !args[1].IsNil() {
-			var ok bool
-			var err error
-			pos, ok, err = s.coerceInt(args[1])
-			if err != nil {
+		pos, err := s.OptInt(args, 2, size)
+		if err != nil {
+			return nil, err
+		}
+		if pos != size {
+			if err := s.ArgCheck(uint64(pos-1) <= uint64(size), 2, "position out of bounds"); err != nil {
 				return nil, err
 			}
-			if !ok {
-				return nil, fmt.Errorf("bad argument #2 to 'remove' (number expected)")
-			}
-		}
-		if pos != size && uint64(pos-1) > uint64(size) {
-			return nil, fmt.Errorf("bad argument #2 to 'remove' (position out of bounds)")
 		}
 		res := t.RawGetInt(s, pos)
 		var steps int64
@@ -1416,26 +1070,21 @@ func nativeTableRemove(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{res}, nil
 	}
-	if err := s.checkTab(args[0], tabRW|tabL, 1, "table.remove"); err != nil {
+	if err := s.checkTab(args, 1, tabRW|tabL); err != nil {
 		return nil, err
 	}
-	size, err := s.tableLen(args[0])
+	size, err := s.LenInt(args[0])
 	if err != nil {
 		return nil, err
 	}
-	pos := size
-	if len(args) >= 2 && !args[1].IsNil() {
-		var ok bool
-		pos, ok, err = s.coerceInt(args[1])
-		if err != nil {
+	pos, err := s.OptInt(args, 2, size)
+	if err != nil {
+		return nil, err
+	}
+	if pos != size {
+		if err := s.ArgCheck(uint64(pos-1) <= uint64(size), 2, "position out of bounds"); err != nil {
 			return nil, err
 		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #2 to 'remove' (number expected)")
-		}
-	}
-	if pos != size && uint64(pos-1) > uint64(size) {
-		return nil, fmt.Errorf("bad argument #2 to 'remove' (position out of bounds)")
 	}
 	res, err := s.tableGetInt(args[0], pos)
 	if err != nil {
@@ -1490,66 +1139,42 @@ func nativeTableRemove(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeTableConcat(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, s.badArgErr(1, "table.concat", "table expected, got no value")
-	}
-	rawFast := args[0].IsTable() && !s.asTable(args[0]).hasMeta()
+	rawFast := len(args) > 0 && args[0].IsTable() && !s.asTable(args[0]).hasMeta()
 	var defaultLast int64
 	if !rawFast {
-		if err := s.checkTab(args[0], tabR|tabL, 1, "table.concat"); err != nil {
+		if err := s.checkTab(args, 1, tabR|tabL); err != nil {
 			return nil, err
 		}
 		var err error
-		defaultLast, err = s.tableLen(args[0])
+		defaultLast, err = s.LenInt(args[0])
 		if err != nil {
 			return nil, err
 		}
 	}
-	sep := ""
-	if len(args) >= 2 && !args[1].IsNil() {
-		if !args[1].IsString() && !args[1].IsNumber() {
-			return nil, fmt.Errorf("bad argument #2 to 'concat' (string expected)")
-		}
-		sep = s.FormatValue(args[1])
+	sep, err := s.OptString(args, 2, "")
+	if err != nil {
+		return nil, err
 	}
-	i := int64(1)
-	if len(args) >= 3 && !args[2].IsNil() {
-		var ok bool
-		var err error
-		i, ok, err = s.coerceInt(args[2])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'concat' (number expected)")
-		}
+	i, err := s.OptInt(args, 3, 1)
+	if err != nil {
+		return nil, err
 	}
-	var j int64
-	if len(args) >= 4 && !args[3].IsNil() {
-		var ok bool
-		var err error
-		j, ok, err = s.coerceInt(args[3])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #4 to 'concat' (number expected)")
-		}
-	} else if rawFast {
-		j = s.asTable(args[0]).Len(s)
-	} else {
-		j = defaultLast
+	if rawFast && (len(args) < 4 || args[3].IsNil()) {
+		defaultLast = s.asTable(args[0]).Len(s)
 	}
-	var sb strings.Builder
+	j, err := s.OptInt(args, 4, defaultLast)
+	if err != nil {
+		return nil, err
+	}
+	var b Buffer
+	b.init(s)
+	defer b.Close()
 	var t *Table
 	if rawFast {
 		t = s.asTable(args[0])
 	}
 	cancelFn := s.nativeCancelFunc()
 	var iterCount int64
-	copyWork := 0
-	bufMem := s.beginTempMem()
-	defer bufMem.release()
 	for k := i; k <= j; k++ {
 		if cancelFn != nil && (iterCount&1023) == 0 {
 			if err := cancelFn(); err != nil {
@@ -1558,12 +1183,7 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		}
 		iterCount++
 		if k > i && sep != "" {
-			if s.memCtrl {
-				if err := bufMem.check(int64(sb.Len()+len(sep)), stringAllocOverhead); err != nil {
-					return nil, err
-				}
-			}
-			if err := writeStringWithCancel(&sb, sep, cancelFn, &copyWork); err != nil {
+			if _, err := b.WriteString(sep); err != nil {
 				return nil, err
 			}
 		}
@@ -1571,9 +1191,6 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		if rawFast {
 			v = t.RawGetInt(s, k)
 		} else {
-			if s.memCtrl {
-				bufMem.track(int64(sb.Len()))
-			}
 			var err error
 			v, err = s.tableGetInt(args[0], k)
 			if err != nil {
@@ -1581,41 +1198,16 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 			}
 		}
 		if !v.IsString() && !v.IsNumber() {
-			return nil, fmt.Errorf("invalid value (%s) at index %d in table for 'concat'", v.TypeName(), k)
+			return nil, s.Errorf("invalid value (%s) at index %d in table for 'concat'", v.TypeName(), k)
 		}
-		var piece string
-		if v.IsString() {
-			piece = s.strOf(v)
-		} else {
-			piece = s.FormatValue(v)
-		}
-		if s.memCtrl && v.IsString() {
-			mark := s.PinTempMark()
-			s.PinTemp(v)
-			err := bufMem.check(int64(sb.Len()+len(piece)), stringAllocOverhead)
-			if err == nil {
-				err = writeStringWithCancel(&sb, piece, cancelFn, &copyWork)
-			}
-			s.UnpinTemp(mark)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			if s.memCtrl {
-				if err := bufMem.check(int64(sb.Len()+len(piece)), stringAllocOverhead); err != nil {
-					return nil, err
-				}
-			}
-			if err := writeStringWithCancel(&sb, piece, cancelFn, &copyWork); err != nil {
-				return nil, err
-			}
+		if err := b.AddValue(v); err != nil {
+			return nil, err
 		}
 		if k == math.MaxInt64 {
 			break
 		}
 	}
-	bufMem.release()
-	v, err := s.tryBufferString(sb.String())
+	v, err := b.Result()
 	if err != nil {
 		return nil, err
 	}
@@ -1623,57 +1215,38 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeTableMove(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, s.badArgErr(1, "table.move", "table expected, got no value")
-	}
-	src := args[0]
-	checkMoveInt := func(argIdx int) (int64, error) {
-		if argIdx >= len(args) {
-			return 0, fmt.Errorf("bad argument #%d to 'move' (number expected, got no value)", argIdx+1)
-		}
-		v, ok, nonInt, err := s.coerceIntKind(args[argIdx])
-		if err != nil {
-			return 0, err
-		}
-		if !ok {
-			if nonInt {
-				return 0, fmt.Errorf("bad argument #%d to 'move' (number has no integer representation)", argIdx+1)
-			}
-			return 0, fmt.Errorf("bad argument #%d to 'move' (number expected, got %s)", argIdx+1, s.objTypeName(args[argIdx]))
-		}
-		return v, nil
-	}
-	f, err := checkMoveInt(1)
+	// Exact ltablib.c:tmove order: check integer args #2, #3, #4 BEFORE checktab(1) and checktab(tt).
+	f, err := s.CheckInt(args, 2)
 	if err != nil {
 		return nil, err
 	}
-	e, err := checkMoveInt(2)
+	e, err := s.CheckInt(args, 3)
 	if err != nil {
 		return nil, err
 	}
-	tpos, err := checkMoveInt(3)
+	tpos, err := s.CheckInt(args, 4)
 	if err != nil {
 		return nil, err
 	}
-	dst := src
 	dstArg := 1
 	if len(args) >= 5 && !args[4].IsNil() {
-		dst = args[4]
 		dstArg = 5
 	}
-	if err := s.checkTab(src, tabR, 1, "table.move"); err != nil {
+	if err := s.checkTab(args, 1, tabR); err != nil {
 		return nil, err
 	}
-	if err := s.checkTab(dst, tabW, dstArg, "table.move"); err != nil {
+	if err := s.checkTab(args, dstArg, tabW); err != nil {
 		return nil, err
 	}
+	src := args[0]
+	dst := args[dstArg-1]
 	if e >= f {
-		if f <= 0 && e >= math.MaxInt64+f {
-			return nil, fmt.Errorf("bad argument #3 to 'move' (too many elements to move)")
+		if err := s.ArgCheck(f > 0 || e < math.MaxInt64+f, 3, "too many elements to move"); err != nil {
+			return nil, err
 		}
 		n := e - f + 1
-		if tpos > math.MaxInt64-n+1 {
-			return nil, fmt.Errorf("bad argument #4 to 'move' (destination wrap around)")
+		if err := s.ArgCheck(tpos <= math.MaxInt64-n+1, 4, "destination wrap around"); err != nil {
+			return nil, err
 		}
 		rawFast := src.IsTable() && !s.asTable(src).hasMeta() && dst.IsTable() && !s.asTable(dst).hasMeta()
 		cancelFn := s.nativeCancelFunc()
@@ -1796,48 +1369,28 @@ func nativeTablePack(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeTableUnpack(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, s.badArgErr(1, "table.unpack", "table expected, got no value")
-	}
-	rawFast := args[0].IsTable() && !s.asTable(args[0]).hasMeta()
+	rawFast := len(args) > 0 && args[0].IsTable() && !s.asTable(args[0]).hasMeta()
 	var defaultLen int64
 	if !rawFast {
-		if err := s.checkTab(args[0], tabR|tabL, 1, "table.unpack"); err != nil {
+		if err := s.checkTab(args, 1, tabR|tabL); err != nil {
 			return nil, err
 		}
 		var err error
-		defaultLen, err = s.tableLen(args[0])
+		defaultLen, err = s.LenInt(args[0])
 		if err != nil {
 			return nil, err
 		}
 	}
-	i := int64(1)
-	if len(args) >= 2 && !args[1].IsNil() {
-		var ok bool
-		var err error
-		i, ok, err = s.coerceInt(args[1])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #2 to 'unpack' (number expected)")
-		}
+	i, err := s.OptInt(args, 2, 1)
+	if err != nil {
+		return nil, err
 	}
-	var j int64
-	if len(args) >= 3 && !args[2].IsNil() {
-		var ok bool
-		var err error
-		j, ok, err = s.coerceInt(args[2])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'unpack' (number expected)")
-		}
-	} else if rawFast {
-		j = s.asTable(args[0]).Len(s)
-	} else {
-		j = defaultLen
+	if rawFast && (len(args) < 3 || args[2].IsNil()) {
+		defaultLen = s.asTable(args[0]).Len(s)
+	}
+	j, err := s.OptInt(args, 3, defaultLen)
+	if err != nil {
+		return nil, err
 	}
 	if i > j {
 		return nil, nil
@@ -1845,7 +1398,7 @@ func nativeTableUnpack(s *State, args []Value) ([]Value, error) {
 	// Check unsigned range and active thread stack budget (LUAI_MAXSTACK, RC26).
 	un := uint64(j) - uint64(i)
 	if un >= uint64(maxStackSlots) {
-		return nil, s.auxError("too many results to unpack")
+		return nil, s.Errorf("too many results to unpack")
 	}
 	n := int(un) + 1
 	if s.memCtrl {
@@ -2048,10 +1601,7 @@ func sortOrderedCancelable[T cmp.Ordered](a []T, cancelFn func() error) error {
 }
 
 func nativeTableSort(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, s.badArgErr(1, "table.sort", "table expected, got no value")
-	}
-	if err := s.checkTab(args[0], tabRW|tabL, 1, "table.sort"); err != nil {
+	if err := s.checkTab(args, 1, tabRW|tabL); err != nil {
 		return nil, err
 	}
 	hasComp := len(args) >= 2 && !args[1].IsNil()
@@ -2108,19 +1658,21 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 			}
 		}
 	}
-	n64, err := s.tableLen(args[0])
+	n64, err := s.LenInt(args[0])
 	if err != nil {
 		return nil, err
 	}
-	if n64 >= math.MaxInt32 {
-		return nil, fmt.Errorf("array too big")
-	}
-	n := int(n64)
-	if n <= 1 {
+	if n64 <= 1 {
 		return nil, nil
 	}
-	if hasComp && !args[1].IsFunction() {
-		return nil, s.badArgErr(2, "table.sort", fmt.Sprintf("function expected, got %s", s.objTypeName(args[1])))
+	if err := s.ArgCheck(n64 < math.MaxInt32, 1, "array too big"); err != nil {
+		return nil, err
+	}
+	n := int(n64)
+	if hasComp {
+		if err := s.CheckType(args, 2, TypeFunction); err != nil {
+			return nil, err
+		}
 	}
 	// Root temporary in-flight elements right after table.sort's 2 arg slots (tbl, comp)
 	// matching PUC-Rio ltablib.c:lua_settop(L, 2) + lua_geti stack layout (RC12 gl.C & sl.C).
@@ -2408,8 +1960,33 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 
 // --- string ---
 
+// strPosRelatI mirrors lstrlib.c:posrelatI (negative counts from end; clips to [1, inf)).
+func strPosRelatI(pos int64, l int) uint64 {
+	if pos > 0 {
+		return uint64(pos)
+	}
+	if pos == 0 || pos < -int64(l) {
+		return 1
+	}
+	return uint64(int64(l) + pos + 1)
+}
+
+// strClampEndPos mirrors lstrlib.c:getendpos (clips to [0, l]).
+func strClampEndPos(pos int64, l int) uint64 {
+	if pos > int64(l) {
+		return uint64(l)
+	}
+	if pos >= 0 {
+		return uint64(pos)
+	}
+	if pos < -int64(l) {
+		return 0
+	}
+	return uint64(int64(l) + pos + 1)
+}
+
 func nativeStringLen(s *State, args []Value) ([]Value, error) {
-	str, err := s.checkStringArg(args, 0, "len")
+	str, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -2417,247 +1994,116 @@ func nativeStringLen(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeStringByte(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, s.badArgErr(1, "byte", "string expected, got no value")
+	str, err := s.CheckString(args, 1)
+	if err != nil {
+		return nil, err
 	}
-	var str string
-	if args[0].IsString() {
-		str = s.strOf(args[0])
-	} else if args[0].IsNumber() {
-		str = s.FormatValue(args[0])
-	} else {
-		return nil, s.badArgErr(1, "byte", fmt.Sprintf("string expected, got %s", s.objTypeName(args[0])))
+	l := len(str)
+	pi, err := s.OptInt(args, 2, 1)
+	if err != nil {
+		return nil, err
 	}
-	n := int64(len(str))
-	i := int64(1)
-	if len(args) >= 2 && !args[1].IsNil() {
-		var ok, nonInt bool
-		var err error
-		i, ok, nonInt, err = s.coerceIntKind(args[1])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			if nonInt {
-				return nil, s.badArgErr(2, "byte", "number has no integer representation")
-			}
-			return nil, s.badArgErr(2, "byte", fmt.Sprintf("number expected, got %s", s.objTypeName(args[1])))
-		}
+	posi := strPosRelatI(pi, l)
+	pe, err := s.OptInt(args, 3, pi)
+	if err != nil {
+		return nil, err
 	}
-	if i < 0 {
-		i = n + i + 1
-	}
-	j := i
-	if len(args) >= 3 && !args[2].IsNil() {
-		var ok, nonInt bool
-		var err error
-		j, ok, nonInt, err = s.coerceIntKind(args[2])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			if nonInt {
-				return nil, s.badArgErr(3, "byte", "number has no integer representation")
-			}
-			return nil, s.badArgErr(3, "byte", fmt.Sprintf("number expected, got %s", s.objTypeName(args[2])))
-		}
-		if j < 0 {
-			j = n + j + 1
-		}
-	}
-	if i < 1 {
-		i = 1
-	}
-	if j > n {
-		j = n
-	}
-	if i > j {
+	pose := strClampEndPos(pe, l)
+	if posi > pose {
 		return nil, nil
 	}
-	count := j - i + 1
-	if count > int64(maxStackSlots) {
+	if pose-posi >= uint64(math.MaxInt32) {
+		return nil, s.auxError("string slice too long")
+	}
+	count := int(pose-posi) + 1
+	if count > maxStackSlots {
 		return nil, s.auxError("stack overflow (string slice too long)")
 	}
-	if err := s.checkStackErr(int(count), "stack overflow (string slice too long)"); err != nil {
+	if err := s.CheckStackMsg(count, "string slice too long"); err != nil {
 		return nil, err
 	}
 	if s.memCtrl {
-		if err := s.checkMem(count * 16); err != nil {
+		if err := s.checkMem(int64(count) * 16); err != nil {
 			return nil, err
 		}
 	}
 	cancelFn := s.nativeCancelFunc()
 	if cancelFn == nil {
 		out := make([]Value, count)
-		for k := i; k <= j; k++ {
-			out[k-i] = IntValue(int64(str[k-1]))
+		base := int(posi) - 1
+		for k := range count {
+			out[k] = IntValue(int64(str[base+k]))
 		}
 		return out, nil
 	}
 	out := make([]Value, 0, min(count, 1024))
-	var steps int64
-	for k := i; k <= j; k++ {
-		steps++
-		if (steps & 1023) == 0 {
+	base := int(posi) - 1
+	for k := range count {
+		if ((k + 1) & 1023) == 0 {
 			if err := cancelFn(); err != nil {
 				return nil, err
 			}
 		}
-		out = append(out, IntValue(int64(str[k-1])))
+		out = append(out, IntValue(int64(str[base+k])))
 	}
 	return out, nil
 }
 
 func nativeStringChar(s *State, args []Value) ([]Value, error) {
-	checkByte := func(i int, a Value) (byte, error) {
-		v, ok, nonInt, err := s.coerceIntKind(a)
-		if err != nil {
-			return 0, err
-		}
-		if !ok {
-			if nonInt {
-				return 0, fmt.Errorf("bad argument #%d to 'char' (number has no integer representation)", i+1)
-			}
-			return 0, fmt.Errorf("bad argument #%d to 'char' (number expected, got %s)", i+1, s.objTypeName(a))
-		}
-		if v < 0 || v > 255 {
-			return 0, fmt.Errorf("bad argument #%d to 'char' (value out of range)", i+1)
-		}
-		return byte(v), nil
+	var b Buffer
+	b.init(s)
+	defer b.Close()
+	p, err := b.PrepSize(len(args))
+	if err != nil {
+		return nil, err
 	}
 	cancelFn := s.nativeCancelFunc()
-	if cancelFn != nil {
-		if s.memCtrl {
-			if err := s.checkMem(stringAllocBytes(int64(len(args)))); err != nil {
+	for i := range args {
+		if cancelFn != nil && ((i+1)&1023) == 0 {
+			if err := cancelFn(); err != nil {
 				return nil, err
 			}
 		}
-		buf := make([]byte, 0, min(len(args), 1024))
-		for i, a := range args {
-			if ((i + 1) & 1023) == 0 {
-				if err := cancelFn(); err != nil {
-					return nil, err
-				}
-			}
-			b, err := checkByte(i, a)
-			if err != nil {
-				return nil, err
-			}
-			buf = append(buf, b)
-		}
-		v, err := s.tryBufferBytes(buf)
+		v, err := s.CheckInt(args, i+1)
 		if err != nil {
 			return nil, err
 		}
-		return []Value{v}, nil
-	}
-	if s.memCtrl {
-		if err := s.checkMem(stringAllocBytes(int64(len(args)))); err != nil {
+		if err := s.ArgCheck(uint64(v) <= 255, i+1, "value out of range"); err != nil {
 			return nil, err
 		}
+		p[i] = byte(v)
 	}
-	buf := make([]byte, len(args))
-	for i, a := range args {
-		b, err := checkByte(i, a)
-		if err != nil {
-			return nil, err
-		}
-		buf[i] = b
-	}
-	v, err := s.tryBufferBytes(buf)
+	v, err := b.ResultSize(len(args))
 	if err != nil {
 		return nil, err
 	}
 	return []Value{v}, nil
 }
 
-// badArgErr mirrors Lua 5.5 lauxlib.c:luaL_argerror: resolves the callee name from the
-// immediate Lua call site (handling colon method self adjustments), falling back to
-// globalName (e.g. "table.sort") when invoked from a C frame or callback where no
-// immediate Lua call-site name exists.
-func (s *State) badArgErr(argNum int, globalName, detail string) error {
-	name := globalName
-	th := s.cur()
-	if th != nil && !th.inNativeCallback && th.nframe > 0 {
-		frames := th.framesSlice(s.arena)
-		idx := th.nframe - 1
-		if frames[idx].kind == frameNative {
-			idx--
-		}
-		if idx >= 0 && frames[idx].kind == frameLua {
-			if n, nw := s.funcNameFromCallerFrame(&frames[idx]); nw != "" {
-				name = n
-				if nw == "method" {
-					if argNum == 1 {
-						return fmt.Errorf("calling '%s' on bad self (%s)", name, detail)
-					}
-					argNum--
-				}
-			}
-		}
-	}
-	return fmt.Errorf("bad argument #%d to '%s' (%s)", argNum, name, detail)
-}
-
 func nativeStringSub(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, s.badArgErr(1, "sub", "string expected, got no value")
-	}
-	var str string
-	if args[0].IsString() {
-		str = s.strOf(args[0])
-	} else if args[0].IsNumber() {
-		str = s.FormatValue(args[0])
-	} else {
-		return nil, s.badArgErr(1, "sub", fmt.Sprintf("string expected, got %s", s.objTypeName(args[0])))
-	}
-	n := int64(len(str))
-	if len(args) < 2 {
-		return nil, s.badArgErr(2, "sub", "number expected, got no value")
-	}
-	i, ok, nonInt, err := s.coerceIntKind(args[1])
+	str, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		if nonInt {
-			return nil, s.badArgErr(2, "sub", "number has no integer representation")
-		}
-		return nil, s.badArgErr(2, "sub", fmt.Sprintf("number expected, got %s", s.objTypeName(args[1])))
+	l := len(str)
+	pi, err := s.CheckInt(args, 2)
+	if err != nil {
+		return nil, err
 	}
-	if i < 0 {
-		i = n + i + 1
+	start := strPosRelatI(pi, l)
+	pe, err := s.OptInt(args, 3, -1)
+	if err != nil {
+		return nil, err
 	}
-	j := n
-	if len(args) >= 3 && !args[2].IsNil() {
-		j, ok, nonInt, err = s.coerceIntKind(args[2])
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			if nonInt {
-				return nil, s.badArgErr(3, "sub", "number has no integer representation")
-			}
-			return nil, s.badArgErr(3, "sub", fmt.Sprintf("number expected, got %s", s.objTypeName(args[2])))
-		}
-		if j < 0 {
-			j = n + j + 1
-		}
-	}
-	if i < 1 {
-		i = 1
-	}
-	if j > n {
-		j = n
-	}
-	if i > j {
+	end := strClampEndPos(pe, l)
+	if start > end {
 		return []Value{StringValue(s.intern.Intern(""))}, nil
 	}
-	sub := str[i-1 : j]
-	if len(sub) == len(str) && args[0].IsString() {
+	sub := str[start-1 : end]
+	if len(sub) == l && args[0].IsString() {
 		return []Value{args[0]}, nil
 	}
-	if len(sub) > maxShortStringLen && len(sub) < len(str) {
+	if len(sub) > maxShortStringLen && len(sub) < l {
 		if s.memCtrl {
 			if err := s.checkMem(stringAllocBytes(int64(len(sub)))); err != nil {
 				return nil, err
@@ -2681,197 +2127,128 @@ func nativeStringSub(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeStringRep(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'rep' (string expected, got no value)")
-	}
-	var str string
-	if args[0].IsString() {
-		str = s.strOf(args[0])
-	} else if args[0].IsNumber() {
-		str = s.FormatValue(args[0])
-	} else {
-		return nil, fmt.Errorf("bad argument #1 to 'rep' (string expected, got %s)", s.objTypeName(args[0]))
-	}
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad argument #2 to 'rep' (number expected, got no value)")
-	}
-	n, ok, nonInt, err := s.coerceIntKind(args[1])
+	str, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		if nonInt {
-			return nil, fmt.Errorf("bad argument #2 to 'rep' (number has no integer representation)")
-		}
-		return nil, fmt.Errorf("bad argument #2 to 'rep' (number expected, got %s)", s.objTypeName(args[1]))
+	n, err := s.CheckInt(args, 2)
+	if err != nil {
+		return nil, err
 	}
-	sep := ""
-	if len(args) >= 3 && !args[2].IsNil() {
-		if args[2].IsString() {
-			sep = s.strOf(args[2])
-		} else if args[2].IsNumber() {
-			sep = s.FormatValue(args[2])
-		} else {
-			return nil, fmt.Errorf("bad argument #3 to 'rep' (string expected, got %s)", s.objTypeName(args[2]))
-		}
+	sep, err := s.OptString(args, 3, "")
+	if err != nil {
+		return nil, err
 	}
 	if n <= 0 {
 		return []Value{StringValue(s.intern.Intern(""))}, nil
 	}
-	l := int64(len(str))
-	ls := int64(len(sep))
-	if l == 0 && ls == 0 {
+	l := uint64(len(str))
+	ls := uint64(len(sep))
+	if l+ls < l || l+ls > uint64(maxLuaSize)/uint64(n) {
+		return nil, s.auxError("resulting string too large")
+	}
+	totallen := uint64(n)*(l+ls) - ls
+	if totallen == 0 {
 		return []Value{StringValue(s.intern.Intern(""))}, nil
 	}
+	var b Buffer
+	b.init(s)
+	defer b.Close()
+	p, err := b.PrepSize(int(totallen))
+	if err != nil {
+		return nil, err
+	}
 	cancelFn := s.nativeCancelFunc()
-	if l > math.MaxInt64-ls || (l+ls) > math.MaxInt64/n {
-		return nil, luastdlib.ErrStringTooLarge
-	}
-	totalBytes := n*l + (n-1)*ls
-	if totalBytes >= math.MaxInt64-int64(luaStringHeaderSize) {
-		return nil, luastdlib.ErrStringTooLarge
-	}
-	if s.memCtrl {
-		if err := s.checkMem(totalBytes + int64(luaStringHeaderSize)); err != nil {
-			return nil, err
+	if cancelFn == nil {
+		if ls == 0 {
+			written := copy(p, str)
+			for written < len(p) {
+				written += copy(p[written:], p[:written])
+			}
+		} else {
+			off := 0
+			for i := int64(0); i < n-1; i++ {
+				off += copy(p[off:], str)
+				off += copy(p[off:], sep)
+			}
+			copy(p[off:], str)
 		}
-	}
-	if cancelFn != nil {
-		if uint64(totalBytes) > maxGoSliceBytes {
-			return nil, s.memError()
-		}
+	} else {
 		const repPollBytes = 262144
-		if totalBytes <= repPollBytes {
+		if len(p) <= repPollBytes {
 			if s.ctx != nil {
-				if err := s.ctx.Err(); err != nil {
-					s.abortErr = err
-					return nil, err
+				if cerr := s.ctx.Err(); cerr != nil {
+					s.abortErr = cerr
+					return nil, cerr
 				}
 			}
-			var out string
-			if sep == "" {
-				out = strings.Repeat(str, int(n))
-			} else {
-				var sb strings.Builder
-				sb.Grow(int(totalBytes))
-				for i := int64(0); i < n; i++ {
-					if i > 0 {
-						sb.WriteString(sep)
-					}
-					sb.WriteString(str)
-				}
-				out = sb.String()
-			}
-			v, err := s.tryBufferString(out)
-			if err != nil {
-				return nil, err
-			}
-			return []Value{v}, nil
 		}
-		var sb strings.Builder
-		var work int64
-		writeChunk := func(chunk string) error {
-			if len(chunk) == 0 {
-				return nil
-			}
-			for off := 0; off < len(chunk); {
-				rem := repPollBytes - int(work&(repPollBytes-1))
-				end := min(off+rem, len(chunk))
-				sb.WriteString(chunk[off:end])
-				work += int64(end - off)
-				off = end
+		off := 0
+		work := 0
+		writePart := func(chunk string) error {
+			for pos := 0; pos < len(chunk); {
+				rem := repPollBytes - (work & (repPollBytes - 1))
+				end := min(pos+rem, len(chunk))
+				off += copy(p[off:], chunk[pos:end])
+				work += end - pos
+				pos = end
 				if (work & (repPollBytes - 1)) == 0 {
-					if err := cancelFn(); err != nil {
-						return err
+					if cerr := cancelFn(); cerr != nil {
+						return cerr
 					}
 				}
 			}
 			return nil
 		}
-		if sep == "" {
-			unit := str
-			unitCount := int64(1)
-			for int64(len(unit))*2 <= repPollBytes && unitCount*2 <= n {
-				unit += unit
-				unitCount *= 2
-			}
-			remCount := n
-			for remCount >= unitCount {
-				if err := writeChunk(unit); err != nil {
-					return nil, err
-				}
-				remCount -= unitCount
-			}
-			for remCount > 0 {
-				if err := writeChunk(str); err != nil {
-					return nil, err
-				}
-				remCount--
-			}
-		} else {
-			for i := int64(0); i < n; i++ {
-				if i > 0 {
-					if err := writeChunk(sep); err != nil {
+		if ls == 0 {
+			written := 0
+			for written < len(p) {
+				if written == 0 {
+					if err := writePart(str); err != nil {
 						return nil, err
 					}
+					written = off
+					continue
 				}
-				if err := writeChunk(str); err != nil {
+				step := min(written, min(len(p)-written, repPollBytes))
+				copy(p[written:written+step], p[:step])
+				written += step
+				work += step
+				if work >= repPollBytes {
+					work -= repPollBytes
+					if cerr := cancelFn(); cerr != nil {
+						return nil, cerr
+					}
+				}
+			}
+		} else {
+			for i := int64(0); i < n-1; i++ {
+				if err := writePart(str); err != nil {
+					return nil, err
+				}
+				if err := writePart(sep); err != nil {
 					return nil, err
 				}
 			}
+			if err := writePart(str); err != nil {
+				return nil, err
+			}
 		}
-		v, err := s.tryBufferString(sb.String())
-		if err != nil {
-			return nil, err
-		}
-		return []Value{v}, nil
 	}
-	out, ok := tryRepeatString(str, sep, n, totalBytes)
-	if !ok {
-		return nil, s.memError()
-	}
-	v, err := s.tryBufferString(out)
+	v, err := b.ResultSize(int(totallen))
 	if err != nil {
 		return nil, err
 	}
 	return []Value{v}, nil
 }
 
-func tryRepeatString(str, sep string, n, totalBytes int64) (out string, ok bool) {
-	if totalBytes < 0 || uint64(totalBytes) > uint64(math.MaxInt) {
-		return "", false
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			if _, isRuntime := r.(runtime.Error); isRuntime {
-				out = ""
-				ok = false
-				return
-			}
-			panic(r)
-		}
-	}()
-	if sep == "" {
-		return strings.Repeat(str, int(n)), true
-	}
-	var sb strings.Builder
-	sb.Grow(int(totalBytes))
-	for i := int64(0); i < n; i++ {
-		if i > 0 {
-			sb.WriteString(sep)
-		}
-		sb.WriteString(str)
-	}
-	return sb.String(), true
-}
-
 func nativeStringReverse(s *State, args []Value) ([]Value, error) {
-	str, err := s.stringOpArg(args, "reverse")
+	str, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
 	last := len(str) - 1
-	return s.mapStringChunks(str, func(dst []byte, off int) {
+	return s.mapStringChunks(args[0], str, func(dst []byte, off int) {
 		for i := range dst {
 			dst[i] = str[last-off-i]
 		}
@@ -2881,11 +2258,11 @@ func nativeStringReverse(s *State, args []Value) ([]Value, error) {
 // nativeStringLower and nativeStringUpper map ASCII only, as the C locale does
 // (Lua 5.5 default).
 func nativeStringLower(s *State, args []Value) ([]Value, error) {
-	str, err := s.stringOpArg(args, "lower")
+	str, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	return s.mapStringChunks(str, func(dst []byte, off int) {
+	return s.mapStringChunks(args[0], str, func(dst []byte, off int) {
 		for i := range dst {
 			c := str[off+i]
 			if 'A' <= c && c <= 'Z' {
@@ -2897,11 +2274,11 @@ func nativeStringLower(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeStringUpper(s *State, args []Value) ([]Value, error) {
-	str, err := s.stringOpArg(args, "upper")
+	str, err := s.CheckString(args, 1)
 	if err != nil {
 		return nil, err
 	}
-	return s.mapStringChunks(str, func(dst []byte, off int) {
+	return s.mapStringChunks(args[0], str, func(dst []byte, off int) {
 		for i := range dst {
 			c := str[off+i]
 			if 'a' <= c && c <= 'z' {
@@ -2912,43 +2289,32 @@ func nativeStringUpper(s *State, args []Value) ([]Value, error) {
 	})
 }
 
-// stringOpArg returns args[0] as a string for string.lower/upper/reverse.
-// For a string argument it first charges a same-sized result against the
-// memory limit, keeping the argument pinned across a possible emergency GC.
-func (s *State) stringOpArg(args []Value, fname string) (string, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return "", fmt.Errorf("bad argument #1 to '%s' (string expected)", fname)
-	}
-	if !args[0].IsString() {
-		return s.FormatValue(args[0]), nil
-	}
-	if s.memCtrl {
+// mapStringChunks builds a len(src)-byte result in a vm.Buffer by calling fill on
+// successive 64 KiB windows (off is the window's offset), polling cancellation between
+// windows, and returning the resulting Lua string.
+func (s *State) mapStringChunks(srcVal Value, src string, fill func(dst []byte, off int)) ([]Value, error) {
+	if s.memCtrl && srcVal.IsString() {
 		mark := s.PinTempMark()
-		s.PinTemp(args[0])
-		err := s.checkMem(stringAllocBytes(int64(s.strLen(s.asString(args[0])))))
-		s.UnpinTemp(mark)
-		if err != nil {
-			return "", err
-		}
+		s.PinTemp(srcVal)
+		defer s.UnpinTemp(mark)
 	}
-	return s.strOf(args[0]), nil
-}
-
-// mapStringChunks builds a len(src)-byte result by calling fill on successive
-// 64 KiB windows (off is the window's offset), polling cancellation between
-// windows, and interns it.
-func (s *State) mapStringChunks(src string, fill func(dst []byte, off int)) ([]Value, error) {
-	b := make([]byte, len(src))
+	var b Buffer
+	b.init(s)
+	defer b.Close()
+	dst, err := b.PrepSize(len(src))
+	if err != nil {
+		return nil, err
+	}
 	cancelFn := s.nativeCancelFunc()
-	for off := 0; off < len(b); off += strCloneCancelChunk {
+	for off := 0; off < len(dst); off += strCloneCancelChunk {
 		if cancelFn != nil && off > 0 {
 			if err := cancelFn(); err != nil {
 				return nil, err
 			}
 		}
-		fill(b[off:min(off+strCloneCancelChunk, len(b))], off)
+		fill(dst[off:min(off+strCloneCancelChunk, len(dst))], off)
 	}
-	v, err := s.tryBufferBytes(b)
+	v, err := b.ResultSize(len(src))
 	if err != nil {
 		return nil, err
 	}

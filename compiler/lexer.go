@@ -7,6 +7,8 @@ import (
 	"io"
 	"math"
 	"strings"
+
+	"github.com/yuchanns/moelua/internal/luastdlib"
 )
 
 const (
@@ -487,7 +489,7 @@ func (ls *lexState) readNumeral(tok *token) int {
 	if isAlpha(ls.current) {
 		ls.saveAndNext() // force an error
 	}
-	iv, fv, isInt, ok := str2Num(string(ls.buff))
+	iv, fv, isInt, ok := luastdlib.StrToNum(string(ls.buff))
 	if !ok {
 		ls.lexError("malformed number", tkFlt)
 	}
@@ -600,8 +602,8 @@ func (ls *lexState) readUTF8Esc() uint32 {
 }
 
 func (ls *lexState) utf8Esc() {
-	bytes, _ := utf8Esc(ls.readUTF8Esc())
-	for _, b := range bytes {
+	var tmp [8]byte
+	for _, b := range luastdlib.AppendUTF8Esc(tmp[:0], ls.readUTF8Esc()) {
 		ls.save(int(b))
 	}
 }
