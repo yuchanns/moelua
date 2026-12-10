@@ -33,11 +33,17 @@ const (
 	initFastFrameCap = 16
 )
 
+type tmplSrcCharge struct {
+	bytes int64
+	ext   bool
+}
+
 type tmplProtoDesc struct {
 	proto        *bytecode.Proto
 	arenaRef     arena.ObjRef
 	protoIdx     uint32
 	goBytes      int64
+	extGoBytes   int64
 	srcChargeIdx int
 }
 
@@ -74,7 +80,7 @@ type Template struct {
 	extraMemBytes  int64
 
 	protos          []*tmplProtoDesc
-	protoSrcCharges []int64
+	protoSrcCharges []tmplSrcCharge
 	freeProtoIDs    []uint32
 
 	nextShapeID     uint64
@@ -276,12 +282,22 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 
 	// Capture surviving boundProto descriptors (non-empty when setup defined Lua closures).
 	var protos []*tmplProtoDesc
-	var protoSrcCharges []int64
+	var protoSrcCharges []tmplSrcCharge
 	if len(b.protos) > 1 {
 		protos = make([]*tmplProtoDesc, len(b.protos))
 		var srcChargeMap map[*protoSharedCharge]int
 		for i := 1; i < len(b.protos); i++ {
 			if bp := b.protos[i]; bp != nil {
+				// Free any template-time polymorphic IC slots owned by off-Arena (mode "B")
+				// inline caches before Arena compaction so cloned Arenas stay clean.
+				if ap := arena.AsSmall[ArenaProto](b.arena, bp.arenaRef); ap.icRef == arena.NullRef {
+					for j := range bp.ic {
+						if bp.ic[j].polyRef != arena.NullRef {
+							b.arena.Free(bp.ic[j].polyRef)
+							bp.ic[j].polyRef = arena.NullRef
+						}
+					}
+				}
 				scIdx := -1
 				if bp.srcCharge != nil {
 					if srcChargeMap == nil {
@@ -291,7 +307,10 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 					if scIdx, ok = srcChargeMap[bp.srcCharge]; !ok {
 						scIdx = len(protoSrcCharges)
 						srcChargeMap[bp.srcCharge] = scIdx
-						protoSrcCharges = append(protoSrcCharges, bp.srcCharge.bytes)
+						protoSrcCharges = append(protoSrcCharges, tmplSrcCharge{
+							bytes: bp.srcCharge.bytes,
+							ext:   bp.srcCharge.ext,
+						})
 					}
 				}
 				protos[i] = &tmplProtoDesc{
@@ -299,6 +318,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 					arenaRef:     bp.arenaRef,
 					protoIdx:     bp.protoIdx,
 					goBytes:      bp.goBytes,
+					extGoBytes:   bp.extGoBytes,
 					srcChargeIdx: scIdx,
 				}
 			}
@@ -424,13 +444,17 @@ func (tmpl *Template) CloneInto(s *State, noEnv bool) {
 	a := tmpl.arena.CloneSnapshot()
 
 	var protos []*boundProto
+	var extProtoBytes int64
 	if len(tmpl.protos) > 1 {
 		protos = make([]*boundProto, len(tmpl.protos))
 		var srcCharges []*protoSharedCharge
 		if len(tmpl.protoSrcCharges) > 0 {
 			srcCharges = make([]*protoSharedCharge, len(tmpl.protoSrcCharges))
-			for i, n := range tmpl.protoSrcCharges {
-				srcCharges[i] = &protoSharedCharge{bytes: n}
+			for i, sc := range tmpl.protoSrcCharges {
+				srcCharges[i] = &protoSharedCharge{bytes: sc.bytes, ext: sc.ext}
+				if sc.ext {
+					extProtoBytes += sc.bytes
+				}
 			}
 		}
 		for i := 1; i < len(tmpl.protos); i++ {
@@ -452,6 +476,9 @@ func (tmpl *Template) CloneInto(s *State, noEnv bool) {
 					}
 				}
 				clear(ic)
+			} else if OptimizeEnabled && tp.proto.ICCount > 0 {
+				// Recreate fresh off-Arena inline cache for fixed-buffer ("B") protos cloned from template.
+				ic = make([]ICEntry, tp.proto.ICCount)
 			}
 			var sub []arena.ObjRef
 			if ap.subRef != arena.NullRef && ap.nSub > 0 {
@@ -462,20 +489,22 @@ func (tmpl *Template) CloneInto(s *State, noEnv bool) {
 				sc = srcCharges[tp.srcChargeIdx]
 				sc.refs++
 			}
+			extProtoBytes += tp.extGoBytes
 			protos[i] = &boundProto{
-				proto:     tp.proto,
-				insns:     codeOf(tp.proto.Code),
-				consts:    consts,
-				icSlots:   tp.proto.ICSlot,
-				ic:        ic,
-				sub:       sub,
-				arenaRef:  tp.arenaRef,
-				protoIdx:  tp.protoIdx,
-				goBytes:   tp.goBytes,
-				numParams: tp.proto.NumParams,
-				maxStack:  tp.proto.MaxStackSize,
-				isVararg:  tp.proto.IsVararg(),
-				srcCharge: sc,
+				proto:      tp.proto,
+				insns:      codeOf(tp.proto.Code),
+				consts:     consts,
+				icSlots:    tp.proto.ICSlot,
+				ic:         ic,
+				sub:        sub,
+				arenaRef:   tp.arenaRef,
+				protoIdx:   tp.protoIdx,
+				goBytes:    tp.goBytes,
+				extGoBytes: tp.extGoBytes,
+				numParams:  tp.proto.NumParams,
+				maxStack:   tp.proto.MaxStackSize,
+				isVararg:   tp.proto.IsVararg(),
+				srcCharge:  sc,
 			}
 		}
 	}
@@ -504,6 +533,7 @@ func (tmpl *Template) CloneInto(s *State, noEnv bool) {
 		protos:          protos,
 		freeProtoIDs:    slices.Clone(tmpl.freeProtoIDs),
 		extraMemBytes:   tmpl.extraMemBytes,
+		extStrBytes:     extProtoBytes,
 		intern: stringInterner{
 			shared: tmpl.shared,
 			seed:   seed,

@@ -39,10 +39,10 @@ func (s *State) capturesToValuesRooted(caps []luastdlib.CaptureVal, srcLen int, 
 	if total == 0 {
 		return nil, nil
 	}
-	if s.memCtrl {
-		if err := s.checkMem(int64(total) * 16); err != nil {
-			return nil, err
-		}
+	if len(caps) == 0 {
+		// Pure integer/index return (e.g. string.find without captures) performs zero Lua heap
+		// allocations and writes directly to the caller's existing stack frame (lstrlib.c).
+		return prefix, nil
 	}
 	if s.memCtrl && len(caps) > 1 {
 		th := s.cur()

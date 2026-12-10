@@ -1718,7 +1718,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 					}
 					th.nframe++
 					th.noteFrame(th.nframe)
-					th.top = funcIdx + 1
+					th.top = funcIdx + 1 + nargs
 					return false, errYieldSentinel
 				}
 				var errRoot Value
@@ -1770,7 +1770,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 				if !ef.hasActiveCont() {
 					ef.contFlags |= contFlagYielded
 					ef.dirty = true
-					th.top = ef.base
+					th.top = funcIdx + 1 + nargs
 				}
 				return false, errYieldSentinel
 			}
@@ -2064,7 +2064,7 @@ func (s *State) callNativeHooked(th *Thread, fn Value, opts nativeCallOpts) ([]V
 			if !ef.hasActiveCont() {
 				ef.contFlags |= contFlagYielded
 				ef.dirty = true
-				th.top = ef.base
+				th.top = funcIdx + 1 + nargs
 			}
 			return nil, nativeCallSync, errYieldSentinel
 		}
@@ -3919,7 +3919,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 					if !ef.hasActiveCont() {
 						ef.contFlags |= contFlagYielded
 						ef.dirty = true
-						th.top = ef.base
+						th.top = srcStart + 1 + nargs
 					}
 				} else {
 					if ferr := th.ensureFrameCap(s, th.nframe+1, maxFrames+128); ferr != nil {
@@ -3937,7 +3937,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 					}
 					th.nframe++
 					th.noteFrame(th.nframe)
-					th.top = srcStart + 1
+					th.top = srcStart + 1 + nargs
 				}
 				return coldContinue, pc, errYieldSentinel
 			}

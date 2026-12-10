@@ -1351,8 +1351,12 @@ func (s *State) lessEqual(a, b Value) (bool, error) {
 	return false, s.compareError(a, b)
 }
 
-// Compare performs one of the 3 Lua 5.5.1 comparisons honoring metamethods (matching lua_compare).
+// Compare performs one of the 3 Lua 5.5.1 comparisons (CompareEQ, CompareLT, CompareLE)
+// honoring metamethods (matching lapi.c:lua_compare). Invalid (None) operands return false.
 func (s *State) Compare(op CompareOp, a, b Value) (bool, error) {
+	if a.IsNone() || b.IsNone() {
+		return false, nil
+	}
 	switch op {
 	case CompareEQ:
 		return s.equalValues(a, b)
@@ -1676,7 +1680,9 @@ func (s *State) wrapLoadErr(err error) error {
 	}
 	var rre loadReaderReadErr
 	if errors.As(err, &rre) {
-		return s.newLoadLuaError(rre.err.Error(), ErrRun)
+		le := s.newLoadLuaError(rre.err.Error(), ErrRun)
+		le.Cause = rre.err
+		return le
 	}
 	if errors.Is(err, errBlockTooBig) {
 		return s.newLoadLuaError(err.Error(), ErrRun)

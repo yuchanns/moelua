@@ -120,7 +120,9 @@ func (s *State) YieldCont(results []Value, k ContFunc) ([]Value, error) {
 	cf.dirty = true
 	cf.contRef = handle
 	cf.contFlags |= contFlagYielded
-	th.top = cf.base
+	if th.top < cf.base {
+		th.top = cf.base
+	}
 	return nil, errYieldSentinel
 }
 

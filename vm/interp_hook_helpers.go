@@ -58,7 +58,11 @@ func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error
 			return ErrInstructionLimit
 		}
 	}
-	if th.hookMask == 0 {
+	// Per PUC-Rio ldebug.c:936-965 (luaG_traceexec): snapshot hookMask BEFORE invoking
+	// the count hook so switching to HookMaskLine inside a count hook takes effect on the
+	// next instruction rather than firing a spurious line hook on the current instruction.
+	mask := th.hookMask
+	if mask == 0 {
 		return nil
 	}
 	p := ev.bp.proto
@@ -69,20 +73,20 @@ func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error
 	// Per PUC-Rio ldebug.c:947-951: count hook decrements and resets even when inside a hook
 	// body (allowhook == 0 / th.inHook == true); firing is suppressed inside fireHook.
 	var countHook bool
-	if th.hookMask&HookMaskCount != 0 {
+	if mask&HookMaskCount != 0 {
 		th.hookCount--
 		if th.hookCount <= 0 {
 			th.hookCount = th.baseHookCount
 			countHook = true
 		}
-	} else if th.hookMask&HookMaskLine == 0 {
+	} else if mask&HookMaskLine == 0 {
 		return nil
 	}
-	if !countHook && th.hookMask&HookMaskLine == 0 {
+	if !countHook && mask&HookMaskLine == 0 {
 		return nil
 	}
 	if th.inHook || th.suppressHook {
-		if th.hookMask&HookMaskLine != 0 && ev.bp != nil {
+		if mask&HookMaskLine != 0 && ev.bp != nil {
 			th.framesSlice(s.arena)[ev.ci].oldPC = pc
 		}
 		return nil
@@ -109,7 +113,7 @@ func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error
 			return err
 		}
 	}
-	if th.hookMask&HookMaskLine != 0 && ev.bp != nil {
+	if mask&HookMaskLine != 0 && ev.bp != nil {
 		cf := &th.framesSlice(s.arena)[ev.ci]
 		line := getFuncLine(p, pc)
 		oldPC := cf.oldPC

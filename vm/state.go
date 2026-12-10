@@ -163,6 +163,7 @@ const (
 type protoSharedCharge struct {
 	bytes int64
 	refs  int32
+	ext   bool // true for fixed-buffer mode "B" (charged to extStrBytes instead of extraMemBytes)
 }
 
 // boundProto binds an immutable *bytecode.Proto to one State's Arena constants and IC slice.
@@ -177,10 +178,11 @@ type boundProto struct {
 	arenaRef  arena.ObjRef   // owning ArenaProto ObjRef
 	protoIdx  uint32
 	goBytes   int64 // per-proto Go-side retained bytecode.Proto bytes accounted in State.extraMemBytes
-	numParams uint8
-	maxStack  uint8
-	isVararg  bool
-	srcCharge *protoSharedCharge // optional shared Source charge across nested/sibling protos
+	numParams  uint8
+	maxStack   uint8
+	isVararg   bool
+	srcCharge  *protoSharedCharge // optional shared Source charge across nested/sibling protos
+	extGoBytes int64              // per-proto owned Go-side bytes for mode "B" accounted in State.extStrBytes
 }
 
 // Closure is a 32-byte zero-pointer (noscan, ptrdata == 0) Lua function closure stored in State.arena.
@@ -1720,14 +1722,79 @@ func (s *State) allocProtoSlot(bp *boundProto) uint32 {
 }
 
 func (s *State) bindProto(p *bytecode.Proto) (*ArenaProto, *boundProto, error) {
-	return s.bindProtoWithCaches(p, nil, nil)
+	return s.bindProtoWithCaches(p, nil, nil, false)
 }
 
-func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaString) (*ArenaProto, *boundProto, error) {
-	return s.bindProtoWithCaches(p, longStrs, nil)
+func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaString, fixed bool) (*ArenaProto, *boundProto, error) {
+	return s.bindProtoWithCaches(p, longStrs, nil, fixed)
 }
 
-func (s *State) bindProtoWithCaches(p *bytecode.Proto, longStrs map[string]*LuaString, srcCharges map[string]*protoSharedCharge) (*ArenaProto, *boundProto, error) {
+func (s *State) allocFixedExtString(str string) (*LuaString, error) {
+	ref, err := s.collector.Alloc(luaStringHeaderSize, gcKindLongStr)
+	if err != nil {
+		return nil, s.memError()
+	}
+	ls := arena.AsSmall[LuaString](s.arena, ref)
+	// Charge full owned Go string payload into extStrBytes (enforced by MemoryUsage /
+	// SetMemoryLimit / AllocHook, excluded from GCCount matching PUC-Rio luaS_newextlstr).
+	charged := int64(len(str))
+	slot := s.allocExtStr(str, nil, charged)
+	ls.ID = uint64(slot)
+	setExtStrLen(ls, len(str))
+	ls.self = ref
+	ls.hdr.Flags |= strFlagExternal
+	if charged > 0 {
+		s.extStrBytes += charged
+	}
+	return ls, nil
+}
+
+func fixedProtoTreeBytes(p *bytecode.Proto, withIC bool) int64 {
+	if p == nil {
+		return 0
+	}
+	seen := make(map[string]struct{})
+	seenSrc := make(map[string]struct{})
+	var walk func(cur *bytecode.Proto) int64
+	walk = func(cur *bytecode.Proto) int64 {
+		total := arenaAllocSize(int64(unsafe.Sizeof(ArenaProto{}))) + protoOwnGoBytes(cur)
+		if len(cur.Source) > 0 {
+			if _, ok := seenSrc[cur.Source]; !ok {
+				seenSrc[cur.Source] = struct{}{}
+				total += int64(len(cur.Source))
+			}
+		}
+		if len(cur.Consts) > 0 {
+			total += arenaAllocSize(int64(len(cur.Consts)) * int64(unsafe.Sizeof(Value{})))
+		}
+		if len(cur.Protos) > 0 {
+			total += arenaAllocSize(int64(len(cur.Protos)) * int64(unsafe.Sizeof(arena.ObjRef(0))))
+		}
+		if withIC && cur.ICCount > 0 {
+			total += int64(cur.ICCount) * int64(unsafe.Sizeof(ICEntry{}))
+		}
+		for _, c := range cur.Consts {
+			if c.Kind != bytecode.ConstString {
+				continue
+			}
+			if _, ok := seen[c.Str]; !ok {
+				seen[c.Str] = struct{}{}
+				if len(c.Str) > maxShortStringLen {
+					total += arenaAllocSize(int64(luaStringHeaderSize)) + int64(len(c.Str))
+				} else {
+					total += arenaAllocSize(int64(luaStringHeaderSize) + int64(len(c.Str)))
+				}
+			}
+		}
+		for _, sub := range cur.Protos {
+			total += walk(sub)
+		}
+		return total
+	}
+	return walk(p)
+}
+
+func (s *State) bindProtoWithCaches(p *bytecode.Proto, longStrs map[string]*LuaString, srcCharges map[string]*protoSharedCharge, fixed bool) (*ArenaProto, *boundProto, error) {
 	if srcCharges == nil && len(p.Protos) > 0 {
 		srcCharges = make(map[string]*protoSharedCharge, 1)
 	}
@@ -1762,7 +1829,26 @@ func (s *State) bindProtoWithCaches(p *bytecode.Proto, longStrs map[string]*LuaS
 				consts[i] = FloatValue(c.Float)
 			case bytecode.ConstString:
 				var ls *LuaString
-				if len(c.Str) > maxShortStringLen && longStrs != nil {
+				if fixed && len(c.Str) > maxShortStringLen {
+					// Match PUC-Rio Lua 5.5.1 lundump.c:loadStringN (fixed == 1):
+					// long string constants in fixed-buffer binary chunks stay external
+					// (32B header only in GCCount, zero payload copy into GC heap).
+					if longStrs != nil {
+						if cached, ok := longStrs[c.Str]; ok {
+							ls = cached
+						}
+					}
+					if ls == nil {
+						var eerr error
+						ls, eerr = s.allocFixedExtString(c.Str)
+						if eerr != nil {
+							return nil, nil, eerr
+						}
+						if longStrs != nil {
+							longStrs[c.Str] = ls
+						}
+					}
+				} else if len(c.Str) > maxShortStringLen && longStrs != nil {
 					if cached, ok := longStrs[c.Str]; ok {
 						ls = cached
 					} else {
@@ -1779,14 +1865,20 @@ func (s *State) bindProtoWithCaches(p *bytecode.Proto, longStrs map[string]*LuaS
 
 	var ics []ICEntry
 	if OptimizeEnabled && p.ICCount > 0 {
-		icref, icerr := s.arena.AllocZeroed(int(p.ICCount) * int(unsafe.Sizeof(ICEntry{})))
-		if icerr != nil {
-			return nil, nil, icerr
+		if fixed {
+			// Fixed-buffer binary chunk ("B"): keep optional inline cache off Lua GC Arena
+			// so collectgarbage("count") reflects only the minimal fixed-buffer load footprint.
+			ics = make([]ICEntry, p.ICCount)
+		} else {
+			icref, icerr := s.arena.AllocZeroed(int(p.ICCount) * int(unsafe.Sizeof(ICEntry{})))
+			if icerr != nil {
+				return nil, nil, icerr
+			}
+			s.collector.AddDebt(int64(s.arena.SlotSize(icref)))
+			ap.icRef = icref
+			ap.nIC = uint32(p.ICCount)
+			ics = arena.SliceFast[ICEntry](s.arena, icref, 0, int(p.ICCount))
 		}
-		s.collector.AddDebt(int64(s.arena.SlotSize(icref)))
-		ap.icRef = icref
-		ap.nIC = uint32(p.ICCount)
-		ics = arena.SliceFast[ICEntry](s.arena, icref, 0, int(p.ICCount))
 	}
 
 	var subs []arena.ObjRef
@@ -1800,7 +1892,7 @@ func (s *State) bindProtoWithCaches(p *bytecode.Proto, longStrs map[string]*LuaS
 		ap.nSub = uint32(len(p.Protos))
 		subs = arena.SliceFast[arena.ObjRef](s.arena, sref, 0, len(p.Protos))
 		for i, sub := range p.Protos {
-			subAP, _, berr := s.bindProtoWithCaches(sub, longStrs, srcCharges)
+			subAP, _, berr := s.bindProtoWithCaches(sub, longStrs, srcCharges, fixed)
 			if berr != nil {
 				return nil, nil, berr
 			}
@@ -1808,41 +1900,69 @@ func (s *State) bindProtoWithCaches(p *bytecode.Proto, longStrs map[string]*LuaS
 		}
 	}
 
-	goBytes := protoOwnGoBytes(p)
 	var sc *protoSharedCharge
 	var newSrcBytes int64
 	if len(p.Source) > 0 {
 		if srcCharges == nil {
-			goBytes += int64(len(p.Source))
+			newSrcBytes = int64(len(p.Source))
 		} else if existing, ok := srcCharges[p.Source]; ok {
 			existing.refs++
 			sc = existing
 		} else {
 			newSrcBytes = int64(len(p.Source))
-			sc = &protoSharedCharge{bytes: newSrcBytes, refs: 1}
+			sc = &protoSharedCharge{bytes: newSrcBytes, refs: 1, ext: fixed}
 			srcCharges[p.Source] = sc
 		}
 	}
+	var goBytes, extGoBytes int64
+	if fixed {
+		// Fixed-buffer binary chunk ("B"): keep all owned decoded Go storage (Proto, Source,
+		// and off-Arena ICs) persistently charged in extStrBytes so SetMemoryLimit/AllocHook
+		// enforces cumulative retention while GCCount reflects only the minimal Arena footprint.
+		extGoBytes = protoOwnGoBytes(p) + int64(len(ics))*int64(unsafe.Sizeof(ICEntry{}))
+		if sc == nil {
+			extGoBytes += newSrcBytes
+		}
+	} else {
+		goBytes = protoOwnGoBytes(p)
+		if sc == nil {
+			goBytes += newSrcBytes
+		}
+	}
 	bp := &boundProto{
-		proto:     p,
-		insns:     codeOf(p.Code),
-		consts:    consts,
-		icSlots:   p.ICSlot,
-		ic:        ics,
-		sub:       subs,
-		arenaRef:  ref,
-		goBytes:   goBytes,
-		numParams: p.NumParams,
-		maxStack:  p.MaxStackSize,
-		isVararg:  p.IsVararg(),
-		srcCharge: sc,
+		proto:      p,
+		insns:      codeOf(p.Code),
+		consts:     consts,
+		icSlots:    p.ICSlot,
+		ic:         ics,
+		sub:        subs,
+		arenaRef:   ref,
+		goBytes:    goBytes,
+		extGoBytes: extGoBytes,
+		numParams:  p.NumParams,
+		maxStack:   p.MaxStackSize,
+		isVararg:   p.IsVararg(),
+		srcCharge:  sc,
 	}
 	idx := s.allocProtoSlot(bp)
 	bp.protoIdx = idx
 	ap.protoIdx = idx
-	totalCharge := goBytes + newSrcBytes
-	s.extraMemBytes += totalCharge
-	s.collector.AddDebt(totalCharge)
+	if fixed {
+		extTotal := extGoBytes
+		if sc != nil {
+			extTotal += newSrcBytes
+		}
+		if extTotal > 0 {
+			s.extStrBytes += extTotal
+		}
+	} else {
+		totalCharge := goBytes
+		if sc != nil {
+			totalCharge += newSrcBytes
+		}
+		s.extraMemBytes += totalCharge
+		s.collector.AddDebt(totalCharge)
+	}
 	return ap, bp, nil
 }
 
@@ -1966,13 +2086,25 @@ func (s *State) allocClosure(ap *ArenaProto, bp *boundProto, nUpvals int) (*Clos
 
 // Load instantiates an immutable verified *bytecode.Proto as a top-level Closure with _ENV as upvalue 0.
 func (s *State) Load(p *bytecode.Proto) (*Closure, error) {
+	return s.loadProto(p, false)
+}
+
+func (s *State) loadProto(p *bytecode.Proto, fixed bool) (*Closure, error) {
 	if s.memCtrl {
-		chunkBytes := loadPreflightBytes(p, OptimizeEnabled)
+		var chunkBytes int64
+		if fixed {
+			chunkBytes = arenaAllocSize(int64(unsafe.Sizeof(Closure{}))) +
+				arenaAllocSize(int64(len(p.Upvalues))*int64(unsafe.Sizeof(arena.ObjRef(0)))) +
+				int64(len(p.Upvalues))*arenaAllocSize(int64(unsafe.Sizeof(Upvalue{}))) +
+				fixedProtoTreeBytes(p, OptimizeEnabled)
+		} else {
+			chunkBytes = loadPreflightBytes(p, OptimizeEnabled)
+		}
 		if err := s.checkMem(chunkBytes); err != nil {
 			return nil, err
 		}
 	}
-	ap, bp, err := s.bindProtoWithCache(p, make(map[string]*LuaString))
+	ap, bp, err := s.bindProtoWithCache(p, make(map[string]*LuaString), fixed)
 	if err != nil {
 		return nil, err
 	}

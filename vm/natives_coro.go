@@ -300,9 +300,25 @@ func (s *State) resumeCoroutine(co *Thread, args []Value) (bool, []Value, error)
 	return true, res, nil
 }
 
+func (s *State) setCoroCompletedStatus(co *Thread) {
+	if s.isMainThread(co) {
+		co.status = ThreadOK
+	} else {
+		co.status = ThreadDead
+	}
+}
+
 func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
-	if co == s.cur() || co.closing {
+	if co.closing {
 		return false, []Value{StringValue(s.intern.Intern("cannot resume non-suspended coroutine"))}, nil
+	}
+	if co == s.cur() {
+		// Resuming an active running thread is forbidden; only an idle or suspended
+		// main thread resumed directly from Go (s.nesting == 0) may be resumed as a
+		// coroutine (matching PUC-Rio ldo.c:lua_resume(mainth, NULL, ...)).
+		if s.nesting > 0 || (co.status != ThreadSuspended && (co.status != ThreadOK || co.nframe > 0)) {
+			return false, []Value{StringValue(s.intern.Intern("cannot resume non-suspended coroutine"))}, nil
+		}
 	}
 	if co.status == ThreadDead {
 		return false, []Value{StringValue(s.intern.Intern("cannot resume dead coroutine"))}, nil
@@ -311,6 +327,9 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		return false, []Value{StringValue(s.intern.Intern("cannot resume non-suspended coroutine"))}, nil
 	}
 	parent := s.cur()
+	if parent == co {
+		parent = nil
+	}
 	parentCCalls := 0
 	if parent != nil {
 		parentCCalls = int(parent.cCallFrames)
@@ -324,18 +343,28 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		}
 	}
 
-	parentStatus := parent.status
-	parent.status = ThreadNormal
-	co.setCallerThread(s, parent)
+	var parentStatus ThreadStatus
+	if parent != nil {
+		parentStatus = parent.status
+		parent.status = ThreadNormal
+		co.setCallerThread(s, parent)
+	}
+	savedNNY := co.nny
+	if s.isMainThread(co) {
+		co.nny = 0
+	}
 	co.errKind = ErrOK
 	s.setCur(co)
 	inc := 1 + parentCCalls
 	s.nesting += inc
 	defer func() {
 		s.nesting -= inc
-		co.setCallerThread(s, nil)
-		s.setCur(parent)
-		parent.status = parentStatus
+		co.nny = savedNNY
+		if parent != nil {
+			co.setCallerThread(s, nil)
+			s.setCur(parent)
+			parent.status = parentStatus
+		}
 	}()
 
 	if co.status == ThreadOK && co.nframe == 0 {
@@ -379,7 +408,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 					goto runCoro
 				}
 				co.closeAllSync(s, 0, closeErr{}, -1)
-				co.status = ThreadDead
+				s.setCoroCompletedStatus(co)
 				nres := co.top
 				if nres <= 0 {
 					co.clearDeadRefs(s)
@@ -416,7 +445,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 				goto runCoro
 			}
 			if callSt == nativeCallPlaced {
-				co.status = ThreadDead
+				s.setCoroCompletedStatus(co)
 				nres := co.top
 				if nres <= 0 {
 					co.clearDeadRefs(s)
@@ -427,7 +456,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 				co.clearDeadRefs(s)
 				return true, out, nil
 			}
-			co.status = ThreadDead
+			s.setCoroCompletedStatus(co)
 			if len(res) > 0 && slicesOverlapValues(res, co.stackSlice(s.arena)) {
 				cp := make([]Value, len(res))
 				copy(cp, res)
@@ -549,7 +578,7 @@ runCoro:
 		return s.failCoroDead(co, err)
 	}
 	co.closeAllSync(s, 0, closeErr{}, -1)
-	co.status = ThreadDead
+	s.setCoroCompletedStatus(co)
 	nres := co.top
 	if nres <= 0 {
 		co.clearDeadRefs(s)

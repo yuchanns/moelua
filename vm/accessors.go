@@ -195,6 +195,9 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 		if ud.InStack != 0 {
 			uv := th.findOrCreateUpvalPinned(s, base+int(ud.Idx), ClosureValue(cl))
 			if uv == nil {
+				if merr := s.ConsumeMemErr(); merr != nil {
+					return nil, 0, merr
+				}
 				return nil, 0, s.memError()
 			}
 			upvals[i] = uv.self

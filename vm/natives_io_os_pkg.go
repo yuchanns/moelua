@@ -482,13 +482,25 @@ func (s *State) handleProtectedParserErr(err error) error {
 	return err
 }
 
+func allowBinaryMode(mode string, cancelFn func() error) (allowBin, fixed bool, err error) {
+	hasFixed, err := containsByteWithCancel(mode, 'B', cancelFn)
+	if err != nil {
+		return false, false, err
+	}
+	if hasFixed {
+		return true, true, nil
+	}
+	hasBin, err := containsByteWithCancel(mode, 'b', cancelFn)
+	return hasBin, false, err
+}
+
 func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (Value, error) {
 	chunkName = CutAtNUL(chunkName)
 	mode = CutAtNUL(mode)
 	cancelFn := s.nativeCancelFunc()
 	isBin := len(src) > 0 && src[0] == 0x1b
 	if isBin {
-		allowBin, cerr := containsByteWithCancel(mode, 'b', cancelFn)
+		allowBin, fixed, cerr := allowBinaryMode(mode, cancelFn)
 		if cerr != nil {
 			return NilValue(), cerr
 		}
@@ -499,7 +511,7 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 		if err != nil {
 			return NilValue(), err
 		}
-		cl, err := s.Load(p)
+		cl, err := s.loadProto(p, fixed)
 		if err != nil {
 			return NilValue(), err
 		}
@@ -552,7 +564,7 @@ func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, h
 	mode = CutAtNUL(mode)
 	isBin := len(data) > 0 && data[0] == 0x1b
 	if isBin {
-		allowBin, cerr := containsByteWithCancel(mode, 'b', s.nativeCancelFunc())
+		allowBin, fixed, cerr := allowBinaryMode(mode, s.nativeCancelFunc())
 		if cerr != nil {
 			return NilValue(), cerr
 		}
@@ -563,7 +575,7 @@ func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, h
 		if err != nil {
 			return NilValue(), err
 		}
-		cl, err := s.Load(p)
+		cl, err := s.loadProto(p, fixed)
 		if err != nil {
 			return NilValue(), err
 		}
@@ -659,7 +671,7 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	checkMem := tm.limitFunc(0)
 	cancelFn := s.nativeCancelFunc()
 	if isBin {
-		allowBin, cerr := containsByteWithCancel(mode, 'b', cancelFn)
+		allowBin, fixed, cerr := allowBinaryMode(mode, cancelFn)
 		if cerr != nil {
 			return NilValue(), cerr
 		}
@@ -671,7 +683,7 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 			return NilValue(), uerr
 		}
 		tm.release()
-		cl, lerr := s.Load(p)
+		cl, lerr := s.loadProto(p, fixed)
 		if lerr != nil {
 			return NilValue(), lerr
 		}

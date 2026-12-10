@@ -1337,11 +1337,26 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		}
 		if int(ap.protoIdx) > 0 && int(ap.protoIdx) < len(s.protos) {
 			if bp := s.protos[ap.protoIdx]; bp != nil {
+				if ap.icRef == arena.NullRef {
+					for i := range bp.ic {
+						if bp.ic[i].polyRef != arena.NullRef {
+							a.Free(bp.ic[i].polyRef)
+							bp.ic[i].polyRef = arena.NullRef
+						}
+					}
+				}
 				s.subExtraMem(bp.goBytes)
+				if bp.extGoBytes > 0 {
+					s.subExtStrBytes(bp.extGoBytes)
+				}
 				if bp.srcCharge != nil {
 					bp.srcCharge.refs--
 					if bp.srcCharge.refs == 0 {
-						s.subExtraMem(bp.srcCharge.bytes)
+						if bp.srcCharge.ext {
+							s.subExtStrBytes(bp.srcCharge.bytes)
+						} else {
+							s.subExtraMem(bp.srcCharge.bytes)
+						}
 					}
 					bp.srcCharge = nil
 				}
