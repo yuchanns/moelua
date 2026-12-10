@@ -64,7 +64,7 @@ func TestP1ProtoGoBytesSharedSourceDedup(t *testing.T) {
 		t.Fatalf("Load under 512 KiB headroom failed (quadratic Source accounting?): %v", err)
 	}
 	res, err := s.Call(ClosureValue(cl))
-	if err != nil || len(res) != 2 || res[0].Int() != 60 || res[1].Int() != 60 {
+	if err != nil || len(res) != 2 || res[0].intVal() != 60 || res[1].intVal() != 60 {
 		t.Fatalf("Call failed: res=%v err=%v", res, err)
 	}
 }
@@ -91,8 +91,8 @@ func TestP1WeakTableDeadKeyStringCollection(t *testing.T) {
 			local after1 = collectgarbage("count")
 			return after1 - base, next(eph) == nil
 		`)
-		if len(res) != 2 || res[0].Float() > 64 || res[1].IsFalsy() {
-			t.Fatalf("ephemeron dead-key string survived 1st GC cycle: deltaKB=%.2f empty=%v", res[0].Float(), res[1])
+		if len(res) != 2 || res[0].floatVal() > 64 || res[1].isFalsy() {
+			t.Fatalf("ephemeron dead-key string survived 1st GC cycle: deltaKB=%.2f empty=%v", res[0].floatVal(), res[1])
 		}
 	})
 
@@ -123,11 +123,11 @@ func TestP1WeakTableDeadKeyStringCollection(t *testing.T) {
 			local after1 = collectgarbage("count")
 			return after1 - base, aw["liveK"], aw[1], aw[resurrected]
 		`)
-		if len(res) != 4 || res[0].Float() > 64 ||
+		if len(res) != 4 || res[0].floatVal() > 64 ||
 			s.StringOf(s.asString(res[1])) != "liveV" ||
 			s.StringOf(s.asString(res[2])) != "liveArr" ||
 			s.StringOf(s.asString(res[3])) != "survives-resurrection" {
-			t.Fatalf("all-weak behavior unexpected: deltaKB=%.2f res=%v", res[0].Float(), res)
+			t.Fatalf("all-weak behavior unexpected: deltaKB=%.2f res=%v", res[0].floatVal(), res)
 		}
 	})
 }
@@ -150,7 +150,7 @@ func TestP1GCMarkedUnitAlignmentWithArena(t *testing.T) {
 	allocBytes := s.arena.AllocBytes()
 	var sumAux int64
 	if keep := s.GetGlobal("KEEP_ARR"); keep.IsTable() {
-		sumAux += s.gcAuxBytes(s.arena, keep.Ref())
+		sumAux += s.gcAuxBytes(s.arena, keep.ref())
 	}
 	if sumAux > allocBytes {
 		t.Fatalf("gcAuxBytes (%d) exceeded arena.AllocBytes (%d)", sumAux, allocBytes)
@@ -158,7 +158,7 @@ func TestP1GCMarkedUnitAlignmentWithArena(t *testing.T) {
 	// In OptimizeEnabled mode, an unused lazy arrHint table has arrRef == NullRef and must report 0 Arena aux bytes.
 	if OptimizeEnabled {
 		if keep := s.GetGlobal("KEEP_ARR"); keep.IsTable() {
-			if got := s.gcAuxBytes(s.arena, keep.Ref()); got != 0 {
+			if got := s.gcAuxBytes(s.arena, keep.ref()); got != 0 {
 				t.Fatalf("unused arrHint table reported non-Arena gcAuxBytes=%d, want 0", got)
 			}
 		}
@@ -190,13 +190,13 @@ func TestP1FinalizerDeferredOnCStackLimit(t *testing.T) {
 	s.CollectFull()
 	s.nesting = savedCCalls
 
-	if got := s.GetGlobal("FIN_COUNT").Int(); got != 0 {
+	if got := s.GetGlobal("FIN_COUNT").intVal(); got != 0 {
 		t.Fatalf("expected finalizer deferred at nesting=%d, got FIN_COUNT=%d", maxNesting-2, got)
 	}
 
 	// Once C stack unwinds, the queued finalizer must still run!
 	s.CollectFull()
-	if got := s.GetGlobal("FIN_COUNT").Int(); got != 1 {
+	if got := s.GetGlobal("FIN_COUNT").intVal(); got != 1 {
 		t.Fatalf("deferred finalizer was permanently dropped: got FIN_COUNT=%d, want 1", got)
 	}
 }
@@ -261,7 +261,7 @@ func TestP1TemplateCloneNoPolyICLeak(t *testing.T) {
 	}
 	// Cloned function must still execute accurately after IC reset.
 	res := runLuaP1(t, cloned, "=use_cloned", `return GET_X({ x = 42 })`)
-	if len(res) != 1 || res[0].Int() != 42 {
+	if len(res) != 1 || res[0].intVal() != 42 {
 		t.Fatalf("cloned GET_X failed: %v", res)
 	}
 }
@@ -417,7 +417,7 @@ func TestP1ToStringAndStringOpsNoPreCloneOOM(t *testing.T) {
 		collectgarbage("collect")
 		return #BIG_STR
 	`)
-	if len(res) != 1 || res[0].Int() != 128*1024 {
+	if len(res) != 1 || res[0].intVal() != 128*1024 {
 		t.Fatalf("setup failed: %v", res)
 	}
 
@@ -581,7 +581,7 @@ func TestP1ArenaNativeWithUpvalsIsCollectableInWeakTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TryAllocNative: %v", err)
 	}
-	an := arena.AsSmall[ArenaNative](s.arena, fnVal.Ref())
+	an := arena.AsSmall[ArenaNative](s.arena, fnVal.ref())
 	if !an.isCollectable() {
 		t.Fatalf("expected ArenaNative with upvals to have natFlagCollectable set")
 	}
@@ -647,7 +647,7 @@ func TestP1FinalizerDeferredWhenStackOrFramesCannotGrowUnderMemLimit(t *testing.
 		s.CollectFull()
 
 		mt.nframe = savedNframe
-		if got := s.GetGlobal("FIN_RAN").Int(); got != 0 {
+		if got := s.GetGlobal("FIN_RAN").intVal(); got != 0 {
 			t.Fatalf("expected finalizer deferred when frames cannot grow under memLimit, got FIN_RAN=%d", got)
 		}
 		if warnBuf.Len() != 0 {
@@ -657,7 +657,7 @@ func TestP1FinalizerDeferredWhenStackOrFramesCannotGrowUnderMemLimit(t *testing.
 		// Relax limit: deferred finalizer must still be in tobefnz and run cleanly.
 		s.SetMemoryLimit(0)
 		s.CollectFull()
-		if got := s.GetGlobal("FIN_RAN").Int(); got != 1 {
+		if got := s.GetGlobal("FIN_RAN").intVal(); got != 1 {
 			t.Fatalf("expected deferred finalizer to run after relaxing memLimit, got FIN_RAN=%d", got)
 		}
 		if warnBuf.Len() != 0 {
@@ -697,7 +697,7 @@ func TestP1FinalizerDeferredWhenStackOrFramesCannotGrowUnderMemLimit(t *testing.
 		s.CollectFull()
 
 		mt.top = savedTop
-		if got := s.GetGlobal("FIN_RAN").Int(); got != 0 {
+		if got := s.GetGlobal("FIN_RAN").intVal(); got != 0 {
 			t.Fatalf("expected finalizer deferred when stack cannot grow under memLimit, got FIN_RAN=%d", got)
 		}
 		if warnBuf.Len() != 0 {
@@ -706,7 +706,7 @@ func TestP1FinalizerDeferredWhenStackOrFramesCannotGrowUnderMemLimit(t *testing.
 
 		s.SetMemoryLimit(0)
 		s.CollectFull()
-		if got := s.GetGlobal("FIN_RAN").Int(); got != 1 {
+		if got := s.GetGlobal("FIN_RAN").intVal(); got != 1 {
 			t.Fatalf("expected deferred finalizer to run after relaxing memLimit, got FIN_RAN=%d", got)
 		}
 		if warnBuf.Len() != 0 {
@@ -751,7 +751,7 @@ func TestP1LongString64BitLenAndTableCaps(t *testing.T) {
 				end
 				return last1, last2, last3
 			`)
-			if len(res) != 3 || res[0].Int() != fakeLen || res[1].Int() != fakeLen || res[2].Int() != fakeLen {
+			if len(res) != 3 || res[0].intVal() != fakeLen || res[1].intVal() != fakeLen || res[2].intVal() != fakeLen {
 				t.Fatalf("jit=%v got %v, want (%d, %d, %d)", jitOn, res, fakeLen, fakeLen, fakeLen)
 			}
 		}

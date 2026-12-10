@@ -31,12 +31,13 @@ func TestLayer2YieldContAndCallCont(t *testing.T) {
 	s.SetGlobal("yield_add", s.NativeValue(&vm.NativeFunc{
 		Name: "yield_add",
 		Fn: func(st *vm.State, args []vm.Value) ([]vm.Value, error) {
-			base := args[0].Int()
+			base, _ := args[0].Int()
 			return st.YieldCont([]vm.Value{vm.IntValue(base * 10)}, func(_ *vm.State, status vm.ErrorKind, rargs []vm.Value) ([]vm.Value, error) {
 				if status != vm.ErrYield {
 					t.Errorf("YieldCont status = %v, want ErrYield", status)
 				}
-				return []vm.Value{vm.IntValue(base + rargs[0].Int())}, nil
+				r0, _ := rargs[0].Int()
+				return []vm.Value{vm.IntValue(base + r0)}, nil
 			})
 		},
 	}))
@@ -52,7 +53,8 @@ func TestLayer2YieldContAndCallCont(t *testing.T) {
 				if status != vm.ErrYield {
 					t.Errorf("CallCont status = %v, want ErrYield", status)
 				}
-				return []vm.Value{vm.IntValue(rargs[0].Int() + 100)}, nil
+				r0, _ := rargs[0].Int()
+				return []vm.Value{vm.IntValue(r0 + 100)}, nil
 			})
 		},
 	}))
@@ -317,7 +319,7 @@ func TestLayer2HostDebugAPI(t *testing.T) {
 				t.Fatal("GetLocal(1, 1) returned false")
 			}
 			inspectedLocal = nm
-			inspectedVal = val.Int()
+			inspectedVal, _ = val.Int()
 			if setNm, sok := st.SetLocal(nil, 1, 1, vm.IntValue(777)); !sok || setNm != nm {
 				t.Fatalf("SetLocal(1, 1) = (%q, %v), want (%q, true)", setNm, sok, nm)
 			}
@@ -333,7 +335,10 @@ func TestLayer2HostDebugAPI(t *testing.T) {
 		local r = target(123)
 		return r
 	`)
-	if len(res) != 1 || res[0].Int() != 777 {
+	if len(res) != 1 {
+		t.Fatalf("SetLocal mutation not observed: got %v, want [777]", res)
+	}
+	if rv, ok := res[0].Int(); !ok || rv != 777 {
 		t.Fatalf("SetLocal mutation not observed: got %v, want [777]", res)
 	}
 	if inspectedName != "target" || inspectedLocal != "alpha" || inspectedVal != 123 || inspectedDepth < 3 {
@@ -359,7 +364,7 @@ func TestLayer2HostDebugAPI(t *testing.T) {
 		t.Fatalf("GetFuncParam(f1, 2) = (%q, %v), want (\"p2\", true)", pname, ok)
 	}
 	un, uv, ok := s.GetUpvalue(f1, 1)
-	if !ok || un != "x" || uv.Int() != 10 {
+	if uvInt, uok := uv.Int(); !ok || un != "x" || !uok || uvInt != 10 {
 		t.Fatalf("GetUpvalue(f1, 1) = (%q, %v, %v)", un, uv, ok)
 	}
 	if un2, ok2 := s.SetUpvalue(f1, 1, vm.IntValue(55)); !ok2 || un2 != "x" {
@@ -380,7 +385,10 @@ func TestLayer2HostDebugAPI(t *testing.T) {
 	// Run full GC cycle after UpvalueJoin to exercise write barrier integrity.
 	s.GCCollect()
 	rAfter, err := s.Call(f1)
-	if err != nil || len(rAfter) != 1 || rAfter[0].Int() != 20 {
+	if err != nil || len(rAfter) != 1 {
+		t.Fatalf("f1() after UpvalueJoin+GC = (%v, %v), want [20]", rAfter, err)
+	}
+	if rv, ok := rAfter[0].Int(); !ok || rv != 20 {
 		t.Fatalf("f1() after UpvalueJoin+GC = (%v, %v), want [20]", rAfter, err)
 	}
 
@@ -866,8 +874,10 @@ func TestLayer2FastFnToClose(t *testing.T) {
 		Name: "regular_tbc_slot",
 		Fn: func(st *vm.State, args []vm.Value) ([]vm.Value, error) {
 			slot := 1
-			if len(args) >= 2 && args[1].IsInt() {
-				slot = int(args[1].Int())
+			if len(args) >= 2 {
+				if iv, ok := args[1].Int(); ok {
+					slot = int(iv)
+				}
 			}
 			return nil, st.ToClose(slot, args[0])
 		},
@@ -878,8 +888,10 @@ func TestLayer2FastFnToClose(t *testing.T) {
 		Name: "fast_tbc_slot",
 		FastFn: func(st *vm.State, args []vm.Value) (vm.Value, error) {
 			slot := 1
-			if len(args) >= 2 && args[1].IsInt() {
-				slot = int(args[1].Int())
+			if len(args) >= 2 {
+				if iv, ok := args[1].Int(); ok {
+					slot = int(iv)
+				}
 			}
 			return vm.NilValue(), st.ToClose(slot, args[0])
 		},

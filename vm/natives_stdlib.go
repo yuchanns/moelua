@@ -110,7 +110,7 @@ func nativeStringFind(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	plain := len(args) >= 4 && !args[3].IsFalsy()
+	plain := len(args) >= 4 && !args[3].isFalsy()
 	start, end, caps, found, err := luastdlib.FindWithCancel(str, pat, int(initInt), plain, s.nativeCancelFunc())
 	if err != nil {
 		return nil, err
@@ -309,7 +309,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 					return "", false, gerr
 				}
 			}
-			if val.IsFalsy() {
+			if val.isFalsy() {
 				return "", false, nil
 			}
 			if val.IsString() || val.IsNumber() {
@@ -353,7 +353,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 			if cerr != nil {
 				return "", false, cerr
 			}
-			if len(res) == 0 || res[0].IsFalsy() {
+			if len(res) == 0 || res[0].isFalsy() {
 				return "", false, nil
 			}
 			if res[0].IsString() || res[0].IsNumber() {
@@ -1072,8 +1072,8 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 				if err != nil {
 					return nil, err
 				}
-			case v.IsInt():
-				n := v.Int()
+			case v.isInt():
+				n := v.intVal()
 				if n == math.MinInt64 {
 					if _, err := b.WriteString("0x8000000000000000"); err != nil {
 						return nil, err
@@ -1084,7 +1084,7 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 					}
 				}
 			case v.IsFloat():
-				f := v.Float()
+				f := v.floatVal()
 				switch {
 				case math.IsInf(f, 1):
 					if _, err := b.WriteString("1e9999"); err != nil {
@@ -1232,7 +1232,7 @@ func nativeUTF8Codepoint(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	pose := luastdlib.UPosrelat(rawJ, len(str))
-	lax := len(args) >= 4 && !args[3].IsFalsy()
+	lax := len(args) >= 4 && !args[3].isFalsy()
 	if err := s.ArgCheck(posi >= 1, 2, "out of bounds"); err != nil {
 		return nil, err
 	}
@@ -1308,7 +1308,7 @@ func nativeUTF8Len(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	lax := len(args) >= 4 && !args[3].IsFalsy()
+	lax := len(args) >= 4 && !args[3].isFalsy()
 	posi := luastdlib.UPosrelat(i, len(str))
 	posj := luastdlib.UPosrelat(j, len(str))
 	if err := s.ArgCheck(1 <= posi && posi-1 <= int64(len(str)), 2, "initial position out of bounds"); err != nil {
@@ -1371,7 +1371,7 @@ func nativeUTF8Codes(s *State, args []Value) ([]Value, error) {
 	if err := s.ArgCheck(len(str) == 0 || !luastdlib.IsUTF8Cont(str[0]), 1, "invalid UTF-8 code"); err != nil {
 		return nil, err
 	}
-	lax := len(args) >= 2 && !args[1].IsFalsy()
+	lax := len(args) >= 2 && !args[1].isFalsy()
 	var strVal Value
 	if args[0].IsString() {
 		strVal = args[0]
@@ -1422,10 +1422,10 @@ func nativeUTF8Offset(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeStringDump(s *State, args []Value) ([]Value, error) {
-	if err := s.ArgCheck(len(args) > 0 && args[0].IsClosure(), 1, "Lua function expected"); err != nil {
+	if err := s.ArgCheck(len(args) > 0 && args[0].isClosure(), 1, "Lua function expected"); err != nil {
 		return nil, err
 	}
-	strip := len(args) >= 2 && !args[1].IsFalsy()
+	strip := len(args) >= 2 && !args[1].isFalsy()
 	p := s.boundProtoOf(s.asClosure(args[0])).proto
 	if err := s.checkPreCancel(); err != nil {
 		return nil, err

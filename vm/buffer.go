@@ -22,7 +22,15 @@ type Buffer struct {
 	n          int    // active length in inline when heap == nil
 	cancelWork int
 	closed     bool
+	hostPanic  bool
 	inline     [luaLBufferSize]byte
+}
+
+func (b *Buffer) notifyErr(err error) error {
+	if err == nil || !b.hostPanic {
+		return err
+	}
+	return b.s.NotifyAtPanic(err)
 }
 
 // NewBuffer creates a streaming Buffer on s. If an initial size > 0 is given,
@@ -30,10 +38,11 @@ type Buffer struct {
 func (s *State) NewBuffer(size ...int) (*Buffer, error) {
 	b := new(Buffer)
 	b.init(s)
+	b.hostPanic = true
 	if len(size) > 0 && size[0] > 0 {
 		if err := b.ensure(size[0]); err != nil {
 			b.Close()
-			return nil, err
+			return nil, s.NotifyAtPanic(err)
 		}
 	}
 	return b, nil
@@ -46,6 +55,7 @@ func (b *Buffer) init(s *State) {
 	b.n = 0
 	b.cancelWork = 0
 	b.closed = false
+	b.hostPanic = false
 }
 
 func (b *Buffer) hasCancel() bool {
@@ -143,7 +153,7 @@ func tryMakeBytes(length, capacity int) (out []byte, ok bool) {
 // slice of length n backed by the buffer. Call CommitSize(written) after writing.
 func (b *Buffer) PrepSize(n int) ([]byte, error) {
 	if err := b.ensure(n); err != nil {
-		return nil, err
+		return nil, b.notifyErr(err)
 	}
 	if b.heap == nil {
 		return b.inline[b.n : b.n+n], nil
@@ -176,12 +186,16 @@ func (b *Buffer) Write(p []byte) (int, error) {
 			return len(p), nil
 		}
 		if err := b.ensure(len(p)); err != nil {
-			return 0, err
+			return 0, b.notifyErr(err)
 		}
 		b.heap = append(b.heap, p...)
 		return len(p), nil
 	}
-	return b.writeBytesChunked(p)
+	n, err := b.writeBytesChunked(p)
+	if err != nil {
+		err = b.notifyErr(err)
+	}
+	return n, err
 }
 
 func (b *Buffer) writeBytesChunked(p []byte) (int, error) {
@@ -230,7 +244,7 @@ func (b *Buffer) WriteByte(c byte) error {
 		return b.accountCancel(1)
 	}
 	if err := b.ensure(1); err != nil {
-		return err
+		return b.notifyErr(err)
 	}
 	b.heap = append(b.heap, c)
 	return b.accountCancel(1)
@@ -247,12 +261,16 @@ func (b *Buffer) WriteString(str string) (int, error) {
 			return len(str), nil
 		}
 		if err := b.ensure(len(str)); err != nil {
-			return 0, err
+			return 0, b.notifyErr(err)
 		}
 		b.heap = append(b.heap, str...)
 		return len(str), nil
 	}
-	return b.writeStringChunked(str)
+	n, err := b.writeStringChunked(str)
+	if err != nil {
+		err = b.notifyErr(err)
+	}
+	return n, err
 }
 
 func (b *Buffer) writeStringChunked(str string) (int, error) {
@@ -306,7 +324,7 @@ func (b *Buffer) AddValue(v Value) error {
 			b.s.PinTemp(v)
 			defer b.s.UnpinTemp(mark)
 			if err := b.ensure(total); err != nil {
-				return err
+				return b.notifyErr(err)
 			}
 			// Re-fetch string bytes after ensure in case emergency GC moved/compacted Arena.
 			b.heap = append(b.heap, b.s.strOf(v)...)
@@ -329,7 +347,7 @@ func (b *Buffer) AddValue(v Value) error {
 				b.n += copy(b.inline[b.n:], b.s.strOf(v)[off:off+n])
 			} else {
 				if err := b.ensure(n); err != nil {
-					return err
+					return b.notifyErr(err)
 				}
 				b.heap = append(b.heap, b.s.strOf(v)[off:off+n]...)
 			}
@@ -465,7 +483,7 @@ func (b *Buffer) Result() (Value, error) {
 		b.tm.release()
 		ls, err := b.s.TryInternBytes(b.inline[:n])
 		if err != nil {
-			return NilValue(), err
+			return NilValue(), b.notifyErr(err)
 		}
 		return StringValue(ls), nil
 	}
@@ -473,7 +491,11 @@ func (b *Buffer) Result() (Value, error) {
 	b.heap = nil
 	b.closed = true
 	b.tm.release()
-	return b.s.tryBufferBytes(raw)
+	v, err := b.s.tryBufferBytes(raw)
+	if err != nil {
+		return NilValue(), b.notifyErr(err)
+	}
+	return v, nil
 }
 
 // ResultSize commits n bytes written into the last PrepSize slice and finalizes the

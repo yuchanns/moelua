@@ -122,14 +122,14 @@ func TestExternalStringsLifecycleAndTemplate(t *testing.T) {
 					t.Fatalf("RawSet must not release external string, got %d", rel.Load())
 				}
 				internV := StringValue(s.Intern("norm_short_ext_key"))
-				if got := tbl.RawGet(s, internV); !got.IsInt() || got.Int() != 42 {
+				if got := tbl.RawGet(s, internV); !got.isInt() || got.intVal() != 42 {
 					t.Fatalf("dict=%v t['same'] = %v, want 42", dictMode, got)
 				}
-				if got := tbl.RawGet(s, extV); !got.IsInt() || got.Int() != 42 {
+				if got := tbl.RawGet(s, extV); !got.isInt() || got.intVal() != 42 {
 					t.Fatalf("dict=%v t[ext_short] = %v, want 42", dictMode, got)
 				}
 				nk, nv, err := tbl.Next(s, NilValue())
-				if err != nil || !nk.IsString() || !nv.IsInt() || nv.Int() != 42 {
+				if err != nil || !nk.IsString() || !nv.isInt() || nv.intVal() != 42 {
 					t.Fatalf("dict=%v next(t) = (%v, %v, %v)", dictMode, nk, nv, err)
 				}
 				if !s.AsString(nk).IsShort() || s.AsString(nk).IsExternal() {
@@ -148,7 +148,7 @@ func TestExternalStringsLifecycleAndTemplate(t *testing.T) {
 				if rel.Load() != 1 {
 					t.Fatalf("dict=%v expected extV released on GC while table retains normalized key, got %d", dictMode, rel.Load())
 				}
-				if got := tbl.RawGet(s, internV); !got.IsInt() || got.Int() != 42 {
+				if got := tbl.RawGet(s, internV); !got.isInt() || got.intVal() != 42 {
 					t.Fatalf("dict=%v table entry lost after extV GC: %v", dictMode, got)
 				}
 
@@ -164,7 +164,7 @@ func TestExternalStringsLifecycleAndTemplate(t *testing.T) {
 					t.Fatal(err)
 				}
 				shortBefore := s.intern.LiveDynamicShort()
-				if got := tbl.RawGet(s, extHit); !got.IsInt() || got.Int() != 42 {
+				if got := tbl.RawGet(s, extHit); !got.isInt() || got.intVal() != 42 {
 					t.Fatalf("dict=%v lookup existing with extHit = %v, want 42", dictMode, got)
 				}
 				if got := tbl.RawGet(s, extMiss); !got.IsNil() {
@@ -227,7 +227,7 @@ func TestExternalStringsLifecycleAndTemplate(t *testing.T) {
 				t.Fatalf("jit=%v LoadChunk: %v", useJIT, err)
 			}
 			res, err := s.Call(cl)
-			if err != nil || len(res) != 1 || res[0].IsFalsy() {
+			if err != nil || len(res) != 1 || res[0].isFalsy() {
 				t.Fatalf("jit=%v Lua short extstr test failed: res=%v err=%v", useJIT, res, err)
 			}
 			if relLua.Load() != 0 {
@@ -628,7 +628,7 @@ func TestConcurrentIndependentStatesPerStateRuntime(t *testing.T) {
 				errs <- err
 				return
 			}
-			if len(res) != 1 || res[0].Int() != int64(200+len(buf)) {
+			if len(res) != 1 || res[0].intVal() != int64(200+len(buf)) {
 				errs <- err
 				return
 			}
@@ -674,7 +674,7 @@ func TestTemplateConcurrentMetaShapeMaps(t *testing.T) {
 					t.Errorf("LoadChunk: %v", err)
 					return
 				}
-				if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].IsFalsy() {
+				if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].isFalsy() {
 					t.Errorf("Call failed: res=%v err=%v", res, err)
 				}
 			}()

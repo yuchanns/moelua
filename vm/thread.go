@@ -664,13 +664,6 @@ func (th *Thread) setUncaughtErr(s *State, err error) {
 	}
 }
 
-func (th *Thread) caller(s *State) *Thread {
-	if th.callerRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Thread](s.arena, th.callerRef)
-}
-
 func (th *Thread) noteStack(end int) {
 	if end > th.highStack {
 		th.highStack = end
@@ -882,13 +875,6 @@ func (th *Thread) finishNativeArgsSlow(s *State, res []Value) []Value {
 	return res
 }
 
-// window returns a *[256]Value view rooted at th.stack[base].
-//
-//go:nocheckptr
-func (th *Thread) window(a *arena.Arena, base int) *[256]Value {
-	return (*[256]Value)(unsafe.Add(a.PtrFast(th.stackRef), base*int(unsafe.Sizeof(Value{}))))
-}
-
 // windowIn returns a *[256]Value view rooted at stack[base] without dereferencing Arena.
 //
 //go:nocheckptr
@@ -989,11 +975,11 @@ func closeUpvalObj(s *State, uv *Upvalue, val Value) {
 	// closed upvalue, ensure GC traverses uv.closed if uv is already Gray or Old!
 	if uv.hdr.IsGray() {
 		uv.hdr.SetBlack()
-		if val.IsGCObject() {
+		if val.isGCObject() {
 			s.collector.BarrierBack(uv.self)
 		}
-	} else if val.IsGCObject() && uv.hdr.IsBlack() {
-		s.collector.Barrier(uv.self, val.Ref())
+	} else if val.isGCObject() && uv.hdr.IsBlack() {
+		s.collector.Barrier(uv.self, val.ref())
 	}
 }
 
@@ -1034,7 +1020,7 @@ func (th *Thread) setLocalSlotValue(s *State, slot int, val Value) {
 // markTBC marks th.stack[idx] as a <close> to-be-closed variable (OP_TBC / OP_TFORPREP).
 func (th *Thread) markTBC(s *State, idx int) error {
 	v := th.stackSlice(s.arena)[idx]
-	if v.IsFalsy() {
+	if v.isFalsy() {
 		return nil // nil and false are ignored for <close>
 	}
 	tm := s.getTMByObj(v, TMClose)
@@ -1096,12 +1082,6 @@ func (th *Thread) hasTBCAtOrAbove(a *arena.Arena, level int) bool {
 		return false
 	}
 	return int(th.tbcSlice(a)[th.tbcLen-1]) >= level
-}
-
-// discardTBCAtOrAbove removes pending <close> entries >= level without executing user Lua
-// __close callbacks (used when unwinding after an uncatchable context/instruction-limit abort).
-func (th *Thread) discardTBCAtOrAbove(s *State, level int) {
-	th.discardTBCAtFrame(s, level, -1)
 }
 
 func (th *Thread) discardTBCAtFrame(s *State, stackLevel, frameLevel int) {
@@ -1208,7 +1188,7 @@ func (th *Thread) closeAllSyncAtFrame(s *State, stackLevel, frameLevel int, in c
 			s.Unref(fallbackErrPin)
 			fallbackErrPin = 0
 		}
-		if v.IsGCObject() {
+		if v.isGCObject() {
 			fallbackErrPin = s.Ref(v)
 		}
 	}
@@ -1239,7 +1219,7 @@ func (th *Thread) closeAllSyncAtFrame(s *State, stackLevel, frameLevel int, in c
 		if !ok {
 			break
 		}
-		if obj.IsFalsy() {
+		if obj.isFalsy() {
 			continue
 		}
 		tm := s.getTMByObj(obj, TMClose)
@@ -1534,11 +1514,26 @@ func (th *Thread) clearUnusedRefs(s *State) {
 }
 
 // Status returns the current ThreadStatus of th.
+// SelfRef returns the thread's Arena ObjRef handle.
+func (th *Thread) SelfRef() uint32 { return uint32(th.self) }
+
 func (th *Thread) Status() ThreadStatus {
 	if th == nil {
 		return ThreadDead
 	}
 	return th.status
+}
+
+// ErrKind returns the Lua 5.5 status/error code of th (matching lua_status):
+// ErrYield when th is suspended, th.errKind when th has an error status, or ErrOK otherwise.
+func (th *Thread) ErrKind() ErrorKind {
+	if th == nil {
+		return ErrOK
+	}
+	if th.status == ThreadSuspended {
+		return ErrYield
+	}
+	return th.errKind
 }
 
 // StatusString returns the Lua 5.5 coroutine.status(co) string.
@@ -1582,8 +1577,4 @@ func errorToLuaValue(s *State, err error) Value {
 		return StringValue(ls)
 	}
 	return StringValue(s.intern.Intern("not enough memory"))
-}
-
-func (th *Thread) FormatStatusError(s *State) error {
-	return fmt.Errorf("%s", s.FormatValue(th.errObj))
 }

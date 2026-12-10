@@ -2,36 +2,16 @@ package vm
 
 import "testing"
 
-func TestStateGenericHostAndUserdataData(t *testing.T) {
-	type hostBox struct{ name string }
+func TestStateGenericUserdataData(t *testing.T) {
 	type udBox struct{ count int }
 
 	var nilState *State
-	if _, ok := nilState.Host[*hostBox](); ok {
-		t.Fatalf("nil State.Host returned ok=true")
-	}
 	if _, ok := nilState.UserdataData[*udBox](nil); ok {
 		t.Fatalf("nil State.UserdataData returned ok=true")
 	}
 
 	s := NewStateWithLibs(LibNone, true)
 	defer s.Close()
-
-	if _, ok := s.Host[*hostBox](); ok {
-		t.Fatalf("unset Host returned ok=true")
-	}
-	h := &hostBox{name: "alpha"}
-	s.SetHost(h)
-	if got, ok := s.Host[*hostBox](); !ok || got != h {
-		t.Fatalf("Host[*hostBox]() = (%v, %v), want (%v, true)", got, ok, h)
-	}
-	if _, ok := s.Host[string](); ok {
-		t.Fatalf("Host[string]() unexpectedly matched *hostBox")
-	}
-	s.SetHost(nil)
-	if _, ok := s.Host[*hostBox](); ok {
-		t.Fatalf("cleared Host returned ok=true")
-	}
 
 	if _, ok := s.UserdataData[*udBox](nil); ok {
 		t.Fatalf("UserdataData(nil) returned ok=true")

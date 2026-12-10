@@ -93,14 +93,14 @@ func makeStrBinArith(tm TM, op string, iop func(int64, int64) (int64, error), fo
 			return strArithTryMT(st, a, b, tm, op)
 		}
 		if !floatOnly && BothInt(n1, n2) {
-			r, err := iop(n1.Int(), n2.Int())
+			r, err := iop(n1.intVal(), n2.intVal())
 			if err != nil {
 				return nil, st.runError(err.Error())
 			}
 			return []Value{IntValue(r)}, nil
 		}
-		f1, _ := n1.ToFloat()
-		f2, _ := n2.ToFloat()
+		f1, _ := n1.toFloat()
+		f2, _ := n2.toFloat()
 		return []Value{FloatValue(fop(f1, f2))}, nil
 	}
 }
@@ -113,10 +113,10 @@ func nativeStrUnm(st *State, args []Value) ([]Value, error) {
 	if !ok {
 		return strArithTryMT(st, a, b, TMUnm, "unm")
 	}
-	if n2.IsInt() {
-		return []Value{IntValue(-n2.Int())}, nil
+	if n2.isInt() {
+		return []Value{IntValue(-n2.intVal())}, nil
 	}
-	return []Value{FloatValue(-n2.Float())}, nil
+	return []Value{FloatValue(-n2.floatVal())}, nil
 }
 
 // initStringArithMetamethods installs Lua 5.4/5.5 string-to-number arithmetic metamethods
@@ -156,7 +156,7 @@ func nativeAssert(s *State, args []Value) ([]Value, error) {
 	if err := s.CheckAny(args, 1); err != nil {
 		return nil, err
 	}
-	if args[0].IsFalsy() {
+	if args[0].isFalsy() {
 		if len(args) == 1 {
 			return nativeError(s, []Value{StringValue(s.intern.Intern("assertion failed!"))})
 		}
@@ -504,7 +504,7 @@ func nativeIPairs(s *State, args []Value) ([]Value, error) {
 // --- math ---
 
 func nativeMathFloor(s *State, args []Value) ([]Value, error) {
-	if len(args) > 0 && args[0].IsInt() {
+	if len(args) > 0 && args[0].isInt() {
 		return []Value{args[0]}, nil
 	}
 	f, err := s.CheckNumber(args, 1)
@@ -519,7 +519,7 @@ func nativeMathFloor(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathCeil(s *State, args []Value) ([]Value, error) {
-	if len(args) > 0 && args[0].IsInt() {
+	if len(args) > 0 && args[0].isInt() {
 		return []Value{args[0]}, nil
 	}
 	f, err := s.CheckNumber(args, 1)
@@ -534,8 +534,8 @@ func nativeMathCeil(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathAbs(s *State, args []Value) ([]Value, error) {
-	if len(args) > 0 && args[0].IsInt() {
-		x := args[0].Int()
+	if len(args) > 0 && args[0].isInt() {
+		x := args[0].intVal()
 		if x < 0 {
 			x = -x
 		}
@@ -626,14 +626,14 @@ func nativeMathLog(s *State, args []Value) ([]Value, error) {
 
 func nativeMathFmod(s *State, args []Value) ([]Value, error) {
 	if len(args) >= 2 && BothInt(args[0], args[1]) {
-		b := args[1].Int()
+		b := args[1].intVal()
 		if err := s.ArgCheck(b != 0, 2, "zero"); err != nil {
 			return nil, err
 		}
 		if b == -1 {
 			return []Value{IntValue(0)}, nil
 		}
-		return []Value{IntValue(args[0].Int() % b)}, nil
+		return []Value{IntValue(args[0].intVal() % b)}, nil
 	}
 	x, err := s.CheckNumber(args, 1)
 	if err != nil {
@@ -647,7 +647,7 @@ func nativeMathFmod(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathModf(s *State, args []Value) ([]Value, error) {
-	if len(args) > 0 && args[0].IsInt() {
+	if len(args) > 0 && args[0].isInt() {
 		return []Value{args[0], FloatValue(0)}, nil
 	}
 	f, err := s.CheckNumber(args, 1)
@@ -738,7 +738,7 @@ func nativeMathToInteger(s *State, args []Value) ([]Value, error) {
 	if err := s.CheckAny(args, 1); err != nil {
 		return nil, err
 	}
-	if i, ok := args[0].ToInt(); ok {
+	if i, ok := args[0].toInt(); ok {
 		return []Value{IntValue(i)}, nil
 	}
 	if args[0].IsString() {
@@ -762,7 +762,7 @@ func nativeMathType(s *State, args []Value) ([]Value, error) {
 	if err := s.CheckAny(args, 1); err != nil {
 		return nil, err
 	}
-	if args[0].IsInt() {
+	if args[0].isInt() {
 		return []Value{StringValue(s.intern.Intern("integer"))}, nil
 	}
 	if args[0].IsFloat() {
@@ -1750,7 +1750,7 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 			if err != nil {
 				return false, err
 			}
-			return !res.IsFalsy(), nil
+			return !res.isFalsy(), nil
 		}
 		return s.lessThan(a, b)
 	}

@@ -1338,39 +1338,6 @@ func (s *State) TryExternalString(buf []byte, release func()) (Value, error) {
 	return StringValue(ls), nil
 }
 
-// TryExternalStringPrecharged transfers ownership of buf (len > 40) whose capacity
-// (precharged bytes) is already accounted, moving it to external string accounting
-// with zero release closure allocation (used by Buffer.Result).
-func (s *State) TryExternalStringPrecharged(buf []byte, precharged int64) (Value, error) {
-	if len(buf) <= maxShortStringLen {
-		ls, err := s.TryInternBytes(buf)
-		if err != nil {
-			return NilValue(), err
-		}
-		return StringValue(ls), nil
-	}
-	if s.memCtrl {
-		if err := s.checkMem(int64(luaStringHeaderSize)); err != nil {
-			return NilValue(), err
-		}
-	}
-	ref, err := s.collector.Alloc(luaStringHeaderSize, gcKindLongStr)
-	if err != nil {
-		return NilValue(), s.memError()
-	}
-	ls := arena.AsSmall[LuaString](s.arena, ref)
-	str := unsafe.String(unsafe.SliceData(buf), len(buf))
-	slot := s.allocExtStr(str, nil, precharged)
-	ls.ID = uint64(slot)
-	setExtStrLen(ls, len(buf))
-	ls.self = ref
-	ls.hdr.Flags |= strFlagExternal
-	if precharged > 0 {
-		s.extStrBytes += precharged
-	}
-	return StringValue(ls), nil
-}
-
 // TryExternalStringReadOnly creates a Lua external string backed by an immutable Go
 // string (matching lua_pushexternalstring: stays external until GC/Close even for <=40B).
 func (s *State) TryExternalStringReadOnly(str string, release func()) (Value, error) {

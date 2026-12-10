@@ -258,7 +258,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		th.inHook = false
 		clearTransfer()
 	}()
-	if hookFn.IsClosure() {
+	if hookFn.isClosure() {
 		s.nesting++
 		defer func() { s.nesting-- }()
 		if cerr := s.checkNesting(s.nesting + int(th.cCallFrames)); cerr != nil {

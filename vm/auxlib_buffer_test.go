@@ -165,7 +165,7 @@ func TestAuxlibCorePrimitivesAndFastCallErrors(t *testing.T) {
 	if err != nil || r1 <= 0 {
 		t.Fatalf("TableRef = (%d, %v)", r1, err)
 	}
-	if got := refTbl.RawGetInt(s, int64(r1)); got.Int() != 123 {
+	if got := refTbl.RawGetInt(s, int64(r1)); got.intVal() != 123 {
 		t.Fatalf("TableRef stored = %v, want 123", got)
 	}
 	s.TableUnref(refTbl, r1)
@@ -180,7 +180,7 @@ func TestAuxlibCorePrimitivesAndFastCallErrors(t *testing.T) {
 	if err := refTbl.RawSetPtr(s, ptr, IntValue(77)); err != nil {
 		t.Fatal(err)
 	}
-	if got := refTbl.RawGetPtr(s, ptr); got.Int() != 77 {
+	if got := refTbl.RawGetPtr(s, ptr); got.intVal() != 77 {
 		t.Fatalf("RawGetPtr = %v, want 77", got)
 	}
 
@@ -196,7 +196,7 @@ func TestAuxlibCorePrimitivesAndFastCallErrors(t *testing.T) {
 
 	// Arith / Compare / Concat / Field / Index / Len
 	sum, err := s.Arith(OpAdd, IntValue(10), IntValue(32))
-	if err != nil || sum.Int() != 42 {
+	if err != nil || sum.intVal() != 42 {
 		t.Fatalf("Arith OpAdd = (%v, %v)", sum, err)
 	}
 	lt, err := s.Compare(CompareLT, IntValue(1), IntValue(2))
@@ -211,7 +211,7 @@ func TestAuxlibCorePrimitivesAndFastCallErrors(t *testing.T) {
 	if err := s.SetField(TableValue(tbl), "k", IntValue(5)); err != nil {
 		t.Fatal(err)
 	}
-	if fv, err := s.Field(TableValue(tbl), "k"); err != nil || fv.Int() != 5 {
+	if fv, err := s.Field(TableValue(tbl), "k"); err != nil || fv.intVal() != 5 {
 		t.Fatalf("Field = (%v, %v)", fv, err)
 	}
 	if err := s.SetIndexInt(TableValue(tbl), 1, StringValue(s.Intern("v1"))); err != nil {
@@ -230,7 +230,7 @@ func TestAuxlibCorePrimitivesAndFastCallErrors(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				cur := st.ClosureUpvalue(1).Int()
+				cur := st.ClosureUpvalue(1).intVal()
 				next := cur + delta
 				if !st.SetClosureUpvalue(1, IntValue(next)) {
 					return nil, st.RaiseError("failed to update closure upvalue")
@@ -280,7 +280,7 @@ func TestAuxlibCorePrimitivesAndFastCallErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, err := s.Call1(fnR); err != nil || v.Int() != 42 {
+	if v, err := s.Call1(fnR); err != nil || v.intVal() != 42 {
 		t.Fatalf("LoadReader result = (%v, %v), want 42", v, err)
 	}
 	var dumped bytes.Buffer
@@ -291,7 +291,7 @@ func TestAuxlibCorePrimitivesAndFastCallErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, err := s.Call1(fnB); err != nil || v.Int() != 42 {
+	if v, err := s.Call1(fnB); err != nil || v.intVal() != 42 {
 		t.Fatalf("LoadBytes binary result = (%v, %v), want 42", v, err)
 	}
 
@@ -384,16 +384,16 @@ func TestAuxlibCodexLayer3Regressions(t *testing.T) {
 		if _, err := s.Compare(CompareLE, aLT, bLT); err == nil || !strings.Contains(s.FormatError(err), "attempt to compare two table values") {
 			t.Fatalf("Compare(CompareLE) with only __lt = %v, want comparison error", err)
 		}
-		if got := s.GetGlobal("lt_calls").Int(); got != 0 {
+		if got := s.GetGlobal("lt_calls").intVal(); got != 0 {
 			t.Fatalf("Compare(CompareLE) unexpectedly invoked __lt %d times", got)
 		}
 		okLT, err := s.Compare(CompareLT, aLT, bLT)
-		if err != nil || !okLT || s.GetGlobal("lt_calls").Int() != 1 {
-			t.Fatalf("Compare(CompareLT) = (%v, %v, calls=%d), want (true, nil, 1)", okLT, err, s.GetGlobal("lt_calls").Int())
+		if err != nil || !okLT || s.GetGlobal("lt_calls").intVal() != 1 {
+			t.Fatalf("Compare(CompareLT) = (%v, %v, calls=%d), want (true, nil, 1)", okLT, err, s.GetGlobal("lt_calls").intVal())
 		}
 		okLE, err := s.Compare(CompareLE, s.GetGlobal("a_le"), s.GetGlobal("b_le"))
-		if err != nil || !okLE || s.GetGlobal("le_calls").Int() != 1 {
-			t.Fatalf("Compare(CompareLE) with __le = (%v, %v, calls=%d), want (true, nil, 1)", okLE, err, s.GetGlobal("le_calls").Int())
+		if err != nil || !okLE || s.GetGlobal("le_calls").intVal() != 1 {
+			t.Fatalf("Compare(CompareLE) with __le = (%v, %v, calls=%d), want (true, nil, 1)", okLE, err, s.GetGlobal("le_calls").intVal())
 		}
 	})
 
@@ -677,12 +677,12 @@ func TestAuxlibCodexLayer3Regressions(t *testing.T) {
 			Name: "meta_mod",
 			Fn:   func(*State, []Value) ([]Value, error) { return []Value{IntValue(77)}, nil },
 		}, true)
-		if err != nil || vMod.Int() != 77 {
+		if err != nil || vMod.intVal() != 77 {
 			t.Fatalf("RequireLib meta_mod = (%v, %v)", vMod, err)
 		}
-		if s.GetGlobal("loaded_gets").Int() != 1 || s.GetGlobal("loaded_sets").Int() != 1 || s.GetGlobal("g_sets").Int() != 1 {
+		if s.GetGlobal("loaded_gets").intVal() != 1 || s.GetGlobal("loaded_sets").intVal() != 1 || s.GetGlobal("g_sets").intVal() != 1 {
 			t.Fatalf("expected metamethods invoked (gets=%d sets=%d gsets=%d)",
-				s.GetGlobal("loaded_gets").Int(), s.GetGlobal("loaded_sets").Int(), s.GetGlobal("g_sets").Int())
+				s.GetGlobal("loaded_gets").intVal(), s.GetGlobal("loaded_sets").intVal(), s.GetGlobal("g_sets").intVal())
 		}
 
 		// Pre-root loader.upvals before GetSubTable allocates _LOADED under emergency GC.

@@ -6,6 +6,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -321,19 +322,26 @@ func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool
 			lMessage(progName, "'arg' is not a table")
 			return false
 		}
-		n, lerr := c.s.TableLen(argVal)
+		n64, lerr := c.s.LenInt(argVal)
 		if lerr != nil {
 			lMessage(progName, c.s.FormatError(lerr))
 			return false
 		}
-		if n > 1_000_000 {
-			lMessage(progName, "too many arguments to script")
+		// Match lua.c:254-256 (pushargs): luaL_checkstack(L, n + 3, "too many arguments to script"),
+		// guarding int overflow before calling CheckStackMsg.
+		if n64 < int64(math.MinInt) || n64 > int64(math.MaxInt)-3 {
+			lMessage(progName, "stack overflow (too many arguments to script)")
+			return false
+		}
+		n := int(n64)
+		if err := c.s.CheckStackMsg(n+3, "too many arguments to script"); err != nil {
+			lMessage(progName, c.s.FormatError(err))
 			return false
 		}
 		if n > 0 {
 			argTbl := c.s.AsTable(argVal)
 			args = make([]vm.Value, n)
-			for i := int64(1); i <= n; i++ {
+			for i := int64(1); i <= n64; i++ {
 				args[i-1] = argTbl.RawGetInt(c.s, i)
 			}
 		}

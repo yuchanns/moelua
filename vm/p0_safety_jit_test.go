@@ -56,7 +56,7 @@ func TestP0Tier2JITUpvalStackIdx32BitLoad(t *testing.T) {
 		end
 		return total
 	`)
-	if len(res) != 1 || res[0].Int() != 2080 {
+	if len(res) != 1 || res[0].intVal() != 2080 {
 		t.Fatalf("Tier-2 open upvalue load failed: got %v, want 2080", res)
 	}
 }
@@ -82,7 +82,7 @@ func TestP0JITMemoryBudgetBoundedCacheAndDisableRelease(t *testing.T) {
 			for i = 1, 200 do sum = sum + i end
 			return sum
 		`)
-		if len(res) != 1 || res[0].Int() != 20100 {
+		if len(res) != 1 || res[0].intVal() != 20100 {
 			t.Fatalf("unexpected result: %v", res)
 		}
 		if s.jit.trackedBytes() <= 0 || s.jit.liveFuncs <= 0 {
@@ -127,7 +127,7 @@ func TestP0JITMemoryBudgetBoundedCacheAndDisableRelease(t *testing.T) {
 			end
 			return sum
 		`)
-		if len(res) != 1 || res[0].Int() != 1275 {
+		if len(res) != 1 || res[0].intVal() != 1275 {
 			t.Fatalf("mid-execution SetJITEnabled(false) failed: %v", res)
 		}
 		if s.JITEnabled() || s.jit.trackedBytes() != 0 {
@@ -155,7 +155,7 @@ func TestP0JITMemoryBudgetBoundedCacheAndDisableRelease(t *testing.T) {
 			return total
 		`)
 		want := int64(3 * (150 * 151 / 2))
-		if len(res) != 1 || res[0].Int() != want {
+		if len(res) != 1 || res[0].intVal() != want {
 			t.Fatalf("unexpected total: got %v want %d", res, want)
 		}
 		if s.jit.trackedBytes() > limit {
@@ -194,10 +194,10 @@ func TestP0JITMemoryBudgetBoundedCacheAndDisableRelease(t *testing.T) {
 			}
 			kept.RawSetInt(s, int64(i), ClosureValue(cl))
 			r, err := s.Call(ClosureValue(cl))
-			if err != nil || len(r) != 1 || r[0].Int() != int64(2*i) {
+			if err != nil || len(r) != 1 || r[0].intVal() != int64(2*i) {
 				t.Fatalf("proto %d failed: %v %v", i, r, err)
 			}
-			sum += r[0].Int()
+			sum += r[0].intVal()
 		}
 		if sum != 2*(300*301/2) {
 			t.Fatalf("unexpected sum %d", sum)

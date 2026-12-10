@@ -128,7 +128,10 @@ func TestPhase2LoadLoopNoProtoCacheLeak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load loop failed: %v", err)
 	}
-	if len(res) != 1 || res[0].Int() != 3000*3001/2 {
+	if len(res) != 1 {
+		t.Fatalf("unexpected sum: %v", res)
+	}
+	if sum, ok := res[0].Int(); !ok || sum != 3000*3001/2 {
 		t.Fatalf("unexpected sum: %v", res)
 	}
 	s.CollectFull()
@@ -552,7 +555,7 @@ func TestPhase2FrozenTemplateIsolationAndParallelRace(t *testing.T) {
 					s.Close()
 					return
 				}
-				if len(res) != 2 || res[0].Int() != 30 || s.StringOf(s.AsString(res[1])) != "HELLO" {
+				if r0, ok := res[0].Int(); len(res) != 2 || !ok || r0 != 30 || s.StringOf(s.AsString(res[1])) != "HELLO" {
 					errs <- fmt.Errorf("g=%d unexpected res: %v", id, res)
 					s.Close()
 					return

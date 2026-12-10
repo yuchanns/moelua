@@ -64,7 +64,7 @@ func TestP0DeadThreadOpenUpvalueResurrection(t *testing.T) {
 			local p, n = fn()
 			return p, n
 		`)
-		if len(res) != 2 || !res[0].IsString() || s.strOf(res[0]) != "ephemeron-ok" || res[1].Int() != 42 {
+		if len(res) != 2 || !res[0].IsString() || s.strOf(res[0]) != "ephemeron-ok" || res[1].intVal() != 42 {
 			t.Fatalf("unexpected ephemeron upvalue result: %v", res)
 		}
 	})
@@ -104,7 +104,7 @@ func TestP0DeadThreadOpenUpvalueResurrection(t *testing.T) {
 			local p, n = resurrected()
 			return p, n
 		`)
-		if len(res) != 2 || !res[0].IsString() || s.strOf(res[0]) != "finalizer-ok" || res[1].Int() != 99 {
+		if len(res) != 2 || !res[0].IsString() || s.strOf(res[0]) != "finalizer-ok" || res[1].intVal() != 99 {
 			t.Fatalf("unexpected finalizer upvalue result: %v", res)
 		}
 	})
@@ -165,7 +165,7 @@ func TestP0FastCallReturnTopAndStaleRegisters(t *testing.T) {
 				return r1, r2, r3, closed
 			`)
 			if len(res) != 4 || s.strOf(res[0]) != "a" || s.strOf(res[1]) != "b" ||
-				s.strOf(res[2]) != "a" || res[3].Int() != 1 {
+				s.strOf(res[2]) != "a" || res[3].intVal() != 1 {
 				t.Fatalf("unexpected result: %v", res)
 			}
 		})
@@ -217,8 +217,8 @@ func TestP0FastCallReturnTopAndStaleRegisters(t *testing.T) {
 				local r1, x, y, z, w1, w2, w3 = driver()
 				return r1, w1, w2, w3, weak[4] == nil, weak[5] == nil
 			`)
-			if len(res) != 6 || res[0].Int() != 99 || res[1].IsFalsy() || res[2].IsFalsy() || res[3].IsFalsy() ||
-				res[4].IsFalsy() || res[5].IsFalsy() {
+			if len(res) != 6 || res[0].intVal() != 99 || res[1].isFalsy() || res[2].isFalsy() || res[3].isFalsy() ||
+				res[4].isFalsy() || res[5].isFalsy() {
 				t.Fatalf("stale registers retained dead objects: %v", res)
 			}
 		})
@@ -277,7 +277,7 @@ func TestP0FastCallReturnTopAndStaleRegisters(t *testing.T) {
 			}
 			if len(vals) != 4 || s.strOf(vals[0]) != "live-a" ||
 				s.strOf(vals[1]) != "live-b" || s.strOf(vals[2]) != "live-c" ||
-				vals[3].Int() != 1275 {
+				vals[3].intVal() != 1275 {
 				t.Fatalf("locals corrupted after hook-yield GC: %v", vals)
 			}
 			break
@@ -321,7 +321,7 @@ func TestP0RequireNumberAndEmergencyGCPinning(t *testing.T) {
 			return m1.name, m1.extra, calls
 		`)
 		if len(res) != 3 || s.strOf(res[0]) != "987654" ||
-			s.strOf(res[1]) != "extra-tag" || res[2].Int() != 1 {
+			s.strOf(res[1]) != "extra-tag" || res[2].intVal() != 1 {
 			t.Fatalf("require(number) failed: %v", res)
 		}
 	})
@@ -526,11 +526,11 @@ func TestP0VerifyBackwardGotoOPCloseMaxStack(t *testing.T) {
 	defer s.Close()
 	s.OpenLibs(LibAll)
 	res1 := runLuaP0(t, s, "=goto_const_run", src)
-	if len(res1) != 4 || res1[0].Int() != 1 || res1[1].Int() != 2 || res1[2].Int() != 3 || res1[3].Int() != 42 {
+	if len(res1) != 4 || res1[0].intVal() != 1 || res1[1].intVal() != 2 || res1[2].intVal() != 3 || res1[3].intVal() != 42 {
 		t.Fatalf("goto_const_run = %v", res1)
 	}
 	res2 := runLuaP0(t, s, "=goto_global_run", srcGlobal)
-	if len(res2) != 2 || res2[0].Int() != 10 || res2[1].Int() != 20 {
+	if len(res2) != 2 || res2[0].intVal() != 10 || res2[1].intVal() != 20 {
 		t.Fatalf("goto_global_run = %v", res2)
 	}
 

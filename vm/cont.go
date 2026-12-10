@@ -27,11 +27,12 @@ func (s *State) IsYieldable() bool {
 // CheckStack ensures the active thread has at least extra free stack slots above top
 // (matching lua_checkstack). Returns false if extra < 0, exceeds LUAI_MAXSTACK, or OOM.
 func (s *State) CheckStack(extra int) bool {
-	if extra < 0 {
-		return false
-	}
-	th := s.cur()
-	if th == nil {
+	return s.CheckStackOn(s.cur(), extra)
+}
+
+// CheckStackOn ensures th has at least extra free stack slots above top.
+func (s *State) CheckStackOn(th *Thread, extra int) bool {
+	if extra < 0 || th == nil {
 		return false
 	}
 	limit := maxStackSlots
@@ -130,6 +131,9 @@ func (s *State) YieldCont(results []Value, k ContFunc) ([]Value, error) {
 // return (nil, err). Upon resume completion, k(s, ErrYield, results) is invoked.
 func (s *State) CallCont(fn Value, args []Value, k ContFunc) ([]Value, error) {
 	res, _, _, err := s.callContInternal(fn, NilValue(), false, args, k)
+	if err != nil {
+		err = s.materializeLuaError(err)
+	}
 	return res, err
 }
 
@@ -148,9 +152,7 @@ func (s *State) PCallCont(fn Value, errHandler Value, args []Value, k ContFunc) 
 	}
 	if status != ErrOK {
 		le := &LuaError{Val: errObj, Kind: status}
-		if s.nesting == 0 {
-			_ = s.materializeLuaError(le)
-		}
+		_ = s.materializeLuaError(le)
 		return nil, le
 	}
 	return res, nil
@@ -334,7 +336,7 @@ func (s *State) callContInternal(fn, msgh Value, protected bool, args []Value, k
 		return nil, ErrYield, NilValue(), errYieldSentinel
 	}
 
-	if fn.IsClosure() {
+	if fn.isClosure() {
 		cl := s.asClosure(fn)
 		if err := th.pushLuaFrame(s, cl, callSlot, len(callArgs), -1); err != nil {
 			if protected {
@@ -776,7 +778,7 @@ func (s *State) finishNativeContReturn(th *Thread, entryDepth int) (bool, error)
 // ToClose marks val as a to-be-closed (<close>) variable owned by the active Go frame
 // at logical slot index slot (matching lua_toclose). Falsy values (nil/false) are ignored.
 func (s *State) ToClose(slot int, val Value) error {
-	if val.IsFalsy() {
+	if val.isFalsy() {
 		return nil
 	}
 	if s.getTMByObj(val, TMClose).IsNil() {
@@ -786,11 +788,12 @@ func (s *State) ToClose(slot int, val Value) error {
 		if slot > 0 {
 			vname = "(C temporary)"
 		}
-		ls, err := s.TryIntern(fmt.Sprintf("variable '%s' got a non-closable value", vname))
+		msg := fmt.Sprintf("variable '%s' got a non-closable value", vname)
+		ls, err := s.TryIntern(msg)
 		if err != nil {
 			return err
 		}
-		return &LuaError{Val: StringValue(ls), Kind: ErrRun}
+		return &LuaError{Val: StringValue(ls), Kind: ErrRun, msg: msg, hasMsg: true}
 	}
 	th := s.cur()
 	frameIdx := 0
@@ -817,7 +820,7 @@ func (s *State) ToClose(slot int, val Value) error {
 // CloseValue invokes val's __close metamethod once (passing (val) when errVal is none/nil,
 // or (val, errVal) otherwise). Falsy val is a no-op returning nil.
 func (s *State) CloseValue(val Value, errVal Value) error {
-	if val.IsFalsy() {
+	if val.isFalsy() {
 		return nil
 	}
 	tm := s.getTMByObj(val, TMClose)
@@ -863,7 +866,7 @@ func (s *State) CloseSlot(minSlot int) error {
 		}
 		th.nativeTBCLen--
 		buf[th.nativeTBCLen] = nativeTBCEntry{}
-		if top.val.IsFalsy() {
+		if top.val.isFalsy() {
 			continue
 		}
 		var closeArg Value
@@ -936,7 +939,7 @@ func (s *State) runError(msg string) error {
 	if err != nil {
 		return err
 	}
-	return &LuaError{Val: StringValue(ls), Kind: ErrRun}
+	return &LuaError{Val: StringValue(ls), Kind: ErrRun, msg: msg, hasMsg: true}
 }
 
 // runErrorf formats a luaG_runerror message.
@@ -955,7 +958,7 @@ func (s *State) auxError(msg string) error {
 	if err != nil {
 		return err
 	}
-	return &LuaError{Val: StringValue(ls), Kind: ErrRun}
+	return &LuaError{Val: StringValue(ls), Kind: ErrRun, msg: msg, hasMsg: true}
 }
 
 // auxErrorf formats a luaL_error message.

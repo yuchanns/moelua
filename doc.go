@@ -1,24 +1,18 @@
-// Package moelua provides a zero-CGo, zero-dependency Lua 5.5.1 compiler,
-// bytecode loader/verifier, Plan 9 direct-threaded virtual machine, optional
-// opt-in ARM64/AMD64 native JIT (WithJIT), and per-State noscan Arena with a
-// PUC-Rio Lua 5.5.1 incremental and generational garbage collector.
+// Package moelua embeds a pure-Go Lua 5.5.1 virtual machine in Go 1.27 applications.
 //
-// Build with -tags moeluanojit to omit the native JIT backend, or
-// -tags "purego moeluanojit" for a 100% pure-Go build with zero assembly.
+// Each *State is an isolated, lock-free, single-goroutine Lua 5.5.1 runtime with a
+// noscan per-State Arena and incremental/generational garbage collector. For high-concurrency
+// multi-worker embedding, compile scripts once into an immutable *Chunk (Compile /
+// CompileReader / LoadChunk) or snapshot preconfigured libraries into an immutable *Template
+// (NewTemplate) and call (*Template).NewState concurrently from any number of goroutines.
 //
-// # Concurrency and Templates
-//
-// Each *State is strictly single-goroutine (matching PUC-Rio Lua's lua_State)
-// and lock-free. Compiled *Chunk values and preconfigured *Template snapshots
-// (created via NewTemplate) are immutable and safe to share concurrently across
-// goroutines to spawn isolated States in microseconds.
-//
-// # Standard Library Control and Sandboxing
-//
-// By default New opens the complete Lua 5.5.1 standard library (LibAll).
-// Embedders can open a restricted subset via WithLibs (for example
-// WithLibs(LibSafe | LibPackageSafe) combined with WithFS and WithPreload for
-// an in-memory sandboxed require), register lazy standard libraries via
-// WithPreloadLibs / PreloadLibs, or eagerly register custom host modules via
-// RequireLib.
+// The package exposes idiomatic Go 1.27 equivalents of the complete PUC-Rio Lua 5.5.1
+// lua.h, lauxlib.h, and lualib.h host API:
+//   - Value-type Table (with iter.Seq2 All/Seq), Thread, and GC-root Handle;
+//   - Zero-allocation single-return GoFunc1 / NewFunc1 / RegisterFunc1 / Call1 fast paths;
+//   - Generic *State methods (Extra[T], Userdata[T], TestUserdata[T], CheckUserdata[T]);
+//   - Full external strings (ExternalString / ExternalStringReadOnly), streaming Buffer,
+//     yieldable continuations (YieldCont / CallCont / PCallCont), frame-scoped <close>
+//     slots (ToClose / CloseSlot), all 10 GC operations & 6 parameters, debug/upvalue
+//     inspection, HostHook, AllocHook, WarnFunc, AtPanic, and cooperative cancellation.
 package moelua

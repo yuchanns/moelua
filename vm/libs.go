@@ -148,7 +148,7 @@ func (s *State) OpenLibs(mask LibMask) {
 }
 
 func (s *State) pinRuntime(v Value) int {
-	if !v.IsGCObject() {
+	if !v.isGCObject() {
 		return 0
 	}
 	return s.Ref(v)
@@ -178,7 +178,7 @@ func (s *State) openStdTableLib(bit LibMask, name string, initFn func() *Table) 
 	}
 	var val Value
 	fromLoaded := false
-	if existing := s.lookupLoadedLib(name); !existing.IsFalsy() {
+	if existing := s.lookupLoadedLib(name); !existing.isFalsy() {
 		val = existing
 		fromLoaded = true
 	} else {
@@ -416,7 +416,7 @@ func (s *State) isNoEnv() bool {
 	if !ok {
 		return false
 	}
-	return !reg.RawGetStr(s, key).IsFalsy()
+	return !reg.RawGetStr(s, key).isFalsy()
 }
 
 // syncLoadedLib records an opened stdlib in registry._LOADED (creating _LOADED on demand,
@@ -479,7 +479,7 @@ func (s *State) RequireLib(name string, loader *NativeFunc, global bool) (Value,
 	if err != nil {
 		return NilValue(), err
 	}
-	if mod.IsFalsy() {
+	if mod.isFalsy() {
 		nameLS, err := s.TryIntern(name)
 		if err != nil {
 			return NilValue(), err

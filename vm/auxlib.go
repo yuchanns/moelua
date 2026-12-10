@@ -145,7 +145,7 @@ func (s *State) RaiseError(msg string) error {
 	if err != nil {
 		return err
 	}
-	return &LuaError{Val: StringValue(ls), Kind: ErrRun}
+	return &LuaError{Val: StringValue(ls), Kind: ErrRun, msg: msg, hasMsg: true}
 }
 
 // RaiseValue raises an arbitrary Lua Value as a runtime error (matching lua_error).
@@ -153,7 +153,7 @@ func (s *State) RaiseValue(val Value) error {
 	if val.IsNone() {
 		val = NilValue()
 	}
-	return &LuaError{Val: val, Kind: ErrRun}
+	return s.materializeLuaError(&LuaError{Val: val, Kind: ErrRun})
 }
 
 // ArgError formats a Lua 5.5.1 bad-argument error, resolving the callee name from the
@@ -254,10 +254,10 @@ func (s *State) strToNum(str string) (iv int64, fv float64, isInt bool, ok bool,
 // polling execution controls when parsing long numeral strings.
 func (s *State) coerceFloat(v Value) (float64, bool, error) {
 	if v.IsFloat() {
-		return v.Float(), true, nil
+		return v.floatVal(), true, nil
 	}
-	if v.IsInt() {
-		return float64(v.Int()), true, nil
+	if v.isInt() {
+		return float64(v.intVal()), true, nil
 	}
 	if v.IsString() {
 		iv, fv, isInt, ok, err := s.strToNum(s.strOf(v))
@@ -278,11 +278,11 @@ func (s *State) coerceFloat(v Value) (float64, bool, error) {
 // coerceInt converts an int, exact-integer float, or numeric string Value to int64
 // (matching lua_tointegerx), polling execution controls when parsing long numeral strings.
 func (s *State) coerceInt(v Value) (int64, bool, error) {
-	if v.IsInt() {
-		return v.Int(), true, nil
+	if v.isInt() {
+		return v.intVal(), true, nil
 	}
 	if v.IsFloat() {
-		i, ok := FloatToIntExact(v.Float())
+		i, ok := FloatToIntExact(v.floatVal())
 		return i, ok, nil
 	}
 	if v.IsString() {
@@ -305,11 +305,11 @@ func (s *State) coerceInt(v Value) (int64, bool, error) {
 // coerceIntKind is like coerceInt, also reporting whether v was a numeric value/string
 // without an exact integer representation.
 func (s *State) coerceIntKind(v Value) (val int64, ok bool, nonIntNum bool, err error) {
-	if v.IsInt() {
-		return v.Int(), true, false, nil
+	if v.isInt() {
+		return v.intVal(), true, false, nil
 	}
 	if v.IsFloat() {
-		i, iok := FloatToIntExact(v.Float())
+		i, iok := FloatToIntExact(v.floatVal())
 		return i, iok, !iok, nil
 	}
 	if v.IsString() {
@@ -612,7 +612,7 @@ func (s *State) ToStringMeta(v Value) (Value, error) {
 			kind = s.strOf(nm)
 		}
 		var addr string
-		if v.IsLightUD() {
+		if v.isLightUD() {
 			addr = v.formatLightUDAddr()
 		} else {
 			addr = fmt.Sprintf("0x%x", s.valueAddr(v))
@@ -757,7 +757,7 @@ func (s *State) ExecResult(err error) ([]Value, error) {
 		return []Value{TrueValue(), StringValue(s.intern.Intern("exit")), IntValue(0)}, nil
 	}
 	var ee *exec.ExitError
-	if errors.As(err, &ee) {
+	if errors.As(err, &ee) && ee.ProcessState != nil {
 		kind, code := execExitInfo(ee)
 		return []Value{NilValue(), StringValue(s.intern.Intern(kind)), IntValue(code)}, nil
 	}
@@ -782,7 +782,7 @@ func (s *State) TableRef(t *Table, v Value) (int, error) {
 	head := t.RawGetInt(s, 1)
 	var ref int
 	if head.IsNumber() {
-		if iv, ok := head.ToInt(); ok {
+		if iv, ok := head.toInt(); ok {
 			ref = int(iv)
 		}
 	} else {
@@ -1079,7 +1079,7 @@ func toInt64Arg(a any) int64 {
 	case float32:
 		return int64(v)
 	case Value:
-		if n, ok := v.ToInt(); ok {
+		if n, ok := v.toInt(); ok {
 			return n
 		}
 		return 0
@@ -1124,7 +1124,7 @@ func toFloat64Arg(a any) float64 {
 	case uint64:
 		return float64(v)
 	case Value:
-		if f, ok := v.ToFloat(); ok {
+		if f, ok := v.toFloat(); ok {
 			return f
 		}
 		return 0
@@ -1155,11 +1155,11 @@ func toUintptrArg(s *State, a any) uintptr {
 // FormatNumber formats a numeric Value to its Lua 5.5 string representation
 // (matching lua_numbertocstring). Returns ("", false) for non-numbers.
 func (s *State) FormatNumber(v Value) (string, bool) {
-	if v.IsInt() {
-		return strconv.FormatInt(v.Int(), 10), true
+	if v.isInt() {
+		return strconv.FormatInt(v.intVal(), 10), true
 	}
 	if v.IsFloat() {
-		return FormatFloat(v.Float()), true
+		return FormatFloat(v.floatVal()), true
 	}
 	return "", false
 }
@@ -1183,121 +1183,121 @@ func (s *State) Arith(op ArithOp, a, b Value) (Value, error) {
 	switch op {
 	case OpAdd:
 		if BothInt(a, b) {
-			return IntValue(a.Int() + b.Int()), nil
+			return IntValue(a.intVal() + b.intVal()), nil
 		}
-		if fa, oka := a.ToFloat(); oka {
-			if fb, okb := b.ToFloat(); okb {
+		if fa, oka := a.toFloat(); oka {
+			if fb, okb := b.toFloat(); okb {
 				return FloatValue(fa + fb), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMAdd)
 	case OpSub:
 		if BothInt(a, b) {
-			return IntValue(a.Int() - b.Int()), nil
+			return IntValue(a.intVal() - b.intVal()), nil
 		}
-		if fa, oka := a.ToFloat(); oka {
-			if fb, okb := b.ToFloat(); okb {
+		if fa, oka := a.toFloat(); oka {
+			if fb, okb := b.toFloat(); okb {
 				return FloatValue(fa - fb), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMSub)
 	case OpMul:
 		if BothInt(a, b) {
-			return IntValue(a.Int() * b.Int()), nil
+			return IntValue(a.intVal() * b.intVal()), nil
 		}
-		if fa, oka := a.ToFloat(); oka {
-			if fb, okb := b.ToFloat(); okb {
+		if fa, oka := a.toFloat(); oka {
+			if fb, okb := b.toFloat(); okb {
 				return FloatValue(fa * fb), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMMul)
 	case OpDiv:
-		if fa, oka := a.ToFloat(); oka {
-			if fb, okb := b.ToFloat(); okb {
+		if fa, oka := a.toFloat(); oka {
+			if fb, okb := b.toFloat(); okb {
 				return FloatValue(fa / fb), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMDiv)
 	case OpPow:
-		if fa, oka := a.ToFloat(); oka {
-			if fb, okb := b.ToFloat(); okb {
+		if fa, oka := a.toFloat(); oka {
+			if fb, okb := b.toFloat(); okb {
 				return FloatValue(math.Pow(fa, fb)), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMPow)
 	case OpIDiv:
 		if BothInt(a, b) {
-			q, err := IntDiv(a.Int(), b.Int())
+			q, err := IntDiv(a.intVal(), b.intVal())
 			if err != nil {
 				return NilValue(), s.runError(err.Error())
 			}
 			return IntValue(q), nil
 		}
-		if fa, oka := a.ToFloat(); oka {
-			if fb, okb := b.ToFloat(); okb {
+		if fa, oka := a.toFloat(); oka {
+			if fb, okb := b.toFloat(); okb {
 				return FloatValue(math.Floor(fa / fb)), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMIDiv)
 	case OpMod:
 		if BothInt(a, b) {
-			r, err := IntMod(a.Int(), b.Int())
+			r, err := IntMod(a.intVal(), b.intVal())
 			if err != nil {
 				return NilValue(), s.runError(err.Error())
 			}
 			return IntValue(r), nil
 		}
-		if fa, oka := a.ToFloat(); oka {
-			if fb, okb := b.ToFloat(); okb {
+		if fa, oka := a.toFloat(); oka {
+			if fb, okb := b.toFloat(); okb {
 				return FloatValue(FloatMod(fa, fb)), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMMod)
 	case OpUnm:
-		if a.IsInt() {
-			return IntValue(-a.Int()), nil
+		if a.isInt() {
+			return IntValue(-a.intVal()), nil
 		}
 		if a.IsFloat() {
-			return FloatValue(-a.Float()), nil
+			return FloatValue(-a.floatVal()), nil
 		}
 		return s.tryArithTM(a, a, TMUnm)
 	case OpBAnd:
-		if ia, oka := a.ToInt(); oka {
-			if ib, okb := b.ToInt(); okb {
+		if ia, oka := a.toInt(); oka {
+			if ib, okb := b.toInt(); okb {
 				return IntValue(ia & ib), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMBand)
 	case OpBOr:
-		if ia, oka := a.ToInt(); oka {
-			if ib, okb := b.ToInt(); okb {
+		if ia, oka := a.toInt(); oka {
+			if ib, okb := b.toInt(); okb {
 				return IntValue(ia | ib), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMBor)
 	case OpBXor:
-		if ia, oka := a.ToInt(); oka {
-			if ib, okb := b.ToInt(); okb {
+		if ia, oka := a.toInt(); oka {
+			if ib, okb := b.toInt(); okb {
 				return IntValue(ia ^ ib), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMBxor)
 	case OpShl:
-		if ia, oka := a.ToInt(); oka {
-			if ib, okb := b.ToInt(); okb {
+		if ia, oka := a.toInt(); oka {
+			if ib, okb := b.toInt(); okb {
 				return IntValue(ShiftLeft(ia, ib)), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMShl)
 	case OpShr:
-		if ia, oka := a.ToInt(); oka {
-			if ib, okb := b.ToInt(); okb {
+		if ia, oka := a.toInt(); oka {
+			if ib, okb := b.toInt(); okb {
 				return IntValue(ShiftRight(ia, ib)), nil
 			}
 		}
 		return s.tryArithTM(a, b, TMShr)
 	case OpBNot:
-		if ia, oka := a.ToInt(); oka {
+		if ia, oka := a.toInt(); oka {
 			return IntValue(^ia), nil
 		}
 		return s.tryArithTM(a, a, TMBnot)
@@ -1326,16 +1326,16 @@ func (s *State) lessEqual(a, b Value) (bool, error) {
 		return cmp <= 0, nil
 	}
 	if BothInt(a, b) {
-		return a.Int() <= b.Int(), nil
+		return a.intVal() <= b.intVal(), nil
 	}
 	if BothFloat(a, b) {
-		return a.Float() <= b.Float(), nil
+		return a.floatVal() <= b.floatVal(), nil
 	}
-	if a.IsInt() && b.IsFloat() {
-		return LEIntFloat(a.Int(), b.Float()), nil
+	if a.isInt() && b.IsFloat() {
+		return LEIntFloat(a.intVal(), b.floatVal()), nil
 	}
-	if a.IsFloat() && b.IsInt() {
-		return LEFloatInt(a.Float(), b.Int()), nil
+	if a.IsFloat() && b.isInt() {
+		return LEFloatInt(a.floatVal(), b.intVal()), nil
 	}
 	tm := s.getTMByObj(a, TMLe)
 	if tm.IsNil() {
@@ -1346,7 +1346,7 @@ func (s *State) lessEqual(a, b Value) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		return !res.IsFalsy(), nil
+		return !res.isFalsy(), nil
 	}
 	return false, s.compareError(a, b)
 }
@@ -1579,6 +1579,16 @@ func (t *Table) RawSetPtr(s *State, p unsafe.Pointer, val Value) error {
 	return t.RawSet(s, LightUDValue(p), val)
 }
 
+// RawGetPtrID reads t[lightuserdata(id)] without invoking metamethods (matching lua_rawgetp).
+func (t *Table) RawGetPtrID(s *State, id uintptr) Value {
+	return t.RawGet(s, LightUDAddrValue(id))
+}
+
+// RawSetPtrID sets t[lightuserdata(id)] = val without invoking metamethods (matching lua_rawsetp).
+func (t *Table) RawSetPtrID(s *State, id uintptr, val Value) error {
+	return t.RawSet(s, LightUDAddrValue(id), val)
+}
+
 // ClosureUpvalue reads the 1-based upvalue of the currently executing native C closure
 // (matching lua_upvalueindex(idx)), returning NoneValue() if out of range or not in a native closure.
 func (s *State) ClosureUpvalue(idx int) Value {
@@ -1760,7 +1770,7 @@ func (s *State) LoadFile(path string, mode LoadMode) (Value, error) {
 
 // Dump serializes a Lua closure to Lua 5.5.1 binary bytecode (matching lua_dump).
 func (s *State) Dump(fn Value, strip bool) ([]byte, error) {
-	if !fn.IsClosure() {
+	if !fn.isClosure() {
 		return nil, s.auxError("unable to dump given function")
 	}
 	var buf bytes.Buffer
@@ -1772,7 +1782,7 @@ func (s *State) Dump(fn Value, strip bool) ([]byte, error) {
 
 // DumpTo writes Lua 5.5.1 binary bytecode of a Lua closure to w (matching lua_dump).
 func (s *State) DumpTo(fn Value, w io.Writer, strip bool) error {
-	if !fn.IsClosure() {
+	if !fn.isClosure() {
 		return s.auxError("unable to dump given function")
 	}
 	bp := s.boundProtoOf(s.asClosure(fn))

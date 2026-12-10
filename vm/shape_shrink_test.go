@@ -24,7 +24,7 @@ func TestShapeMapsNilAfterShrink(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := s.Call(cl)
-	if err != nil || len(res) != 1 || res[0].Int() != 6 {
+	if err != nil || len(res) != 1 || res[0].intVal() != 6 {
 		t.Fatalf("res=%v err=%v", res, err)
 	}
 }

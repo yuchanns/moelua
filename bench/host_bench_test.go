@@ -42,7 +42,7 @@ func BenchmarkGoCallLua(b *testing.B) {
 	b.ResetTimer()
 	for i := range b.N {
 		out, err := s.Call(fn, vm.IntValue(int64(i)), vm.IntValue(7))
-		if err != nil || out[0].Int() != int64(i)*3+7 {
+		if iv, ok := out[0].Int(); err != nil || !ok || iv != int64(i)*3+7 {
 			b.Fatalf("unexpected: %v %v", out, err)
 		}
 	}
@@ -63,7 +63,7 @@ func BenchmarkGoCallLua1(b *testing.B) {
 	b.ResetTimer()
 	for i := range b.N {
 		out, err := s.Call1(fn, vm.IntValue(int64(i)), vm.IntValue(7))
-		if err != nil || out.Int() != int64(i)*3+7 {
+		if iv, ok := out.Int(); err != nil || !ok || iv != int64(i)*3+7 {
 			b.Fatalf("unexpected: %v %v", out, err)
 		}
 	}
@@ -84,7 +84,9 @@ end
 	s.SetGlobal("host_add", s.NativeValue(&vm.NativeFunc{
 		Name: "host_add",
 		Fn: func(_ *vm.State, args []vm.Value) ([]vm.Value, error) {
-			return []vm.Value{vm.IntValue(args[0].Int() + args[1].Int())}, nil
+			a, _ := args[0].Int()
+			c, _ := args[1].Int()
+			return []vm.Value{vm.IntValue(a + c)}, nil
 		},
 	}))
 	cl, err := s.Load(proto)
@@ -100,7 +102,7 @@ end
 	b.ResetTimer()
 	for range b.N {
 		out, err := s.Call(fn, vm.IntValue(1000000))
-		if err != nil || out[0].Int() != 500000500000 {
+		if iv, ok := out[0].Int(); err != nil || !ok || iv != 500000500000 {
 			b.Fatalf("unexpected: %v %v", out, err)
 		}
 	}
@@ -121,7 +123,9 @@ end
 	s.SetGlobal("host_add", s.NativeValue(&vm.NativeFunc{
 		Name: "host_add",
 		FastFn: func(_ *vm.State, args []vm.Value) (vm.Value, error) {
-			return vm.IntValue(args[0].Int() + args[1].Int()), nil
+			a, _ := args[0].Int()
+			c, _ := args[1].Int()
+			return vm.IntValue(a + c), nil
 		},
 	}))
 	cl, err := s.Load(proto)
@@ -137,7 +141,7 @@ end
 	b.ResetTimer()
 	for range b.N {
 		out, err := s.Call(fn, vm.IntValue(1000000))
-		if err != nil || out[0].Int() != 500000500000 {
+		if iv, ok := out[0].Int(); err != nil || !ok || iv != 500000500000 {
 			b.Fatalf("unexpected: %v %v", out, err)
 		}
 	}

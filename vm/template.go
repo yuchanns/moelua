@@ -351,7 +351,6 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 	shared := b.intern.FreezeBootstrap()
 	b.arena.CompactSnapshot()
 	b.closeJIT()
-	b.SetHost(nil)
 
 	var immTokens map[uint32][]uint64
 	if b.ext != nil {

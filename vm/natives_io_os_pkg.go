@@ -517,33 +517,21 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 	if !allowText {
 		return NilValue(), fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode)
 	}
-	compFn := s.compileFunc()
-	if compFn == nil {
-		return NilValue(), fmt.Errorf("text compiler not configured")
+	savedNesting := s.nesting
+	defer func() { s.nesting = savedNesting }()
+	opts := []compiler.Option{
+		compiler.SkipFileHeader(stripFileHeader),
+		compiler.WithNestingLimiter(parserNestingLimiter{s: s, th: s.cur()}),
 	}
-	var p *bytecode.Proto
-	var err error
-	if s.compileReaderFunc() != nil {
-		// Default compiler: preserve string fast path while honoring memCtrl, execution controls,
-		// shared LUAI_MAXCCALLS nesting budget, and exact Lua 5.5 file-header stripping policy.
-		savedNesting := s.nesting
-		defer func() { s.nesting = savedNesting }()
-		opts := []compiler.Option{
-			compiler.SkipFileHeader(stripFileHeader),
-			compiler.WithNestingLimiter(parserNestingLimiter{s: s, th: s.cur()}),
-		}
-		if s.memCtrl {
-			opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
-				return s.checkMem(n)
-			}))
-		}
-		if cancelFn != nil {
-			opts = append(opts, compiler.WithCancel(cancelFn))
-		}
-		p, err = compiler.Compile(chunkName, src, opts...)
-	} else {
-		p, err = compFn(chunkName, src)
+	if s.memCtrl {
+		opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
+			return s.checkMem(n)
+		}))
 	}
+	if cancelFn != nil {
+		opts = append(opts, compiler.WithCancel(cancelFn))
+	}
+	p, err := compiler.Compile(chunkName, src, opts...)
 	if err != nil {
 		return NilValue(), err
 	}
@@ -701,38 +689,21 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	if !allowText {
 		return NilValue(), fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode)
 	}
-	compFn := s.compileFunc()
-	if compFn == nil {
-		return NilValue(), fmt.Errorf("text compiler not configured")
+	savedNesting := s.nesting
+	defer func() { s.nesting = savedNesting }()
+	opts := []compiler.Option{
+		compiler.SkipFileHeader(false),
+		compiler.WithNestingLimiter(parserNestingLimiter{s: s, th: s.cur()}),
 	}
-	var p *bytecode.Proto
-	if compReaderFn := s.compileReaderFunc(); compReaderFn != nil {
-		savedNesting := s.nesting
-		defer func() { s.nesting = savedNesting }()
-		opts := []compiler.Option{
-			compiler.SkipFileHeader(false),
-			compiler.WithNestingLimiter(parserNestingLimiter{s: s, th: s.cur()}),
-		}
-		if checkMem != nil {
-			opts = append(opts, compiler.WithMemoryCheck(checkMem))
-		}
-		if cancelFn != nil {
-			opts = append(opts, compiler.WithCancel(cancelFn))
-		}
-		p, err = compReaderFn(chunkName, src, opts...)
-		if err != nil {
-			return NilValue(), err
-		}
-	} else {
-		// Custom host compiler registered via SetCompiler: read bounded stream and delegate.
-		data, rerr := s.readBoundedStream(src)
-		if rerr != nil {
-			return NilValue(), rerr
-		}
-		p, err = compFn(chunkName, string(data))
-		if err != nil {
-			return NilValue(), err
-		}
+	if checkMem != nil {
+		opts = append(opts, compiler.WithMemoryCheck(checkMem))
+	}
+	if cancelFn != nil {
+		opts = append(opts, compiler.WithCancel(cancelFn))
+	}
+	p, err := compiler.CompileReader(chunkName, src, opts...)
+	if err != nil {
+		return NilValue(), err
 	}
 	tm.release()
 	cl, lerr := s.Load(p)
@@ -745,43 +716,6 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 		}
 	}
 	return ClosureValue(cl), nil
-}
-
-func (s *State) readBoundedStream(r io.Reader) ([]byte, error) {
-	var buf bytes.Buffer
-	var readBytes int64
-	var reads int64
-	tm := s.beginTempMem()
-	defer tm.release()
-	cancelFn := s.nativeCancelFunc()
-	var tmp [4096]byte
-	for {
-		n, err := r.Read(tmp[:])
-		reads++
-		if n > 0 {
-			if merr := tm.reserve(readBytes+int64(n), 0); merr != nil {
-				return nil, merr
-			}
-			prevStride := readBytes / 4096
-			buf.Write(tmp[:n])
-			readBytes += int64(n)
-			if cancelFn != nil && (readBytes/4096 > prevStride || (reads&63) == 0) {
-				if cerr := cancelFn(); cerr != nil {
-					return nil, cerr
-				}
-			}
-		} else if cancelFn != nil && (reads&63) == 0 {
-			if cerr := cancelFn(); cerr != nil {
-				return nil, cerr
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			return buf.Bytes(), nil
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
 }
 
 func (s *State) internErrStr(msg string) Value {
@@ -1146,9 +1080,9 @@ func (s *State) initIOLib() *Table {
 		s.fileMetaRef = prevFileMeta
 		return nil
 	}
-	s.stdinRef = stdinUD.Ref()
-	s.stdoutRef = stdoutUD.Ref()
-	s.stderrRef = stderrUD.Ref()
+	s.stdinRef = stdinUD.ref()
+	s.stdoutRef = stdoutUD.ref()
+	s.stderrRef = stderrUD.ref()
 	s.stdinInput = stdinUD
 	return ioTbl
 }
@@ -1871,41 +1805,6 @@ func (s *State) StdinReader() io.Reader {
 	return bytes.NewReader(nil)
 }
 
-// ReadAllStdin reads all remaining bytes from the State's original io.stdin reader
-// so stdin scripts (`moelua -` / piped stdin) consume any bytes buffered by earlier
-// `-e` / `LUA_INIT` stdin reads instead of bypassing them.
-func (s *State) ReadAllStdin() ([]byte, error) {
-	if lf, ok := s.asLuaFile(s.stdinInput); ok && !lf.closed && lf.f != nil {
-		r, err := s.ensureFileReader(lf)
-		if err != nil {
-			return nil, err
-		}
-		if !s.memCtrl {
-			return io.ReadAll(r)
-		}
-		var buf bytes.Buffer
-		tm := s.beginTempMem()
-		defer tm.release()
-		var tmp [4096]byte
-		for {
-			n, err := r.Read(tmp[:])
-			if n > 0 {
-				if merr := tm.reserve(int64(buf.Len()+n), 0); merr != nil {
-					return nil, merr
-				}
-				buf.Write(tmp[:n])
-			}
-			if err == io.EOF {
-				return buf.Bytes(), nil
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	return nil, nil
-}
-
 // ioReadErr wraps an OS-level I/O error (distinct from bad-argument format errors).
 type ioReadErr struct{ err error }
 
@@ -2493,7 +2392,7 @@ func makeLinesIter(s *State, fileVal Value, fmts []Value, autoClose bool) ([]Val
 		Fn: func(s *State, _ []Value) ([]Value, error) {
 			uvs := arena.AsSmall[ArenaNative](s.arena, anRef).upvalsSlice(s.arena)
 			curFileVal := uvs[0]
-			curAutoClose := !uvs[2].IsFalsy()
+			curAutoClose := !uvs[2].isFalsy()
 			curFmts := uvs[3:]
 			lf, ok := s.asLuaFile(curFileVal)
 			if !ok || lf.closed {
@@ -2508,7 +2407,7 @@ func makeLinesIter(s *State, fileVal Value, fmts []Value, autoClose bool) ([]Val
 			if err != nil {
 				return nil, err
 			}
-			if len(res) > 0 && !res[0].IsFalsy() {
+			if len(res) > 0 && !res[0].isFalsy() {
 				return res, nil
 			}
 			if len(res) > 1 && res[1].IsString() {
@@ -2529,7 +2428,7 @@ func makeLinesIter(s *State, fileVal Value, fmts []Value, autoClose bool) ([]Val
 		return nil, err
 	}
 	nf.upvals = nil
-	anRef = iterVal.Ref()
+	anRef = iterVal.ref()
 	if autoClose {
 		return []Value{iterVal, NilValue(), NilValue(), fileVal}, nil
 	}
@@ -2687,7 +2586,7 @@ func nativeOSTime(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	tm := resolveLocalDateTime(year, month, day, hour, min, sec, !isdstVal.IsNil(), !isdstVal.IsFalsy())
+	tm := resolveLocalDateTime(year, month, day, hour, min, sec, !isdstVal.IsNil(), !isdstVal.isFalsy())
 	// Normalize fields back into table per Lua 5.5 loslib.c:setallfields (honoring __newindex).
 	normFields := [9]struct {
 		name string
@@ -3146,7 +3045,7 @@ func nativeOSExit(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	s.flushOpenFiles()
-	if len(args) >= 2 && !args[1].IsFalsy() {
+	if len(args) >= 2 && !args[1].isFalsy() {
 		s.Close()
 	}
 	os.Exit(code)
@@ -3395,7 +3294,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !existing.IsFalsy() {
+	if !existing.isFalsy() {
 		return []Value{existing}, nil
 	}
 	sv, err := s.pkgField("searchers")
@@ -3806,19 +3705,6 @@ func (s *State) AddFS(fsys fs.FS) {
 		return
 	}
 	s.fsSearchers++
-}
-
-// AddSearcher appends a custom module searcher function to package.searchers.
-func (s *State) AddSearcher(fn *NativeFunc) {
-	if fn == nil {
-		return
-	}
-	v, err := s.TryAllocNative(fn)
-	if err != nil {
-		_ = s.ConsumeMemErr()
-		return
-	}
-	_ = s.AddSearcherValue(v)
 }
 
 // AddSearcherValue appends an existing Lua callable value to package.searchers.

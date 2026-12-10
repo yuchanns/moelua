@@ -47,8 +47,8 @@ func (s *State) initCollector() {
 }
 
 func (s *State) markValue(c *arena.Collector, v Value) {
-	if v.IsGCObject() {
-		c.MarkObject(v.Ref())
+	if v.isGCObject() {
+		c.MarkObject(v.ref())
 	}
 }
 
@@ -268,7 +268,7 @@ func (s *State) isWeakCollectable(v Value) bool {
 	case tagTable, tagClosure, tagUserdata, tagThread:
 		return true
 	case tagNative:
-		return arena.AsSmall[ArenaNative](s.arena, v.Ref()).isCollectable()
+		return arena.AsSmall[ArenaNative](s.arena, v.ref()).isCollectable()
 	default:
 		return false
 	}
@@ -277,12 +277,12 @@ func (s *State) isWeakCollectable(v Value) bool {
 func (s *State) isClearedWeak(c *arena.Collector, v Value) bool {
 	if !s.isWeakCollectable(v) {
 		// Strings and non-collectable natives survive weak tables; ensure they are marked!
-		if v.IsGCObject() {
-			c.MarkObject(v.Ref())
+		if v.isGCObject() {
+			c.MarkObject(v.ref())
 		}
 		return false
 	}
-	return c.IsWhite(v.Ref())
+	return c.IsWhite(v.ref())
 }
 
 func (s *State) weakModeOf(t *Table) (weakK, weakV bool) {
@@ -463,7 +463,7 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 				if !v.IsNil() {
 					if !s.isWeakCollectable(v) {
 						s.markValue(c, v)
-					} else if c.IsWhite(v.Ref()) {
+					} else if c.IsWhite(v.ref()) {
 						hasClears = true
 					}
 				}
@@ -475,7 +475,7 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 				if !v.IsNil() {
 					if !s.isWeakCollectable(v) {
 						s.markValue(c, v)
-					} else if c.IsWhite(v.Ref()) {
+					} else if c.IsWhite(v.ref()) {
 						hasClears = true
 					}
 				}
@@ -498,7 +498,7 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 						s.markValue(c, nd.key)
 						if !s.isWeakCollectable(nd.val) {
 							s.markValue(c, nd.val)
-						} else if c.IsWhite(nd.val.Ref()) {
+						} else if c.IsWhite(nd.val.ref()) {
 							hasClears = true
 						}
 					}
@@ -563,12 +563,12 @@ func (s *State) gcTraverseEphemeron(c *arena.Collector, ref arena.ObjRef, dir in
 					hasClears = true
 					// Match lgc.c:553-557: do not eagerly mark non-weak values (e.g. strings)
 					// under an unmarked key so they are collected in the same cycle if the key dies.
-					if !hasWW && nd.val.IsGCObject() && c.IsWhite(nd.val.Ref()) {
+					if !hasWW && nd.val.isGCObject() && c.IsWhite(nd.val.ref()) {
 						hasWW = true
 					}
 				} else {
-					if nd.val.IsGCObject() && c.IsWhite(nd.val.Ref()) {
-						c.MarkObject(nd.val.Ref())
+					if nd.val.isGCObject() && c.IsWhite(nd.val.ref()) {
+						c.MarkObject(nd.val.ref())
 						marked = true
 						// Follow intra-table ephemeron chains directly in O(1) per hop so
 						// hashed key layouts converge in O(N) instead of O(N^2) passes.
@@ -578,10 +578,10 @@ func (s *State) gcTraverseEphemeron(c *arena.Collector, ref arena.ObjRef, dir in
 								break
 							}
 							nextVal := nodes[slot].val
-							if !nextVal.IsGCObject() || !c.IsWhite(nextVal.Ref()) {
+							if !nextVal.isGCObject() || !c.IsWhite(nextVal.ref()) {
 								break
 							}
-							c.MarkObject(nextVal.Ref())
+							c.MarkObject(nextVal.ref())
 							cur = nextVal
 						}
 					}
@@ -623,19 +623,19 @@ func (s *State) gcClearByValues(c *arena.Collector, ref arena.ObjRef) {
 				continue
 			}
 			if s.isWeakCollectable(nd.val) {
-				if c.IsWhite(nd.val.Ref()) {
+				if c.IsWhite(nd.val.ref()) {
 					h.markDead(a, i)
-					if nd.key.IsGCObject() {
+					if nd.key.isGCObject() {
 						t.hdr.Flags |= tblFlagHasDeadKeys
 						s.hasDeadHashKeys = true
 					}
 					cleared = true
 				}
-			} else if nd.val.IsGCObject() {
+			} else if nd.val.isGCObject() {
 				// Mark non-weak value (string/0-upval native) only if its key is not a dead
 				// weak-collectable; resurrected weak keys in all-weak tables are marked in gcClearByKeys.
-				if !(s.isWeakCollectable(nd.key) && c.IsWhite(nd.key.Ref())) {
-					c.MarkObject(nd.val.Ref())
+				if !(s.isWeakCollectable(nd.key) && c.IsWhite(nd.key.ref())) {
+					c.MarkObject(nd.val.ref())
 				}
 			}
 		}
@@ -659,20 +659,20 @@ func (s *State) gcClearByKeys(c *arena.Collector, ref arena.ObjRef) {
 		if nd.state != nodeLive || nd.val.IsNil() {
 			continue
 		}
-		if s.isWeakCollectable(nd.key) && c.IsWhite(nd.key.Ref()) {
+		if s.isWeakCollectable(nd.key) && c.IsWhite(nd.key.ref()) {
 			nd.key = deadKeyValue()
 			nd.val = NilValue()
 			nd.state = nodeDead
 			h.live--
 			h.dictGen++
 			cleared = true
-		} else if !(s.isWeakCollectable(nd.val) && c.IsWhite(nd.val.Ref())) {
+		} else if !(s.isWeakCollectable(nd.val) && c.IsWhite(nd.val.ref())) {
 			// Entry survives both key and value checks: ensure non-weak string/native ends are marked.
-			if !s.isWeakCollectable(nd.key) && nd.key.IsGCObject() {
-				c.MarkObject(nd.key.Ref())
+			if !s.isWeakCollectable(nd.key) && nd.key.isGCObject() {
+				c.MarkObject(nd.key.ref())
 			}
-			if !s.isWeakCollectable(nd.val) && nd.val.IsGCObject() {
-				c.MarkObject(nd.val.Ref())
+			if !s.isWeakCollectable(nd.val) && nd.val.isGCObject() {
+				c.MarkObject(nd.val.ref())
 			}
 		}
 	}
@@ -1019,8 +1019,8 @@ func (s *State) gcPreSweep(c *arena.Collector) {
 			nodes := arena.AsSmall[tableHash](a, t.hashRef).nodesSlice(a)
 			for i := range nodes {
 				nd := &nodes[i]
-				if nd.state == nodeDead && nd.key.IsGCObject() {
-					if c.IsWhite(nd.key.Ref()) {
+				if nd.state == nodeDead && nd.key.isGCObject() {
+					if c.IsWhite(nd.key.ref()) {
 						nd.key = deadKeyValue()
 					} else {
 						tableHasDead = true
@@ -1041,8 +1041,8 @@ func (s *State) gcPreSweep(c *arena.Collector) {
 }
 
 func (s *State) icValAlive(c *arena.Collector, v Value) bool {
-	if v.IsGCObject() {
-		return !c.IsWhite(v.Ref())
+	if v.isGCObject() {
+		return !c.IsWhite(v.ref())
 	}
 	return true
 }
@@ -1438,7 +1438,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 	if tm.IsNil() {
 		return
 	}
-	if !tm.IsClosure() && !tm.IsNative() && s.getTMByObj(tm, TMCall).IsNil() {
+	if !tm.isClosure() && !tm.isNative() && s.getTMByObj(tm, TMCall).IsNil() {
 		s.emitWarning(fmt.Sprintf("error in __gc (attempt to call a %s value (metamethod '__gc'))", s.objTypeName(tm)))
 		return
 	}
@@ -1626,10 +1626,10 @@ func (s *State) PinTempMark() int {
 // GC triggered by a subsequent allocation still traces and recounts it. Immediate non-GC
 // values (nil, bool, int, float, light userdata, frozen strings, static natives) are skipped.
 func (s *State) PinTemp(v Value) {
-	if !v.IsGCObject() {
+	if !v.isGCObject() {
 		return
 	}
-	ref := v.Ref()
+	ref := v.ref()
 	if ref == arena.NullRef {
 		return
 	}

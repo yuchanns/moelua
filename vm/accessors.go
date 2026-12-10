@@ -66,7 +66,7 @@ func (s *State) coroWrapPreallocBytes() int64 {
 // --- Arena GC write barriers ---
 
 func (s *State) barrierTableVal(t *Table, val Value) {
-	if val.IsGCObject() && t.hdr.IsBlack() {
+	if val.isGCObject() && t.hdr.IsBlack() {
 		s.barrierBackRef(t.self)
 	}
 }
@@ -169,8 +169,8 @@ func (s *State) barrierObjRef(parent, child arena.ObjRef) {
 
 func (s *State) setClosedUpvalVal(uv *Upvalue, val Value) {
 	uv.closed = val
-	if val.IsGCObject() && uv.hdr.Mark&arena.MarkBlack != 0 {
-		s.barrierObjRef(uv.self, val.Ref())
+	if val.isGCObject() && uv.hdr.Mark&arena.MarkBlack != 0 {
+		s.barrierObjRef(uv.self, val.ref())
 	}
 }
 
@@ -212,14 +212,14 @@ func (s *State) allocDynNative(nf *NativeFunc) (Value, error) {
 }
 
 func (s *State) nativeUpvalCount(fn Value) int {
-	if fn.IsStaticNative() {
+	if fn.isStaticNative() {
 		nf := lookupStaticNative(fn.staticNativeIdx())
 		if nf == nil {
 			return 0
 		}
 		return max(len(nf.upvals), int(nf.NumUpvals))
 	}
-	if fn.IsDynNative() {
+	if fn.isDynNative() {
 		an := s.asArenaNative(fn)
 		return max(int(an.nUpvals), int(an.numUpvals))
 	}
@@ -227,7 +227,7 @@ func (s *State) nativeUpvalCount(fn Value) int {
 }
 
 func (s *State) nativeUpvalGet(fn Value, idx int) (Value, bool) {
-	if !fn.IsDynNative() {
+	if !fn.isDynNative() {
 		return NilValue(), false
 	}
 	ups := s.asArenaNative(fn).upvalsSlice(s.arena)
@@ -238,7 +238,7 @@ func (s *State) nativeUpvalGet(fn Value, idx int) (Value, bool) {
 }
 
 func (s *State) nativeUpvalSet(fn Value, idx int, val Value) bool {
-	if !fn.IsDynNative() {
+	if !fn.isDynNative() {
 		return false
 	}
 	an := s.asArenaNative(fn)
@@ -247,14 +247,14 @@ func (s *State) nativeUpvalSet(fn Value, idx int, val Value) bool {
 		return false
 	}
 	ups[idx] = val
-	if val.IsGCObject() && an.hdr.IsBlack() {
-		s.collector.Barrier(an.self, val.Ref())
+	if val.isGCObject() && an.hdr.IsBlack() {
+		s.collector.Barrier(an.self, val.ref())
 	}
 	return true
 }
 
 func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
-	if fn.IsDynNative() {
+	if fn.isDynNative() {
 		return s.asArenaNative(fn).upvalID(s, idx)
 	}
 	n := s.nativeUpvalCount(fn)
@@ -367,7 +367,7 @@ func (ic *ICEntry) tryPolySetField(s *State, t *Table, val Value) bool {
 		sp := t.slotPtr(s.arena, int(ic.slot))
 		if !sp.IsNil() || ic.noMeta || (ic.protoAbsent && s.protoEpoch == ic.epoch) {
 			*sp = val
-			if val.IsGCObject() && t.hdr.IsBlack() {
+			if val.isGCObject() && t.hdr.IsBlack() {
 				s.collector.BarrierBack(t.self)
 			}
 			return true

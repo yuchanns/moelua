@@ -349,7 +349,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 			co.clearDeadRefs(s)
 			return false, []Value{StringValue(s.intern.Intern("cannot resume dead coroutine"))}, nil
 		}
-		if fn.IsNative() {
+		if fn.isNative() {
 			if err := s.ensureStackWithRoots(co, 1+len(args)+8, fn, args); err != nil {
 				return s.failCoroDead(co, err)
 			}
@@ -436,7 +436,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 			co.clearDeadRefs(s)
 			return true, res, nil
 		}
-		if !fn.IsClosure() {
+		if !fn.isClosure() {
 			co.status = ThreadDead
 			co.clearDeadRefs(s)
 			return false, []Value{StringValue(s.intern.Intern("cannot resume non-function coroutine"))}, nil

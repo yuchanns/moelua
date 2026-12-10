@@ -101,7 +101,7 @@ func TestFastNativeFuncSemantics(t *testing.T) {
 			if len(args) < 2 {
 				return NilValue(), errors.New("need 2 args")
 			}
-			return IntValue(args[0].Int() + args[1].Int()), nil
+			return IntValue(args[0].intVal() + args[1].intVal()), nil
 		},
 	}))
 
@@ -1296,7 +1296,7 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Call failed: %v", err)
 		}
-		if len(res) != 2 || s.StringOf(s.AsString(res[0])) != "X" || res[1].Int() != 42 {
+		if len(res) != 2 || s.StringOf(s.AsString(res[0])) != "X" || res[1].intVal() != 42 {
 			t.Fatalf("expected ('X', 42), got %v", res)
 		}
 	})
@@ -2031,7 +2031,7 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 		if err != nil || len(res) != 1 {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
-		got := res[0].Int()
+		got := res[0].intVal()
 		if runtime.GOOS != "windows" {
 			if got != int64(syscall.ENOENT) {
 				t.Fatalf("expected ENOENT (%d), got %d", int64(syscall.ENOENT), got)
@@ -2464,17 +2464,17 @@ func TestCodexReviewRound11VMRegressions(t *testing.T) {
 		if err != nil || len(res2) != 1 {
 			t.Fatalf("s2 Call failed: res=%v err=%v", res2, err)
 		}
-		if res1[0].Int() == res2[0].Int() {
-			t.Fatalf("expected separate fresh States to initialize distinct RNG seeds, both produced %d", res1[0].Int())
+		if res1[0].intVal() == res2[0].intVal() {
+			t.Fatalf("expected separate fresh States to initialize distinct RNG seeds, both produced %d", res1[0].intVal())
 		}
 	})
 
 	// 5. LightUDValue(nil) preserves LUA_TLIGHTUSERDATA type, equality, formatting, and nil round-trip.
 	t.Run("null_light_userdata_preserves_type", func(t *testing.T) {
 		p := LightUDValue(nil)
-		if !p.IsLightUD() || p.IsNumber() || p.IsNil() || p.AsLightUD() != nil {
+		if !p.isLightUD() || p.IsNumber() || p.IsNil() || p.asLightUD() != nil {
 			t.Fatalf("LightUDValue(nil) broken: IsLightUD=%v IsNumber=%v IsNil=%v AsLightUD=%v",
-				p.IsLightUD(), p.IsNumber(), p.IsNil(), p.AsLightUD())
+				p.isLightUD(), p.IsNumber(), p.IsNil(), p.asLightUD())
 		}
 		s := NewState()
 		defer s.Close()
@@ -2531,7 +2531,7 @@ func TestCodexReviewRound12VMRegressions(t *testing.T) {
 		var before runtime.MemStats
 		runtime.ReadMemStats(&before)
 		res, err := s.Call(cl)
-		if err != nil || len(res) != 1 || res[0].Int() != 400 {
+		if err != nil || len(res) != 1 || res[0].intVal() != 400 {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 		runtime.GC()
@@ -2832,7 +2832,7 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 		var before runtime.MemStats
 		runtime.ReadMemStats(&before)
 		res, err := s.Call(cl)
-		if err != nil || len(res) != 1 || res[0].Int() != 200 {
+		if err != nil || len(res) != 1 || res[0].intVal() != 200 {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 		runtime.GC()
@@ -3094,7 +3094,7 @@ func TestCodexReviewRound14VMRegressions(t *testing.T) {
 		var before runtime.MemStats
 		runtime.ReadMemStats(&before)
 		res, err := s.Call(cl)
-		if err != nil || len(res) != 1 || res[0].Int() != 300 {
+		if err != nil || len(res) != 1 || res[0].intVal() != 300 {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 		runtime.GC()
@@ -3226,7 +3226,7 @@ func TestCodexReviewRound15VMRegressions(t *testing.T) {
 		var before runtime.MemStats
 		runtime.ReadMemStats(&before)
 		res, err := s.Call(cl)
-		if err != nil || len(res) != 1 || res[0].Int() != 80 {
+		if err != nil || len(res) != 1 || res[0].intVal() != 80 {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 		runtime.GC()
@@ -3640,7 +3640,7 @@ func TestStreamingLoadAndDump(t *testing.T) {
 			t.Fatal(err)
 		}
 		sMem.SetMemoryLimit(131072)
-		if res, err := sMem.Call(clMem); err != nil || len(res) != 1 || res[0].Int() != 12345 {
+		if res, err := sMem.Call(clMem); err != nil || len(res) != 1 || res[0].intVal() != 12345 {
 			t.Fatalf("streaming large source under 128KiB memLimit failed: res=%v err=%v", res, err)
 		}
 
@@ -4167,7 +4167,7 @@ func TestCodexReviewRound18VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].Int() != 61 {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].intVal() != 61 {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 		keptVal := s.GetGlobal("_kept_inline_tables")
@@ -5588,7 +5588,7 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		if err != nil || len(res) != 2 {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
-		coRef := res[0].Ref()
+		coRef := res[0].ref()
 		fn := res[1]
 		res = nil
 		s.SetGlobal("kept_fn", fn)
@@ -6178,7 +6178,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 			Name: "watch_str",
 			Fn: func(_ *State, args []Value) ([]Value, error) {
 				if len(args) > 0 && args[0].IsString() {
-					watched = append(watched, args[0].Ref())
+					watched = append(watched, args[0].ref())
 				}
 				return args, nil
 			},
@@ -6348,7 +6348,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 			Name: "watch_str",
 			Fn: func(_ *State, args []Value) ([]Value, error) {
 				if len(args) > 0 && args[0].IsString() {
-					watched = append(watched, args[0].Ref())
+					watched = append(watched, args[0].ref())
 				}
 				return args, nil
 			},
@@ -6394,7 +6394,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].Int() != 51 {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].intVal() != 51 {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 		alive := 0
@@ -6435,7 +6435,7 @@ func TestCodexReviewRound28VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].Int() >= 10 {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].intVal() >= 10 {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
@@ -6596,7 +6596,7 @@ func TestCodexReviewRound30VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].Int() != 100 {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].intVal() != 100 {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
@@ -6670,7 +6670,7 @@ func TestCodexReviewRound31VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl, StringValue(s.intern.Intern(p))); err != nil || len(res) != 1 || res[0].Int() != 2000 {
+		if res, err := s.Call(cl, StringValue(s.intern.Intern(p))); err != nil || len(res) != 1 || res[0].intVal() != 2000 {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
@@ -6736,7 +6736,7 @@ local function get(t) return t.x end
 for _ = 1, 100 do get(t) end
 debug.setmetatable(u, mb)
 return get(t)`)
-		if len(res) != 1 || !res[0].IsInt() || res[0].Int() != 2 {
+		if len(res) != 1 || !res[0].isInt() || res[0].intVal() != 2 {
 			t.Fatalf("t.x after userdata metatable change = %v, want 2", res)
 		}
 	})
@@ -6748,7 +6748,7 @@ for i = 1, 100000 do w[i] = table.pack(i) end
 local n = 0
 for _ in pairs(w) do n = n + 1 end
 return n`)
-		if len(res) != 1 || !res[0].IsInt() || res[0].Int() >= 100000 {
+		if len(res) != 1 || !res[0].isInt() || res[0].intVal() >= 100000 {
 			t.Fatalf("weakly held table.pack results = %v, want automatic collection to clear some", res)
 		}
 	})

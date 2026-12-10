@@ -1631,7 +1631,10 @@ func TestCallProtectedAbortClosesCapturedUpvalues(t *testing.T) {
 			if err != nil {
 				t.Fatalf("calling escaped closure after abort failed: %v", err)
 			}
-			if len(res) != 1 || !res[0].IsInt() || res[0].Int() != 42 {
+			if len(res) != 1 {
+				t.Fatalf("escaped closure lost captured upvalue after %s abort: got %v, want 42", mode, res)
+			}
+			if got, ok := res[0].Int(); !ok || got != 42 {
 				t.Fatalf("escaped closure lost captured upvalue after %s abort: got %v, want 42", mode, res)
 			}
 			if !s.GetGlobal("CLOSED_ON_ABORT").IsNil() {
@@ -1973,7 +1976,7 @@ return w.oldLoaded == nil, w.oldPreload == nil, w.mod == nil, w.pre == nil, #fin
 	if err != nil {
 		t.Fatal(err)
 	}
-	nFin, okFin := res[4].ToInt()
+	nFin, okFin := res[4].Int()
 	if len(res) != 5 || !res[0].IsTrue() || !res[1].IsTrue() || !res[2].IsTrue() || !res[3].IsTrue() || !okFin || nFin != 2 {
 		t.Fatalf("expected replaced _LOADED/_PRELOAD caches and payloads to be collected & finalized, got %v", res)
 	}
@@ -2049,7 +2052,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 		if len(res) != 2 {
 			t.Fatalf("expected 2 results, got %d", len(res))
 		}
-		got, ok := res[0].ToInt()
+		got, ok := res[0].Int()
 		if !ok || got != 42 || !res[1].IsString() || s.StringOf(s.AsString(res[1])) != "ok" {
 			t.Fatalf("aliased native results corrupted: got (%v, %v)", res[0], res[1])
 		}
@@ -2069,7 +2072,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, ok := res[0].ToInt()
+		got, ok := res[0].Int()
 		if len(res) != 2 || !ok || got != 42 || !res[1].IsString() || s.StringOf(s.AsString(res[1])) != "ok" {
 			t.Fatalf("hooked aliased native results corrupted: got %v", res)
 		}
@@ -2085,7 +2088,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				if got, ok := innerRes[0].ToInt(); !ok || got != 42 {
+				if got, ok := innerRes[0].Int(); !ok || got != 42 {
 					t.Fatalf("inner result corrupted: %v", innerRes[0])
 				}
 				return args, nil
@@ -2135,7 +2138,7 @@ func TestAbortPreservesCapturedToBeClosedUpvalues(t *testing.T) {
 		if err != nil {
 			t.Fatalf("calling saved closure after abort failed: %v", err)
 		}
-		got, ok := res[0].ToInt()
+		got, ok := res[0].Int()
 		if !ok || got != 42 {
 			t.Fatalf("expected captured <close> upvalue 42, got %v", res[0])
 		}
@@ -2158,7 +2161,7 @@ func TestAbortPreservesCapturedToBeClosedUpvalues(t *testing.T) {
 		if err != nil {
 			t.Fatalf("calling saved closure after CallProtected abort failed: %v", err)
 		}
-		got, ok := res[0].ToInt()
+		got, ok := res[0].Int()
 		if !ok || got != 42 {
 			t.Fatalf("expected captured <close> upvalue 42, got %v", res[0])
 		}
@@ -2188,7 +2191,7 @@ func TestAbortPreservesCapturedToBeClosedUpvalues(t *testing.T) {
 		if err != nil {
 			t.Fatalf("calling saved closure after coroutine abort failed: %v", err)
 		}
-		got, ok := res[0].ToInt()
+		got, ok := res[0].Int()
 		if !ok || got != 99 {
 			t.Fatalf("expected captured <close> upvalue 99, got %v", res[0])
 		}
@@ -2241,7 +2244,7 @@ print("dofile_ok")
 	if err != nil {
 		t.Fatalf("direct State.Call(dofile) failed: %v", err)
 	}
-	got, ok := res[0].ToInt()
+	got, ok := res[0].Int()
 	if !ok || got != 7 {
 		t.Fatalf("direct State.Call(dofile) expected 7, got %v", res[0])
 	}
@@ -2450,7 +2453,7 @@ func TestColdOpcodeCallbackSwitchesToHookedDispatch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		hits, ok := res[0].ToInt()
+		hits, ok := res[0].Int()
 		if !ok || hits < 50 {
 			t.Fatalf("expected caller loop to be traced by hook installed in __index callback, got hits=%v", res[0])
 		}
@@ -2873,10 +2876,12 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 			if s.GlobalEnv() != alt {
 				t.Fatalf("GlobalEnv() did not reflect updated registry[2]")
 			}
-			if got := s.GetGlobal("marker"); !got.IsInt() || got.Int() != 123 {
-				t.Fatalf("GetGlobal(marker) = %v, want 123", got)
+			if got, ok := s.GetGlobal("marker").Int(); !ok || got != 123 {
+				t.Fatalf("GetGlobal(marker) = %v, want 123", s.GetGlobal("marker"))
 			}
-			if got, err := s.GetGlobalMM("marker"); err != nil || !got.IsInt() || got.Int() != 123 {
+			if got, err := s.GetGlobalMM("marker"); err != nil {
+				t.Fatalf("GetGlobalMM(marker) = (%v, %v), want (123, nil)", got, err)
+			} else if n, ok := got.Int(); !ok || n != 123 {
 				t.Fatalf("GetGlobalMM(marker) = (%v, %v), want (123, nil)", got, err)
 			}
 			c2, err := s.LoadChunk([]byte(`return marker`), "=go_load")
@@ -2884,7 +2889,10 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 				t.Fatal(err)
 			}
 			res, err := s.Call(c2)
-			if err != nil || len(res) != 1 || !res[0].IsInt() || res[0].Int() != 123 {
+			if err != nil || len(res) != 1 {
+				t.Fatalf("LoadChunk after registry[2] swap returned (%v, %v), want (123, nil)", res, err)
+			}
+			if n, ok := res[0].Int(); !ok || n != 123 {
 				t.Fatalf("LoadChunk after registry[2] swap returned (%v, %v), want (123, nil)", res, err)
 			}
 		})
@@ -2974,8 +2982,8 @@ func TestOPClosureStoresBeforeFinalizerGrowsStack(t *testing.T) {
 		t.Fatalf("OP_CLOSURE with stack-growing __gc failed: %v", err)
 	}
 	wantSum := int64(2000 * 2001 / 2)
-	gotSum, ok1 := res[0].ToInt()
-	gotFin, ok2 := res[1].ToInt()
+	gotSum, ok1 := res[0].Int()
+	gotFin, ok2 := res[1].Int()
 	if len(res) != 2 || !ok1 || !ok2 || gotSum != wantSum || gotFin == 0 {
 		t.Fatalf("got sum=%v finRan=%v, want sum=%d finRan>0", res[0], res[1], wantSum)
 	}

@@ -13,6 +13,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"math"
@@ -616,5 +619,128 @@ func TestLua55TBuild(t *testing.T) {
 	cmd := exec.CommandContext(ctx, bin, "-e", `assert(type(T)=="table" and type(T.testC)=="function" and type(T.externstr)=="function")`)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("lua55_t check failed: %v\n%s", err, out)
+	}
+}
+
+func buildMoeLuaCAPI(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "moelua_capi")
+	cmd := exec.Command("go", "build", "-o", bin, "./moelua_capi")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("building ./moelua_capi: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// TestCAPIParity runs every frozen single-source host-API script under
+// testdata/capi/ on both PUC-Rio C Lua 5.5.1 (build/clua_capi) and the pure
+// black-box Go host bridge (./moelua_capi), asserting byte-for-byte identical
+// stdout, stderr, and exit code.
+func TestCAPIParity(t *testing.T) {
+	clua := findBinary(t, *oCLuaAPI, "run 'make build/clua_capi' at repo root")
+	mlua := buildMoeLuaCAPI(t)
+	absConfDir, err := filepath.Abs(conformanceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absCAPIDir, err := filepath.Abs(capiDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scripts []string
+	err = filepath.WalkDir(capiDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".lua") {
+			rel, err := filepath.Rel(capiDir, p)
+			if err != nil {
+				return err
+			}
+			scripts = append(scripts, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scripts) == 0 {
+		t.Fatalf("no C API scripts found under %s", capiDir)
+	}
+	prepCAPI := func(t *testing.T, rel string) (string, string) {
+		t.Helper()
+		workDir := t.TempDir()
+		if err := os.Symlink(filepath.Join(absConfDir, "prelude.lua"), filepath.Join(workDir, "prelude.lua")); err != nil {
+			t.Fatal(err)
+		}
+		scriptArg := "capi/" + rel
+		dst := filepath.Join(workDir, filepath.FromSlash(scriptArg))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(absCAPIDir, filepath.FromSlash(rel)), dst); err != nil {
+			t.Fatal(err)
+		}
+		return workDir, scriptArg
+	}
+	for _, rel := range scripts {
+		t.Run(rel, func(t *testing.T) {
+			t.Parallel()
+			wc, argC := prepCAPI(t, rel)
+			want, err := runScript(clua, nil, wc, argC)
+			if err != nil {
+				t.Fatalf("clua_capi: %v", err)
+			}
+			wm, argM := prepCAPI(t, rel)
+			got, err := runScript(mlua, nil, wm, argM)
+			if err != nil {
+				t.Fatalf("moelua_capi: %v", err)
+			}
+			if d := diffRunResult(got, want); d != "" {
+				t.Errorf("moelua_capi differs from clua_capi:\n%s", d)
+			}
+		})
+	}
+}
+
+// TestBlackBoxImports enforces that the Go host-API bridge (./moelua_capi)
+// imports ONLY Go standard library packages and github.com/yuchanns/moelua
+// (zero vm/compiler/bytecode/internal imports and zero .Raw()/.Proto() calls).
+func TestBlackBoxImports(t *testing.T) {
+	fset := token.NewFileSet()
+	entries, err := os.ReadDir("moelua_capi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
+			continue
+		}
+		found++
+		path := filepath.Join("moelua_capi", e.Name())
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, imp := range f.Imports {
+			p, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Fatalf("%s: bad import %s", path, imp.Path.Value)
+			}
+			if strings.HasPrefix(p, "github.com/yuchanns/moelua/") {
+				t.Errorf("%s: forbidden internal/subpackage import %q (black-box harness may import only github.com/yuchanns/moelua)", path, p)
+			}
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if ok && (sel.Sel.Name == "Raw" || sel.Sel.Name == "Proto") {
+				t.Errorf("%s:%d: forbidden low-level escape hatch .%s()", path, fset.Position(sel.Pos()).Line, sel.Sel.Name)
+			}
+			return true
+		})
+	}
+	if found == 0 {
+		t.Fatal("no Go source files found in moelua_capi/")
 	}
 }

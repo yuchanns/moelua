@@ -92,7 +92,7 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, hookCount int) (
 	if err != nil {
 		return false, err.Error(), out.String()
 	}
-	if len(res) == 0 || res[0].IsFalsy() {
+	if len(res) == 0 || !res[0].ToBool() {
 		var msg string
 		if len(res) > 1 {
 			msg = s.FormatValue(res[1])

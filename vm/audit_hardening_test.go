@@ -110,10 +110,10 @@ func TestAuditP0_JIT_OpGuardShape_GCInvalidation(t *testing.T) {
 		}
 	}
 	if !victimVal.IsNil() {
-		tblPtr := uintptr(s.arena.PtrSmall(victimVal.Ref()))
+		tblPtr := uintptr(s.arena.PtrSmall(victimVal.ref()))
 		for i := int64(1); i <= 1000; i++ {
 			tv := outTbl.RawGetInt(s, i)
-			if int64(uintptr(s.arena.PtrSmall(tv.Ref())))-int64(tblPtr) == 80 {
+			if int64(uintptr(s.arena.PtrSmall(tv.ref())))-int64(tblPtr) == 80 {
 				neighborVal = tv
 				neighborBefore = *s.asTable(tv)
 				break
@@ -126,7 +126,7 @@ func TestAuditP0_JIT_OpGuardShape_GCInvalidation(t *testing.T) {
 		}
 		// Victim itself must now have f6 = 987654321 and adjacent Table must remain untouched.
 		got := s.asTable(victimVal).RawGetStr(s, s.intern.Intern("f6"))
-		if !got.IsInt() || got.Int() != 987654321 {
+		if !got.isInt() || got.intVal() != 987654321 {
 			t.Fatalf("victim.f6 = %v, want 987654321", got)
 		}
 		if !neighborVal.IsNil() {
@@ -200,8 +200,8 @@ func TestAuditP0_JIT_InlinedCallee_GCInvalidation(t *testing.T) {
 
 	auditSetGlobal(s, "f2", f2Val)
 	res := auditDoString(t, s, `set_fn(f2); return run_loop(10), f2(1)`)
-	if res[0].Int() != 10000045 {
-		t.Fatalf("run_loop(10) with reused protoIdx returned %d, want 10000045", res[0].Int())
+	if res[0].intVal() != 10000045 {
+		t.Fatalf("run_loop(10) with reused protoIdx returned %d, want 10000045", res[0].intVal())
 	}
 }
 
@@ -266,7 +266,7 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 		if !res[2].IsTrue() {
 			t.Fatalf("[JIT=%v] next(TBL, dyn) failed unexpectedly", useJIT)
 		}
-		if res[3].Int() != 2 || res[4].Int() != 2 || res[5].Int() != 1 {
+		if res[3].intVal() != 2 || res[4].intVal() != 2 || res[5].intVal() != 1 {
 			t.Fatalf("[JIT=%v] table corruption: TBL[K1]=%v TBL[dyn]=%v pairs_cnt=%v, want 2, 2, 1",
 				useJIT, res[3], res[4], res[5])
 		}
@@ -282,7 +282,7 @@ func TestAuditP0_PackCancel_MinInt64_NoPanic(t *testing.T) {
 	s.SetContext(ctx)
 
 	res := auditDoString(t, s, `return string.unpack("b", "abc", math.mininteger)`)
-	if len(res) != 2 || res[0].Int() != 97 || res[1].Int() != 2 {
+	if len(res) != 2 || res[0].intVal() != 97 || res[1].intVal() != 2 {
 		t.Fatalf("string.unpack with mininteger = %v, want 97, 2", res)
 	}
 }
@@ -326,17 +326,17 @@ func TestAuditP1_ThreadStackAndFramesShrink(t *testing.T) {
 		`)
 		mt := s.mainThread()
 		t.Logf("[JIT=%v] main peak=%.1fK -> after=%.1fK (stackLen=%d framesCap=%d) | co peak=%.1fK -> after=%.1fK",
-			useJIT, res[1].Float(), res[2].Float(), mt.stackLen, mt.framesCap, res[3].Float(), res[4].Float())
-		if res[0].Int() != 50001 {
-			t.Fatalf("[JIT=%v] deep(50000) = %d, want 50001", useJIT, res[0].Int())
+			useJIT, res[1].floatVal(), res[2].floatVal(), mt.stackLen, mt.framesCap, res[3].floatVal(), res[4].floatVal())
+		if res[0].intVal() != 50001 {
+			t.Fatalf("[JIT=%v] deep(50000) = %d, want 50001", useJIT, res[0].intVal())
 		}
-		if res[2].Float() > 512 {
+		if res[2].floatVal() > 512 {
 			t.Fatalf("[JIT=%v] mainThread memory did not shrink after deep recursion: peak=%.1fK after=%.1fK",
-				useJIT, res[1].Float(), res[2].Float())
+				useJIT, res[1].floatVal(), res[2].floatVal())
 		}
-		if res[4].Float() > 512 {
+		if res[4].floatVal() > 512 {
 			t.Fatalf("[JIT=%v] suspended coroutine frames/stack did not shrink: peak=%.1fK after=%.1fK",
-				useJIT, res[3].Float(), res[4].Float())
+				useJIT, res[3].floatVal(), res[4].floatVal())
 		}
 		if mt.framesCap > 128 || mt.stackLen > 1024 {
 			t.Fatalf("[JIT=%v] mainThread buffers stayed oversized: stackLen=%d framesCap=%d",
@@ -388,7 +388,7 @@ func TestAuditP1_CollectGarbageStepSemantics(t *testing.T) {
 		return ret1, beforeKB, after1KB, ret8, after8KB, finished, finalKB
 	`)
 	t.Logf("Incremental step: step(1)=(%v %.1fK->%.1fK) step(8)=(%v ->%.1fK) loop step(0) finished=%v final=%.1fK",
-		rInc[0], rInc[1].Float(), rInc[2].Float(), rInc[3], rInc[4].Float(), rInc[5], rInc[6].Float())
+		rInc[0], rInc[1].floatVal(), rInc[2].floatVal(), rInc[3], rInc[4].floatVal(), rInc[5], rInc[6].floatVal())
 	if rInc[0].IsTrue() {
 		t.Fatalf("incremental step(1) finished entire GC cycle in one call (ret=true), want false")
 	}
@@ -426,9 +426,9 @@ func TestAuditP1_TableSortInPlaceAndRandomizedPivot(t *testing.T) {
 		table.sort(proxy)
 		return writes
 	`)
-	if res[0].Int() > 2 {
+	if res[0].intVal() > 2 {
 		// Only pivot swap with up-1 and restore on partition (2 writes for 5-element already-sorted), not O(n) copy-back!
-		t.Logf("already-sorted proxy writes = %d", res[0].Int())
+		t.Logf("already-sorted proxy writes = %d", res[0].intVal())
 	}
 	if mt.stackLen > beforeStack+256 {
 		t.Fatalf("general table.sort grew main stack from %d to %d (expected O(1) stack slots)", beforeStack, mt.stackLen)
@@ -688,7 +688,7 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 		t.Fatalf("OP_TAILCALL error() xpcall frame 2 = (%s, %s), want (C, error)",
 			s.FormatValue(r19[0]), s.FormatValue(r19[1]))
 	}
-	if r19[2].Int() != 2 || r19[3].Int() != 1 || r19[4].Int() != 7 {
+	if r19[2].intVal() != 2 || r19[3].intVal() != 1 || r19[4].intVal() != 7 {
 		t.Fatalf("OP_TAILCALL return hook transfer = (%v, %v, %v), want (2, 1, 7)", r19[2], r19[3], r19[4])
 	}
 
@@ -706,7 +706,7 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 		debug.sethook()
 		return gotk, gotv
 	`)
-	if s.FormatValue(r21[0]) != "(vararg)" || r21[1].Int() != 42 {
+	if s.FormatValue(r21[0]) != "(vararg)" || r21[1].intVal() != 42 {
 		t.Fatalf("vararg call hook getlocal(2, -1) = (%s, %v), want ((vararg), 42)",
 			s.FormatValue(r21[0]), r21[1])
 	}
@@ -747,8 +747,8 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 		debug.sethook()
 		return hits, sum
 	`)
-	if r25[0].Int() != 19 || r25[1].Int() != 150 {
-		t.Fatalf("ipairs count hook = (%d, %d), want (19, 150) matching PUC-Rio Lua 5.5.1", r25[0].Int(), r25[1].Int())
+	if r25[0].intVal() != 19 || r25[1].intVal() != 150 {
+		t.Fatalf("ipairs count hook = (%d, %d), want (19, 150) matching PUC-Rio Lua 5.5.1", r25[0].intVal(), r25[1].intVal())
 	}
 
 	// 6. bytecode.Verify accepts valid large OP_NEWTABLE and rejects mismatched TFORCALL/TFORLOOP & jump-to-VARARGPREP

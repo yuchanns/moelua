@@ -140,7 +140,7 @@ func (s *State) topFrameIsNative(th *Thread, fn *NativeFunc) bool {
 		return false
 	}
 	top := &th.framesSlice(s.arena)[th.nframe-1]
-	return top.kind == frameNative && top.nativeFn.IsNative() && s.asNative(top.nativeFn) == fn
+	return top.kind == frameNative && top.nativeFn.isNative() && s.asNative(top.nativeFn) == fn
 }
 
 func optThreadArg(s *State, args []Value) (*Thread, int) {
@@ -570,7 +570,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 		infoRef := s.Ref(TableValue(info))
 		defer s.Unref(infoRef)
 	}
-	if fn.IsClosure() {
+	if fn.isClosure() {
 		p := s.boundProtoOf(s.asClosure(fn)).proto
 		if flags&infoFlagS != 0 {
 			src := p.Source
@@ -1073,7 +1073,7 @@ func nativeDebugGetUpvalue(s *State, args []Value) ([]Value, error) {
 	if err := s.CheckType(args, 1, TypeFunction); err != nil {
 		return nil, err
 	}
-	if args[0].IsNative() {
+	if args[0].isNative() {
 		n := s.nativeUpvalueCountVal(args[0])
 		if idx >= 1 && idx <= n {
 			val, _ := s.nativeUpvalGet(args[0], idx-1)
@@ -1110,7 +1110,7 @@ func nativeDebugSetUpvalue(s *State, args []Value) ([]Value, error) {
 	if err := s.CheckType(args, 1, TypeFunction); err != nil {
 		return nil, err
 	}
-	if args[0].IsNative() {
+	if args[0].isNative() {
 		n := s.nativeUpvalueCountVal(args[0])
 		if idx >= 1 && idx <= n {
 			s.nativeUpvalSet(args[0], idx-1, args[2])
@@ -1146,7 +1146,7 @@ func nativeDebugUpvalueID(s *State, args []Value) ([]Value, error) {
 	if err := s.CheckType(args, 1, TypeFunction); err != nil {
 		return nil, err
 	}
-	if args[0].IsNative() {
+	if args[0].isNative() {
 		n := s.nativeUpvalueCountVal(args[0])
 		if idx < 1 || idx > n {
 			return []Value{NilValue()}, nil
@@ -1175,7 +1175,7 @@ func (s *State) checkUpvalJoinArg(args []Value, argf, argnup int) (int, error) {
 	}
 	fn := args[argf-1]
 	var maxUp int
-	if fn.IsClosure() {
+	if fn.isClosure() {
 		maxUp = s.closureUpvalCount(s.asClosure(fn))
 	} else {
 		maxUp = s.nativeUpvalueCountVal(fn)
@@ -1195,10 +1195,10 @@ func nativeDebugUpvalueJoin(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.ArgCheck(args[0].IsClosure(), 1, "Lua function expected"); err != nil {
+	if err := s.ArgCheck(args[0].isClosure(), 1, "Lua function expected"); err != nil {
 		return nil, err
 	}
-	if err := s.ArgCheck(args[2].IsClosure(), 3, "Lua function expected"); err != nil {
+	if err := s.ArgCheck(args[2].isClosure(), 3, "Lua function expected"); err != nil {
 		return nil, err
 	}
 	c1, c2 := s.asClosure(args[0]), s.asClosure(args[2])
@@ -1643,7 +1643,7 @@ func (s *State) fillDebugInfo(th *Thread, cf *callFrame, cfIdx int, fn Value, fl
 		}
 		return di
 	}
-	if fn.IsClosure() {
+	if fn.isClosure() {
 		p := s.boundProtoOf(s.asClosure(fn)).proto
 		if flags&infoFlagS != 0 {
 			src := p.Source
@@ -1728,7 +1728,7 @@ func (s *State) fillDebugInfo(th *Thread, cf *callFrame, cfIdx int, fn Value, fl
 
 // GetFuncParam returns the 1-based parameter name of a Lua closure (matching lua_getlocal(L, NULL, index)).
 func (s *State) GetFuncParam(fn Value, index int) (string, bool) {
-	if !fn.IsClosure() {
+	if !fn.isClosure() {
 		return "", false
 	}
 	p := s.boundProtoOf(s.asClosure(fn)).proto
@@ -1837,7 +1837,7 @@ func (s *State) GetUpvalue(fn Value, index int) (string, Value, bool) {
 	if !fn.IsFunction() || index < 1 {
 		return "", NilValue(), false
 	}
-	if fn.IsNative() {
+	if fn.isNative() {
 		if index > s.nativeUpvalueCountVal(fn) {
 			return "", NilValue(), false
 		}
@@ -1864,7 +1864,7 @@ func (s *State) SetUpvalue(fn Value, index int, val Value) (string, bool) {
 	if !fn.IsFunction() || index < 1 {
 		return "", false
 	}
-	if fn.IsNative() {
+	if fn.isNative() {
 		if index > s.nativeUpvalueCountVal(fn) {
 			return "", false
 		}
@@ -1893,7 +1893,7 @@ func (s *State) UpvalueID(fn Value, index int) (uint64, bool, error) {
 	if !fn.IsFunction() || index < 1 {
 		return 0, false, nil
 	}
-	if fn.IsNative() {
+	if fn.isNative() {
 		if index > s.nativeUpvalueCountVal(fn) {
 			return 0, false, nil
 		}
@@ -1910,10 +1910,10 @@ func (s *State) UpvalueID(fn Value, index int) (uint64, bool, error) {
 // UpvalueJoin makes the idx1-th upvalue of Lua closure fn1 refer to the idx2-th upvalue of fn2
 // (matching lua_upvaluejoin, maintaining GC write barriers and IC epoch invalidation).
 func (s *State) UpvalueJoin(fn1 Value, idx1 int, fn2 Value, idx2 int) error {
-	if !fn1.IsClosure() {
+	if !fn1.isClosure() {
 		return fmt.Errorf("Lua function expected for target closure")
 	}
-	if !fn2.IsClosure() {
+	if !fn2.isClosure() {
 		return fmt.Errorf("Lua function expected for source closure")
 	}
 	c1, c2 := s.asClosure(fn1), s.asClosure(fn2)

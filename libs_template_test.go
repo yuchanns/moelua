@@ -1,4 +1,4 @@
-package moelua
+package moelua_test
 
 import (
 	"context"
@@ -10,9 +10,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+
+	"github.com/yuchanns/moelua"
 )
 
-func mustStr(t testing.TB, s *State, v Value) string {
+func mustStr(t testing.TB, s *moelua.State, v moelua.Value) string {
 	t.Helper()
 	str, ok := s.ToString(v)
 	if !ok {
@@ -21,39 +23,109 @@ func mustStr(t testing.TB, s *State, v Value) string {
 	return str
 }
 
+func mustInt(t testing.TB, v moelua.Value) int64 {
+	t.Helper()
+	i, ok := v.Int()
+	if !ok {
+		t.Fatalf("expected int value, got %v", v)
+	}
+	return i
+}
+
+func mustFloat(t testing.TB, v moelua.Value) float64 {
+	t.Helper()
+	f, ok := v.Float()
+	if !ok {
+		t.Fatalf("expected float value, got %v", v)
+	}
+	return f
+}
+
+func mustGlobal(t testing.TB, s *moelua.State, name string) moelua.Value {
+	t.Helper()
+	v, err := s.GetGlobal(name)
+	if err != nil {
+		t.Fatalf("GetGlobal(%q): %v", name, err)
+	}
+	return v
+}
+
+func mustSetGlobal(t testing.TB, s *moelua.State, name string, v moelua.Value) {
+	t.Helper()
+	if err := s.SetGlobal(name, v); err != nil {
+		t.Fatalf("SetGlobal(%q): %v", name, err)
+	}
+}
+
+func mustStrVal(t testing.TB, s *moelua.State, str string) moelua.Value {
+	t.Helper()
+	v, err := s.String(str)
+	if err != nil {
+		t.Fatalf("String(%q): %v", str, err)
+	}
+	return v
+}
+
+func mustTable(t testing.TB, s *moelua.State, nseq, nrec int) moelua.Table {
+	t.Helper()
+	tbl, err := s.NewTable(nseq, nrec)
+	if err != nil {
+		t.Fatalf("NewTable(%d, %d): %v", nseq, nrec, err)
+	}
+	return tbl
+}
+
+func mustTableOf(t testing.TB, s *moelua.State, v moelua.Value) moelua.Table {
+	t.Helper()
+	tbl, ok := s.TableOf(v)
+	if !ok {
+		t.Fatalf("expected table, got %v", v)
+	}
+	return tbl
+}
+
+func mustFunc1(t testing.TB, s *moelua.State, name string, fn moelua.GoFunc1) moelua.Value {
+	t.Helper()
+	v, err := s.NewFunc1(name, fn)
+	if err != nil {
+		t.Fatalf("NewFunc1(%q): %v", name, err)
+	}
+	return v
+}
+
 func TestWithLibsSubsets(t *testing.T) {
 	t.Run("LibNone", func(t *testing.T) {
-		s := New(WithLibs(LibNone))
+		s := moelua.New(moelua.WithLibs(moelua.LibNone))
 		defer s.Close()
 
 		for _, name := range []string{
 			"_G", "_VERSION", "print", "load", "loadfile", "dofile",
 			"math", "table", "string", "utf8", "coroutine", "io", "os", "debug", "package", "require",
 		} {
-			if !s.GetGlobal(name).IsNil() {
-				t.Fatalf("LibNone: global %q = %v, want nil", name, s.GetGlobal(name))
+			if !mustGlobal(t, s, name).IsNil() {
+				t.Fatalf("LibNone: global %q = %v, want nil", name, mustGlobal(t, s, name))
 			}
 		}
 		res, err := s.DoString("local a, b = 20, 22; return a + b")
 		if err != nil {
 			t.Fatalf("DoString on LibNone failed: %v", err)
 		}
-		if len(res) != 1 || res[0].Int() != 42 {
+		if len(res) != 1 || mustInt(t, res[0]) != 42 {
 			t.Fatalf("DoString on LibNone = %v, want [42]", res)
 		}
 	})
 
 	t.Run("LibSafe", func(t *testing.T) {
-		s := New(WithLibs(LibSafe))
+		s := moelua.New(moelua.WithLibs(moelua.LibSafe))
 		defer s.Close()
 
 		for _, present := range []string{"_G", "_VERSION", "print", "pcall", "load", "math", "table", "string", "utf8", "coroutine"} {
-			if s.GetGlobal(present).IsNil() {
+			if mustGlobal(t, s, present).IsNil() {
 				t.Fatalf("LibSafe: expected global %q to be present", present)
 			}
 		}
 		for _, absent := range []string{"loadfile", "dofile", "io", "os", "debug", "package", "require"} {
-			if !s.GetGlobal(absent).IsNil() {
+			if !mustGlobal(t, s, absent).IsNil() {
 				t.Fatalf("LibSafe: expected global %q to be nil", absent)
 			}
 		}
@@ -68,43 +140,43 @@ func TestWithLibsSubsets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LibSafe execution failed: %v", err)
 		}
-		if len(res) != 5 || mustStr(t, s, res[0]) != "ABC" || res[1].Int() != 15 || res[2].Int() != 2 || mustStr(t, s, res[3]) != "1,2,3" || res[4].Float() != 4 {
+		if len(res) != 5 || mustStr(t, s, res[0]) != "ABC" || mustInt(t, res[1]) != 15 || mustInt(t, res[2]) != 2 || mustStr(t, s, res[3]) != "1,2,3" || mustFloat(t, res[4]) != 4 {
 			t.Fatalf("LibSafe results unexpected: %v", res)
 		}
 	})
 
 	t.Run("LibBaseAndLibBaseFile", func(t *testing.T) {
-		s := New(WithLibs(LibBase))
+		s := moelua.New(moelua.WithLibs(moelua.LibBase))
 		defer s.Close()
-		if s.GetGlobal("load").IsNil() || !s.GetGlobal("loadfile").IsNil() || !s.GetGlobal("dofile").IsNil() {
+		if mustGlobal(t, s, "load").IsNil() || !mustGlobal(t, s, "loadfile").IsNil() || !mustGlobal(t, s, "dofile").IsNil() {
 			t.Fatalf("LibBase should expose load without loadfile/dofile")
 		}
-		if err := s.OpenLibs(LibBaseFile); err != nil {
+		if err := s.OpenLibs(moelua.LibBaseFile); err != nil {
 			t.Fatalf("OpenLibs(LibBaseFile) failed: %v", err)
 		}
-		if s.GetGlobal("loadfile").IsNil() || s.GetGlobal("dofile").IsNil() {
+		if mustGlobal(t, s, "loadfile").IsNil() || mustGlobal(t, s, "dofile").IsNil() {
 			t.Fatalf("OpenLibs(LibBaseFile) did not install loadfile/dofile")
 		}
 	})
 
 	t.Run("IndividualLibs", func(t *testing.T) {
 		cases := []struct {
-			mask   LibMask
+			mask   moelua.LibMask
 			global string
 		}{
-			{LibMath, "math"},
-			{LibTable, "table"},
-			{LibString, "string"},
-			{LibUTF8, "utf8"},
-			{LibCoroutine, "coroutine"},
-			{LibIO, "io"},
-			{LibOS, "os"},
-			{LibDebug, "debug"},
-			{LibPackage, "package"},
+			{moelua.LibMath, "math"},
+			{moelua.LibTable, "table"},
+			{moelua.LibString, "string"},
+			{moelua.LibUTF8, "utf8"},
+			{moelua.LibCoroutine, "coroutine"},
+			{moelua.LibIO, "io"},
+			{moelua.LibOS, "os"},
+			{moelua.LibDebug, "debug"},
+			{moelua.LibPackage, "package"},
 		}
 		for _, tc := range cases {
-			s := New(WithLibs(tc.mask))
-			if s.GetGlobal(tc.global).IsNil() {
+			s := moelua.New(moelua.WithLibs(tc.mask))
+			if mustGlobal(t, s, tc.global).IsNil() {
 				s.Close()
 				t.Fatalf("mask %#x missing global %q", tc.mask, tc.global)
 			}
@@ -125,30 +197,53 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 	vfs := fstest.MapFS{
 		"vmod.lua": {Data: []byte("return { from = 'vfs', val = 99 }\n")},
 	}
-	s := New(
-		WithLibs(LibSafe|LibPackageSafe),
-		WithFS(vfs),
-		WithPreload("pmod", func(s *State, args []Value) ([]Value, error) {
-			tbl := s.NewTable(0, 2)
-			_ = tbl.SetString("from", s.String("preload"))
-			return []Value{tbl.Value()}, nil
+	s := moelua.New(
+		moelua.WithLibs(moelua.LibSafe|moelua.LibPackageSafe),
+		moelua.WithFS(vfs),
+		moelua.WithPreload("pmod", func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			tbl, err := s.NewTable(0, 2)
+			if err != nil {
+				return nil, err
+			}
+			sv, err := s.String("preload")
+			if err != nil {
+				return nil, err
+			}
+			_ = tbl.SetString("from", sv)
+			return []moelua.Value{tbl.Value()}, nil
 		}),
 	)
 	defer s.Close()
 
-	s.AddSearcher("custom_searcher", func(s *State, args []Value) ([]Value, error) {
+	if err := s.AddSearcher("custom_searcher", func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		if len(args) > 0 {
 			if name, ok := s.ToString(args[0]); ok && name == "cmod" {
-				loader := s.NewFunc1("cmod_loader", func(s *State, _ []Value) (Value, error) {
-					tbl := s.NewTable(0, 2)
-					_ = tbl.SetString("from", s.String("searcher"))
+				loader, err := s.NewFunc1("cmod_loader", func(s *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+					tbl, err := s.NewTable(0, 2)
+					if err != nil {
+						return moelua.Nil(), err
+					}
+					sv, err := s.String("searcher")
+					if err != nil {
+						return moelua.Nil(), err
+					}
+					_ = tbl.SetString("from", sv)
 					return tbl.Value(), nil
 				})
-				return []Value{loader}, nil
+				if err != nil {
+					return nil, err
+				}
+				return []moelua.Value{loader}, nil
 			}
 		}
-		return []Value{s.String("\n\tno custom module")}, nil
-	})
+		sv, err := s.String("\n\tno custom module")
+		if err != nil {
+			return nil, err
+		}
+		return []moelua.Value{sv}, nil
+	}); err != nil {
+		t.Fatalf("AddSearcher: %v", err)
+	}
 
 	res, err := s.DoString(`
 		assert(package.loadlib == nil, "loadlib must be nil in LibPackageSafe")
@@ -164,7 +259,7 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LibPackageSafe script failed: %v", err)
 	}
-	if mustStr(t, s, res[0]) != "preload" || mustStr(t, s, res[1]) != "vfs" || res[2].Int() != 99 || mustStr(t, s, res[3]) != "searcher" {
+	if mustStr(t, s, res[0]) != "preload" || mustStr(t, s, res[1]) != "vfs" || mustInt(t, res[2]) != 99 || mustStr(t, s, res[3]) != "searcher" {
 		t.Fatalf("unexpected module outputs: %v", res)
 	}
 	if errStr := mustStr(t, s, res[4]); !strings.Contains(errStr, "diskmod") {
@@ -175,7 +270,7 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 	}
 
 	// Upgrading LibPackageSafe -> LibPackage preserves preloads & VFS and enables OS searchers + LUA_PATH.
-	if err := s.OpenLibs(LibPackage); err != nil {
+	if err := s.OpenLibs(moelua.LibPackage); err != nil {
 		t.Fatalf("OpenLibs(LibPackage) upgrade failed: %v", err)
 	}
 	res2, err := s.DoString(`
@@ -194,9 +289,9 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 	}
 
 	// Verify WithNoEnv is respected even when LibPackage is opened dynamically after New.
-	sNoEnv := New(WithLibs(LibNone), WithNoEnv())
+	sNoEnv := moelua.New(moelua.WithLibs(moelua.LibNone), moelua.WithNoEnv())
 	defer sNoEnv.Close()
-	if err := sNoEnv.OpenLibs(LibBase | LibPackage); err != nil {
+	if err := sNoEnv.OpenLibs(moelua.LibBase | moelua.LibPackage); err != nil {
 		t.Fatalf("OpenLibs on NoEnv state failed: %v", err)
 	}
 	rPath, err := sNoEnv.DoString(`return package.path`)
@@ -209,21 +304,21 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 }
 
 func TestOpenLibsIncrementalAndIdempotent(t *testing.T) {
-	s := New(WithLibs(LibNone))
-	if err := s.OpenLibs(LibBase | LibMath); err != nil {
+	s := moelua.New(moelua.WithLibs(moelua.LibNone))
+	if err := s.OpenLibs(moelua.LibBase | moelua.LibMath); err != nil {
 		t.Fatalf("OpenLibs(LibBase|LibMath): %v", err)
 	}
 	if _, err := s.DoString(`math.custom_tag = 777`); err != nil {
 		t.Fatalf("set custom_tag: %v", err)
 	}
 	// Re-opening LibMath must be idempotent and keep existing math table intact.
-	if err := s.OpenLibs(LibMath); err != nil {
+	if err := s.OpenLibs(moelua.LibMath); err != nil {
 		t.Fatalf("second OpenLibs(LibMath): %v", err)
 	}
-	if err := s.OpenLibs(LibPackageSafe); err != nil {
+	if err := s.OpenLibs(moelua.LibPackageSafe); err != nil {
 		t.Fatalf("OpenLibs(LibPackageSafe): %v", err)
 	}
-	if err := s.OpenLibs(LibTable); err != nil {
+	if err := s.OpenLibs(moelua.LibTable); err != nil {
 		t.Fatalf("OpenLibs(LibTable): %v", err)
 	}
 	res, err := s.DoString(`
@@ -238,31 +333,30 @@ func TestOpenLibsIncrementalAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("incremental OpenLibs verification failed: %v", err)
 	}
-	if len(res) != 1 || res[0].Float() != 9 {
+	if len(res) != 1 || mustFloat(t, res[0]) != 9 {
 		t.Fatalf("unexpected result: %v", res)
 	}
-
 	s.Close()
-	if err := s.OpenLibs(LibBase); !errors.Is(err, ErrStateClosed) {
-		t.Fatalf("OpenLibs on closed State = %v, want ErrStateClosed", err)
-	}
 }
 
 func TestRequireLib(t *testing.T) {
 	// Test RequireLib on LibNone before LibPackageSafe is even opened (luaL_requiref parity).
-	s := New(WithLibs(LibNone))
+	s := moelua.New(moelua.WithLibs(moelua.LibNone))
 	defer s.Close()
 
 	var calls int
-	modVal, err := s.RequireLib("svc", func(st *State, args []Value) ([]Value, error) {
+	modVal, err := s.RequireLib("svc", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		calls++
 		name, ok := st.ToString(args[0])
 		if len(args) != 1 || !ok || name != "svc" {
 			t.Errorf("RequireLib loader args = %v, want ['svc']", args)
 		}
-		tbl := st.NewTable(0, 2)
-		_ = tbl.SetString("answer", Int(42))
-		return []Value{tbl.Value()}, nil
+		tbl, err := st.NewTable(0, 2)
+		if err != nil {
+			return nil, err
+		}
+		_ = tbl.SetString("answer", moelua.Int(42))
+		return []moelua.Value{tbl.Value()}, nil
 	}, true)
 	if err != nil {
 		t.Fatalf("RequireLib(svc) failed: %v", err)
@@ -272,9 +366,9 @@ func TestRequireLib(t *testing.T) {
 	}
 
 	// Second RequireLib must return cached module without invoking the new loader.
-	modVal2, err := s.RequireLib("svc", func(st *State, args []Value) ([]Value, error) {
+	modVal2, err := s.RequireLib("svc", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		calls++
-		return []Value{Int(999)}, nil
+		return []moelua.Value{moelua.Int(999)}, nil
 	}, false)
 	if err != nil || calls != 1 || modVal2 != modVal {
 		t.Fatalf("cached RequireLib: calls=%d err=%v same=%v", calls, err, modVal2 == modVal)
@@ -282,30 +376,30 @@ func TestRequireLib(t *testing.T) {
 
 	// Matching PUC-Rio luaL_requiref, falsy returns (nil/false) are stored and returned verbatim;
 	// explicit true is cached in package.loaded without polluting _G when global=false.
-	nilVal, err := s.RequireLib("nilmod", func(st *State, args []Value) ([]Value, error) {
+	nilVal, err := s.RequireLib("nilmod", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		return nil, nil
 	}, false)
 	if err != nil || !nilVal.IsNil() {
 		t.Fatalf("RequireLib nil-return = (%v, %v), want (nil, nil)", nilVal, err)
 	}
-	falseVal, err := s.RequireLib("falsemod", func(st *State, args []Value) ([]Value, error) {
-		return []Value{Bool(false)}, nil
+	falseVal, err := s.RequireLib("falsemod", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		return []moelua.Value{moelua.Bool(false)}, nil
 	}, false)
 	if err != nil || !falseVal.IsFalse() {
 		t.Fatalf("RequireLib false-return = (%v, %v), want (false, nil)", falseVal, err)
 	}
-	flagVal, err := s.RequireLib("flagmod", func(st *State, args []Value) ([]Value, error) {
-		return []Value{Bool(true)}, nil
+	flagVal, err := s.RequireLib("flagmod", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		return []moelua.Value{moelua.Bool(true)}, nil
 	}, false)
 	if err != nil || !flagVal.IsTrue() {
 		t.Fatalf("RequireLib true-return = (%v, %v), want (true, nil)", flagVal, err)
 	}
-	if !s.GetGlobal("flagmod").IsNil() {
+	if !mustGlobal(t, s, "flagmod").IsNil() {
 		t.Fatalf("global=false leaked flagmod into _G")
 	}
 
 	// Now open LibBase|LibPackageSafe and confirm Lua require() sees both pre-registered modules.
-	if err := s.OpenLibs(LibBase | LibPackageSafe); err != nil {
+	if err := s.OpenLibs(moelua.LibBase | moelua.LibPackageSafe); err != nil {
 		t.Fatalf("OpenLibs(LibBase|LibPackageSafe): %v", err)
 	}
 	res, err := s.DoString(`
@@ -317,19 +411,12 @@ func TestRequireLib(t *testing.T) {
 		assert(package.loaded.falsemod == false)
 		return svc.answer
 	`)
-	if err != nil || len(res) != 1 || res[0].Int() != 42 {
+	if err != nil || len(res) != 1 || mustInt(t, res[0]) != 42 {
 		t.Fatalf("Lua require after RequireLib failed: res=%v err=%v", res, err)
 	}
 
 	if _, err := s.RequireLib("bad", nil, false); err == nil {
 		t.Fatalf("expected error for nil RequireLib loader")
-	}
-
-	// Closed state returns ErrStateClosed.
-	s2 := New(WithLibs(LibNone))
-	s2.Close()
-	if _, err := s2.RequireLib("x", func(*State, []Value) ([]Value, error) { return nil, nil }, false); !errors.Is(err, ErrStateClosed) {
-		t.Fatalf("RequireLib on closed state = %v, want ErrStateClosed", err)
 	}
 }
 
@@ -347,49 +434,88 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 	var finalized atomic.Int64
 	longConst := strings.Repeat("template-long-string-segment-", 6) // > 40 bytes (long frozen string)
 
-	tmpl, err := NewTemplate(func(s *State) error {
+	tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
 		// Eagerly load a custom host module whose functions dynamically resolve the calling
 		// cloned State rather than capturing the bootstrap State.
-		if _, err := s.RequireLib("host", func(st *State, args []Value) ([]Value, error) {
-			mod := st.NewTable(0, 4)
-			_ = mod.SetString("worker_id", st.NewFunc1("host.worker_id", func(cur *State, _ []Value) (Value, error) {
-				return cur.GetGlobal("worker_id"), nil
-			}))
-			_ = mod.SetString("tag", st.String(longConst))
-			return []Value{mod.Value()}, nil
+		if _, err := s.RequireLib("host", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			mod, err := st.NewTable(0, 4)
+			if err != nil {
+				return nil, err
+			}
+			fn, err := st.NewFunc1("host.worker_id", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+				return cur.GetGlobal("worker_id")
+			})
+			if err != nil {
+				return nil, err
+			}
+			_ = mod.SetString("worker_id", fn)
+			tv, err := st.String(longConst)
+			if err != nil {
+				return nil, err
+			}
+			_ = mod.SetString("tag", tv)
+			return []moelua.Value{mod.Value()}, nil
 		}, true); err != nil {
 			return err
 		}
 
 		// Register both multi-return and zero-alloc single-return Go globals in the template.
-		s.RegisterFunc("echo_worker", func(cur *State, args []Value) ([]Value, error) {
-			id, _ := cur.ToString(cur.GetGlobal("worker_id"))
-			n, _ := args[0].ToInt()
-			return []Value{cur.String(id), Int(n * 10)}, nil
-		})
-		s.RegisterFunc1("bump", func(cur *State, args []Value) (Value, error) {
-			curCount := cur.GetGlobal("counter").Int() + 1
-			cur.SetGlobal("counter", Int(curCount))
-			return Int(curCount), nil
-		})
+		if err := s.RegisterFunc("echo_worker", func(cur *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			gv, err := cur.GetGlobal("worker_id")
+			if err != nil {
+				return nil, err
+			}
+			id, _ := cur.ToString(gv)
+			n, _ := cur.ToInteger(args[0])
+			sv, err := cur.String(id)
+			if err != nil {
+				return nil, err
+			}
+			return []moelua.Value{sv, moelua.Int(n * 10)}, nil
+		}); err != nil {
+			return err
+		}
+		if err := s.RegisterFunc1("bump", func(cur *moelua.State, args []moelua.Value) (moelua.Value, error) {
+			gv, err := cur.GetGlobal("counter")
+			if err != nil {
+				return moelua.Nil(), err
+			}
+			iv, _ := gv.Int()
+			curCount := iv + 1
+			if err := cur.SetGlobal("counter", moelua.Int(curCount)); err != nil {
+				return moelua.Nil(), err
+			}
+			return moelua.Int(curCount), nil
+		}); err != nil {
+			return err
+		}
 
 		// Register a userdata metatable with a __gc finalizer and store one instance per State.
-		mt, created, err := s.TryNewMetatable("worker_guard")
+		mt, created, err := s.NewMetatable("worker_guard")
 		if err != nil || !created {
-			t.Fatalf("TryNewMetatable = (%v, %v, %v)", mt, created, err)
+			t.Fatalf("NewMetatable = (%v, %v, %v)", mt, created, err)
 		}
-		_ = mt.SetString("__gc", s.NewFunc1("worker_guard.__gc", func(cur *State, args []Value) (Value, error) {
+		gcFn, err := s.NewFunc1("worker_guard.__gc", func(cur *moelua.State, args []moelua.Value) (moelua.Value, error) {
 			// Verify cur is the cloned State with its own worker_id intact during Close().
-			if cur.GetGlobal("worker_id").IsString() {
+			if gv, err := cur.GetGlobal("worker_id"); err == nil && gv.IsString() {
 				finalized.Add(1)
 			}
-			return Nil(), nil
-		}))
-		guardUD, err := s.NewUserdataWithMeta("guard-payload", mt)
+			return moelua.Nil(), nil
+		})
 		if err != nil {
 			return err
 		}
-		s.SetGlobal("_guard", guardUD)
+		_ = mt.SetString("__gc", gcFn)
+		guardUD, err := s.NewUserdata("guard-payload")
+		if err != nil {
+			return err
+		}
+		if err := s.SetMetatable(guardUD, mt); err != nil {
+			return err
+		}
+		if err := s.SetGlobal("_guard", guardUD); err != nil {
+			return err
+		}
 
 		// Define Lua helper closures, allocate temporary garbage, and switch GC mode to verify
 		// BuildTemplate cleanly reclaims temp chunks and normalizes GC snapshot state.
@@ -405,12 +531,19 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		`)
 		return err
 	},
-		WithLibs(LibSafe|LibPackageSafe),
-		WithFS(vfs),
-		WithPreload("lazy_service", func(cur *State, args []Value) ([]Value, error) {
-			tbl := cur.NewTable(0, 2)
-			_ = tbl.SetString("who", cur.GetGlobal("worker_id"))
-			return []Value{tbl.Value()}, nil
+		moelua.WithLibs(moelua.LibSafe|moelua.LibPackageSafe),
+		moelua.WithFS(vfs),
+		moelua.WithPreload("lazy_service", func(cur *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			tbl, err := cur.NewTable(0, 2)
+			if err != nil {
+				return nil, err
+			}
+			gv, err := cur.GetGlobal("worker_id")
+			if err != nil {
+				return nil, err
+			}
+			_ = tbl.SetString("who", gv)
+			return []moelua.Value{tbl.Value()}, nil
 		}),
 	)
 	if err != nil {
@@ -427,14 +560,24 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		go func(gid int) {
 			defer wg.Done()
 			for i := range statesPerG {
-				var opts []Option
-				opts = append(opts, WithMemoryLimit(4<<20), WithInstructionLimit(200_000))
+				var opts []moelua.Option
+				opts = append(opts, moelua.WithMemoryLimit(4<<20), moelua.WithInstructionLimit(200_000))
 				if (gid+i)%2 == 1 {
-					opts = append(opts, WithJIT())
+					opts = append(opts, moelua.WithJIT())
 				}
 				s := tmpl.NewState(opts...)
 				wid := strings.Join([]string{"w", string(rune('A' + gid)), string(rune('0' + i))}, "-")
-				s.SetGlobal("worker_id", s.String(wid))
+				widVal, err := s.String(wid)
+				if err != nil {
+					s.Close()
+					errCh <- err
+					return
+				}
+				if err := s.SetGlobal("worker_id", widVal); err != nil {
+					s.Close()
+					errCh <- err
+					return
+				}
 
 				res, err := s.DoString(`
 					assert(os == nil and io == nil and debug == nil and loadfile == nil)
@@ -484,7 +627,7 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 	// Per-State cancellation & instruction limits work cleanly on cloned States.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	sCancel := tmpl.NewState(WithContext(ctx))
+	sCancel := tmpl.NewState(moelua.WithContext(ctx))
 	defer sCancel.Close()
 	if _, err := sCancel.DoString(`for i = 1, 1e6 do end`); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled on cloned State, got %v", err)
@@ -494,49 +637,59 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 func TestNewTemplateErrorPaths(t *testing.T) {
 	t.Run("SetupError", func(t *testing.T) {
 		want := errors.New("boom")
-		if _, err := NewTemplate(func(s *State) error { return want }); !errors.Is(err, want) {
+		if _, err := moelua.NewTemplate(func(s *moelua.State) error { return want }); !errors.Is(err, want) {
 			t.Fatalf("NewTemplate setup error = %v, want %v", err, want)
 		}
 	})
 
 	t.Run("LeakedOpenFile", func(t *testing.T) {
 		f := filepath.Join(t.TempDir(), "leak.txt")
-		_, err := NewTemplate(func(s *State) error {
-			s.SetGlobal("p", s.String(f))
-			_, err := s.DoString(`leaked = assert(io.open(p, "w"))`)
+		_, err := moelua.NewTemplate(func(s *moelua.State) error {
+			pv, err := s.String(f)
+			if err != nil {
+				return err
+			}
+			if err := s.SetGlobal("p", pv); err != nil {
+				return err
+			}
+			_, err = s.DoString(`leaked = assert(io.open(p, "w"))`)
 			return err
-		}, WithLibs(LibBase|LibIO))
+		}, moelua.WithLibs(moelua.LibBase|moelua.LibIO))
 		if err == nil || !strings.Contains(err.Error(), "open file") {
 			t.Fatalf("expected open file error, got %v", err)
 		}
 	})
 
 	t.Run("LeakedPin", func(t *testing.T) {
-		_, err := NewTemplate(func(s *State) error {
-			_ = s.Pin(s.NewTable(0, 0).Value())
+		_, err := moelua.NewTemplate(func(s *moelua.State) error {
+			tbl, err := s.NewTable(0, 0)
+			if err != nil {
+				return err
+			}
+			_ = s.Pin(tbl.Value())
 			return nil
-		}, WithLibs(LibSafe))
+		}, moelua.WithLibs(moelua.LibSafe))
 		if err == nil || !strings.Contains(err.Error(), "pinned") {
 			t.Fatalf("expected pinned handle error, got %v", err)
 		}
 	})
 
 	t.Run("ActiveDebugHook", func(t *testing.T) {
-		_, err := NewTemplate(func(s *State) error {
+		_, err := moelua.NewTemplate(func(s *moelua.State) error {
 			_, err := s.DoString(`debug.sethook(function() end, "l")`)
 			return err
-		}, WithLibs(LibBase|LibDebug))
+		}, moelua.WithLibs(moelua.LibBase|moelua.LibDebug))
 		if err == nil || !strings.Contains(err.Error(), "hook") {
 			t.Fatalf("expected active hook error, got %v", err)
 		}
 	})
 
 	t.Run("SetupInstructionLimit", func(t *testing.T) {
-		_, err := NewTemplate(func(s *State) error {
+		_, err := moelua.NewTemplate(func(s *moelua.State) error {
 			_, err := s.DoString(`while true do end`)
 			return err
-		}, WithLibs(LibSafe), WithInstructionLimit(500))
-		if !errors.Is(err, ErrInstructionLimit) {
+		}, moelua.WithLibs(moelua.LibSafe), moelua.WithInstructionLimit(500))
+		if !errors.Is(err, moelua.ErrInstructionLimit) {
 			t.Fatalf("expected ErrInstructionLimit, got %v", err)
 		}
 	})
@@ -544,9 +697,9 @@ func TestNewTemplateErrorPaths(t *testing.T) {
 
 func TestPreloadLibsAndTemplate(t *testing.T) {
 	// Mirror luaL_openselectedlibs(L, LibBase|LibPackageSafe, LibMath|LibTable|LibString|LibIO).
-	tmpl, err := NewTemplate(nil,
-		WithLibs(LibBase|LibPackageSafe),
-		WithPreloadLibs(LibMath|LibTable|LibString|LibIO),
+	tmpl, err := moelua.NewTemplate(nil,
+		moelua.WithLibs(moelua.LibBase|moelua.LibPackageSafe),
+		moelua.WithPreloadLibs(moelua.LibMath|moelua.LibTable|moelua.LibString|moelua.LibIO),
 	)
 	if err != nil {
 		t.Fatalf("NewTemplate with PreloadLibs failed: %v", err)
@@ -571,12 +724,12 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PreloadLibs script failed: %v", err)
 	}
-	if len(res) != 3 || res[0].Int() != 7 || mustStr(t, s, res[1]) != "a-b" || res[2].Int() != 5 {
+	if len(res) != 3 || mustInt(t, res[0]) != 7 || mustStr(t, s, res[1]) != "a-b" || mustInt(t, res[2]) != 5 {
 		t.Fatalf("PreloadLibs unexpected results: %v", res)
 	}
 
 	// Opening LibMath after lazy require("math") promotes the already-loaded table into _G.math.
-	if err := s.OpenLibs(LibMath); err != nil {
+	if err := s.OpenLibs(moelua.LibMath); err != nil {
 		t.Fatalf("OpenLibs(LibMath) after preload failed: %v", err)
 	}
 	if _, err := s.DoString(`assert(math == package.loaded.math and math.floor(3.5) == 3)`); err != nil {
@@ -585,13 +738,16 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 
 	// Explicit WithPreload overrides WithPreloadLibs for the same module name, and already-opened
 	// libs in WithLibs are skipped by WithPreloadLibs.
-	s2 := New(
-		WithLibs(LibBase|LibPackageSafe|LibMath),
-		WithPreloadLibs(LibMath|LibUTF8),
-		WithPreload("utf8", func(st *State, _ []Value) ([]Value, error) {
-			tbl := st.NewTable(0, 1)
-			_ = tbl.SetString("custom", Bool(true))
-			return []Value{tbl.Value()}, nil
+	s2 := moelua.New(
+		moelua.WithLibs(moelua.LibBase|moelua.LibPackageSafe|moelua.LibMath),
+		moelua.WithPreloadLibs(moelua.LibMath|moelua.LibUTF8),
+		moelua.WithPreload("utf8", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			tbl, err := st.NewTable(0, 1)
+			if err != nil {
+				return nil, err
+			}
+			_ = tbl.SetString("custom", moelua.Bool(true))
+			return []moelua.Value{tbl.Value()}, nil
 		}),
 	)
 	defer s2.Close()
@@ -601,65 +757,60 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("WithPreloadLibs precedence check failed: %v", err)
 	}
-
-	// Closed state returns ErrStateClosed.
-	s3 := New(WithLibs(LibNone))
-	s3.Close()
-	if err := s3.PreloadLibs(LibMath); !errors.Is(err, ErrStateClosed) {
-		t.Fatalf("PreloadLibs on closed State = %v, want ErrStateClosed", err)
-	}
 }
 
 func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
-	s := New(WithLibs(LibNone))
+	s := moelua.New(moelua.WithLibs(moelua.LibNone))
 	defer s.Close()
 
 	// Globals() works even on LibNone where _G global entry does not exist.
 	g := s.Globals()
-	if g == nil {
-		t.Fatalf("Globals() returned nil")
+	if g.IsZero() {
+		t.Fatalf("Globals() returned zero table")
 	}
-	if err := g.SetString("magic", Int(123)); err != nil {
+	if err := g.SetString("magic", moelua.Int(123)); err != nil {
 		t.Fatalf("Globals().SetString failed: %v", err)
 	}
-	if got := s.GetGlobal("magic").Int(); got != 123 {
+	if got := mustInt(t, mustGlobal(t, s, "magic")); got != 123 {
 		t.Fatalf("GetGlobal(magic) = %d, want 123", got)
 	}
 
 	// Registry() exposes LUA_REGISTRYINDEX directly.
 	reg := s.Registry()
-	if reg == nil {
-		t.Fatalf("Registry() returned nil")
+	if reg.IsZero() {
+		t.Fatalf("Registry() returned zero table")
 	}
-	if err := reg.SetString("host_secret", s.String("token-xyz")); err != nil {
+	if err := reg.SetString("host_secret", mustStrVal(t, s, "token-xyz")); err != nil {
 		t.Fatalf("Registry().SetString failed: %v", err)
 	}
 	if got, ok := s.ToString(reg.GetString("host_secret")); !ok || got != "token-xyz" {
 		t.Fatalf("Registry().GetString = (%q, %v), want (token-xyz, true)", got, ok)
 	}
 
-	if err := s.OpenLibs(LibSafe); err != nil {
+	if err := s.OpenLibs(moelua.LibSafe); err != nil {
 		t.Fatalf("OpenLibs(LibSafe): %v", err)
 	}
 
 	// GetMetafield & CallMeta (luaL_getmetafield / luaL_callmeta).
-	tbl := s.NewTable(0, 1)
-	_ = tbl.SetString("v", Int(21))
-	mt := s.NewTable(0, 1)
-	_ = mt.SetString("__double", s.NewFunc1("double", func(cur *State, args []Value) (Value, error) {
-		return Int(cur.TableOf(args[0]).GetString("v").Int() * 2), nil
+	tbl := mustTable(t, s, 0, 1)
+	_ = tbl.SetString("v", moelua.Int(21))
+	mt := mustTable(t, s, 0, 1)
+	_ = mt.SetString("__double", mustFunc1(t, s, "double", func(cur *moelua.State, args []moelua.Value) (moelua.Value, error) {
+		t0, _ := cur.TableOf(args[0])
+		iv, _ := t0.GetString("v").Int()
+		return moelua.Int(iv * 2), nil
 	}))
 	if err := tbl.SetMetatable(mt); err != nil {
 		t.Fatalf("SetMetatable: %v", err)
 	}
-	if mf := s.GetMetafield(tbl.Value(), "__double"); !mf.IsFunction() {
-		t.Fatalf("GetMetafield(__double) = %v, want function", mf)
+	if mf, ok := s.GetMetafield(tbl.Value(), "__double"); !ok || !mf.IsFunction() {
+		t.Fatalf("GetMetafield(__double) = (%v, %v), want (function, true)", mf, ok)
 	}
-	if mf := s.GetMetafield(tbl.Value(), "__missing"); !mf.IsNil() {
-		t.Fatalf("GetMetafield(__missing) = %v, want nil", mf)
+	if mf, ok := s.GetMetafield(tbl.Value(), "__missing"); ok || !mf.IsNil() {
+		t.Fatalf("GetMetafield(__missing) = (%v, %v), want (nil, false)", mf, ok)
 	}
 	res, ok, err := s.CallMeta(tbl.Value(), "__double")
-	if err != nil || !ok || res.Int() != 42 {
+	if err != nil || !ok || mustInt(t, res) != 42 {
 		t.Fatalf("CallMeta(__double) = (%v, %v, %v), want (42, true, nil)", res, ok, err)
 	}
 	if res, ok, err := s.CallMeta(tbl.Value(), "__missing"); err != nil || ok || !res.IsNil() {
@@ -668,22 +819,24 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 
 	// Traceback on active State (inside Go callback) and on a suspended coroutine Thread.
 	var activeTB string
-	s.RegisterFunc1("capture_tb", func(cur *State, _ []Value) (Value, error) {
-		activeTB = cur.Traceback(nil, "from-go", 0)
-		return cur.String(activeTB), nil
-	})
-	if _, err := s.DoStringNamed("=tb_active.lua", `
+	if err := s.RegisterFunc1("capture_tb", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+		activeTB = cur.Traceback(moelua.Thread{}, "from-go", 0)
+		return cur.String(activeTB)
+	}); err != nil {
+		t.Fatalf("RegisterFunc1: %v", err)
+	}
+	if _, err := s.DoString(`
 		local function inner() local v = capture_tb(); return v end
 		local function outer() local v = inner(); return v end
 		outer()
-	`); err != nil {
+	`, "=tb_active.lua"); err != nil {
 		t.Fatalf("active Traceback script failed: %v", err)
 	}
 	if !strings.Contains(activeTB, "from-go\nstack traceback:") || !strings.Contains(activeTB, "inner") || !strings.Contains(activeTB, "outer") {
 		t.Fatalf("unexpected active Traceback:\n%s", activeTB)
 	}
 
-	coChunk, err := Compile("=tb_coro.lua", `
+	coChunk, err := moelua.Compile("=tb_coro.lua", `
 		local function leaf() coroutine.yield("paused") end
 		local function branch() leaf() end
 		branch()
@@ -699,34 +852,26 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewThread: %v", err)
 	}
-	_, yielded, err := th.Resume()
-	if err != nil || !yielded {
-		t.Fatalf("Resume = (yielded=%v, err=%v)", yielded, err)
+	_, status, err := th.Resume()
+	if err != nil || status != moelua.ThreadSuspended {
+		t.Fatalf("Resume = (status=%v, err=%v)", status, err)
 	}
 	coTB := s.Traceback(th, "coro-paused", 0)
 	if !strings.Contains(coTB, "coro-paused\nstack traceback:") || !strings.Contains(coTB, "leaf") || !strings.Contains(coTB, "branch") {
 		t.Fatalf("unexpected coroutine Traceback:\n%s", coTB)
 	}
 
-	// Cross-State Thread rejected cleanly; closed State helpers return nil/empty/ErrStateClosed.
-	other := New(WithLibs(LibSafe))
+	// Cross-State Thread rejected cleanly.
+	other := moelua.New(moelua.WithLibs(moelua.LibSafe))
 	defer other.Close()
 	if got := other.Traceback(th, "wrong-state", 0); got != "" {
 		t.Fatalf("cross-state Traceback = %q, want empty", got)
-	}
-	closed := New(WithLibs(LibNone))
-	closed.Close()
-	if closed.Globals() != nil || closed.Registry() != nil || closed.Traceback(nil, "x", 0) != "" || !closed.GetMetafield(Nil(), "__index").IsNil() {
-		t.Fatalf("closed State aux helpers must return zero values")
-	}
-	if _, _, err := closed.CallMeta(Nil(), "__index"); !errors.Is(err, ErrStateClosed) {
-		t.Fatalf("CallMeta on closed State = %v, want ErrStateClosed", err)
 	}
 }
 
 func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 	t.Run("SuspendedCoroutineOpenUpvalues", func(t *testing.T) {
-		tmpl, err := NewTemplate(func(s *State) error {
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
 			_, err := s.DoString(`
 				co = coroutine.create(function()
 					local secret = 12345
@@ -739,7 +884,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 				assert(ok and tag == "ready")
 			`)
 			return err
-		}, WithLibs(LibSafe))
+		}, moelua.WithLibs(moelua.LibSafe))
 		if err != nil {
 			t.Fatalf("NewTemplate with suspended coroutine failed: %v", err)
 		}
@@ -759,7 +904,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 			setter(99999)
 			return getter()
 		`)
-		if err != nil || len(res1) != 1 || res1[0].Int() != 99999 {
+		if err != nil || len(res1) != 1 || mustInt(t, res1[0]) != 99999 {
 			t.Fatalf("clone s1 upvalue closure after GC failed: res=%v err=%v", res1, err)
 		}
 
@@ -768,17 +913,17 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 			assert(ok and finalVal == 12345)
 			return getter()
 		`)
-		if err != nil || len(res2) != 1 || res2[0].Int() != 12345 {
+		if err != nil || len(res2) != 1 || mustInt(t, res2[0]) != 12345 {
 			t.Fatalf("clone s2 isolated coroutine failed: res=%v err=%v", res2, err)
 		}
 	})
 
 	t.Run("DebugCanonicalBuiltinsInNewTemplate", func(t *testing.T) {
 		// Warm default stdlib template first so debug builtins are already registered once.
-		warm := New()
+		warm := moelua.New()
 		warm.Close()
 
-		tmpl, err := NewTemplate(nil, WithLibs(LibBase|LibDebug))
+		tmpl, err := moelua.NewTemplate(nil, moelua.WithLibs(moelua.LibBase|moelua.LibDebug))
 		if err != nil {
 			t.Fatalf("NewTemplate(LibBase|LibDebug) failed: %v", err)
 		}
@@ -798,7 +943,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("debug.getlocal in cloned template failed: %v", err)
 		}
-		if len(res) != 3 || mustStr(t, s, res[0]) != "x" || res[1].Int() != 42 || mustStr(t, s, res[2]) != "probe" {
+		if len(res) != 3 || mustStr(t, s, res[0]) != "x" || mustInt(t, res[1]) != 42 || mustStr(t, s, res[2]) != "probe" {
 			t.Fatalf("debug canonical builtin mismatch: got (%v, %v, %v), want (x, 42, probe)", res[0], res[1], res[2])
 		}
 	})
@@ -806,23 +951,23 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 	t.Run("OpenLibsMemoryLimitRetry", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
-			mask   LibMask
+			mask   moelua.LibMask
 			verify string
 		}{
-			{"LibMath", LibMath, `assert(math.floor(3.9) == 3 and math.pi > 3)`},
-			{"LibTable", LibTable, `assert(table.concat({"a", "b"}, ":") == "a:b")`},
-			{"LibString", LibString, `assert(string.upper("ok") == "OK" and ("hi"):len() == 2)`},
-			{"LibUTF8", LibUTF8, `assert(utf8.len("你好") == 2)`},
-			{"LibCoroutine", LibCoroutine, `assert(type(coroutine.create) == "function")`},
-			{"LibDebug", LibDebug, `assert(type(debug.getinfo) == "function" and type(debug.sethook) == "function" and debug.getregistry()._HOOKKEY == nil); debug.sethook(function() end, "c"); assert(type(debug.getregistry()._HOOKKEY) == "table"); debug.sethook()`},
-			{"LibIO", LibIO, `assert(type(io.type) == "function" and io.stdin ~= nil)`},
-			{"LibOS", LibOS, `assert(type(os.clock) == "function")`},
-			{"LibPackageSafe", LibPackageSafe, `assert(type(require) == "function" and type(package.preload) == "table")`},
-			{"LibPackage", LibPackage, `assert(type(require) == "function" and type(package.searchpath) == "function")`},
+			{"LibMath", moelua.LibMath, `assert(math.floor(3.9) == 3 and math.pi > 3)`},
+			{"LibTable", moelua.LibTable, `assert(table.concat({"a", "b"}, ":") == "a:b")`},
+			{"LibString", moelua.LibString, `assert(string.upper("ok") == "OK" and ("hi"):len() == 2)`},
+			{"LibUTF8", moelua.LibUTF8, `assert(utf8.len("你好") == 2)`},
+			{"LibCoroutine", moelua.LibCoroutine, `assert(type(coroutine.create) == "function")`},
+			{"LibDebug", moelua.LibDebug, `assert(type(debug.getinfo) == "function" and type(debug.sethook) == "function" and debug.getregistry()._HOOKKEY == nil); debug.sethook(function() end, "c"); assert(type(debug.getregistry()._HOOKKEY) == "table"); debug.sethook()`},
+			{"LibIO", moelua.LibIO, `assert(type(io.type) == "function" and io.stdin ~= nil)`},
+			{"LibOS", moelua.LibOS, `assert(type(os.clock) == "function")`},
+			{"LibPackageSafe", moelua.LibPackageSafe, `assert(type(require) == "function" and type(package.preload) == "table")`},
+			{"LibPackage", moelua.LibPackage, `assert(type(require) == "function" and type(package.searchpath) == "function")`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				for _, headroom := range []int64{1, 128, 512, 1536} {
-					s := New(WithLibs(LibBase))
+					s := moelua.New(moelua.WithLibs(moelua.LibBase))
 					s.SetMemoryLimit(s.MemoryUsage() + headroom)
 					err := s.OpenLibs(tc.mask)
 					if headroom == 1 && err == nil {
@@ -848,22 +993,28 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 
 	t.Run("SetupClosedFileAllowed", func(t *testing.T) {
 		f := filepath.Join(t.TempDir(), "setup.txt")
-		tmpl, err := NewTemplate(func(s *State) error {
-			s.SetGlobal("setup_path", s.String(f))
-			_, err := s.DoString(`
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
+			sv, err := s.String(f)
+			if err != nil {
+				return err
+			}
+			if err := s.SetGlobal("setup_path", sv); err != nil {
+				return err
+			}
+			_, err = s.DoString(`
 				local fh = assert(io.open(setup_path, "w"))
 				assert(fh:write("initialized"))
 				assert(fh:close())
 				setup_done = true
 			`)
 			return err
-		}, WithLibs(LibBase|LibIO))
+		}, moelua.WithLibs(moelua.LibBase|moelua.LibIO))
 		if err != nil {
 			t.Fatalf("NewTemplate rejected setup that properly closed its file: %v", err)
 		}
 		s := tmpl.NewState()
 		defer s.Close()
-		if !s.GetGlobal("setup_done").IsTrue() {
+		if !mustGlobal(t, s, "setup_done").ToBool() {
 			t.Fatalf("setup_done global missing in cloned State")
 		}
 	})
@@ -871,10 +1022,10 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 
 func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 	t.Run("GMatchIteratorIsolatedAcrossClones", func(t *testing.T) {
-		tmpl, err := NewTemplate(func(s *State) error {
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
 			_, err := s.DoString(`iter = string.gmatch("abc", ".")`)
 			return err
-		}, WithLibs(LibSafe))
+		}, moelua.WithLibs(moelua.LibSafe))
 		if err != nil {
 			t.Fatalf("NewTemplate with gmatch iterator failed: %v", err)
 		}
@@ -911,7 +1062,7 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 		// Verify cloned gmatch iterator also honors per-clone context cancellation.
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		sc := tmpl.NewState(WithContext(ctx))
+		sc := tmpl.NewState(moelua.WithContext(ctx))
 		defer sc.Close()
 		if _, err := sc.DoString(`return iter()`); !errors.Is(err, context.Canceled) {
 			t.Fatalf("cloned gmatch iterator expected context.Canceled, got %v", err)
@@ -922,10 +1073,10 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 		// Exact Codex Round 2 repro: opening LibString inside NewTemplate setup under a tight
 		// memory limit must keep strTbl rooted across strMeta allocation so ("abc"):upper() works.
 		for _, headroom := range []int64{1024, 2048, 2688, 3072, 4096, 8192} {
-			tmpl, err := NewTemplate(func(s *State) error {
+			tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
 				s.SetMemoryLimit(s.MemoryUsage() + headroom)
-				return s.OpenLibs(LibString)
-			}, WithLibs(LibNone))
+				return s.OpenLibs(moelua.LibString)
+			}, moelua.WithLibs(moelua.LibNone))
 			if err != nil {
 				continue // OOM cleanly rejected during setup is fine
 			}
@@ -947,13 +1098,13 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 		// Exact Codex Round 2 repro: table created with large unused sequence capacity in setup
 		// must preserve its extraMemBytes reservation in clones so materializing cannot bypass memLimit.
 		const bigSeq = 1 << 20 // 8 MiB array reservation
-		tmpl, err := NewTemplate(func(s *State) error {
-			tbl, err := s.TryNewTable(bigSeq, 0)
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
+			tbl, err := s.NewTable(bigSeq, 0)
 			if err != nil {
 				return err
 			}
-			return s.TrySetGlobal("big", tbl.Value())
-		}, WithLibs(LibSafe))
+			return s.SetGlobal("big", tbl.Value())
+		}, moelua.WithLibs(moelua.LibSafe))
 		if err != nil {
 			t.Fatalf("NewTemplate with pre-sized table failed: %v", err)
 		}
@@ -973,27 +1124,27 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 
 func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 	t.Run("OpenedLibsCachedInLoadedBeforePackageAndGlobalClear", func(t *testing.T) {
-		s := New(WithLibs(LibBase | LibMath))
+		s := moelua.New(moelua.WithLibs(moelua.LibBase | moelua.LibMath))
 		defer s.Close()
 
-		origMath := s.GetGlobal("math")
+		origMath := mustGlobal(t, s, "math")
 		if !origMath.IsTable() {
 			t.Fatalf("expected math table")
 		}
 
 		// RequireLib("math", ...) must return the already-opened math table without invoking loader.
 		called := false
-		got, err := s.RequireLib("math", func(*State, []Value) ([]Value, error) {
+		got, err := s.RequireLib("math", func(*moelua.State, []moelua.Value) ([]moelua.Value, error) {
 			called = true
-			return []Value{Int(999)}, nil
+			return []moelua.Value{moelua.Int(999)}, nil
 		}, false)
 		if err != nil || called || got != origMath {
 			t.Fatalf("RequireLib(math) = (got==orig:%v, called:%v, err:%v), want (true, false, nil)", got == origMath, called, err)
 		}
 
 		// Clearing _G.math BEFORE opening LibPackageSafe must still preserve require("math").
-		s.SetGlobal("math", Nil())
-		if err := s.OpenLibs(LibPackageSafe); err != nil {
+		mustSetGlobal(t, s, "math", moelua.Nil())
+		if err := s.OpenLibs(moelua.LibPackageSafe); err != nil {
 			t.Fatalf("OpenLibs(LibPackageSafe) failed: %v", err)
 		}
 		res, err := s.DoString(`
@@ -1001,19 +1152,19 @@ func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 			local m = require("math")
 			return m.floor(9.8)
 		`)
-		if err != nil || len(res) != 1 || res[0].Int() != 9 {
+		if err != nil || len(res) != 1 || mustInt(t, res[0]) != 9 {
 			t.Fatalf("require('math') after clearing global failed: res=%v err=%v", res, err)
 		}
 	})
 
 	t.Run("TemplatePreservesDefaultIOStreams", func(t *testing.T) {
-		tmpl, err := NewTemplate(func(s *State) error {
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
 			_, err := s.DoString(`
 				io.output(io.stderr)
 				io.input(io.stdout)
 			`)
 			return err
-		}, WithLibs(LibBase|LibIO))
+		}, moelua.WithLibs(moelua.LibBase|moelua.LibIO))
 		if err != nil {
 			t.Fatalf("NewTemplate configuring default IO streams failed: %v", err)
 		}
@@ -1026,7 +1177,7 @@ func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("checking cloned default IO streams failed: %v", err)
 		}
-		if len(res) != 4 || !res[0].IsTrue() || !res[1].IsTrue() || mustStr(t, s, res[2]) != "file" || mustStr(t, s, res[3]) != "file" {
+		if len(res) != 4 || !res[0].ToBool() || !res[1].ToBool() || mustStr(t, s, res[2]) != "file" || mustStr(t, s, res[3]) != "file" {
 			t.Fatalf("cloned default IO streams mismatch: %v", res)
 		}
 	})
@@ -1037,7 +1188,7 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 		type hostPayload struct{ label string }
 		want := &hostPayload{label: "host-resource"}
 
-		tmpl, err := NewTemplate(func(s *State) error {
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
 			// Drop io.stdout and io.stderr, redirect default output to io.stdin, and collect
 			// twice so the standard-file Arena slots are swept and recycled.
 			if _, err := s.DoString(`
@@ -1049,22 +1200,25 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 			`); err != nil {
 				return err
 			}
-			mt, created, err := s.TryNewMetatable("host_res")
+			mt, created, err := s.NewMetatable("host_res")
 			if err != nil || !created {
-				t.Fatalf("TryNewMetatable = (%v, %v, %v)", mt, created, err)
+				t.Fatalf("NewMetatable = (%v, %v, %v)", mt, created, err)
 			}
 			// Allocate several host userdatas so at least one reuses the collected std-file slot.
 			for i := range 4 {
-				ud, err := s.NewUserdataWithMeta(want, mt)
+				ud, err := s.NewUserdata(want)
 				if err != nil {
 					return err
 				}
-				if err := s.TrySetGlobal("res_"+string(rune('0'+i)), ud); err != nil {
+				if err := s.SetMetatable(ud, mt); err != nil {
+					return err
+				}
+				if err := s.SetGlobal("res_"+string(rune('0'+i)), ud); err != nil {
 					return err
 				}
 			}
 			return nil
-		}, WithLibs(LibBase|LibIO))
+		}, moelua.WithLibs(moelua.LibBase|moelua.LibIO))
 		if err != nil {
 			t.Fatalf("NewTemplate after collecting std files failed: %v", err)
 		}
@@ -1073,9 +1227,9 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 		defer s.Close()
 		for i := range 4 {
 			name := "res_" + string(rune('0'+i))
-			hp, ok := s.CheckUserdata[*hostPayload](s.GetGlobal(name), "host_res")
+			hp, ok := s.TestUserdata[*hostPayload](mustGlobal(t, s, name), "host_res")
 			if !ok {
-				t.Fatalf("CheckUserdata(%s) failed", name)
+				t.Fatalf("TestUserdata(%s) failed", name)
 			}
 			if hp != want {
 				t.Fatalf("cloned %s payload corrupted: got %v, want %v", name, hp, want)
@@ -1086,14 +1240,14 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 
 func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 	t.Run("ReloadedIOLibPreservesAllSurvivingStdFileWrappers", func(t *testing.T) {
-		tmpl, err := NewTemplate(func(s *State) error {
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
 			_, err := s.DoString(`
 				oldio = require("io")
 				package.loaded.io = nil
 				newio = require("io")
 			`)
 			return err
-		}, WithLibs(LibBase|LibPackageSafe), WithPreloadLibs(LibIO))
+		}, moelua.WithLibs(moelua.LibBase|moelua.LibPackageSafe), moelua.WithPreloadLibs(moelua.LibIO))
 		if err != nil {
 			t.Fatalf("NewTemplate reloading lazy io failed: %v", err)
 		}
@@ -1116,14 +1270,20 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 
 	t.Run("LargeGMatchTemplateClonesShareImmutableText", func(t *testing.T) {
 		const size = 2 << 20 // 2 MiB subject
-		tmpl, err := NewTemplate(func(s *State) error {
-			s.SetGlobal("big_s", s.String(strings.Repeat("ab", size/2)))
-			_, err := s.DoString(`
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
+			sv, err := s.String(strings.Repeat("ab", size/2))
+			if err != nil {
+				return err
+			}
+			if err := s.SetGlobal("big_s", sv); err != nil {
+				return err
+			}
+			_, err = s.DoString(`
 				iter = string.gmatch(big_s, ".")
 				big_s = nil
 			`)
 			return err
-		}, WithLibs(LibSafe))
+		}, moelua.WithLibs(moelua.LibSafe))
 		if err != nil {
 			t.Fatalf("NewTemplate with large gmatch failed: %v", err)
 		}
@@ -1163,22 +1323,22 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 		// Exact Codex Round 5 repro: replacing an otherwise unreferenced global table under
 		// a tight memory limit that fails while allocating _LOADED must keep prevGlobal live.
 		for _, headroom := range []int64{256, 1024, 2048, 4096, 5697, 6144} {
-			s := New(WithLibs(LibNone))
-			orig := s.NewTable(0, 2)
-			_ = orig.SetString("sentinel", Int(777))
-			s.SetGlobal("math", orig.Value())
+			s := moelua.New(moelua.WithLibs(moelua.LibNone))
+			orig := mustTable(t, s, 0, 2)
+			_ = orig.SetString("sentinel", moelua.Int(777))
+			mustSetGlobal(t, s, "math", orig.Value())
 
 			s.SetMemoryLimit(s.MemoryUsage() + headroom)
-			err := s.OpenLibs(LibMath)
+			err := s.OpenLibs(moelua.LibMath)
 			s.SetMemoryLimit(0)
 
 			if err != nil {
-				cur := s.GetGlobal("math")
-				if !s.Raw().IsLive(cur) {
+				cur := mustGlobal(t, s, "math")
+				if !s.Owns(cur) {
 					s.Close()
 					t.Fatalf("prevGlobal became dead after OpenLibs rollback (headroom=%d)", headroom)
 				}
-				if got := s.TableOf(cur).GetString("sentinel").Int(); got != 777 {
+				if got := mustInt(t, mustTableOf(t, s, cur).GetString("sentinel")); got != 777 {
 					s.Close()
 					t.Fatalf("restored prevGlobal sentinel = %d, want 777 (headroom=%d)", got, headroom)
 				}
@@ -1197,7 +1357,7 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 		t.Setenv("LUA_PATH_5_5", filepath.Join(tmpDir, "?.lua"))
 
 		// Default NewTemplate setup honors LUA_PATH_5_5 just like New().
-		tmpl, err := NewTemplate(func(s *State) error {
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
 			_, err := s.DoString(`env_val = require("envmod").v`)
 			return err
 		})
@@ -1206,32 +1366,32 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 		}
 		s := tmpl.NewState()
 		defer s.Close()
-		if got := s.GetGlobal("env_val").Int(); got != 123 {
+		if got := mustInt(t, mustGlobal(t, s, "env_val")); got != 123 {
 			t.Fatalf("env_val = %d, want 123", got)
 		}
 
 		// Opening LibPackage dynamically inside setup also honors LUA_PATH_5_5.
-		tmplDyn, err := NewTemplate(func(s *State) error {
-			if err := s.OpenLibs(LibPackage); err != nil {
+		tmplDyn, err := moelua.NewTemplate(func(s *moelua.State) error {
+			if err := s.OpenLibs(moelua.LibPackage); err != nil {
 				return err
 			}
 			_, err := s.DoString(`env_val = require("envmod").v`)
 			return err
-		}, WithLibs(LibBase))
+		}, moelua.WithLibs(moelua.LibBase))
 		if err != nil {
 			t.Fatalf("NewTemplate dynamic OpenLibs(LibPackage) with LUA_PATH_5_5 failed: %v", err)
 		}
 		sd := tmplDyn.NewState()
 		defer sd.Close()
-		if got := sd.GetGlobal("env_val").Int(); got != 123 {
+		if got := mustInt(t, mustGlobal(t, sd, "env_val")); got != 123 {
 			t.Fatalf("dynamic env_val = %d, want 123", got)
 		}
 
 		// WithNoEnv suppresses LUA_PATH_5_5 both during setup and in clones.
-		if _, err := NewTemplate(func(s *State) error {
+		if _, err := moelua.NewTemplate(func(s *moelua.State) error {
 			_, err := s.DoString(`require("envmod")`)
 			return err
-		}, WithNoEnv()); err == nil {
+		}, moelua.WithNoEnv()); err == nil {
 			t.Fatalf("expected WithNoEnv template setup to ignore LUA_PATH_5_5")
 		}
 	})
@@ -1239,7 +1399,7 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 	t.Run("TemplateSetupMemoryLimitCountsBootstrapStrings", func(t *testing.T) {
 		// Exact Codex Round 6 repro: cumulative bootstrap string allocations in setup
 		// must count against WithMemoryLimit so 16 MiB of strings cannot bypass a 1 MiB cap.
-		_, err := NewTemplate(func(s *State) error {
+		_, err := moelua.NewTemplate(func(s *moelua.State) error {
 			_, err := s.DoString(`
 				items = {}
 				for i = 1, 64 do
@@ -1247,27 +1407,104 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 				end
 			`)
 			return err
-		}, WithLibs(LibSafe), WithMemoryLimit(1<<20))
+		}, moelua.WithLibs(moelua.LibSafe), moelua.WithMemoryLimit(1<<20))
 		if err == nil || !strings.Contains(err.Error(), "not enough memory") {
 			t.Fatalf("expected 'not enough memory' for 16 MiB strings under 1 MiB limit, got %v", err)
+		}
+	})
+	t.Run("TemplateSetupCustomPackagePathPreservedOverEnv", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("LUA_PATH_5_5", filepath.Join(tmpDir, "env_?.lua"))
+		t.Setenv("LUA_CPATH_5_5", filepath.Join(tmpDir, "env_?.so"))
+
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
+			_, err := s.DoString(`
+				package.path = "/custom/setup/?.lua"
+				package.cpath = "/custom/setup/?.so"
+			`)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("NewTemplate custom package.path failed: %v", err)
+		}
+
+		// Even if LUA_PATH_5_5 changes later, cloning the user template must preserve
+		// setup's customized package.path / package.cpath rather than re-applying env vars.
+		t.Setenv("LUA_PATH_5_5", filepath.Join(tmpDir, "later_?.lua"))
+		s := tmpl.NewState()
+		defer s.Close()
+		res, err := s.DoString(`return package.path, package.cpath`)
+		if err != nil {
+			t.Fatalf("read package.path/cpath failed: %v", err)
+		}
+		if got := mustStr(t, s, res[0]); got != "/custom/setup/?.lua" {
+			t.Fatalf("cloned package.path = %q, want %q", got, "/custom/setup/?.lua")
+		}
+		if got := mustStr(t, s, res[1]); got != "/custom/setup/?.so" {
+			t.Fatalf("cloned package.cpath = %q, want %q", got, "/custom/setup/?.so")
+		}
+	})
+
+	t.Run("WithNoEnvNoExtraAllocsAndManualRegistryFallback", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("LUA_PATH_5_5", filepath.Join(tmpDir, "?.lua"))
+
+		// Warm stdlib template before measuring allocations.
+		w := moelua.New()
+		w.Close()
+
+		allocDefault := testing.AllocsPerRun(50, func() {
+			s := moelua.New()
+			s.Close()
+		})
+		allocNoEnv := testing.AllocsPerRun(50, func() {
+			s := moelua.New(moelua.WithNoEnv())
+			s.Close()
+		})
+		if allocNoEnv > allocDefault {
+			t.Fatalf("WithNoEnv allocated %.1f allocs/op, exceeding default %.1f allocs/op", allocNoEnv, allocDefault)
+		}
+
+		// Manual Registry()["LUA_NOENV"] = true before OpenLibs(LibPackage) must still work.
+		sManual := moelua.New(moelua.WithLibs(moelua.LibBase))
+		defer sManual.Close()
+		if err := sManual.Registry().SetString("LUA_NOENV", moelua.Bool(true)); err != nil {
+			t.Fatalf("Registry().SetString(LUA_NOENV): %v", err)
+		}
+		if err := sManual.OpenLibs(moelua.LibPackage); err != nil {
+			t.Fatalf("OpenLibs(LibPackage): %v", err)
+		}
+		res, err := sManual.DoString(`return package.path`)
+		if err != nil {
+			t.Fatalf("package.path read failed: %v", err)
+		}
+		if got := mustStr(t, sManual, res[0]); strings.Contains(got, tmpDir) {
+			t.Fatalf("manual registry LUA_NOENV failed to suppress LUA_PATH_5_5, got %q", got)
 		}
 	})
 }
 
 func BenchmarkTemplateNewState(b *testing.B) {
-	tmpl, err := NewTemplate(func(s *State) error {
-		if _, err := s.RequireLib("svc", func(st *State, _ []Value) ([]Value, error) {
-			t := st.NewTable(0, 2)
-			_ = t.SetString("ping", st.NewFunc1("svc.ping", func(_ *State, _ []Value) (Value, error) {
-				return Int(1), nil
-			}))
-			return []Value{t.Value()}, nil
+	tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
+		if _, err := s.RequireLib("svc", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			t, err := st.NewTable(0, 2)
+			if err != nil {
+				return nil, err
+			}
+			pingFn, err := st.NewFunc1("svc.ping", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+				return moelua.Int(1), nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			_ = t.SetString("ping", pingFn)
+			return []moelua.Value{t.Value()}, nil
 		}, true); err != nil {
 			return err
 		}
 		_, err := s.DoString(`function add1(x) return x + 1 end`)
 		return err
-	}, WithLibs(LibSafe|LibPackageSafe))
+	}, moelua.WithLibs(moelua.LibSafe|moelua.LibPackageSafe))
 	if err != nil {
 		b.Fatalf("NewTemplate: %v", err)
 	}

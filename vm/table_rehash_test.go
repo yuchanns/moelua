@@ -83,7 +83,10 @@ func TestTableSlidingWindow3M(t *testing.T) {
 						return #t
 					`, tc.init, tc.val)
 					res := runTableTestLua(t, s, "sliding_3m_"+mode.name+"_"+tc.name, src)
-					if len(res) != 1 || !res[0].IsInt() || res[0].Int() != 0 {
+					if len(res) != 1 {
+						t.Fatalf("unexpected #t result: %v", res)
+					}
+					if n, ok := res[0].Int(); !ok || n != 0 {
 						t.Fatalf("unexpected #t result: %v", res)
 					}
 					s.CollectFull()

@@ -710,4 +710,20 @@ func TestCLILua55ParityAuditRegressions(t *testing.T) {
 			t.Fatalf("expected [C]: in global 'error' and [C]: in ? in traceback:\n%s", stderrTB)
 		}
 	})
+
+	// 14. pushargs uses CheckStackMsg matching lua.c:255-256 ("stack overflow (too many arguments to script)").
+	t.Run("pushargs_checkstack_overflow", func(t *testing.T) {
+		tmp := t.TempDir()
+		script := filepath.Join(tmp, "noop.lua")
+		if err := os.WriteFile(script, []byte("return 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, err := run("", nil, "-E", "-e", `setmetatable(arg, { __len = function() return 1000001 end })`, script)
+		if err == nil {
+			t.Fatalf("expected error exit for overflowing #arg")
+		}
+		if !strings.Contains(stderr, "stack overflow (too many arguments to script)") {
+			t.Fatalf("expected lua.c CheckStackMsg overflow message, got:\n%s", stderr)
+		}
+	})
 }
