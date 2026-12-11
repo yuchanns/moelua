@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/moelua-logo.jpg" alt="MoeLua logo" width="256" height="256">
+</p>
+
 # MoeLua
 
 A high-performance Go implementation of Lua 5.5 featuring a Plan 9 direct-threaded interpreter, an optional native ARM64/AMD64 JIT, per-`State` noscan Arenas with a true Lua 5.5.1 GC, and a standalone CLI.
