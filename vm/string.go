@@ -4,7 +4,6 @@ import (
 	"hash/maphash"
 	"io"
 	"strings"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
@@ -13,7 +12,7 @@ import (
 const maxShortStringLen = 40
 
 const (
-	strFlagFixed uint8 = 1 << 0 // frozen process-wide stdlib string (immutable, never swept)
+	strFlagFixed uint8 = 1 << 0 // frozen template string (never swept)
 )
 
 // globalStrSeed is initialized once per process from crypto/random maphash.MakeSeed()
@@ -421,7 +420,7 @@ func (s *State) stringsEqual(a, b *LuaString) (bool, error) {
 	if a.Len != b.Len {
 		return false, nil
 	}
-	if ha, hb := atomic.LoadUint32(&a.Hash), atomic.LoadUint32(&b.Hash); ha != 0 && hb != 0 && ha != hb {
+	if a.Hash != 0 && b.Hash != 0 && a.Hash != b.Hash {
 		return false, nil
 	}
 	sa, sb := a.Str(), b.Str()
@@ -584,6 +583,7 @@ func (si *stringInterner) FreezeBootstrap() (*arena.Arena, []arena.ObjRef, uint3
 	}
 	for ref := si.bootAll; ref != arena.NullRef; {
 		ls := arena.AsFast[LuaString](si.bootArena, ref)
+		ls.hash()
 		ls.hdr.Flags |= strFlagFixed
 		ref = ls.hdr.Next
 	}
@@ -682,38 +682,28 @@ func (si *stringInterner) Close() {
 	si.collector = nil
 }
 
-// hash returns the cached hash, computing it lazily for long strings (len > 40)
-// using the process-global randomized seed. Short strings have immutable precomputed
-// hashes; long strings use atomic load/store so concurrent reads never race.
+// hash computes State-private hashes lazily. Frozen strings are prehashed before sharing.
 func (ls *LuaString) hash() uint32 {
-	if ls.IsShort() {
-		return ls.Hash
+	if ls.Hash == 0 {
+		ls.Hash = hashString(ls.Str(), globalStrSeed)
 	}
-	if h := atomic.LoadUint32(&ls.Hash); h != 0 {
-		return h
-	}
-	h := hashString(ls.Str(), globalStrSeed)
-	atomic.StoreUint32(&ls.Hash, h)
-	return h
+	return ls.Hash
 }
 
 func (ls *LuaString) hashWithCancel(cancelFn func() error) (uint32, error) {
-	if ls.IsShort() {
+	if ls.Hash != 0 {
 		return ls.Hash, nil
-	}
-	if h := atomic.LoadUint32(&ls.Hash); h != 0 {
-		return h, nil
 	}
 	h, err := hashStringWithCancel(ls.Str(), globalStrSeed, cancelFn)
 	if err != nil {
 		return 0, err
 	}
-	atomic.StoreUint32(&ls.Hash, h)
+	ls.Hash = h
 	return h, nil
 }
 
 func (s *State) ensureStrKeyHash(ls *LuaString) error {
-	if s == nil || ls == nil || ls.IsShort() || int(ls.Len) <= strHashCancelChunk || atomic.LoadUint32(&ls.Hash) != 0 {
+	if s == nil || ls == nil || ls.IsShort() || int(ls.Len) <= strHashCancelChunk || ls.Hash != 0 {
 		return nil
 	}
 	cancelFn := s.nativeCancelFunc()

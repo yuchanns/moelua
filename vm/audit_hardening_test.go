@@ -242,6 +242,12 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 
 		k1 := auditGlobal(s, "K1")
 		k2 := auditGlobal(s, "K2")
+		for _, key := range []Value{k1, k2} {
+			ls := s.asString(key)
+			if ls.Hash != hashString(ls.Str(), globalStrSeed) {
+				t.Fatal("frozen long string hash was not computed before cloning")
+			}
+		}
 		if !s.RawEqual(k1, k2) {
 			t.Fatalf("[JIT=%v] (*State).RawEqual(K1, K2) = false, want true", useJIT)
 		}
