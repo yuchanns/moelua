@@ -12,10 +12,13 @@ func ExampleWithLibs() {
 	vfs := fstest.MapFS{
 		"greeter.lua": {Data: []byte(`return { hi = function(name) return "hello, " .. name end }`)},
 	}
-	s := moelua.New(
+	s, err := moelua.New(
 		moelua.WithLibs(moelua.LibSafe|moelua.LibPackageSafe),
 		moelua.WithFS(vfs),
 	)
+	if err != nil {
+		panic(err)
+	}
 	defer s.Close()
 
 	res, err := s.DoString(`
@@ -59,7 +62,10 @@ func ExampleNewTemplate() {
 	}
 
 	// Clone isolated worker States in microseconds without repeating setup.
-	s := tmpl.NewState(moelua.WithInstructionLimit(100_000))
+	s, err := tmpl.NewState(moelua.WithInstructionLimit(100_000))
+	if err != nil {
+		panic(err)
+	}
 	defer s.Close()
 	workerID, err := s.NewString("alpha")
 	if err != nil {

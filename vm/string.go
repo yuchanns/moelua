@@ -525,7 +525,7 @@ var fixedErrMsgs = [...]string{
 	"variable '?' got a non-closable value",
 }
 
-func newBootstrapStringInterner() stringInterner {
+func newBootstrapStringInterner() (stringInterner, error) {
 	boot := arena.New()
 	si := stringInterner{
 		seed:          globalStrSeed,
@@ -535,12 +535,18 @@ func newBootstrapStringInterner() stringInterner {
 		bootArena:     boot,
 	}
 	for i := range tmCount {
-		si.tms[i] = si.Intern(tmNames[i])
+		ls, err := si.Intern(tmNames[i])
+		if err != nil {
+			return stringInterner{}, err
+		}
+		si.tms[i] = ls
 	}
 	for _, msg := range fixedErrMsgs {
-		si.Intern(msg)
+		if _, err := si.Intern(msg); err != nil {
+			return stringInterner{}, err
+		}
 	}
-	return si
+	return si, nil
 }
 
 func (si *stringInterner) activeArena() *arena.Arena {
@@ -813,10 +819,10 @@ func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 	return nil, false
 }
 
-// tryIntern returns a canonical *LuaString for short strings (<= 40 bytes) or allocates a long
+// Intern returns a canonical *LuaString for short strings (<= 40 bytes) or allocates a long
 // string inside the per-State noscan Arena, returning an error instead of panicking or falling
 // back to a NullRef transient string when Arena allocation fails.
-func (si *stringInterner) tryIntern(s string) (*LuaString, error) {
+func (si *stringInterner) Intern(s string) (*LuaString, error) {
 	if len(s) <= maxShortStringLen {
 		h := hashString(s, si.seed)
 		if len(si.frozenBuckets) > 0 {
@@ -910,15 +916,8 @@ func (si *stringInterner) tryIntern(s string) (*LuaString, error) {
 	return ls, nil
 }
 
-// Intern returns a canonical *LuaString for short strings (<= 40 bytes) or allocates a long string
-// with lazy hashing inside the per-State noscan Arena (managed by State.collector).
-func (si *stringInterner) Intern(s string) *LuaString {
-	ls, err := si.tryIntern(s)
-	if err == nil {
-		return ls
-	}
-	if mem, ok := si.lookupFrozenShort("not enough memory"); ok {
-		return mem
-	}
-	panic(err)
+// fixedString reads an error string preallocated during bootstrap, without allocating.
+func (si *stringInterner) fixedString(name string) *LuaString {
+	ls, _ := si.lookupExistingShort(name)
+	return ls
 }

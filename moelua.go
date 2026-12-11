@@ -234,7 +234,7 @@ func wrapVMState(raw *vm.State) *State {
 	return &State{vm: raw}
 }
 
-func applyStateConfig(st *State, cfg *stateConfig) {
+func applyStateConfig(st *State, cfg *stateConfig) error {
 	raw := st.vm
 	if cfg.out != nil {
 		raw.SetOutput(cfg.out)
@@ -252,23 +252,30 @@ func applyStateConfig(st *State, cfg *stateConfig) {
 		raw.SetInstructionLimit(cfg.insnLimit)
 	}
 	for _, fsys := range cfg.fsList {
-		raw.AddFS(fsys)
+		if err := raw.AddFS(fsys); err != nil {
+			return err
+		}
 	}
 	if cfg.preloadLibs != 0 {
-		raw.PreloadLibs(cfg.preloadLibs)
-		_ = raw.ConsumeMemErr()
+		if err := raw.PreloadLibs(cfg.preloadLibs); err != nil {
+			return err
+		}
 	}
 	for _, p := range cfg.preloads {
-		_ = st.Preload(p.name, p.loader)
+		if err := st.Preload(p.name, p.loader); err != nil {
+			return err
+		}
 	}
 	if cfg.jit {
 		raw.SetJITEnabled(true)
 	}
+
+	return nil
 }
 
 // New creates a new Lua 5.5.1 State cloned rapidly from a compacted stdlib template.
 // By default all standard libraries (LibAll) are opened; pass WithLibs to select a subset.
-func New(opts ...Option) *State {
+func New(opts ...Option) (*State, error) {
 	var cfg stateConfig
 	for _, opt := range opts {
 		if opt != nil {
@@ -276,17 +283,24 @@ func New(opts ...Option) *State {
 		}
 	}
 	var raw *vm.State
+	var err error
 	if cfg.hasLibs {
-		raw = vm.NewStateWithLibs(cfg.libs, cfg.noEnv)
+		raw, err = vm.NewStateWithLibs(cfg.libs, cfg.noEnv)
 	} else if cfg.noEnv {
-		raw = vm.NewStateNoEnv()
+		raw, err = vm.NewStateNoEnv()
 	} else {
-		raw = vm.NewState()
+		raw, err = vm.NewState()
+	}
+	if err != nil {
+		return nil, err
 	}
 	st := &State{vm: raw}
 	raw.SetHost(st)
-	applyStateConfig(st, &cfg)
-	return st
+	if err := applyStateConfig(st, &cfg); err != nil {
+		st.Close()
+		return nil, err
+	}
+	return st, nil
 }
 
 // Template is an immutable, compacted Arena snapshot of a preconfigured Lua 5.5.1 environment
@@ -320,9 +334,13 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 		st := &State{vm: raw}
 		raw.SetHost(st)
 		if cfg.noEnv {
-			raw.SetNoEnv()
+			if err := raw.SetNoEnv(); err != nil {
+				return err
+			}
 		} else if setup != nil {
-			raw.ApplyPackageEnv()
+			if err := raw.ApplyPackageEnv(); err != nil {
+				return err
+			}
 		}
 		if cfg.out != nil {
 			raw.SetOutput(cfg.out)
@@ -340,10 +358,14 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 			raw.SetInstructionLimit(cfg.insnLimit)
 		}
 		for _, fsys := range cfg.fsList {
-			raw.AddFS(fsys)
+			if err := raw.AddFS(fsys); err != nil {
+				return err
+			}
 		}
 		if cfg.preloadLibs != 0 {
-			raw.PreloadLibs(cfg.preloadLibs)
+			if err := raw.PreloadLibs(cfg.preloadLibs); err != nil {
+				return err
+			}
 			if err := raw.ConsumeMemErr(); err != nil {
 				return err
 			}
@@ -371,7 +393,7 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 // Per-State runtime options (WithJIT, WithContext, WithMemoryLimit, WithInstructionLimit,
 // WithOutput, WithErrorOutput, WithNoEnv, WithFS, WithPreload, and optional additional
 // WithLibs) are applied to the newly cloned State. Safe to call concurrently.
-func (t *Template) NewState(opts ...Option) *State {
+func (t *Template) NewState(opts ...Option) (*State, error) {
 	if t == nil || t.raw == nil {
 		return New(opts...)
 	}
@@ -381,14 +403,22 @@ func (t *Template) NewState(opts ...Option) *State {
 			opt(&cfg)
 		}
 	}
-	raw := t.raw.Clone(cfg.noEnv)
+	raw, err := t.raw.Clone(cfg.noEnv)
+	if err != nil {
+		return nil, err
+	}
 	st := &State{vm: raw}
 	raw.SetHost(st)
 	if cfg.hasLibs {
-		raw.OpenLibs(cfg.libs)
+		if err := raw.OpenLibs(cfg.libs); err != nil {
+			return nil, err
+		}
 	}
-	applyStateConfig(st, &cfg)
-	return st
+	if err := applyStateConfig(st, &cfg); err != nil {
+		st.Close()
+		return nil, err
+	}
+	return st, nil
 }
 
 // JITEnabled reports whether the optional native JIT tier is active on this State.
@@ -479,26 +509,33 @@ func (s *State) InstructionsExecuted() int64 {
 }
 
 // AddFS registers an io/fs.FS module searcher into package.searchers.
-func (s *State) AddFS(fsys fs.FS) {
-	if s.ready() {
-		s.vm.AddFS(fsys)
+func (s *State) AddFS(fsys fs.FS) error {
+	if !s.ready() {
+		return ErrStateClosed
 	}
+	return s.vm.AddFS(fsys)
 }
 
 // AddSearcher appends a custom Go searcher function to package.searchers.
-func (s *State) AddSearcher(name string, fn GoFunc) {
-	if !s.ready() || fn == nil {
-		return
+func (s *State) AddSearcher(name string, fn GoFunc) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	if fn == nil {
+		return nil
 	}
 	v, err := s.NewFunc(name, fn)
 	if err != nil {
-		return
+		return err
 	}
 	mark := s.vm.PinTempMark()
 	defer s.vm.UnpinTemp(mark)
 	s.vm.PinTemp(v)
-	s.vm.AddSearcher(s.vm.AsNative(v))
-	_ = s.vm.ConsumeMemErr()
+	if err := s.vm.AddSearcher(s.vm.AsNative(v)); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 // Preload registers a Go module loader into package.preload[name] so Lua require(name)
@@ -514,7 +551,7 @@ func (s *State) Preload(name string, loader GoFunc) error {
 	var ls *vm.LuaString
 	if loader != nil {
 		var err error
-		ls, err = s.vm.TryIntern(name)
+		ls, err = s.vm.Intern(name)
 		if err != nil {
 			return err
 		}
@@ -534,9 +571,11 @@ func (s *State) Preload(name string, loader GoFunc) error {
 		}
 		s.vm.PinTemp(vm.StringValue(ls))
 	}
-	if pt := s.vm.PreloadTable(); pt != nil {
-		pt.RawSetStr(s.vm, ls, v)
+	pt, err := s.vm.PreloadTable()
+	if err != nil {
+		return err
 	}
+	pt.RawSetStr(s.vm, ls, v)
 	return s.vm.ConsumeMemErr()
 }
 
@@ -546,8 +585,7 @@ func (s *State) OpenLibs(mask LibMask) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
-	s.vm.OpenLibs(mask)
-	return s.vm.ConsumeMemErr()
+	return s.vm.OpenLibs(mask)
 }
 
 // PreloadLibs registers lazy loaders for the selected Lua 5.5.1 standard libraries into
@@ -557,8 +595,7 @@ func (s *State) PreloadLibs(mask LibMask) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
-	s.vm.PreloadLibs(mask)
-	return s.vm.ConsumeMemErr()
+	return s.vm.PreloadLibs(mask)
 }
 
 // RequireLib mirrors PUC-Rio Lua 5.5's luaL_requiref: if package.loaded[name] is absent or
@@ -689,7 +726,7 @@ func (s *State) NewString(str string) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	ls, err := s.vm.TryIntern(str)
+	ls, err := s.vm.Intern(str)
 	if err != nil {
 		return vm.NilValue(), err
 	}
@@ -702,7 +739,7 @@ func (s *State) NewUserdata(data any) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	return s.vm.TryNewUserdata(data, 0)
+	return s.vm.NewUserdata(data, 0)
 }
 
 // NewUserdataWithMeta creates a full Lua userdata carrying arbitrary Go data and
@@ -781,7 +818,7 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 	if !s.ready() {
 		return nil, false, ErrStateClosed
 	}
-	key, err := s.vm.TryIntern(name)
+	key, err := s.vm.Intern(name)
 	if err != nil {
 		return nil, false, err
 	}
@@ -793,12 +830,12 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 	mark := s.vm.PinTempMark()
 	defer s.vm.UnpinTemp(mark)
 	s.vm.PinTemp(vm.StringValue(key))
-	mt, err := s.vm.TryNewTable(0, 4)
+	mt, err := s.vm.NewTable(0, 4)
 	if err != nil {
 		return nil, false, err
 	}
 	s.vm.PinTemp(vm.TableValue(mt))
-	nameKey, err := s.vm.TryIntern("__name")
+	nameKey, err := s.vm.Intern("__name")
 	if err != nil {
 		return nil, false, err
 	}
@@ -977,7 +1014,7 @@ func (s *State) NewFunc(name string, fn GoFunc) (Value, error) {
 	if fn == nil {
 		return vm.NilValue(), nil
 	}
-	return s.vm.TryAllocNative(&vm.NativeFunc{
+	return s.vm.AllocNative(&vm.NativeFunc{
 		Name:        name,
 		Collectable: true,
 		Fn: func(raw *vm.State, args []vm.Value) ([]vm.Value, error) {
@@ -995,7 +1032,7 @@ func (s *State) NewFunc1(name string, fn GoFunc1) (Value, error) {
 	if fn == nil {
 		return vm.NilValue(), nil
 	}
-	return s.vm.TryAllocNative(&vm.NativeFunc{
+	return s.vm.AllocNative(&vm.NativeFunc{
 		Name:        name,
 		Collectable: true,
 		FastFn: func(raw *vm.State, args []vm.Value) (vm.Value, error) {
@@ -1052,10 +1089,10 @@ func (s *State) SetGlobal(name string, v Value) error {
 		s.vm.PinTemp(vm.StringValue(ls))
 	} else {
 		// Root v (held only by Go) across key allocation so an emergency GC triggered by
-		// TryIntern recounts it against the memory limit.
+		// Intern recounts it against the memory limit.
 		s.vm.PinTemp(v)
 		var err error
-		ls, err = s.vm.TryIntern(name)
+		ls, err = s.vm.Intern(name)
 		if err != nil {
 			return err
 		}
@@ -1225,7 +1262,7 @@ func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	raw, err := s.vm.TryNewTable(nseq, nrec)
+	raw, err := s.vm.NewTable(nseq, nrec)
 	if err != nil {
 		return nil, err
 	}
@@ -1343,11 +1380,11 @@ func (t *Table) SetString(key string, val Value) error {
 		t.state.vm.PinTemp(vm.StringValue(ls))
 	} else {
 		// Root val and t (possibly held only by Go) across key allocation so an emergency GC
-		// triggered by TryIntern recounts them against the memory limit.
+		// triggered by Intern recounts them against the memory limit.
 		t.state.vm.PinTemp(val)
 		t.state.vm.PinTemp(vm.TableValue(t.raw))
 		var err error
-		ls, err = t.state.vm.TryIntern(key)
+		ls, err = t.state.vm.Intern(key)
 		if err != nil {
 			return err
 		}

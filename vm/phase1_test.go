@@ -272,7 +272,10 @@ A = setmetatable({ id = 1 }, mt)
 B = setmetatable({ id = 2 }, mt)
 C = setmetatable({ id = 3 }, mt)
 `)
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var buf bytes.Buffer
 	s.SetOutput(&buf)
 	cl, err := s.UndumpAndLoad(chunk)

@@ -576,11 +576,11 @@ func (sr *shapeRegistry) WithMeta(s *State, shRef, metaRef arena.ObjRef, metaPro
 type icKind uint8
 
 const (
-	icEmpty icKind = iota
-	icOwnSlot      // receiver.shape.id == shapeID => receiver.slots[slot]
-	icProtoVal     // receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => ic.val
-	icAddSlot      // SETFIELD transition: receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => targetShapeRef
-	icEnvSlot      // GETTABUP on dict table: holderRef == t.self && holder.hash.dictGen == epoch => holder.nodes[slot].val
+	icEmpty    icKind = iota
+	icOwnSlot         // receiver.shape.id == shapeID => receiver.slots[slot]
+	icProtoVal        // receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => ic.val
+	icAddSlot         // SETFIELD transition: receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => targetShapeRef
+	icEnvSlot         // GETTABUP on dict table: holderRef == t.self && holder.hash.dictGen == epoch => holder.nodes[slot].val
 )
 
 // polyEntry is a 40-byte noscan slot in a lazily-allocated 4-way polymorphic IC in State.arena.

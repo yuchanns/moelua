@@ -78,7 +78,10 @@ func runMoeOnce(proto *bytecode.Proto, tier1Proto *bytecode.Proto) (string, timi
 		return "", timing{}, fmt.Errorf("in-process CPU accounting is unavailable on %s; re-run with -subproc", runtime.GOOS)
 	}
 	t0 := time.Now()
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		return "", timing{}, err
+	}
 	s.SetOutput(&buf)
 	if tier1Proto != nil {
 		t1cl, err := s.Load(tier1Proto)
@@ -154,7 +157,11 @@ func runWorker(chunkPath string, tier1 bool) {
 		fmt.Fprintf(os.Stderr, "undump: %v\n", err)
 		os.Exit(1)
 	}
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	defer s.Close()
 	if tier1 {
 		t1p, err := compiler.Compile("=tier1", `setmetatable({}, {__mode = "k"})`)

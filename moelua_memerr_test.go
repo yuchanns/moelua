@@ -55,7 +55,10 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 	}
 
 	t.Run("SetMetatable_roots_value_and_mt", func(t *testing.T) {
-		s := moelua.New(moelua.WithMemoryLimit(limit))
+		s, err := moelua.New(moelua.WithMemoryLimit(limit))
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		// Create heavy table and fresh metatable held ONLY in Go variables (unpinned).
 		tb := buildHeavyTable(t, s)
@@ -89,7 +92,10 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 	})
 
 	t.Run("Call_and_Resume_root_fn_and_args_across_stack_growth", func(t *testing.T) {
-		s := moelua.New(moelua.WithMemoryLimit(limit))
+		s, err := moelua.New(moelua.WithMemoryLimit(limit))
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		res, err := s.DoString(`return function(...) return select("#", ...) end`)
 		if err != nil {
@@ -148,7 +154,10 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 
 	t.Run("Preload_NewMetatable_NewUserdataWithMeta_AddSearcher_sweep", func(t *testing.T) {
 		for _, delta := range []int64{0, 64, 128, 256, 512, 1024, 2048, 8192} {
-			s := moelua.New(moelua.WithMemoryLimit(1 << 30))
+			s, err := moelua.New(moelua.WithMemoryLimit(1 << 30))
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := s.SetGlobal("_sentinel", moelua.Int(1)); err != nil {
 				s.Close()
 				t.Fatal(err)
@@ -164,10 +173,14 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			if mt != nil {
 				_, _ = s.NewUserdataWithMeta("payload", mt)
 			}
-			s.AddSearcher("srch_sweep", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			if err := s.AddSearcher("srch_sweep", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 				return nil, nil
-			})
-			s.AddFS(fstest.MapFS{"x.lua": {Data: []byte("return 1")}})
+			}); err != nil && !strings.Contains(err.Error(), "not enough memory") {
+				t.Fatal(err)
+			}
+			if err := s.AddFS(fstest.MapFS{"x.lua": {Data: []byte("return 1")}}); err != nil && !strings.Contains(err.Error(), "not enough memory") {
+				t.Fatal(err)
+			}
 
 			// No-alloc write to existing global must NEVER fail with a leaked mem error.
 			if err := s.SetGlobal("_sentinel", moelua.Int(2)); err != nil {
@@ -184,7 +197,10 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 // Preload, NewMetatable, NewUserdataWithMeta) must NOT spuriously report the stale abort error.
 func TestStaleAbortErrDoesNotPoisonHostWrites(t *testing.T) {
 	t.Run("after_instruction_limit", func(t *testing.T) {
-		s := moelua.New(moelua.WithInstructionLimit(10000))
+		s, err := moelua.New(moelua.WithInstructionLimit(10000))
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		tbl, err := s.NewTable(4, 4)
 		if err != nil {
@@ -226,7 +242,10 @@ func TestStaleAbortErrDoesNotPoisonHostWrites(t *testing.T) {
 	t.Run("after_context_cancel", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
-		s := moelua.New(moelua.WithContext(ctx))
+		s, err := moelua.New(moelua.WithContext(ctx))
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		tbl, err := s.NewTable(0, 4)
 		if err != nil {
@@ -260,7 +279,10 @@ func TestRegisterFuncReportsFailures(t *testing.T) {
 	} {
 		t.Run(register.name, func(t *testing.T) {
 			t.Run("closed", func(t *testing.T) {
-				s := moelua.New()
+				s, err := moelua.New()
+				if err != nil {
+					t.Fatal(err)
+				}
 				s.Close()
 				if err := register.call(s, "callback"); !errors.Is(err, moelua.ErrStateClosed) {
 					t.Fatalf("registration error = %v, want ErrStateClosed", err)
@@ -268,7 +290,10 @@ func TestRegisterFuncReportsFailures(t *testing.T) {
 			})
 			for _, stage := range []string{"closure", "global_key"} {
 				t.Run(stage, func(t *testing.T) {
-					s := moelua.New()
+					s, err := moelua.New()
+					if err != nil {
+						t.Fatal(err)
+					}
 					defer s.Close()
 					s.CollectGarbage()
 					name := "callback"
@@ -291,5 +316,20 @@ func TestRegisterFuncReportsFailures(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestStateConstructionReturnsSetupErrors(t *testing.T) {
+	loader := func(*moelua.State, []moelua.Value) ([]moelua.Value, error) { return nil, nil }
+	options := []moelua.Option{moelua.WithMemoryLimit(1), moelua.WithPreload("new_module", loader)}
+	if s, err := moelua.New(options...); s != nil || err == nil || !strings.Contains(err.Error(), "not enough memory") {
+		t.Fatalf("New setup failure: state=%v err=%v", s, err)
+	}
+	tmpl, err := moelua.NewTemplate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, err := tmpl.NewState(options...); s != nil || err == nil || !strings.Contains(err.Error(), "not enough memory") {
+		t.Fatalf("NewState setup failure: state=%v err=%v", s, err)
 	}
 }

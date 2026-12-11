@@ -24,7 +24,10 @@ func TestHostHookYieldCountInterleavedCoroutines(t *testing.T) {
 			if useJIT {
 				opts = append(opts, moelua.WithJIT())
 			}
-			s := moelua.New(opts...)
+			s, err := moelua.New(opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer s.Close()
 
 			if err := s.RegisterFunc("set_yield_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
@@ -89,7 +92,10 @@ func TestHostHookYieldCountInterleavedCoroutines(t *testing.T) {
 
 // TestHostHookYieldMultretAndPerturbedStack mirrors PUC-Rio third_party/lua/testes/coroutine.lua:629-649.
 func TestHostHookYieldMultretAndPerturbedStack(t *testing.T) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	perturbFn, err := s.DoString(`return function(x) local y = x + 1; return y, y + 1, y + 2 end`)
@@ -139,7 +145,10 @@ func TestHostHookYieldMultretAndPerturbedStack(t *testing.T) {
 
 // TestHostHookYieldLineByLineAndCount mirrors PUC-Rio third_party/lua/testes/coroutine.lua:651-686.
 func TestHostHookYieldLineByLineAndCount(t *testing.T) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	if err := s.RegisterFunc("set_line_hook", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -169,7 +178,7 @@ func TestHostHookYieldLineByLineAndCount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := s.DoString(`
+	_, err = s.DoString(`
 		local line = debug.getinfo(1, "l").currentline + 2
 		local function foo()
 			local x = 10
@@ -213,7 +222,10 @@ func TestHostHookYieldLineByLineAndCount(t *testing.T) {
 
 // TestHostHookYieldDebugInspectSuspendedCoroutine mirrors PUC-Rio third_party/lua/testes/coroutine.lua:688-710.
 func TestHostHookYieldDebugInspectSuspendedCoroutine(t *testing.T) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	if err := s.RegisterFunc("set_line_yield", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -228,7 +240,7 @@ func TestHostHookYieldDebugInspectSuspendedCoroutine(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := s.DoString(`
+	_, err = s.DoString(`
 		local c = coroutine.create(function(a, ...)
 			set_line_yield()
 			local b = a
@@ -274,7 +286,10 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if useJIT {
 				opts = append(opts, moelua.WithJIT())
 			}
-			s := moelua.New(opts...)
+			s, err := moelua.New(opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer s.Close()
 
 			var cbHandle *moelua.Handle
@@ -501,11 +516,14 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 //   - HostHookFunc closures are reclaimed by Go GC when cleared or when the coroutine is collected.
 //   - NewTemplate rejects leftover active host hooks.
 func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	// 1. Pure Lua debug.sethook MUST still forbid coroutine.yield (PUC-Rio spec).
-	_, err := s.DoString(`
+	_, err = s.DoString(`
 		local co = coroutine.create(function()
 			debug.sethook(function() coroutine.yield() end, "l")
 			local x = 1
@@ -627,7 +645,10 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 
 	// 6. Context cancellation while suspended aborts on resume cleanly.
 	ctx, cancel := context.WithCancel(context.Background())
-	sc := moelua.New(moelua.WithContext(ctx))
+	sc, err := moelua.New(moelua.WithContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer sc.Close()
 	fnC, err := sc.DoString(`return function() local x = 1; local y = x + 1; return y end`)
 	if err != nil {
@@ -654,7 +675,10 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 	// 6b. Instruction limit does not double-count the resumed instruction when the hook is
 	// cleared while hook-suspended.
 	measureBudget := func(hookYieldAndClear bool) ([]moelua.Value, error) {
-		sl := moelua.New()
+		sl, err := moelua.New()
+		if err != nil {
+			return nil, err
+		}
 		defer sl.Close()
 		fnL, derr := sl.DoString(`return function() local a = 1; return a + 2 end`)
 		if derr != nil {
@@ -769,7 +793,9 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 			return cerr
 		}
 		c.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error { return nil }, moelua.HookMaskLine, 0)
-		ts.SetGlobal("CO", c.Value())
+		if err := ts.SetGlobal("CO", c.Value()); err != nil {
+			return err
+		}
 		return nil
 	}); err == nil {
 		t.Fatalf("expected NewTemplate to reject active host hook on coroutine")
@@ -779,7 +805,10 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 // TestHostHookZeroAllocPerInvocation confirms firing a Go host hook on line/count events
 // allocates zero Go heap objects per invocation.
 func TestHostHookZeroAllocPerInvocation(t *testing.T) {
-	s := moelua.New()
+	s, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	fn, err := s.DoString(`

@@ -25,7 +25,10 @@ func runLuaProgram(t *testing.T, src string, useJIT bool) (string, error) {
 	if err != nil {
 		t.Fatalf("compile failed: %v\nsource:\n%s", err, src)
 	}
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		return "", err
+	}
 	defer s.Close()
 	if useJIT {
 		s.SetJITEnabled(true)
@@ -350,7 +353,10 @@ func TestJITLimitsHooksAndProtoGCChurn(t *testing.T) {
 
 	// 1. Instruction limit must remain uncatchable even when JIT is enabled.
 	t.Run("instruction_limit", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.SetJITEnabled(true)
 		s.SetInstructionLimit(500)
@@ -372,7 +378,10 @@ func TestJITLimitsHooksAndProtoGCChurn(t *testing.T) {
 	t.Run("context_cancel", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.SetJITEnabled(true)
 		s.SetContext(ctx)
@@ -424,7 +433,10 @@ return total
 		t.Run("live_ctx_cancel_"+mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 			defer cancel()
-			s := vm.NewState()
+			s, err := vm.NewState()
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer s.Close()
 			if useJIT {
 				s.SetJITEnabled(true)
@@ -446,7 +458,10 @@ return total
 
 		t.Run("live_intr_flag_pcall_"+mode, func(t *testing.T) {
 			var flag atomic.Bool
-			s := vm.NewState()
+			s, err := vm.NewState()
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer s.Close()
 			if useJIT {
 				s.SetJITEnabled(true)
@@ -534,7 +549,10 @@ func runOfficialTestSourceJIT(t *testing.T, dir, file, src string) (bool, string
 		t.Fatalf("compile %s: %v", file, err)
 	}
 
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	s.SetJITEnabled(true)
 	if !s.JITEnabled() {
@@ -544,12 +562,28 @@ func runOfficialTestSourceJIT(t *testing.T, dir, file, src string) (bool, string
 	s.SetOutput(&out)
 	s.SetErrOutput(&out)
 
-	s.SetGlobal("_U", vm.TrueValue())
-	s.SetGlobal("_soft", vm.TrueValue())
-	s.SetGlobal("_port", vm.TrueValue())
-	s.SetGlobal("_nomsg", vm.TrueValue())
+	if err := s.SetGlobal("_U", vm.TrueValue()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetGlobal("_soft", vm.TrueValue()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetGlobal("_port", vm.TrueValue()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetGlobal("_nomsg", vm.TrueValue()); err != nil {
+		t.Fatal(err)
+	}
 	pkg := s.AsTable(s.GetGlobal("package"))
-	pkg.RawSetStr(s, s.Intern("path"), vm.StringValue(s.Intern(filepath.Join(dir, "?.lua")+";./?.lua")))
+	pathString, err := s.Intern("path")
+	if err != nil {
+		t.Fatal(err)
+	}
+	interned, err := s.Intern(filepath.Join(dir, "?.lua") + ";./?.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg.RawSetStr(s, pathString, vm.StringValue(interned))
 
 	cl, err := s.Load(proto)
 	if err != nil {
@@ -560,7 +594,9 @@ func runOfficialTestSourceJIT(t *testing.T, dir, file, src string) (bool, string
 			t.Fatalf("%s (JIT) PANICKED: %v\n%s\n--- output tail ---\n%s", file, r, string(debug.Stack()), tailString(out.String(), 800))
 		}
 	}()
-	s.SetGlobal("__moelua_test_chunk", vm.ClosureValue(cl))
+	if err := s.SetGlobal("__moelua_test_chunk", vm.ClosureValue(cl)); err != nil {
+		t.Fatal(err)
+	}
 	wrapProto, err := compiler.Compile("=harness", `local ok, err = xpcall(__moelua_test_chunk, debug.traceback); return ok, err`)
 	if err != nil {
 		t.Fatalf("compile harness: %v", err)

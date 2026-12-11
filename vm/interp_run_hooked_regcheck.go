@@ -62,7 +62,7 @@ reloadFrame:
 			ev.frames = th.framesSlice(s.arena)
 			ev.stack = th.stackSlice(s.arena)
 			winGen = th.stackGen
-	regs = windowIn(ev.stack, ev.base)
+			regs = windowIn(ev.stack, ev.base)
 		}
 		w, nextPC := ev.insns.at(pc), pc+1
 		pc = nextPC
@@ -821,7 +821,7 @@ reloadFrame:
 						ev.frames = th.framesSlice(s.arena)
 						ev.stack = th.stackSlice(s.arena)
 						winGen = th.stackGen
-	regs = windowIn(ev.stack, newBase)
+						regs = windowIn(ev.stack, newBase)
 						continue
 					}
 				}
@@ -953,11 +953,10 @@ reloadFrame:
 		ev.frames = th.framesSlice(s.arena)
 		ev.stack = th.stackSlice(s.arena)
 		winGen = th.stackGen
-	regs = windowIn(ev.stack, ev.base)
+		regs = windowIn(ev.stack, ev.base)
 		continue
 
 	slowReload:
 		goto reloadFrame
 	}
 }
-

@@ -30,8 +30,8 @@ func TestMemErrSweepVM(t *testing.T) {
 			op:   `return table.create(200, 32)`,
 		},
 		{
-			name: "table_pack",
-			op:   `return table.pack(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20)`,
+			name:  "table_pack",
+			op:    `return table.pack(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20)`,
 			check: `assert(type(_res) == "table" and _res.n == 20 and _res[20] == 20)`,
 		},
 		{
@@ -103,8 +103,8 @@ func TestMemErrSweepVM(t *testing.T) {
 			check: `assert(#_res == 300)`,
 		},
 		{
-			name: "load_chunk",
-			op:   `local f = assert(load("local x = {1,2,3,4,5}; return x[5]")); return f()`,
+			name:  "load_chunk",
+			op:    `local f = assert(load("local x = {1,2,3,4,5}; return x[5]")); return f()`,
 			check: `assert(_res == 5)`,
 		},
 		{
@@ -143,7 +143,10 @@ func TestMemErrSweepVM(t *testing.T) {
 			sawOK := false
 			sawOOM := false
 			for _, delta := range deltas {
-				s := NewState()
+				s, err := NewState()
+				if err != nil {
+					t.Fatal(err)
+				}
 				src := fmt.Sprintf(`
 					%s
 					_sentinel = 1
@@ -181,7 +184,11 @@ func TestMemErrSweepVM(t *testing.T) {
 				}
 
 				// 2. Subsequent unrelated no-alloc global update must not fail spuriously.
-				s.GlobalEnv().RawSetStr(s, s.Intern("_sentinel"), IntValue(2))
+				sentinelString, err := s.Intern("_sentinel")
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.GlobalEnv().RawSetStr(s, sentinelString, IntValue(2))
 				if err := s.ConsumeMemErr(); err != nil {
 					s.Close()
 					t.Fatalf("delta=%d: spurious error on no-alloc write after callErr=%v: %v", delta, callErr, err)
@@ -232,9 +239,16 @@ func TestMemErrSweepVM(t *testing.T) {
 // under tight memory limits never corrupt package.searchers or leak memExceeded.
 func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 	for _, delta := range []int64{0, 16, 48, 96, 160, 256, 512, 2048} {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		s.CollectFull()
-		origSearchers := s.AsTable(s.AsTable(s.GetGlobal("package")).RawGetStr(s, s.Intern("searchers")))
+		searchersString, err := s.Intern("searchers")
+		if err != nil {
+			t.Fatal(err)
+		}
+		origSearchers := s.AsTable(s.AsTable(s.GetGlobal("package")).RawGetStr(s, searchersString))
 		origLen := origSearchers.Len(s)
 		origVals := make([]Value, origLen)
 		for i := int64(1); i <= origLen; i++ {
@@ -242,7 +256,9 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 		}
 
 		s.SetMemoryLimit(s.MemoryUsage() + delta)
-		s.AddFS(fstest.MapFS{"m.lua": {Data: []byte("return 1")}})
+		if err := s.AddFS(fstest.MapFS{"m.lua": {Data: []byte("return 1")}}); err != nil {
+			t.Fatal(err)
+		}
 		if leaked := s.ConsumeMemErr(); leaked != nil {
 			s.Close()
 			t.Fatalf("AddFS delta=%d leaked mem error: %v", delta, leaked)
@@ -277,7 +293,9 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 		// Also exercise AddSearcher under tight memory.
 		beforeLen := origSearchers.Len(s)
 		nf := &NativeFunc{Name: "custom_searcher", Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}
-		s.AddSearcher(nf)
+		if err := s.AddSearcher(nf); err != nil {
+			t.Fatal(err)
+		}
 		if leaked := s.ConsumeMemErr(); leaked != nil {
 			s.Close()
 			t.Fatalf("AddSearcher delta=%d leaked mem error: %v", delta, leaked)
@@ -295,7 +313,10 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 // collection even when memLimit == 0 (matching PUC-Rio Lua 5.5.1).
 func TestTier1GCDebtWithoutMemLimit(t *testing.T) {
 	t.Run("table_growth", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local fired = false
@@ -319,7 +340,10 @@ func TestTier1GCDebtWithoutMemLimit(t *testing.T) {
 	})
 
 	t.Run("slow_concat", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local obj = setmetatable({}, {__concat = function() return 1 end})
@@ -354,7 +378,10 @@ func TestTier1GCDebtWithoutMemLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`
 			local f = assert(io.open(%q, "r"))
@@ -377,7 +404,10 @@ func TestTier1GCDebtWithoutMemLimit(t *testing.T) {
 	})
 
 	t.Run("vararg_and_thread", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function mk(...t) return t end
@@ -402,7 +432,10 @@ func TestTier1GCDebtWithoutMemLimit(t *testing.T) {
 // TestConcatFastPathRespectsTempBytes verifies that OP_CONCAT fast path accounts for
 // active compiler tempBytes when checking memLimit (Track 2 P2-5 regression).
 func TestConcatFastPathRespectsTempBytes(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	const limit = int64(2_000_000)
 	s.SetMemoryLimit(limit)
@@ -440,7 +473,10 @@ func TestConcatFastPathRespectsTempBytes(t *testing.T) {
 // TestPackAndVarargHashAccounting verifies that table.pack and named vararg tables
 // do not under-account their hash part in either optimization or faithful mode (Track 2 P2-7).
 func TestPackAndVarargHashAccounting(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(`
 		local function mk(...t) return t end
@@ -473,7 +509,10 @@ func TestPackAndVarargHashAccounting(t *testing.T) {
 // TestEpochCountersAre64Bit verifies that protoEpoch and dictGen are 64-bit and do not
 // wrap at 2^32 to resurrect stale inline-cache entries (Track 2 P1-4 regression).
 func TestEpochCountersAre64Bit(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	// Start right below the 32-bit boundary and cross it while mutating a prototype table.
 	s.protoEpoch = uint64(math.MaxUint32) - 1

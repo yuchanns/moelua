@@ -20,7 +20,10 @@ func runLua3Way(t *testing.T, name, src string) {
 		t.Fatalf("%s compile: %v", name, err)
 	}
 	runMode := func(jit, simd bool) (string, error) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			return "", err
+		}
 		defer s.Close()
 		if jit {
 			s.SetJITEnabled(true)
@@ -617,7 +620,10 @@ return a[1]
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
 
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	s.SetJITEnabled(true)
 	s.SetContext(ctx)

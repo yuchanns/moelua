@@ -29,7 +29,10 @@ func runMemLimitLua(t *testing.T, s *State, name, src string) []Value {
 // and openUpvalsRef growth enforce SetMemoryLimit via checkMem -> collectEmergency()
 // without leaving dangling closures or panicking.
 func TestMemLimitFindOrCreateUpvalAndOPClosure(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	s.CollectFull()
 	s.SetMemoryLimit(s.MemoryUsage() + 96*1024)
@@ -72,7 +75,10 @@ func TestMemLimitFindOrCreateUpvalAndOPClosure(t *testing.T) {
 // SetMemoryLimit via checkMem and that OP_TBC surfaces "not enough memory" instead
 // of overwriting it with "variable '...' got a non-closable value".
 func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	s.CollectFull()
 	s.SetMemoryLimit(s.MemoryUsage() + 64*1024)
@@ -128,23 +134,30 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 
 	// Direct OP_TBC tbcRef growth OOM (zero frame/stack growth; only markTBC allocates).
 	t.Run("direct_op_tbc_growth_oom", func(t *testing.T) {
-		s2 := NewState()
+		s2, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s2.Close()
-		s2.SetGlobal("tighten", s2.allocStaticNative(&NativeFunc{
+		if err := s2.SetGlobal("tighten", s2.allocStaticNative(&NativeFunc{
 			Name: "tighten",
 			Fn: func(st *State, _ []Value) ([]Value, error) {
 				st.CollectFull()
 				st.SetMemoryLimit(st.MemoryUsage() + 8)
 				return nil, nil
 			},
-		}))
-		s2.SetGlobal("relax", s2.allocStaticNative(&NativeFunc{
+		})); err != nil {
+			t.Fatal(err)
+		}
+		if err := s2.SetGlobal("relax", s2.allocStaticNative(&NativeFunc{
 			Name: "relax",
 			Fn: func(st *State, _ []Value) ([]Value, error) {
 				st.SetMemoryLimit(0)
 				return nil, nil
 			},
-		}))
+		})); err != nil {
+			t.Fatal(err)
+		}
 		runMemLimitLua(t, s2, "direct_op_tbc_oom", `
 			local closer = setmetatable({}, { __close = function() end })
 			local ok, err = pcall(function()
@@ -165,7 +178,10 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 
 	// Direct pushSyncCloseErr memory-limit enforcement.
 	t.Run("push_sync_close_err_memlimit", func(t *testing.T) {
-		s2 := NewState()
+		s2, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s2.Close()
 		s2.CollectFull()
 		th := s2.mainThread()
@@ -188,7 +204,10 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 
 	// Fallback pin refresh when pushSyncCloseErr fails OOM and an inner __close raises a GC error table.
 	t.Run("close_all_sync_fallback_err_pin_refresh", func(t *testing.T) {
-		s2 := NewState()
+		s2, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s2.Close()
 		s2.CollectFull()
 		th := s2.mainThread()
@@ -199,21 +218,25 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 			}
 		}
 		defer th.popSyncCloseErr(s2, 0)
-		s2.SetGlobal("tighten_sync", s2.allocStaticNative(&NativeFunc{
+		if err := s2.SetGlobal("tighten_sync", s2.allocStaticNative(&NativeFunc{
 			Name: "tighten_sync",
 			Fn: func(st *State, _ []Value) ([]Value, error) {
 				st.CollectFull()
 				st.SetMemoryLimit(st.MemoryUsage() + 8)
 				return nil, nil
 			},
-		}))
-		s2.SetGlobal("relax_sync", s2.allocStaticNative(&NativeFunc{
+		})); err != nil {
+			t.Fatal(err)
+		}
+		if err := s2.SetGlobal("relax_sync", s2.allocStaticNative(&NativeFunc{
 			Name: "relax_sync",
 			Fn: func(st *State, _ []Value) ([]Value, error) {
 				st.SetMemoryLimit(0)
 				return nil, nil
 			},
-		}))
+		})); err != nil {
+			t.Fatal(err)
+		}
 		runMemLimitLua(t, s2, "fallback_err_pin", `
 			local sawTag
 			local ok, err = pcall(function()
@@ -243,19 +266,22 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 // and State.SetUserdataGCRefs enforce SetMemoryLimit via checkMem.
 func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 	t.Run("native_upvalID", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 
 		// Create a dynamic native closure with many upvalues so upvalIDsRef is noticeable.
 		ups := make([]Value, 1024)
-		fn, err := s.TryAllocNative(&NativeFunc{
+		fn, err := s.AllocNative(&NativeFunc{
 			Name:   "many_ups",
 			upvals: ups,
 			Fn:     func(*State, []Value) ([]Value, error) { return nil, nil },
 		})
 		if err != nil {
-			t.Fatalf("TryAllocNative: %v", err)
+			t.Fatalf("AllocNative: %v", err)
 		}
 		pin := s.Ref(fn)
 		defer s.Unref(pin)
@@ -274,13 +300,16 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 	})
 
 	t.Run("userdata_gc_refs_atomic_oom", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 
-		udVal, err := s.TryNewUserdata("payload", 0)
+		udVal, err := s.NewUserdata("payload", 0)
 		if err != nil {
-			t.Fatalf("TryNewUserdata: %v", err)
+			t.Fatalf("NewUserdata: %v", err)
 		}
 		pin := s.Ref(udVal)
 		defer s.Unref(pin)
@@ -305,19 +334,22 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 }
 
 // TestMemLimitStringBucketsAndNoPanic verifies string bucket accounting,
-// emergency GC bucket shrinking, TryIntern bounds (including memLimit==0 >1GiB),
+// emergency GC bucket shrinking, Intern bounds (including memLimit==0 >1GiB),
 // ioFail memory enforcement, and no panic/NullRef fallback on Arena failure.
 func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 	t.Run("buckets_accounted_and_shrunk_on_emergency_gc", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 		baseline := s.MemoryUsage()
 
 		// Create enough unique short strings to grow si.buckets past minStrBuckets.
 		for i := range 2000 {
-			if _, err := s.TryIntern(fmt.Sprintf("sh_%d", i)); err != nil {
-				t.Fatalf("TryIntern(%d): %v", i, err)
+			if _, err := s.Intern(fmt.Sprintf("sh_%d", i)); err != nil {
+				t.Fatalf("Intern(%d): %v", i, err)
 			}
 		}
 		if got := s.intern.bucketBytes(); got < 2048*4 {
@@ -335,7 +367,10 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 	})
 
 	t.Run("tryintern_arena_limit_no_panic_no_nullref", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 
@@ -343,25 +378,34 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 		s.arena.SetLimit(s.arena.AllocBytes())
 		defer s.arena.SetLimit(0)
 
-		if ls, err := s.TryIntern("brand_new_short_str_1"); err == nil || ls != nil || !isMemError(err) {
-			t.Fatalf("short TryIntern under Arena limit: ls=%v err=%v", ls, err)
+		if ls, err := s.Intern("brand_new_short_str_1"); err == nil || ls != nil || !isMemError(err) {
+			t.Fatalf("short Intern under Arena limit: ls=%v err=%v", ls, err)
 		}
-		if ls, err := s.TryIntern(strings.Repeat("x", 128)); err == nil || ls != nil || !isMemError(err) {
-			t.Fatalf("long TryIntern under Arena limit: ls=%v err=%v", ls, err)
+		if ls, err := s.Intern(strings.Repeat("x", 128)); err == nil || ls != nil || !isMemError(err) {
+			t.Fatalf("long Intern under Arena limit: ls=%v err=%v", ls, err)
 		}
 		// Intern() fallback must not panic or produce a NullRef frozen string.
-		fb := s.intern.Intern("brand_new_short_str_2")
+		fb, err := s.intern.Intern("brand_new_short_str_2")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if fb == nil || fb.self == 0 {
 			t.Fatalf("Intern fallback returned invalid LuaString: %+v", fb)
 		}
-		fbLong := s.intern.Intern(strings.Repeat("y", 128))
+		fbLong, err := s.intern.Intern(strings.Repeat("y", 128))
+		if err != nil {
+			t.Fatal(err)
+		}
 		if fbLong == nil || fbLong.self == 0 {
 			t.Fatalf("Intern long fallback returned invalid LuaString: %+v", fbLong)
 		}
 	})
 
 	t.Run("io_fail_honors_memlimit", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 		s.SetMemoryLimit(s.MemoryUsage() + 32*1024)
@@ -389,7 +433,10 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 // even when GC is stopped or under emergency GC.
 func TestDeadCoroStackReclaimedImmediatelyAndUnderEmergencyGC(t *testing.T) {
 	t.Run("completed_coroutine_reclaims_stack_immediately", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 		baseline := s.MemoryUsage()
@@ -415,7 +462,10 @@ func TestDeadCoroStackReclaimedImmediatelyAndUnderEmergencyGC(t *testing.T) {
 	})
 
 	t.Run("closed_coroutine_reclaims_stack_under_tight_memlimit", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 		// Tight limit: 1 deep coroutine fits (~400 KiB), 10 sequential coroutines would OOM if stacks aren't reclaimed.
@@ -446,7 +496,10 @@ func TestDeadCoroStackReclaimedImmediatelyAndUnderEmergencyGC(t *testing.T) {
 	})
 
 	t.Run("errored_then_closed_coroutine_reclaims_stack", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 		baseline := s.MemoryUsage()

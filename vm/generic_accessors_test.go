@@ -14,7 +14,10 @@ func TestStateGenericHostAndUserdataData(t *testing.T) {
 		t.Fatalf("nil State.UserdataData returned ok=true")
 	}
 
-	s := NewStateWithLibs(LibNone, true)
+	s, err := NewStateWithLibs(LibNone, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	if _, ok := s.Host[*hostBox](); ok {
@@ -38,9 +41,9 @@ func TestStateGenericHostAndUserdataData(t *testing.T) {
 	}
 
 	box := &udBox{count: 42}
-	udVal, err := s.TryNewUserdata(box, 0)
+	udVal, err := s.NewUserdata(box, 0)
 	if err != nil {
-		t.Fatalf("TryNewUserdata: %v", err)
+		t.Fatalf("NewUserdata: %v", err)
 	}
 	ud := s.AsUserdata(udVal)
 	if got, ok := s.UserdataData[*udBox](ud); !ok || got != box {
@@ -53,9 +56,9 @@ func TestStateGenericHostAndUserdataData(t *testing.T) {
 		t.Fatalf("UserdataData[string] unexpectedly matched *udBox")
 	}
 
-	nilUDVal, err := s.TryNewUserdata(nil, 0)
+	nilUDVal, err := s.NewUserdata(nil, 0)
 	if err != nil {
-		t.Fatalf("TryNewUserdata(nil): %v", err)
+		t.Fatalf("NewUserdata(nil): %v", err)
 	}
 	nilUD := s.AsUserdata(nilUDVal)
 	if _, ok := s.UserdataData[*udBox](nilUD); ok {

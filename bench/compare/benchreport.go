@@ -40,9 +40,9 @@ var (
 		{"micro", "micro benchmarks"},
 	}
 	// Benchmark/CCGO/awfy/Bounce-4  1234  567890 ns/op
-	reLine = regexp.MustCompile(`^Benchmark/([^/\s]+)/([^/\s]+)/([^\s]+?)(-\d+)?\s+\d+\s+([0-9.]+) ns/op`)
+	reLine, reLineErr = regexp.Compile(`^Benchmark/([^/\s]+)/([^/\s]+)/([^\s]+?)(-\d+)?\s+\d+\s+([0-9.]+) ns/op`)
 	// --- SKIP: Benchmark/DCLua/game/binarytrees: the reason
-	reSkip = regexp.MustCompile(`^--- SKIP: Benchmark/([^/\s]+)/([^/\s]+)/([^\s:]+): (.*)`)
+	reSkip, reSkipErr = regexp.Compile(`^--- SKIP: Benchmark/([^/\s]+)/([^/\s]+)/([^\s:]+): (.*)`)
 	// skipped are the reasons of the skipped benchmarks, keyed by
 	// "engine suite/program".
 	skipped = map[string]string{}
@@ -67,6 +67,14 @@ type reportSummary struct {
 }
 
 func main() {
+	if reLineErr != nil {
+		fmt.Fprintln(os.Stderr, reLineErr)
+		os.Exit(1)
+	}
+	if reSkipErr != nil {
+		fmt.Fprintln(os.Stderr, reSkipErr)
+		os.Exit(1)
+	}
 	jsonOut := flag.String("json", "", "optional path to write structured JSON summary")
 	flag.Parse()
 

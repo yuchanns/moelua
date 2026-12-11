@@ -39,7 +39,7 @@ func (s *State) setStringMeta(mt *Table) {
 
 func (s *State) gcNeedsStep() bool { return s.collector.NeedsStep() }
 
-func (s *State) recordNewTableAlloc(_ int64, _ int)      {}
+func (s *State) recordNewTableAlloc(_ int64, _ int)           {}
 func (s *State) noteShapeMetaKeyWrite(_ *Table, _ *LuaString) {}
 
 func (s *State) checkPreallocMem(delta int64) error {
@@ -359,7 +359,7 @@ func (t *Table) setShape(_ *State, sh *Shape) {
 func (t *Table) appendSlotFor(s *State, val Value) bool { return t.appendSlot(s, val) }
 
 func (sh *Shape) lookupKey(s *State, k *LuaString) int32 { return sh.Lookup(s, k) }
-func (sh *Shape) hasMeta() bool { return sh.metaRef != arena.NullRef || sh.isMetaProxy() }
+func (sh *Shape) hasMeta() bool                          { return sh.metaRef != arena.NullRef || sh.isMetaProxy() }
 
 func (s *State) tableHashValAt(t *Table, slot int) Value {
 	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
@@ -395,7 +395,7 @@ func (ic *ICEntry) setAddSlotFor(oldSh, nextSh *Shape, slot int32, epoch uint64,
 	ic.setAddSlot(oldSh.self, nextSh.self, slot, epoch, noMeta)
 }
 
-func (ic *ICEntry) tryPolyGetField(s *State, t *Table) (Value, bool) {
+func (ic *ICEntry) getCachedPolyField(s *State, t *Table) (Value, bool) {
 	if ic.kind == icOwnSlot {
 		v := t.slotAt(s.arena, int(ic.slot))
 		if !v.IsNil() || ic.noMeta || (ic.protoAbsent && s.protoEpoch == ic.epoch) {
@@ -407,7 +407,7 @@ func (ic *ICEntry) tryPolyGetField(s *State, t *Table) (Value, bool) {
 	return NilValue(), false
 }
 
-func (ic *ICEntry) tryPolySetField(s *State, t *Table, val Value) bool {
+func (ic *ICEntry) setCachedPolyField(s *State, t *Table, val Value) bool {
 	if ic.kind == icOwnSlot {
 		sp := t.slotPtr(s.arena, int(ic.slot))
 		if !sp.IsNil() || ic.noMeta || (ic.protoAbsent && s.protoEpoch == ic.epoch) {

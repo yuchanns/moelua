@@ -19,7 +19,10 @@ import (
 // huge string.rep, table.create, NEWTABLE loops, single-table array/hash growth,
 // and OP_CONCAT bombs as recoverable Lua "not enough memory" errors.
 func TestPhase2P1MemoryLimits(t *testing.T) {
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	s.SetMemoryLimit(512 * 1024)
 
@@ -102,7 +105,10 @@ func TestPhase2P1MemoryLimits(t *testing.T) {
 // TestPhase2LoadLoopNoProtoCacheLeak verifies repeated load() calls do not leak
 // boundProto or IC slices across a long-lived State.
 func TestPhase2LoadLoopNoProtoCacheLeak(t *testing.T) {
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	s.SetMemoryLimit(4 * 1024 * 1024)
 
@@ -539,7 +545,11 @@ func TestPhase2FrozenTemplateIsolationAndParallelRace(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for range 50 {
-				s := vm.NewState()
+				s, err := vm.NewState()
+				if err != nil {
+					errs <- err
+					return
+				}
 				cl, err := s.Load(p)
 				if err != nil {
 					errs <- err
@@ -591,7 +601,10 @@ func runCLuaSnippet(t *testing.T, cBin, src string) string {
 
 func runMoeLuaCapture(t *testing.T, src string) string {
 	t.Helper()
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	var out bytes.Buffer
 	s.SetOutput(&out)

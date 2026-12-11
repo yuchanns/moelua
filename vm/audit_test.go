@@ -20,7 +20,10 @@ func runLuaSnippet(t *testing.T, src string) {
 	if err != nil {
 		t.Fatalf("compile failed: %v", err)
 	}
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	var out bytes.Buffer
 	s.SetOutput(&out)
@@ -225,7 +228,10 @@ func TestAuditFileHandleGCAndFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	cl, err := s.Load(p)
 	if err != nil {
 		t.Fatal(err)
@@ -361,7 +367,11 @@ func TestAuditParallelStatesRace(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			s := vm.NewState()
+			s, err := vm.NewState()
+			if err != nil {
+				errs <- err
+				return
+			}
 			defer s.Close()
 			var buf bytes.Buffer
 			s.SetOutput(&buf)

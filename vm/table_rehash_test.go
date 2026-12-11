@@ -62,7 +62,10 @@ func TestTableSlidingWindow3M(t *testing.T) {
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
-					s := vm.NewState()
+					s, err := vm.NewState()
+					if err != nil {
+						t.Fatal(err)
+					}
 					defer s.Close()
 					if mode.jit {
 						s.SetJITEnabled(true)
@@ -103,7 +106,10 @@ func TestTableSlidingWindow3M(t *testing.T) {
 // table.create preallocation, and atomic OOM rollback.
 func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	t.Run("active_window_W32", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.SetMemoryLimit(2 * 1024 * 1024)
 		baseline := s.MemoryUsage()
@@ -131,7 +137,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 
 	t.Run("sparse_doubling_21_keys_no_256mb_blowup", func(t *testing.T) {
 		for _, withOne := range []bool{false, true} {
-			s := vm.NewState()
+			s, err := vm.NewState()
+			if err != nil {
+				t.Fatal(err)
+			}
 			s.SetMemoryLimit(1 * 1024 * 1024)
 			baseline := s.MemoryUsage()
 			prefix := ""
@@ -165,7 +174,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("dense_to_sparse_shrink_and_hash_migration", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 		baseline := s.MemoryUsage()
@@ -193,7 +205,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("reverse_fill_promotes_hash_to_array", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 		baseline := s.MemoryUsage()
@@ -219,7 +234,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("hash_shrink_after_peak_delete", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 		baseline := s.MemoryUsage()
@@ -250,7 +268,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("shape_plus_array_and_demote", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		runTableTestLua(t, s, "shape_plus_array", `
 			local t = { x = 10, y = 20 }
@@ -266,7 +287,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("pairs_delete_during_iteration_all_kinds", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		runTableTestLua(t, s, "pairs_delete", `
 			local function testDelete(t, expected)
@@ -304,7 +328,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("table_create_out_of_range_reclaims_hint", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 		baseline := s.MemoryUsage()
@@ -323,7 +350,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("oom_during_rehash_leaves_table_intact", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 		s.SetMemoryLimit(s.MemoryUsage() + 96*1024)
@@ -362,7 +392,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("border_consistency_after_rehash", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		runTableTestLua(t, s, "border_rehash", `
 			local t = {}
@@ -378,7 +411,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("lua55_arrayXhash_one_third_occupancy", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		runTableTestLua(t, s, "arrayXhash", `
 			-- Lua 5.5.1 arrayXhash(twotoi, a): twotoi <= a * 3 (>= 1/3 occupancy).
@@ -407,7 +443,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 			{"bool", "(i % 2 == 0)"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				s := vm.NewState()
+				s, err := vm.NewState()
+				if err != nil {
+					t.Fatal(err)
+				}
 				defer s.Close()
 				s.CollectFull()
 				// Tight limit: specialized array fits, promoting to 2x-16x arrGeneric would OOM.
@@ -439,7 +478,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("hash_border_maxinteger_binary_search", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		runTableTestLua(t, s, "hash_border_maxint", `
 			-- Power-of-2 chain up to math.maxinteger must finish in O(log N) steps, not linear scan.
@@ -458,7 +500,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("weak_table_hash_shrink", func(t *testing.T) {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 		baseline := s.MemoryUsage()
@@ -493,7 +538,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 }
 
 func BenchmarkTableDenseAppendInt(b *testing.B) {
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		b.Fatal(err)
+	}
 	defer s.Close()
 	p, err := compiler.Compile("=dense_int", `
 		local t = {}
@@ -519,7 +567,10 @@ func BenchmarkTableDenseAppendInt(b *testing.B) {
 }
 
 func BenchmarkTableDenseAppendGeneric(b *testing.B) {
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		b.Fatal(err)
+	}
 	defer s.Close()
 	p, err := compiler.Compile("=dense_gen", `
 		local t = {}
@@ -546,7 +597,10 @@ func BenchmarkTableDenseAppendGeneric(b *testing.B) {
 }
 
 func BenchmarkTableSlidingWindow(b *testing.B) {
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		b.Fatal(err)
+	}
 	defer s.Close()
 	p, err := compiler.Compile("=sliding_bench", `
 		local t = {}

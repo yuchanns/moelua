@@ -58,8 +58,17 @@ var (
 
 func TestMain(m *testing.M) {
 	flag.Parse()
-	reEngines = regexp.MustCompile(*oEngines)
-	rePrograms = regexp.MustCompile(*oPrograms)
+	var err error
+	reEngines, err = regexp.Compile(*oEngines)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	rePrograms, err = regexp.Compile(*oPrograms)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	os.Exit(m.Run())
 }
 
@@ -598,7 +607,10 @@ func skipped(engine, program string) string {
 
 func moeLuaRun(opts ...moelua.Option) func(b *testing.B, src string, n int) (string, error) {
 	return func(b *testing.B, src string, n int) (string, error) {
-		s := moelua.New(opts...)
+		s, err := moelua.New(opts...)
+		if err != nil {
+			return "", err
+		}
 		defer s.Close()
 		if err := s.SetGlobal("N", moelua.Int(int64(n))); err != nil {
 			return "", err

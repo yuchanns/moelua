@@ -760,7 +760,7 @@ func (e *a64OptEmit) emitNEONVecLoop(lScalar, lChunkDone arm64.Label) {
 
 	// pairs (X16) = rem >> 1; doneElems = pairs << 1; rem -= doneElems; idx += doneElems
 	remCur := e.loadG(e.alloc.ValLoc[e.cntVal], arm64.X17)
-	e.a.LSRImm(arm64.X16, remCur, 1) // pairs >= 1
+	e.a.LSRImm(arm64.X16, remCur, 1)                              // pairs >= 1
 	e.a.SUBShift(arm64.X17, remCur, arm64.X16, arm64.ShiftLSL, 1) // tail rem (0 or 1); safe when remCur == X17
 	e.storeG(e.alloc.ValLoc[e.cntVal], arm64.X17)
 	// Advance idx by pairs*2 right now so idx is exact after the vector loop!

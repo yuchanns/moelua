@@ -10,22 +10,49 @@ import (
 )
 
 func newBoundedFuzzState(stepLimit int) (*vm.State, error) {
-	s := vm.NewStateNoEnv()
+	s, err := vm.NewStateNoEnv()
+	if err != nil {
+		return nil, err
+	}
 	s.SetOutput(io.Discard)
 	s.SetErrOutput(io.Discard)
 	// Restrict OS/IO/filesystem side effects across globals, package.loaded, and package.searchers.
-	s.SetGlobal("io", vm.NilValue())
-	s.SetGlobal("os", vm.NilValue())
-	s.SetGlobal("dofile", vm.NilValue())
-	s.SetGlobal("loadfile", vm.NilValue())
+	if err := s.SetGlobal("io", vm.NilValue()); err != nil {
+		return nil, err
+	}
+	if err := s.SetGlobal("os", vm.NilValue()); err != nil {
+		return nil, err
+	}
+	if err := s.SetGlobal("dofile", vm.NilValue()); err != nil {
+		return nil, err
+	}
+	if err := s.SetGlobal("loadfile", vm.NilValue()); err != nil {
+		return nil, err
+	}
 	if pkgVal := s.GetGlobal("package"); pkgVal.IsTable() {
 		pkg := s.AsTable(pkgVal)
-		if loadedVal := pkg.RawGetStr(s, s.Intern("loaded")); loadedVal.IsTable() {
-			loaded := s.AsTable(loadedVal)
-			loaded.RawSetStr(s, s.Intern("io"), vm.NilValue())
-			loaded.RawSetStr(s, s.Intern("os"), vm.NilValue())
+		loadedString, err := s.Intern("loaded")
+		if err != nil {
+			return nil, err
 		}
-		if searchersVal := pkg.RawGetStr(s, s.Intern("searchers")); searchersVal.IsTable() {
+		if loadedVal := pkg.RawGetStr(s, loadedString); loadedVal.IsTable() {
+			loaded := s.AsTable(loadedVal)
+			ioString, err := s.Intern("io")
+			if err != nil {
+				return nil, err
+			}
+			loaded.RawSetStr(s, ioString, vm.NilValue())
+			osString, err := s.Intern("os")
+			if err != nil {
+				return nil, err
+			}
+			loaded.RawSetStr(s, osString, vm.NilValue())
+		}
+		searchersString, err := s.Intern("searchers")
+		if err != nil {
+			return nil, err
+		}
+		if searchersVal := pkg.RawGetStr(s, searchersString); searchersVal.IsTable() {
 			// Keep only searcher_preload (slot 1); drop filesystem/C searchers.
 			searchers := s.AsTable(searchersVal)
 			searchers.RawSetInt(s, 2, vm.NilValue())
@@ -128,8 +155,9 @@ func FuzzRun(f *testing.F) {
 
 // FuzzStructuredProto synthesizes structure-aware *bytecode.Proto values
 // from raw fuzzer bytes and enforces the oracle:
-//   "Any Proto that passes bytecode.Verify executes under regcheck within an instruction
-//    and memory budget with ZERO regcheck violations and ZERO Go panics."
+//
+//	"Any Proto that passes bytecode.Verify executes under regcheck within an instruction
+//	 and memory budget with ZERO regcheck violations and ZERO Go panics."
 func FuzzStructuredProto(f *testing.F) {
 	f.Add([]byte{4, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
 	f.Add([]byte{8, 2, 0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90})

@@ -21,14 +21,20 @@ func compileChunk(b *testing.B, src string) *bytecode.Proto {
 func BenchmarkNewState(b *testing.B) {
 	b.ReportAllocs()
 	for range b.N {
-		s := vm.NewState()
+		s, err := vm.NewState()
+		if err != nil {
+			b.Fatal(err)
+		}
 		_ = s
 	}
 }
 
 func BenchmarkGoCallLua(b *testing.B) {
 	proto := compileChunk(b, `return function(a, b) return a * 3 + b end`)
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		b.Fatal(err)
+	}
 	cl, err := s.Load(proto)
 	if err != nil {
 		b.Fatal(err)
@@ -50,7 +56,10 @@ func BenchmarkGoCallLua(b *testing.B) {
 
 func BenchmarkGoCallLua1(b *testing.B) {
 	proto := compileChunk(b, `return function(a, b) return a * 3 + b end`)
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		b.Fatal(err)
+	}
 	cl, err := s.Load(proto)
 	if err != nil {
 		b.Fatal(err)
@@ -80,13 +89,18 @@ return function(n)
   return acc
 end
 `)
-	s := vm.NewState()
-	s.SetGlobal("host_add", s.NativeValue(&vm.NativeFunc{
+	s, err := vm.NewState()
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := s.SetGlobal("host_add", s.NativeValue(&vm.NativeFunc{
 		Name: "host_add",
 		Fn: func(_ *vm.State, args []vm.Value) ([]vm.Value, error) {
 			return []vm.Value{vm.IntValue(args[0].Int() + args[1].Int())}, nil
 		},
-	}))
+	})); err != nil {
+		b.Fatal(err)
+	}
 	cl, err := s.Load(proto)
 	if err != nil {
 		b.Fatal(err)
@@ -117,13 +131,18 @@ return function(n)
   return acc
 end
 `)
-	s := vm.NewState()
-	s.SetGlobal("host_add", s.NativeValue(&vm.NativeFunc{
+	s, err := vm.NewState()
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := s.SetGlobal("host_add", s.NativeValue(&vm.NativeFunc{
 		Name: "host_add",
 		FastFn: func(_ *vm.State, args []vm.Value) (vm.Value, error) {
 			return vm.IntValue(args[0].Int() + args[1].Int()), nil
 		},
-	}))
+	})); err != nil {
+		b.Fatal(err)
+	}
 	cl, err := s.Load(proto)
 	if err != nil {
 		b.Fatal(err)

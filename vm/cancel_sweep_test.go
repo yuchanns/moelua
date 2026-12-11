@@ -123,7 +123,10 @@ func TestSandboxCancelAndBudgetSweep(t *testing.T) {
 
 	for _, tc := range pureCases {
 		t.Run("ctx_"+tc.name, func(t *testing.T) {
-			s := NewState()
+			s, err := NewState()
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer s.Close()
 			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
 			if err != nil {
@@ -149,7 +152,10 @@ func TestSandboxCancelAndBudgetSweep(t *testing.T) {
 		})
 
 		t.Run("insn_"+tc.name, func(t *testing.T) {
-			s := NewState()
+			s, err := NewState()
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer s.Close()
 			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
 			if err != nil {
@@ -177,7 +183,10 @@ func TestSandboxCancelAndBudgetSweep(t *testing.T) {
 	}
 
 	t.Run("ctx_os_execute", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`return os.execute(%q)`, sleepCmd)), "=ctx_osexec")
 		if err != nil {
@@ -199,7 +208,10 @@ func TestSandboxCancelAndBudgetSweep(t *testing.T) {
 	})
 
 	t.Run("ctx_io_popen_read", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`
 			local f = assert(io.popen(%q, "r"))
@@ -224,7 +236,10 @@ func TestSandboxCancelAndBudgetSweep(t *testing.T) {
 	})
 
 	t.Run("ctx_precanceled_shell", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`return os.execute("echo should_not_run")`), "=ctx_pre")
 		if err != nil {
@@ -244,9 +259,18 @@ func TestSandboxCancelAndBudgetSweep(t *testing.T) {
 func TestLua55SemanticParityRegressions(t *testing.T) {
 	nonExist := filepath.Join(t.TempDir(), "does_not_exist.lua")
 
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
-	s.SetGlobal("NONEXIST_PATH", StringValue(s.Intern(nonExist)))
+	nonExistString, err := s.Intern(nonExist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetGlobal("NONEXIST_PATH", StringValue(nonExistString)); err != nil {
+		t.Fatal(err)
+	}
 	cl, err := s.LoadChunk([]byte(`
 		-- 1. Coroutine uncaught runtime errors retain chunk:line: prefix (resume + wrap + post-yield).
 		do
@@ -421,10 +445,25 @@ func TestBulkFileWriteCancelAndBudget(t *testing.T) {
 	for _, bufMode := range []string{"full", "no"} {
 		t.Run("expired_ctx_"+bufMode, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.bin")
-			s := NewState()
+			s, err := NewState()
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer s.Close()
-			s.SetGlobal("OUT_PATH", StringValue(s.Intern(path)))
-			s.SetGlobal("BUF_MODE", StringValue(s.Intern(bufMode)))
+			pathString, err := s.Intern(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetGlobal("OUT_PATH", StringValue(pathString)); err != nil {
+				t.Fatal(err)
+			}
+			bufModeString, err := s.Intern(bufMode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetGlobal("BUF_MODE", StringValue(bufModeString)); err != nil {
+				t.Fatal(err)
+			}
 			setup, err := s.LoadChunk([]byte(`
 				F = assert(io.open(OUT_PATH, "wb"))
 				F:setvbuf(BUF_MODE)
@@ -451,10 +490,25 @@ func TestBulkFileWriteCancelAndBudget(t *testing.T) {
 
 		t.Run("insn_limit_"+bufMode, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.bin")
-			s := NewState()
+			s, err := NewState()
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer s.Close()
-			s.SetGlobal("OUT_PATH", StringValue(s.Intern(path)))
-			s.SetGlobal("BUF_MODE", StringValue(s.Intern(bufMode)))
+			pathString2, err := s.Intern(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetGlobal("OUT_PATH", StringValue(pathString2)); err != nil {
+				t.Fatal(err)
+			}
+			bufModeString2, err := s.Intern(bufMode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetGlobal("BUF_MODE", StringValue(bufModeString2)); err != nil {
+				t.Fatal(err)
+			}
 			setup, err := s.LoadChunk([]byte(`
 				F = assert(io.open(OUT_PATH, "wb"))
 				F:setvbuf(BUF_MODE)
@@ -487,17 +541,22 @@ func TestBulkFileWriteCancelAndBudget(t *testing.T) {
 	}
 }
 
-// TestTryNewUserdataInitializesUValuesToNil verifies PR #4 Round 37 P2:
-// TryNewUserdata(data, nUValues) initializes every user value slot to Lua nil
+// TestNewUserdataInitializesUValuesToNil verifies PR #4 Round 37 P2:
+// NewUserdata(data, nUValues) initializes every user value slot to Lua nil
 // across both default (intnil) and moeluafloatnil build modes.
-func TestTryNewUserdataInitializesUValuesToNil(t *testing.T) {
-	s := NewState()
-	defer s.Close()
-	u, err := s.TryNewUserdata(nil, 2)
+func TestNewUserdataInitializesUValuesToNil(t *testing.T) {
+	s, err := NewState()
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("UD", u)
+	defer s.Close()
+	u, err := s.NewUserdata(nil, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetGlobal("UD", u); err != nil {
+		t.Fatal(err)
+	}
 	cl, err := s.LoadChunk([]byte(`
 		local v1, ok1 = debug.getuservalue(UD, 1)
 		local v2, ok2 = debug.getuservalue(UD, 2)
@@ -524,9 +583,18 @@ func TestCanceledGCSeparationPreservesAllFinalizers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
-	s.SetGlobal("PROBE_PATH", StringValue(s.Intern(tmpFile)))
+	tmpFileString, err := s.Intern(tmpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetGlobal("PROBE_PATH", StringValue(tmpFileString)); err != nil {
+		t.Fatal(err)
+	}
 	cl, err := s.LoadChunk([]byte(`
 		collectgarbage("stop")
 		TBL_FNZ = 0
@@ -583,7 +651,10 @@ func TestCanceledGCSeparationPreservesAllFinalizers(t *testing.T) {
 // coroutine whose __close runs collectgarbage(), live locals on the calling coroutine's
 // stack are NOT prematurely finalized or collected.
 func TestCloseAllSyncRootsCallingCoroutine(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(`
 		PREMATURE_GC = false
@@ -630,7 +701,10 @@ func TestCloseAllSyncRootsCallingCoroutine(t *testing.T) {
 // TestNumericConcatRespectsMemLimit verifies PR #4 Round 39 P2:
 // numeric operands in OP_CONCAT fast path are included in the memory-limit check.
 func TestNumericConcatRespectsMemLimit(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(`
 		local n = 9223372036854775807
@@ -657,7 +731,7 @@ func TestNumericConcatRespectsMemLimit(t *testing.T) {
 }
 
 // TestIOPopenOOMDoesNotWaitOnLongChild verifies PR #4 Round 39 P2:
-// io.popen and tryNewFileUD OOM error paths terminate any started child before waiting,
+// io.popen and newFileUD OOM error paths terminate any started child before waiting,
 // returning promptly with "not enough memory" instead of blocking until the child finishes.
 func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 	sleepCmd := "sleep 3"
@@ -666,7 +740,10 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 	}
 
 	t.Run("io_popen_oom", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`return io.popen(%q, "r")`, sleepCmd)), "=popen_oom")
 		if err != nil {
@@ -684,8 +761,11 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 		}
 	})
 
-	t.Run("tryNewFileUD_kills_started_child_before_wait", func(t *testing.T) {
-		s := NewState()
+	t.Run("newFileUD_kills_started_child_before_wait", func(t *testing.T) {
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		cmd := shellCommand(context.Background(), sleepCmd)
 		pr, pw, err := os.Pipe()
@@ -702,13 +782,13 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 
 		s.SetMemoryLimit(1)
 		start := time.Now()
-		_, err = s.tryNewFileUD(&luaFile{f: pr, cmd: cmd})
+		_, err = s.newFileUD(&luaFile{f: pr, cmd: cmd})
 		elapsed := time.Since(start)
 		if err == nil || err.Error() != "not enough memory" {
 			t.Fatalf("expected 'not enough memory', got %v", err)
 		}
 		if elapsed > time.Second {
-			t.Fatalf("tryNewFileUD OOM waited for child instead of killing it: %v", elapsed)
+			t.Fatalf("newFileUD OOM waited for child instead of killing it: %v", elapsed)
 		}
 	})
 }
@@ -717,9 +797,14 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 // string.format("%p", x) formats encoded light userdata (debug.upvalueid tokens and
 // NULL light userdata) using their logical pointer identity rather than the tag sentinel.
 func TestFormatPLightUserdataLogicalIdentity(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
-	s.SetGlobal("NULL_LUD", LightUDValue(nil))
+	if err := s.SetGlobal("NULL_LUD", LightUDValue(nil)); err != nil {
+		t.Fatal(err)
+	}
 	cl, err := s.LoadChunk([]byte(`
 		local g1 = string.gmatch("a", "a")
 		local g2 = string.gmatch("b", "b")

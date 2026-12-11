@@ -19,7 +19,10 @@ func TestJITCompilesAllBenchScripts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read bench/scripts: %v", err)
 	}
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	compiled := 0
 	for _, entry := range entries {

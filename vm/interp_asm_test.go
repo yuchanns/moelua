@@ -203,7 +203,10 @@ func TestAsmOffsetsHeaderSync(t *testing.T) {
 func runScriptOutput(t *testing.T, src string, useGoSwitch bool) string {
 	t.Helper()
 	var buf bytes.Buffer
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	s.SetOutput(&buf)
 
@@ -480,7 +483,10 @@ func TestAsmDifferentialParity(t *testing.T) {
 // and debug.sethook still work seamlessly when Plan 9 asm dispatch is active.
 func TestAsmCancellationAndHooks(t *testing.T) {
 	// 1. Context cancellation on tight loop (must route through runHooked cleanly).
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -498,7 +504,10 @@ func TestAsmCancellationAndHooks(t *testing.T) {
 	}
 
 	// 2. Enabling debug.sethook dynamically from inside an asm-executed Lua function.
-	s2 := NewState()
+	s2, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s2.Close()
 	var out bytes.Buffer
 	s2.SetOutput(&out)

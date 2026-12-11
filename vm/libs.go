@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -83,69 +84,94 @@ func normalizeLibMask(mask LibMask) LibMask {
 // OpenLibs opens the selected standard libraries on s. Libraries already opened on s are
 // skipped (idempotent), except upgrading LibPackageSafe to LibPackage adds the full OS
 // package searchers and helpers.
-func (s *State) OpenLibs(mask LibMask) {
+func (s *State) OpenLibs(mask LibMask) error {
 	mask = normalizeLibMask(mask)
 	toOpen := mask &^ s.openedLibs
 	if toOpen == 0 || s.memExceeded {
-		return
+		return s.ConsumeMemErr()
 	}
 
 	if toOpen&LibBase != 0 {
-		s.initBaseLib()
-		if s.memExceeded {
-			return
+		if err := s.initBaseLib(); err != nil {
+			return err
 		}
-		s.syncLoadedLib("_G", TableValue(s.GlobalEnv()))
 		if s.memExceeded {
-			return
+			return s.ConsumeMemErr()
+		}
+		if err := s.syncLoadedLib("_G", TableValue(s.GlobalEnv())); err != nil {
+			return err
+		}
+		if s.memExceeded {
+			return s.ConsumeMemErr()
 		}
 		s.openedLibs |= LibBase
 	}
 	if toOpen&LibBaseFile != 0 {
-		s.initBaseFileLib()
+		if err := s.initBaseFileLib(); err != nil {
+			return err
+		}
 		if s.memExceeded {
-			return
+			return s.ConsumeMemErr()
 		}
 		s.openedLibs |= LibBaseFile
 	}
-	if toOpen&LibMath != 0 && !s.openStdTableLib(LibMath, "math", s.initMathLib) {
-		return
+	if toOpen&LibMath != 0 {
+		if err := s.openStdTableLib(LibMath, "math", s.initMathLib); err != nil {
+			return err
+		}
 	}
-	if toOpen&LibTable != 0 && !s.openStdTableLib(LibTable, "table", s.initTableLib) {
-		return
+	if toOpen&LibTable != 0 {
+		if err := s.openStdTableLib(LibTable, "table", s.initTableLib); err != nil {
+			return err
+		}
 	}
-	if toOpen&LibString != 0 && !s.openStdTableLib(LibString, "string", s.initStringLib) {
-		return
+	if toOpen&LibString != 0 {
+		if err := s.openStdTableLib(LibString, "string", s.initStringLib); err != nil {
+			return err
+		}
 	}
-	if toOpen&LibUTF8 != 0 && !s.openStdTableLib(LibUTF8, "utf8", s.initUTF8Lib) {
-		return
+	if toOpen&LibUTF8 != 0 {
+		if err := s.openStdTableLib(LibUTF8, "utf8", s.initUTF8Lib); err != nil {
+			return err
+		}
 	}
-	if toOpen&LibCoroutine != 0 && !s.openStdTableLib(LibCoroutine, "coroutine", s.initCoroLib) {
-		return
+	if toOpen&LibCoroutine != 0 {
+		if err := s.openStdTableLib(LibCoroutine, "coroutine", s.initCoroLib); err != nil {
+			return err
+		}
 	}
-	if toOpen&LibDebug != 0 && !s.openStdTableLib(LibDebug, "debug", s.initDebugLib) {
-		return
+	if toOpen&LibDebug != 0 {
+		if err := s.openStdTableLib(LibDebug, "debug", s.initDebugLib); err != nil {
+			return err
+		}
 	}
-	if toOpen&LibIO != 0 && !s.openStdTableLib(LibIO, "io", s.initIOLib) {
-		return
+	if toOpen&LibIO != 0 {
+		if err := s.openStdTableLib(LibIO, "io", s.initIOLib); err != nil {
+			return err
+		}
 	}
-	if toOpen&LibOS != 0 && !s.openStdTableLib(LibOS, "os", s.initOSLib) {
-		return
+	if toOpen&LibOS != 0 {
+		if err := s.openStdTableLib(LibOS, "os", s.initOSLib); err != nil {
+			return err
+		}
 	}
 	if toOpen&LibPackage != 0 {
-		if s.initPackageLibWithMode(true, true) == nil || s.memExceeded {
-			return
+		if _, err := s.initPackageLibWithMode(true, true); err != nil {
+			return err
 		}
 		s.openedLibs = (s.openedLibs &^ LibPackageSafe) | LibPackage
 		if (!s.intern.bootstrapping || s.applyEnvInSetup) && !s.isNoEnv() {
-			s.applyPackageEnv()
+			if err := s.applyPackageEnv(); err != nil {
+				return err
+			}
 		}
 	} else if toOpen&LibPackageSafe != 0 && s.openedLibs&LibPackage == 0 {
-		if s.initPackageLibWithMode(false, true) == nil || s.memExceeded {
-			return
+		if _, err := s.initPackageLibWithMode(false, true); err != nil {
+			return err
 		}
 		s.openedLibs |= LibPackageSafe
 	}
+	return s.ConsumeMemErr()
 }
 
 func (s *State) pinRuntime(v Value) int {
@@ -161,21 +187,9 @@ func (s *State) unpinRuntime(id int) {
 	}
 }
 
-func (s *State) newLibTable(nseq, nrec int) *Table {
-	if s.memLimit > 0 {
-		t, err := s.TryNewTable(nseq, nrec)
-		if err != nil {
-			s.memExceeded = true
-			return nil
-		}
-		return t
-	}
-	return s.NewTable(nseq, nrec)
-}
-
-func (s *State) openStdTableLib(bit LibMask, name string, initFn func() *Table) bool {
+func (s *State) openStdTableLib(bit LibMask, name string, initFn func() (*Table, error)) error {
 	if s.memExceeded {
-		return false
+		return s.ConsumeMemErr()
 	}
 	var val Value
 	fromLoaded := false
@@ -183,9 +197,12 @@ func (s *State) openStdTableLib(bit LibMask, name string, initFn func() *Table) 
 		val = existing
 		fromLoaded = true
 	} else {
-		tbl := initFn()
+		tbl, err := initFn()
+		if err != nil {
+			return err
+		}
 		if s.memExceeded || tbl == nil {
-			return false
+			return s.ConsumeMemErr()
 		}
 		val = TableValue(tbl)
 	}
@@ -196,19 +213,19 @@ func (s *State) openStdTableLib(bit LibMask, name string, initFn func() *Table) 
 	pinPrev := s.pinRuntime(prevGlobal)
 	defer s.unpinRuntime(pinPrev)
 
-	s.SetGlobal(name, val)
+	if err := s.SetGlobal(name, val); err != nil {
+		return err
+	}
 	if s.memExceeded {
-		return false
+		return s.ConsumeMemErr()
 	}
 	if !fromLoaded {
-		s.syncLoadedLib(name, val)
-		if s.memExceeded {
-			s.SetGlobal(name, prevGlobal)
-			return false
+		if err := s.syncLoadedLib(name, val); err != nil {
+			return errors.Join(err, s.SetGlobal(name, prevGlobal))
 		}
 	}
 	s.openedLibs |= bit
-	return true
+	return nil
 }
 
 func (s *State) lookupLoadedLib(name string) Value {
@@ -248,7 +265,9 @@ var (
 
 func nativePreloadBase(s *State, _ []Value) ([]Value, error) {
 	if s.openedLibs&LibBase == 0 {
-		s.initBaseLib()
+		if err := s.initBaseLib(); err != nil {
+			return nil, err
+		}
 		if err := s.ConsumeMemErr(); err != nil {
 			return nil, err
 		}
@@ -259,14 +278,18 @@ func nativePreloadBase(s *State, _ []Value) ([]Value, error) {
 
 func nativePreloadBaseFull(s *State, _ []Value) ([]Value, error) {
 	if s.openedLibs&LibBase == 0 {
-		s.initBaseLib()
+		if err := s.initBaseLib(); err != nil {
+			return nil, err
+		}
 		if err := s.ConsumeMemErr(); err != nil {
 			return nil, err
 		}
 		s.openedLibs |= LibBase
 	}
 	if s.openedLibs&LibBaseFile == 0 {
-		s.initBaseFileLib()
+		if err := s.initBaseFileLib(); err != nil {
+			return nil, err
+		}
 		if err := s.ConsumeMemErr(); err != nil {
 			return nil, err
 		}
@@ -276,7 +299,10 @@ func nativePreloadBaseFull(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativePreloadPackage(s *State, _ []Value) ([]Value, error) {
-	pkg := s.initPackageLibWithMode(true, false)
+	pkg, err := s.initPackageLibWithMode(true, false)
+	if err != nil {
+		return nil, err
+	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -285,7 +311,9 @@ func nativePreloadPackage(s *State, _ []Value) ([]Value, error) {
 	}
 	s.openedLibs = (s.openedLibs &^ LibPackageSafe) | LibPackage
 	if (!s.intern.bootstrapping || s.applyEnvInSetup) && !s.isNoEnv() {
-		s.applyPackageEnv()
+		if err := s.applyPackageEnv(); err != nil {
+			return nil, err
+		}
 		if err := s.ConsumeMemErr(); err != nil {
 			return nil, err
 		}
@@ -294,7 +322,10 @@ func nativePreloadPackage(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativePreloadPackageSafe(s *State, _ []Value) ([]Value, error) {
-	pkg := s.initPackageLibWithMode(false, false)
+	pkg, err := s.initPackageLibWithMode(false, false)
+	if err != nil {
+		return nil, err
+	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -308,7 +339,10 @@ func nativePreloadPackageSafe(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativePreloadCoroutine(s *State, _ []Value) ([]Value, error) {
-	tbl := s.initCoroLib()
+	tbl, err := s.initCoroLib()
+	if err != nil {
+		return nil, err
+	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -316,7 +350,10 @@ func nativePreloadCoroutine(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativePreloadString(s *State, _ []Value) ([]Value, error) {
-	tbl := s.initStringLib()
+	tbl, err := s.initStringLib()
+	if err != nil {
+		return nil, err
+	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -324,7 +361,10 @@ func nativePreloadString(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativePreloadUTF8(s *State, _ []Value) ([]Value, error) {
-	tbl := s.initUTF8Lib()
+	tbl, err := s.initUTF8Lib()
+	if err != nil {
+		return nil, err
+	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -332,7 +372,10 @@ func nativePreloadUTF8(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativePreloadTable(s *State, _ []Value) ([]Value, error) {
-	tbl := s.initTableLib()
+	tbl, err := s.initTableLib()
+	if err != nil {
+		return nil, err
+	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -340,7 +383,10 @@ func nativePreloadTable(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativePreloadMath(s *State, _ []Value) ([]Value, error) {
-	tbl := s.initMathLib()
+	tbl, err := s.initMathLib()
+	if err != nil {
+		return nil, err
+	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -348,7 +394,10 @@ func nativePreloadMath(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativePreloadIO(s *State, _ []Value) ([]Value, error) {
-	tbl := s.initIOLib()
+	tbl, err := s.initIOLib()
+	if err != nil {
+		return nil, err
+	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -356,7 +405,10 @@ func nativePreloadIO(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativePreloadOS(s *State, _ []Value) ([]Value, error) {
-	tbl := s.initOSLib()
+	tbl, err := s.initOSLib()
+	if err != nil {
+		return nil, err
+	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -364,7 +416,10 @@ func nativePreloadOS(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativePreloadDebug(s *State, _ []Value) ([]Value, error) {
-	tbl := s.initDebugLib()
+	tbl, err := s.initDebugLib()
+	if err != nil {
+		return nil, err
+	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -375,57 +430,91 @@ func nativePreloadDebug(s *State, _ []Value) ([]Value, error) {
 // package.preload (registry._PRELOAD) without populating globals, mirroring the
 // preload bitmask of PUC-Rio Lua 5.5's luaL_openselectedlibs(L, load, preload).
 // Libraries already opened in s are skipped.
-func (s *State) PreloadLibs(mask LibMask) {
+func (s *State) PreloadLibs(mask LibMask) error {
 	mask = normalizeLibMask(mask)
 	toPreload := mask &^ s.openedLibs
 	if toPreload == 0 {
-		return
+		return s.ConsumeMemErr()
 	}
-	preload := s.PreloadTable()
+	preload, err := s.PreloadTable()
+	if err != nil {
+		return err
+	}
 	if preload == nil {
-		return
+		return s.ConsumeMemErr()
 	}
-	set := func(name string, nf *NativeFunc) {
-		preload.RawSetStr(s, s.intern.Intern(name), s.allocStaticNative(nf))
+	set := func(name string, nf *NativeFunc) error {
+		key, err := s.Intern(name)
+		if err != nil {
+			return err
+		}
+		preload.RawSetStr(s, key, s.allocStaticNative(nf))
+		return s.ConsumeMemErr()
 	}
 	if toPreload&LibBase != 0 {
 		if mask&LibBaseFile != 0 {
-			set("_G", stdPreloadBaseFull)
+			if err := set("_G", stdPreloadBaseFull); err != nil {
+				return err
+			}
 		} else {
-			set("_G", stdPreloadBase)
+			if err := set("_G", stdPreloadBase); err != nil {
+				return err
+			}
 		}
 	}
 	if s.openedLibs&(LibPackage|LibPackageSafe) == 0 {
 		if toPreload&LibPackage != 0 {
-			set("package", stdPreloadPackage)
+			if err := set("package", stdPreloadPackage); err != nil {
+				return err
+			}
 		} else if toPreload&LibPackageSafe != 0 {
-			set("package", stdPreloadPackageSafe)
+			if err := set("package", stdPreloadPackageSafe); err != nil {
+				return err
+			}
 		}
 	}
 	if toPreload&LibCoroutine != 0 {
-		set("coroutine", stdPreloadCoroutine)
+		if err := set("coroutine", stdPreloadCoroutine); err != nil {
+			return err
+		}
 	}
 	if toPreload&LibString != 0 {
-		set("string", stdPreloadString)
+		if err := set("string", stdPreloadString); err != nil {
+			return err
+		}
 	}
 	if toPreload&LibUTF8 != 0 {
-		set("utf8", stdPreloadUTF8)
+		if err := set("utf8", stdPreloadUTF8); err != nil {
+			return err
+		}
 	}
 	if toPreload&LibTable != 0 {
-		set("table", stdPreloadTable)
+		if err := set("table", stdPreloadTable); err != nil {
+			return err
+		}
 	}
 	if toPreload&LibMath != 0 {
-		set("math", stdPreloadMath)
+		if err := set("math", stdPreloadMath); err != nil {
+			return err
+		}
 	}
 	if toPreload&LibIO != 0 {
-		set("io", stdPreloadIO)
+		if err := set("io", stdPreloadIO); err != nil {
+			return err
+		}
 	}
 	if toPreload&LibOS != 0 {
-		set("os", stdPreloadOS)
+		if err := set("os", stdPreloadOS); err != nil {
+			return err
+		}
 	}
 	if toPreload&LibDebug != 0 {
-		set("debug", stdPreloadDebug)
+		if err := set("debug", stdPreloadDebug); err != nil {
+			return err
+		}
 	}
+
+	return s.ConsumeMemErr()
 }
 
 func (s *State) isNoEnv() bool {
@@ -443,35 +532,50 @@ func (s *State) isNoEnv() bool {
 // syncLoadedLib records an opened stdlib in registry._LOADED (creating _LOADED on demand,
 // matching luaL_requiref) so module identity survives even before LibPackage is opened or
 // if globals are later cleared.
-func (s *State) syncLoadedLib(name string, v Value) {
-	loaded := s.LoadedTable()
-	if loaded == nil || s.memExceeded {
-		return
+func (s *State) syncLoadedLib(name string, v Value) error {
+	loaded, err := s.LoadedTable()
+	if err != nil {
+		return err
 	}
-	loaded.RawSetStr(s, s.intern.Intern(name), v)
+	if loaded == nil || s.memExceeded {
+		return s.ConsumeMemErr()
+	}
+	nameString, err := s.intern.Intern(name)
+	if err != nil {
+		return err
+	}
+	loaded.RawSetStr(s, nameString, v)
+
+	return s.ConsumeMemErr()
 }
 
 // LoadedTable returns registry._LOADED (creating it on demand, matching luaL_getsubtable).
-func (s *State) LoadedTable() *Table {
+func (s *State) LoadedTable() (*Table, error) {
 	reg := s.registry()
 	if reg == nil {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
-	key := s.intern.Intern("_LOADED")
+	key, err := s.intern.Intern("_LOADED")
+	if err != nil {
+		return nil, err
+	}
 	if v := reg.RawGetStr(s, key); v.IsTable() {
-		return s.asTable(v)
+		return s.asTable(v), s.ConsumeMemErr()
 	}
-	t := s.newLibTable(0, 16)
+	t, err := s.NewTable(0, 16)
+	if err != nil {
+		return nil, err
+	}
 	if t == nil {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 	pin := s.pinRuntime(TableValue(t))
 	defer s.unpinRuntime(pin)
 	reg.RawSetStr(s, key, TableValue(t))
 	if s.memExceeded {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
-	return t
+	return t, s.ConsumeMemErr()
 }
 
 // RequireLib implements Lua 5.5 luaL_requiref(L, modname, openf, glb): if package.loaded[name]
@@ -481,14 +585,17 @@ func (s *State) RequireLib(name string, loader *NativeFunc, global bool) (Value,
 	if loader == nil {
 		return NilValue(), fmt.Errorf("moelua: RequireLib %q requires a non-nil loader", name)
 	}
-	nameLS, err := s.TryIntern(name)
+	nameLS, err := s.Intern(name)
 	if err != nil {
 		return NilValue(), err
 	}
 	nameID := s.Ref(StringValue(nameLS))
 	defer s.Unref(nameID)
 
-	loaded := s.LoadedTable()
+	loaded, err := s.LoadedTable()
+	if err != nil {
+		return NilValue(), err
+	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return NilValue(), err
 	}
@@ -498,7 +605,7 @@ func (s *State) RequireLib(name string, loader *NativeFunc, global bool) (Value,
 
 	mod := loaded.RawGetStr(s, nameLS)
 	if mod.IsFalsy() {
-		fnVal, err := s.TryAllocNative(loader)
+		fnVal, err := s.AllocNative(loader)
 		if err != nil {
 			return NilValue(), err
 		}
@@ -515,7 +622,11 @@ func (s *State) RequireLib(name string, loader *NativeFunc, global bool) (Value,
 		}
 		modID := s.Ref(mod)
 		defer s.Unref(modID)
-		loaded = s.LoadedTable()
+		loadedTableResult, err := s.LoadedTable()
+		if err != nil {
+			return NilValue(), err
+		}
+		loaded = loadedTableResult
 		if err := s.ConsumeMemErr(); err != nil {
 			return NilValue(), err
 		}
@@ -541,186 +652,413 @@ func (s *State) RequireLib(name string, loader *NativeFunc, global bool) (Value,
 	return mod, nil
 }
 
-func (s *State) initBaseLib() {
+func (s *State) initBaseLib() error {
 	env := s.GlobalEnv()
-	s.SetGlobal("_G", TableValue(env))
-	s.SetGlobal("_VERSION", StringValue(s.intern.Intern("Lua 5.5")))
+	if err := s.SetGlobal("_G", TableValue(env)); err != nil {
+		return err
+	}
+	lua55String, err := s.intern.Intern("Lua 5.5")
+	if err != nil {
+		return err
+	}
+	if err := s.SetGlobal("_VERSION", StringValue(lua55String)); err != nil {
+		return err
+	}
 
-	s.registerFunc(env, "print", intrNone, nativePrint)
-	s.registerFunc(env, "assert", intrNone, nativeAssert)
-	s.registerFunc(env, "error", intrNone, nativeError)
-	s.registerFunc(env, "pcall", intrPCall, nativePCall)
-	s.registerFunc(env, "xpcall", intrXPCall, nativeXPCall)
-	s.registerFunc(env, "type", intrType, nativeType)
-	s.registerFunc(env, "tostring", intrNone, nativeToString)
-	s.registerFunc(env, "tonumber", intrNone, nativeToNumber)
-	s.registerFunc(env, "select", intrSelect, nativeSelect)
-	s.registerFunc(env, "rawget", intrRawGet, nativeRawGet)
-	s.registerFunc(env, "rawset", intrRawSet, nativeRawSet)
-	s.registerFunc(env, "rawequal", intrNone, nativeRawEqual)
-	s.registerFunc(env, "rawlen", intrRawLen, nativeRawLen)
-	s.registerFunc(env, "setmetatable", intrNone, nativeSetMetatable)
-	s.registerFunc(env, "getmetatable", intrNone, nativeGetMetatable)
-	s.registerFunc(env, "collectgarbage", intrNone, nativeCollectGarbage)
+	if _, err := s.registerFunc(env, "print", intrNone, nativePrint); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "assert", intrNone, nativeAssert); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "error", intrNone, nativeError); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "pcall", intrPCall, nativePCall); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "xpcall", intrXPCall, nativeXPCall); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "type", intrType, nativeType); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "tostring", intrNone, nativeToString); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "tonumber", intrNone, nativeToNumber); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "select", intrSelect, nativeSelect); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "rawget", intrRawGet, nativeRawGet); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "rawset", intrRawSet, nativeRawSet); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "rawequal", intrNone, nativeRawEqual); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "rawlen", intrRawLen, nativeRawLen); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "setmetatable", intrNone, nativeSetMetatable); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "getmetatable", intrNone, nativeGetMetatable); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "collectgarbage", intrNone, nativeCollectGarbage); err != nil {
+		return err
+	}
 
-	s.builtinNext = s.registerFunc(env, "next", intrNext, nativeNext)
+	native, err := s.registerFunc(env, "next", intrNext, nativeNext)
+	if err != nil {
+		return err
+	}
+	s.builtinNext = native
 	s.builtinIPairsIter = lookupStaticNative(registerStaticNative(&NativeFunc{Name: "ipairs_iter", Fn: nativeIPairsIter, Intrinsic: intrIPairsIter}))
-	s.registerFunc(env, "pairs", intrPairs, nativePairs)
-	s.registerFunc(env, "ipairs", intrNone, nativeIPairs)
+	if _, err := s.registerFunc(env, "pairs", intrPairs, nativePairs); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "ipairs", intrNone, nativeIPairs); err != nil {
+		return err
+	}
 
-	s.registerFunc(env, "warn", intrNone, nativeWarn)
-	s.registerFunc(env, "load", intrNone, nativeLoad)
+	if _, err := s.registerFunc(env, "warn", intrNone, nativeWarn); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "load", intrNone, nativeLoad); err != nil {
+		return err
+	}
+
+	return s.ConsumeMemErr()
 }
 
-func (s *State) initBaseFileLib() {
+func (s *State) initBaseFileLib() error {
 	env := s.GlobalEnv()
-	s.registerFunc(env, "loadfile", intrNone, nativeLoadFile)
-	s.registerFunc(env, "dofile", intrDoFile, nativeDoFile)
+	if _, err := s.registerFunc(env, "loadfile", intrNone, nativeLoadFile); err != nil {
+		return err
+	}
+	if _, err := s.registerFunc(env, "dofile", intrDoFile, nativeDoFile); err != nil {
+		return err
+	}
+
+	return s.ConsumeMemErr()
 }
 
-func (s *State) initMathLib() *Table {
-	mathTbl := s.newLibTable(0, 32)
+func (s *State) initMathLib() (*Table, error) {
+	mathTbl, err := s.NewTable(0, 32)
+	if err != nil {
+		return nil, err
+	}
 	if mathTbl == nil {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 	pin := s.pinRuntime(TableValue(mathTbl))
 	defer s.unpinRuntime(pin)
-	mathTbl.RawSetStr(s, s.intern.Intern("pi"), FloatValue(math.Pi))
-	mathTbl.RawSetStr(s, s.intern.Intern("huge"), FloatValue(math.Inf(1)))
-	mathTbl.RawSetStr(s, s.intern.Intern("maxinteger"), IntValue(math.MaxInt64))
-	mathTbl.RawSetStr(s, s.intern.Intern("mininteger"), IntValue(math.MinInt64))
-	s.registerFunc(mathTbl, "floor", intrMathFloor, nativeMathFloor)
-	s.registerFunc(mathTbl, "ceil", intrMathCeil, nativeMathCeil)
-	s.registerFunc(mathTbl, "abs", intrMathAbs, nativeMathAbs)
-	s.registerFunc(mathTbl, "sqrt", intrMathSqrt, nativeMathSqrt)
-	s.registerFunc(mathTbl, "sin", intrMathSin, nativeMathSin)
-	s.registerFunc(mathTbl, "cos", intrMathCos, nativeMathCos)
-	s.registerFunc(mathTbl, "tan", intrNone, nativeMathUnaryFloat(math.Tan))
-	s.registerFunc(mathTbl, "asin", intrNone, nativeMathUnaryFloat(math.Asin))
-	s.registerFunc(mathTbl, "acos", intrNone, nativeMathUnaryFloat(math.Acos))
-	s.registerFunc(mathTbl, "atan", intrNone, nativeMathAtan)
-	s.registerFunc(mathTbl, "deg", intrNone, nativeMathUnaryFloat(func(x float64) float64 { return x * (180.0 / math.Pi) }))
-	s.registerFunc(mathTbl, "rad", intrNone, nativeMathUnaryFloat(func(x float64) float64 { return x * (math.Pi / 180.0) }))
-	s.registerFunc(mathTbl, "exp", intrNone, nativeMathUnaryFloat(math.Exp))
-	s.registerFunc(mathTbl, "log", intrNone, nativeMathLog)
-	s.registerFunc(mathTbl, "fmod", intrNone, nativeMathFmod)
-	s.registerFunc(mathTbl, "modf", intrNone, nativeMathModf)
-	s.registerFunc(mathTbl, "frexp", intrNone, nativeMathFrexp)
-	s.registerFunc(mathTbl, "ldexp", intrNone, nativeMathLdexp)
-	s.registerFunc(mathTbl, "min", intrMathMin, nativeMathMin)
-	s.registerFunc(mathTbl, "max", intrMathMax, nativeMathMax)
-	s.registerFunc(mathTbl, "tointeger", intrNone, nativeMathToInteger)
-	s.registerFunc(mathTbl, "type", intrNone, nativeMathType)
-	s.registerFunc(mathTbl, "ult", intrNone, nativeMathUlt)
-	s.registerFunc(mathTbl, "random", intrNone, nativeMathRandom)
-	s.registerFunc(mathTbl, "randomseed", intrNone, nativeMathRandomSeed)
-	return mathTbl
+	piString, err := s.intern.Intern("pi")
+	if err != nil {
+		return nil, err
+	}
+	mathTbl.RawSetStr(s, piString, FloatValue(math.Pi))
+	hugeString, err := s.intern.Intern("huge")
+	if err != nil {
+		return nil, err
+	}
+	mathTbl.RawSetStr(s, hugeString, FloatValue(math.Inf(1)))
+	maxintegerString, err := s.intern.Intern("maxinteger")
+	if err != nil {
+		return nil, err
+	}
+	mathTbl.RawSetStr(s, maxintegerString, IntValue(math.MaxInt64))
+	minintegerString, err := s.intern.Intern("mininteger")
+	if err != nil {
+		return nil, err
+	}
+	mathTbl.RawSetStr(s, minintegerString, IntValue(math.MinInt64))
+	if _, err := s.registerFunc(mathTbl, "floor", intrMathFloor, nativeMathFloor); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "ceil", intrMathCeil, nativeMathCeil); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "abs", intrMathAbs, nativeMathAbs); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "sqrt", intrMathSqrt, nativeMathSqrt); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "sin", intrMathSin, nativeMathSin); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "cos", intrMathCos, nativeMathCos); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "tan", intrNone, nativeMathUnaryFloat(math.Tan)); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "asin", intrNone, nativeMathUnaryFloat(math.Asin)); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "acos", intrNone, nativeMathUnaryFloat(math.Acos)); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "atan", intrNone, nativeMathAtan); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "deg", intrNone, nativeMathUnaryFloat(func(x float64) float64 { return x * (180.0 / math.Pi) })); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "rad", intrNone, nativeMathUnaryFloat(func(x float64) float64 { return x * (math.Pi / 180.0) })); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "exp", intrNone, nativeMathUnaryFloat(math.Exp)); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "log", intrNone, nativeMathLog); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "fmod", intrNone, nativeMathFmod); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "modf", intrNone, nativeMathModf); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "frexp", intrNone, nativeMathFrexp); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "ldexp", intrNone, nativeMathLdexp); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "min", intrMathMin, nativeMathMin); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "max", intrMathMax, nativeMathMax); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "tointeger", intrNone, nativeMathToInteger); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "type", intrNone, nativeMathType); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "ult", intrNone, nativeMathUlt); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "random", intrNone, nativeMathRandom); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(mathTbl, "randomseed", intrNone, nativeMathRandomSeed); err != nil {
+		return nil, err
+	}
+	return mathTbl, s.ConsumeMemErr()
 }
 
-func (s *State) initTableLib() *Table {
-	tableTbl := s.newLibTable(0, 12)
+func (s *State) initTableLib() (*Table, error) {
+	tableTbl, err := s.NewTable(0, 12)
+	if err != nil {
+		return nil, err
+	}
 	if tableTbl == nil {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 	pin := s.pinRuntime(TableValue(tableTbl))
 	defer s.unpinRuntime(pin)
-	s.registerFunc(tableTbl, "create", intrNone, nativeTableCreate)
-	s.registerFunc(tableTbl, "insert", intrTableInsert, nativeTableInsert)
-	s.registerFunc(tableTbl, "remove", intrTableRemove, nativeTableRemove)
-	s.registerFunc(tableTbl, "concat", intrNone, nativeTableConcat)
-	s.registerFunc(tableTbl, "move", intrNone, nativeTableMove)
-	s.registerFunc(tableTbl, "pack", intrNone, nativeTablePack)
-	s.registerFunc(tableTbl, "unpack", intrNone, nativeTableUnpack)
-	s.registerFunc(tableTbl, "sort", intrNone, nativeTableSort)
-	return tableTbl
+	if _, err := s.registerFunc(tableTbl, "create", intrNone, nativeTableCreate); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(tableTbl, "insert", intrTableInsert, nativeTableInsert); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(tableTbl, "remove", intrTableRemove, nativeTableRemove); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(tableTbl, "concat", intrNone, nativeTableConcat); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(tableTbl, "move", intrNone, nativeTableMove); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(tableTbl, "pack", intrNone, nativeTablePack); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(tableTbl, "unpack", intrNone, nativeTableUnpack); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(tableTbl, "sort", intrNone, nativeTableSort); err != nil {
+		return nil, err
+	}
+	return tableTbl, s.ConsumeMemErr()
 }
 
-func (s *State) initStringLib() *Table {
-	strTbl := s.newLibTable(0, 20)
+func (s *State) initStringLib() (*Table, error) {
+	strTbl, err := s.NewTable(0, 20)
+	if err != nil {
+		return nil, err
+	}
 	if strTbl == nil {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 	pinStr := s.pinRuntime(TableValue(strTbl))
 	defer s.unpinRuntime(pinStr)
 
-	s.registerFunc(strTbl, "len", intrStringLen, nativeStringLen)
-	s.registerFunc(strTbl, "byte", intrStringByte, nativeStringByte)
-	s.registerFunc(strTbl, "char", intrNone, nativeStringChar)
-	s.registerFunc(strTbl, "sub", intrNone, nativeStringSub)
-	s.registerFunc(strTbl, "rep", intrNone, nativeStringRep)
-	s.registerFunc(strTbl, "reverse", intrNone, nativeStringReverse)
-	s.registerFunc(strTbl, "lower", intrNone, nativeStringLower)
-	s.registerFunc(strTbl, "upper", intrNone, nativeStringUpper)
-	s.registerFunc(strTbl, "format", intrNone, nativeStringFormatStdlib)
-	s.registerFunc(strTbl, "find", intrNone, nativeStringFind)
-	s.registerFunc(strTbl, "match", intrNone, nativeStringMatch)
-	s.registerFunc(strTbl, "gmatch", intrNone, nativeStringGMatch)
-	s.registerFunc(strTbl, "gsub", intrNone, nativeStringGSub)
-	s.registerFunc(strTbl, "pack", intrNone, nativeStringPack)
-	s.registerFunc(strTbl, "unpack", intrNone, nativeStringUnpack)
-	s.registerFunc(strTbl, "packsize", intrNone, nativeStringPackSize)
-	s.registerFunc(strTbl, "dump", intrNone, nativeStringDump)
+	if _, err := s.registerFunc(strTbl, "len", intrStringLen, nativeStringLen); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "byte", intrStringByte, nativeStringByte); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "char", intrNone, nativeStringChar); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "sub", intrNone, nativeStringSub); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "rep", intrNone, nativeStringRep); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "reverse", intrNone, nativeStringReverse); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "lower", intrNone, nativeStringLower); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "upper", intrNone, nativeStringUpper); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "format", intrNone, nativeStringFormatStdlib); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "find", intrNone, nativeStringFind); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "match", intrNone, nativeStringMatch); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "gmatch", intrNone, nativeStringGMatch); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "gsub", intrNone, nativeStringGSub); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "pack", intrNone, nativeStringPack); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "unpack", intrNone, nativeStringUnpack); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "packsize", intrNone, nativeStringPackSize); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(strTbl, "dump", intrNone, nativeStringDump); err != nil {
+		return nil, err
+	}
 	if s.memExceeded {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 
-	strMeta := s.newLibTable(0, 12)
+	strMeta, err := s.NewTable(0, 12)
+	if err != nil {
+		return nil, err
+	}
 	if strMeta == nil {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 	pinMeta := s.pinRuntime(TableValue(strMeta))
 	defer s.unpinRuntime(pinMeta)
 	strMeta.RawSetStr(s, s.intern.tms[TMIndex], TableValue(strTbl))
 	if s.memExceeded {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
-	s.initStringArithMetamethods(strMeta)
+	if err := s.initStringArithMetamethods(strMeta); err != nil {
+		return nil, err
+	}
 	if s.memExceeded {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 	strMeta.markProto(s)
 	s.setStringMeta(strMeta)
-	return strTbl
+	return strTbl, s.ConsumeMemErr()
 }
 
-func (s *State) initUTF8Lib() *Table {
-	utf8Tbl := s.newLibTable(0, 8)
+func (s *State) initUTF8Lib() (*Table, error) {
+	utf8Tbl, err := s.NewTable(0, 8)
+	if err != nil {
+		return nil, err
+	}
 	if utf8Tbl == nil {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 	pin := s.pinRuntime(TableValue(utf8Tbl))
 	defer s.unpinRuntime(pin)
-	utf8Tbl.RawSetStr(s, s.intern.Intern("charpattern"), StringValue(s.intern.Intern(luastdlib.CharPattern)))
-	s.registerFunc(utf8Tbl, "char", intrNone, nativeUTF8Char)
-	s.registerFunc(utf8Tbl, "codepoint", intrNone, nativeUTF8Codepoint)
-	s.registerFunc(utf8Tbl, "len", intrNone, nativeUTF8Len)
-	s.registerFunc(utf8Tbl, "codes", intrNone, nativeUTF8Codes)
-	s.registerFunc(utf8Tbl, "offset", intrNone, nativeUTF8Offset)
+	charpatternString, err := s.intern.Intern("charpattern")
+	if err != nil {
+		return nil, err
+	}
+	interned, err := s.intern.Intern(luastdlib.CharPattern)
+	if err != nil {
+		return nil, err
+	}
+	utf8Tbl.RawSetStr(s, charpatternString, StringValue(interned))
+	if _, err := s.registerFunc(utf8Tbl, "char", intrNone, nativeUTF8Char); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(utf8Tbl, "codepoint", intrNone, nativeUTF8Codepoint); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(utf8Tbl, "len", intrNone, nativeUTF8Len); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(utf8Tbl, "codes", intrNone, nativeUTF8Codes); err != nil {
+		return nil, err
+	}
+	if _, err := s.registerFunc(utf8Tbl, "offset", intrNone, nativeUTF8Offset); err != nil {
+		return nil, err
+	}
 	registerStaticNative(utf8CodesStrictIter)
 	registerStaticNative(utf8CodesLaxIter)
-	return utf8Tbl
+	return utf8Tbl, s.ConsumeMemErr()
 }
 
-func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
+func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) (*Table, error) {
 	reg := s.registry()
 	var loaded, preload *Table
-	if lv := reg.RawGetStr(s, s.intern.Intern("_LOADED")); lv.IsTable() {
+	lOADEDString, err := s.intern.Intern("_LOADED")
+	if err != nil {
+		return nil, err
+	}
+	if lv := reg.RawGetStr(s, lOADEDString); lv.IsTable() {
 		loaded = s.asTable(lv)
 	} else {
-		loaded = s.newLibTable(0, 16)
+		table, err := s.NewTable(0, 16)
+		if err != nil {
+			return nil, err
+		}
+		loaded = table
 		if loaded == nil {
-			return nil
+			return nil, s.ConsumeMemErr()
 		}
 	}
 	pinLoaded := s.pinRuntime(TableValue(loaded))
 	defer s.unpinRuntime(pinLoaded)
 
-	if pv := reg.RawGetStr(s, s.intern.Intern("_PRELOAD")); pv.IsTable() {
+	pRELOADString, err := s.intern.Intern("_PRELOAD")
+	if err != nil {
+		return nil, err
+	}
+	if pv := reg.RawGetStr(s, pRELOADString); pv.IsTable() {
 		preload = s.asTable(pv)
 	} else {
-		preload = s.newLibTable(0, 8)
+		table2, err := s.NewTable(0, 8)
+		if err != nil {
+			return nil, err
+		}
+		preload = table2
 		if preload == nil {
-			return nil
+			return nil, s.ConsumeMemErr()
 		}
 	}
 	pinPreload := s.pinRuntime(TableValue(preload))
@@ -729,63 +1067,123 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 	// Preserve existing package table if upgrading from LibPackageSafe -> LibPackage.
 	pkg := s.pkgTbl()
 	if pkg == nil {
-		pkg = s.newLibTable(0, 10)
+		table3, err := s.NewTable(0, 10)
+		if err != nil {
+			return nil, err
+		}
+		pkg = table3
 		if pkg == nil {
-			return nil
+			return nil, s.ConsumeMemErr()
 		}
 	}
 	pinPkg := s.pinRuntime(TableValue(pkg))
 	defer s.unpinRuntime(pinPkg)
 	if s.memExceeded {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 
 	for _, name := range []string{"_G", "math", "table", "string", "os", "io", "coroutine", "debug", "utf8"} {
 		if v := s.GetGlobal(name); !v.IsNil() {
-			if loaded.RawGetStr(s, s.intern.Intern(name)).IsNil() {
-				loaded.RawSetStr(s, s.intern.Intern(name), v)
+			nameString, err := s.intern.Intern(name)
+			if err != nil {
+				return nil, err
+			}
+			if loaded.RawGetStr(s, nameString).IsNil() {
+				nameString2, err := s.intern.Intern(name)
+				if err != nil {
+					return nil, err
+				}
+				loaded.RawSetStr(s, nameString2, v)
 				if s.memExceeded {
-					return nil
+					return nil, s.ConsumeMemErr()
 				}
 			}
 		}
 	}
 
-	pkg.RawSetStr(s, s.intern.Intern("loaded"), TableValue(loaded))
-	if !s.memExceeded {
-		pkg.RawSetStr(s, s.intern.Intern("preload"), TableValue(preload))
+	loadedString, err := s.intern.Intern("loaded")
+	if err != nil {
+		return nil, err
 	}
-	if !s.memExceeded && pkg.RawGetStr(s, s.intern.Intern("path")).IsNil() {
-		pkg.RawSetStr(s, s.intern.Intern("path"), StringValue(s.intern.Intern(defaultLuaPath)))
+	pkg.RawSetStr(s, loadedString, TableValue(loaded))
+	if !s.memExceeded {
+		preloadString, err := s.intern.Intern("preload")
+		if err != nil {
+			return nil, err
+		}
+		pkg.RawSetStr(s, preloadString, TableValue(preload))
+	}
+	pathString, err := s.intern.Intern("path")
+	if err != nil {
+		return nil, err
+	}
+	if !s.memExceeded && pkg.RawGetStr(s, pathString).IsNil() {
+		pathString2, err := s.intern.Intern("path")
+		if err != nil {
+			return nil, err
+		}
+		defaultLuaPathString, err := s.intern.Intern(defaultLuaPath)
+		if err != nil {
+			return nil, err
+		}
+		pkg.RawSetStr(s, pathString2, StringValue(defaultLuaPathString))
 	}
 	if !s.memExceeded {
-		pkg.RawSetStr(s, s.intern.Intern("config"), StringValue(s.intern.Intern(string(filepath.Separator)+"\n;\n?\n!\n-\n")))
+		configString, err := s.intern.Intern("config")
+		if err != nil {
+			return nil, err
+		}
+		interned, err := s.intern.Intern(string(filepath.Separator) + "\n;\n?\n!\n-\n")
+		if err != nil {
+			return nil, err
+		}
+		pkg.RawSetStr(s, configString, StringValue(interned))
 	}
 	if s.memExceeded {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 
 	var searchers *Table
-	if sv := pkg.RawGetStr(s, s.intern.Intern("searchers")); sv.IsTable() {
+	searchersString, err := s.intern.Intern("searchers")
+	if err != nil {
+		return nil, err
+	}
+	if sv := pkg.RawGetStr(s, searchersString); sv.IsTable() {
 		searchers = s.asTable(sv)
 	} else {
-		searchers = s.newLibTable(4, 0)
+		table4, err := s.NewTable(4, 0)
+		if err != nil {
+			return nil, err
+		}
+		searchers = table4
 		if searchers == nil {
-			return nil
+			return nil, s.ConsumeMemErr()
 		}
 		pinSearchers := s.pinRuntime(TableValue(searchers))
 		defer s.unpinRuntime(pinSearchers)
 		searchers.RawSetInt(s, 1, s.allocStaticNative(&NativeFunc{Name: "searcher_preload", Fn: nativeSearcherPreload}))
 		if !s.memExceeded {
-			pkg.RawSetStr(s, s.intern.Intern("searchers"), TableValue(searchers))
+			searchersString2, err := s.intern.Intern("searchers")
+			if err != nil {
+				return nil, err
+			}
+			pkg.RawSetStr(s, searchersString2, TableValue(searchers))
 		}
 	}
 	if s.memExceeded {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 
 	if allowOS {
-		pkg.RawSetStr(s, s.intern.Intern("cpath"), StringValue(s.intern.Intern(defaultLuaCPath)))
+		cpathString, err := s.intern.Intern("cpath")
+		if err != nil {
+			return nil, err
+		}
+		defaultLuaCPathString, err := s.intern.Intern(defaultLuaCPath)
+		if err != nil {
+			return nil, err
+		}
+		pkg.RawSetStr(s, cpathString, StringValue(defaultLuaCPathString))
 		addedOS := false
 		var osStartIdx int64
 		if !s.pkgAllowOS {
@@ -796,29 +1194,49 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 			searchers.RawSetInt(s, osStartIdx+2, s.allocStaticNative(&NativeFunc{Name: "searcher_croot", Fn: nativeSearcherCroot}))
 			addedOS = true
 		}
-		s.registerFunc(pkg, "searchpath", intrNone, nativePackageSearchPath)
-		s.registerFunc(pkg, "loadlib", intrNone, nativePackageLoadLib)
+		if _, err := s.registerFunc(pkg, "searchpath", intrNone, nativePackageSearchPath); err != nil {
+			return nil, err
+		}
+		if _, err := s.registerFunc(pkg, "loadlib", intrNone, nativePackageLoadLib); err != nil {
+			return nil, err
+		}
 		if s.memExceeded {
 			if addedOS {
 				searchers.RawSetInt(s, osStartIdx, NilValue())
 				searchers.RawSetInt(s, osStartIdx+1, NilValue())
 				searchers.RawSetInt(s, osStartIdx+2, NilValue())
 			}
-			return nil
+			return nil, s.ConsumeMemErr()
 		}
 		s.pkgAllowOS = true
 	}
 
-	loaded.RawSetStr(s, s.intern.Intern("package"), TableValue(pkg))
-	reg.RawSetStr(s, s.intern.Intern("_LOADED"), TableValue(loaded))
-	reg.RawSetStr(s, s.intern.Intern("_PRELOAD"), TableValue(preload))
-	s.registerFunc(s.GlobalEnv(), "require", intrNone, nativeRequire)
+	packageString, err := s.intern.Intern("package")
+	if err != nil {
+		return nil, err
+	}
+	loaded.RawSetStr(s, packageString, TableValue(pkg))
+	lOADEDString2, err := s.intern.Intern("_LOADED")
+	if err != nil {
+		return nil, err
+	}
+	reg.RawSetStr(s, lOADEDString2, TableValue(loaded))
+	pRELOADString2, err := s.intern.Intern("_PRELOAD")
+	if err != nil {
+		return nil, err
+	}
+	reg.RawSetStr(s, pRELOADString2, TableValue(preload))
+	if _, err := s.registerFunc(s.GlobalEnv(), "require", intrNone, nativeRequire); err != nil {
+		return nil, err
+	}
 	if setGlobal {
-		s.SetGlobal("package", TableValue(pkg))
+		if err := s.SetGlobal("package", TableValue(pkg)); err != nil {
+			return nil, err
+		}
 	}
 	if s.memExceeded {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 	s.pkgRef = pkg.self
-	return pkg
+	return pkg, s.ConsumeMemErr()
 }

@@ -11,7 +11,10 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 		if !OptimizeEnabled {
 			t.Skip("shape optimization disabled in faithful mode")
 		}
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 
 		cl, err := s.LoadChunk([]byte(`
@@ -63,7 +66,10 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 	})
 
 	t.Run("in_place_proxy_mt_index_mutation_invalidates_and_isolates_instances", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 
 		// Critical soundness test: mutate mt1.__index = Other, then read t2.m BEFORE t1.m.
@@ -113,7 +119,10 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 	})
 
 	t.Run("in_place_proxy_mt_newindex_and_setmetatable_and_rawset", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 
 		cl, err := s.LoadChunk([]byte(`
@@ -163,18 +172,46 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 	})
 
 	t.Run("proxy_shape_gc_reclaims_wrapper_mt_and_poison_oom_safe", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 
-		proto := s.NewTable(0, 1)
-		proto.RawSetStr(s, s.intern.Intern("v"), IntValue(7))
-		s.GlobalEnv().RawSetStr(s, s.intern.Intern("PROTO"), TableValue(proto))
+		proto, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vString, err := s.intern.Intern("v")
+		if err != nil {
+			t.Fatal(err)
+		}
+		proto.RawSetStr(s, vString, IntValue(7))
+		pROTOString, err := s.intern.Intern("PROTO")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.GlobalEnv().RawSetStr(s, pROTOString, TableValue(proto))
 
-		mt := s.NewTable(0, 1)
-		mt.RawSetStr(s, s.intern.Intern("__index"), TableValue(proto))
+		mt, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		indexString, err := s.intern.Intern("__index")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mt.RawSetStr(s, indexString, TableValue(proto))
 		mtRef := mt.self
-		obj := s.NewTable(0, 1)
-		obj.RawSetStr(s, s.intern.Intern("x"), IntValue(1))
+		obj, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		xString, err := s.intern.Intern("x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj.RawSetStr(s, xString, IntValue(1))
 		s.SetMetatable(obj, mt)
 		mt = nil
 		obj = nil
@@ -218,7 +255,10 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 	})
 
 	t.Run("clearing_proxy_index_releases_prototype_for_weak_tables_without_reaccessing_instances", func(t *testing.T) {
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 
 		cl, err := s.LoadChunk([]byte(`
@@ -260,7 +300,10 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 }
 
 func TestTableSortCustomComparatorAndSetTabUpIC(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`

@@ -8,7 +8,10 @@ import (
 )
 
 func TestDeferredStackFreesScopedPerThread(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	var (
@@ -16,15 +19,17 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 		innerRan         bool
 	)
 
-	s.registerFunc(s.GlobalEnv(), "inner_native", 0, func(s *State, args []Value) ([]Value, error) {
+	if _, err := s.registerFunc(s.GlobalEnv(), "inner_native", 0, func(s *State, args []Value) ([]Value, error) {
 		innerRan = true
 		if len(args) != 1 {
 			t.Errorf("inner_native: got %d args, want 1", len(args))
 		}
 		return []Value{IntValue(999)}, nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	s.registerFunc(s.GlobalEnv(), "outer_native", 0, func(s *State, args []Value) ([]Value, error) {
+	if _, err := s.registerFunc(s.GlobalEnv(), "outer_native", 0, func(s *State, args []Value) ([]Value, error) {
 		if len(args) != 6 {
 			t.Fatalf("outer_native: got %d args, want 6", len(args))
 		}
@@ -98,7 +103,9 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 			}
 		}
 		return args[:3], nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	cl, err := s.LoadChunk([]byte(`
 		local function grow(n)
@@ -142,7 +149,10 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 }
 
 func TestFindOrCreateUpvalOOMClearsOwnerRef(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	th := s.mainThread()
@@ -183,7 +193,10 @@ func TestFindOrCreateUpvalOOMClearsOwnerRef(t *testing.T) {
 }
 
 func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	fn, err := s.LoadChunk([]byte(`return 1`), "=tiny_coro")
@@ -241,7 +254,10 @@ func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
 }
 
 func TestDeadCoroutineReleasesAuxiliaryArenaBuffers(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`

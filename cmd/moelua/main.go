@@ -121,13 +121,24 @@ func printUsage(progName, badOpt, needArg string) {
 		"  -         stop handling options and execute stdin\n", progName)
 }
 
-func createArgTable(s *vm.State, argv []string, script int) {
+func createArgTable(s *vm.State, argv []string, script int) error {
 	narg := max(0, len(argv)-(script+1))
-	argTbl := s.NewTable(narg, script+1)
-	for i := 0; i < len(argv); i++ {
-		argTbl.RawSetInt(s, int64(i-script), vm.StringValue(s.Intern(argv[i])))
+	argTbl, err := s.NewTable(narg, script+1)
+	if err != nil {
+		return err
 	}
-	s.SetGlobal("arg", vm.TableValue(argTbl))
+	for i := 0; i < len(argv); i++ {
+		interned, err := s.Intern(argv[i])
+		if err != nil {
+			return err
+		}
+		argTbl.RawSetInt(s, int64(i-script), vm.StringValue(interned))
+	}
+	if err := s.SetGlobal("arg", vm.TableValue(argTbl)); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 var intrFlag atomic.Bool
@@ -193,12 +204,20 @@ type cliState struct {
 	msgh vm.Value
 }
 
-func newCLIState(noEnv, jit bool) *cliState {
+func newCLIState(noEnv, jit bool) (*cliState, error) {
 	var s *vm.State
 	if noEnv {
-		s = vm.NewStateNoEnv()
+		state, err := vm.NewStateNoEnv()
+		if err != nil {
+			return nil, err
+		}
+		s = state
 	} else {
-		s = vm.NewState()
+		state2, err := vm.NewState()
+		if err != nil {
+			return nil, err
+		}
+		s = state2
 	}
 	if jit {
 		s.SetJITEnabled(true)
@@ -223,7 +242,11 @@ func newCLIState(noEnv, jit bool) *cliState {
 				msg = s.FormatValue(errVal)
 			} else {
 				if mt := s.GetMetatableOf(errVal); mt != nil {
-					tm := mt.RawGetStr(s, s.Intern("__tostring"))
+					tostringString, err := s.Intern("__tostring")
+					if err != nil {
+						return nil, err
+					}
+					tm := mt.RawGetStr(s, tostringString)
 					if !tm.IsNil() {
 						r, err := s.Call(tm, errVal)
 						if err != nil {
@@ -237,12 +260,16 @@ func newCLIState(noEnv, jit bool) *cliState {
 				msg = fmt.Sprintf("(error object is a %s value)", errVal.TypeName())
 			}
 			tb := s.TracebackFromNative(msg, msghNF)
-			return []vm.Value{vm.StringValue(s.Intern(tb))}, nil
+			tbString, err := s.Intern(tb)
+			if err != nil {
+				return nil, err
+			}
+			return []vm.Value{vm.StringValue(tbString)}, nil
 		},
 	}
 	msgh := s.NativeValue(msghNF)
 	s.Ref(msgh)
-	return &cliState{s: s, msgh: msgh}
+	return &cliState{s: s, msgh: msgh}, nil
 }
 
 func (c *cliState) doCall(progName string, fn vm.Value, args ...vm.Value) ([]vm.Value, bool) {
@@ -357,7 +384,12 @@ func (c *cliState) doLibrary(progName, spec string) bool {
 		lMessage(progName, c.s.FormatError(gerr))
 		return false
 	}
-	res, ok := c.doCall(progName, reqFn, vm.StringValue(c.s.Intern(modName)))
+	name, err := c.s.Intern(modName)
+	if err != nil {
+		lMessage(progName, c.s.FormatError(err))
+		return false
+	}
+	res, ok := c.doCall(progName, reqFn, vm.StringValue(name))
 	if !ok {
 		return false
 	}
@@ -564,14 +596,22 @@ func main() {
 		os.Exit(1)
 	}
 
-	c := newCLIState(flags.hasNoE, flags.hasJIT)
+	c, err := newCLIState(flags.hasNoE, flags.hasJIT)
+	if err != nil {
+		lMessage(progName, err.Error())
+		os.Exit(1)
+	}
 	s := c.s
 
 	if flags.hasV {
 		fmt.Fprintln(os.Stdout, luaReleaseBanner)
 	}
 
-	createArgTable(s, argv, flags.script)
+	if err := createArgTable(s, argv, flags.script); err != nil {
+		lMessage(progName, s.FormatError(err))
+		s.Close()
+		os.Exit(1)
+	}
 
 	if !flags.hasNoE {
 		if !c.handleLuaInit(progName) {

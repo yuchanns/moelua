@@ -2,7 +2,6 @@
 
 //go:build moeluaregcheck
 
-
 package vm
 
 import (
@@ -821,7 +820,7 @@ reloadFrame:
 						ev.base = newBase
 						pc = 0
 						winGen = th.stackGen
-	regs = windowIn(ev.stack, newBase)
+						regs = windowIn(ev.stack, newBase)
 						continue
 					}
 				}
@@ -889,7 +888,7 @@ reloadFrame:
 				ev.base = cf.base
 				pc = cf.pc
 				winGen = th.stackGen
-	regs = windowIn(ev.stack, ev.base)
+				regs = windowIn(ev.stack, ev.base)
 				continue
 			}
 			goto reloadFrame
@@ -1007,7 +1006,7 @@ reloadFrame:
 		ev.frames = th.framesSlice(s.arena)
 		ev.stack = th.stackSlice(s.arena)
 		winGen = th.stackGen
-	regs = windowIn(ev.stack, ev.base)
+		regs = windowIn(ev.stack, ev.base)
 		continue
 
 	slowReload:

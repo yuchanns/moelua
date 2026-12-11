@@ -6,14 +6,20 @@ import (
 )
 
 func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	// Build tables across small (<=8) and indexed (>8 up to maxShapeProps=64) shapes,
 	// verify exact insertion order, mid-iteration deletions, mixed array+shape+hash,
 	// and invalid key error parity with Lua 5.5.1.
 	for _, nProps := range []int{1, 4, 8, 9, 24, 64} {
-		tbl := s.NewTable(2, nProps)
+		tbl, err := s.NewTable(2, nProps)
+		if err != nil {
+			t.Fatal(err)
+		}
 		tbl.RawSetInt(s, 1, IntValue(101))
 		tbl.RawSetInt(s, 2, IntValue(202))
 
@@ -23,7 +29,11 @@ func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
 			k := fmt.Sprintf("k%02d", i)
 			wantKeys[i] = k
 			wantVals[k] = int64(i + 1000)
-			tbl.RawSetStr(s, s.Intern(k), IntValue(int64(i+1000)))
+			kString, err := s.Intern(k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tbl.RawSetStr(s, kString, IntValue(int64(i+1000)))
 		}
 
 		// 1. Full traversal via Next() must visit array keys 1..2 then all shape keys in slot order.
@@ -90,7 +100,11 @@ func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
 		}
 
 		// 3. Invalid key must still raise "invalid key to 'next'".
-		missing := StringValue(s.Intern("definitely_absent"))
+		definitelyAbsentString, err := s.Intern("definitely_absent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		missing := StringValue(definitelyAbsentString)
 		if _, _, err := tbl.Next(s, missing); err == nil {
 			t.Fatalf("nProps=%d expected error for absent key in Next()", nProps)
 		}
@@ -101,12 +115,22 @@ func TestTableNextShapeZeroAllocs(t *testing.T) {
 	if !OptimizeEnabled {
 		t.Skip("shape tables disabled under moeluafaithful build tag")
 	}
-	s := NewState()
+	s, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
-	tbl := s.NewTable(0, 32)
+	tbl, err := s.NewTable(0, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := range 32 {
-		tbl.RawSetStr(s, s.Intern(fmt.Sprintf("prop_%02d", i)), IntValue(int64(i)))
+		interned, err := s.Intern(fmt.Sprintf("prop_%02d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tbl.RawSetStr(s, interned, IntValue(int64(i)))
 	}
 	// Warm lazy shape index (built on 2nd lookup when shape length > 8).
 	for range 2 {
@@ -144,12 +168,22 @@ func TestTableNextShapeZeroAllocs(t *testing.T) {
 func BenchmarkTableNextShape(b *testing.B) {
 	for _, nProps := range []int{8, 32} {
 		b.Run(fmt.Sprintf("props_%d", nProps), func(b *testing.B) {
-			s := NewState()
+			s, err := NewState()
+			if err != nil {
+				b.Fatal(err)
+			}
 			defer s.Close()
 
-			tbl := s.NewTable(0, nProps)
+			tbl, err := s.NewTable(0, nProps)
+			if err != nil {
+				b.Fatal(err)
+			}
 			for i := range nProps {
-				tbl.RawSetStr(s, s.Intern(fmt.Sprintf("field_%02d", i)), IntValue(int64(i)))
+				interned, err := s.Intern(fmt.Sprintf("field_%02d", i))
+				if err != nil {
+					b.Fatal(err)
+				}
+				tbl.RawSetStr(s, interned, IntValue(int64(i)))
 			}
 			b.ReportAllocs()
 			b.ResetTimer()

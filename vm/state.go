@@ -539,17 +539,17 @@ func (s *State) Host[T any]() (T, bool) {
 }
 
 // NewState creates a new Lua 5.5.1 State cloned rapidly from the frozen full-stdlib template.
-func NewState() *State {
+func NewState() (*State, error) {
 	return cloneFromStdTemplate(LibAll, false)
 }
 
 // NewStateNoEnv creates a new Lua 5.5.1 State ignoring LUA_PATH/LUA_CPATH environment variables (CLI -E).
-func NewStateNoEnv() *State {
+func NewStateNoEnv() (*State, error) {
 	return cloneFromStdTemplate(LibAll, true)
 }
 
 // NewStateWithLibs creates a new Lua 5.5.1 State with only the standard libraries selected by mask.
-func NewStateWithLibs(mask LibMask, noEnv bool) *State {
+func NewStateWithLibs(mask LibMask, noEnv bool) (*State, error) {
 	return cloneFromStdTemplate(mask, noEnv)
 }
 
@@ -591,12 +591,16 @@ func (s *State) IsLive(v Value) bool {
 
 // newBootstrapStateWithLibs builds a fresh State from scratch with the selected stdlibs;
 // used once to construct a reusable Template snapshot.
-func newBootstrapStateWithLibs(mask LibMask) *State {
+func newBootstrapStateWithLibs(mask LibMask) (*State, error) {
 	a := arena.New()
+	interner, err := newBootstrapStringInterner()
+	if err != nil {
+		return nil, err
+	}
 	s := &State{
 		arena:            a,
 		goRefs:           arena.NewGoRefs(),
-		intern:           newBootstrapStringInterner(),
+		intern:           interner,
 		protos:           []*boundProto{nil},
 		nextRefID:        1,
 		out:              os.Stdout,
@@ -611,7 +615,8 @@ func newBootstrapStateWithLibs(mask LibMask) *State {
 
 	th, err := s.newThread(initFastStackCap, initFastFrameCap)
 	if err != nil {
-		panic(err)
+		s.Close()
+		return nil, err
 	}
 	th.nny = 1 // main thread is never yieldable (L->nny = 1)
 	s.mainThreadRef = th.self
@@ -623,12 +628,14 @@ func newBootstrapStateWithLibs(mask LibMask) *State {
 	reg.RawSetInt(s, ridxRef, FalseValue())
 	reg.RawSetInt(s, ridxGlobals, TableValue(env))
 	reg.RawSetInt(s, ridxMainThread, ThreadValue(th))
-	s.OpenLibs(mask)
-	return s
+	if err := s.OpenLibs(mask); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // newBootstrapState builds a fresh State with the full Lua 5.5.1 stdlib.
-func newBootstrapState() *State {
+func newBootstrapState() (*State, error) {
 	return newBootstrapStateWithLibs(LibAll)
 }
 
@@ -661,7 +668,7 @@ func (s *State) MemoryUsage() int64 {
 
 func (s *State) memError() *LuaError {
 	return &LuaError{
-		Val:      StringValue(s.intern.Intern("not enough memory")),
+		Val:      StringValue(s.intern.fixedString("not enough memory")),
 		msg:      "not enough memory",
 		hasMsg:   true,
 		isMemErr: true,
@@ -920,7 +927,8 @@ func (s *State) checkAsyncInterrupt(th *Thread, ev *frameEnv, pc int, syncPC boo
 				frames[ev.ci].pc = pc
 			}
 		}
-		lerr := &LuaError{Val: StringValue(s.intern.Intern("interrupted!"))}
+		interruptedString := s.intern.fixedString("interrupted!")
+		lerr := &LuaError{Val: StringValue(interruptedString)}
 		if s.handleError(th, entryDepth, lerr) {
 			return true, nil
 		}
@@ -1206,30 +1214,33 @@ func (s *State) Registry() *Table { return s.registry() }
 
 // PreloadTable returns the State's active registry _PRELOAD table, recreating it
 // on the registry if Lua replaced or cleared debug.getregistry()._PRELOAD.
-func (s *State) PreloadTable() *Table {
+func (s *State) PreloadTable() (*Table, error) {
 	reg := s.registry()
 	if reg == nil {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
-	key := s.intern.Intern("_PRELOAD")
+	key, err := s.intern.Intern("_PRELOAD")
+	if err != nil {
+		return nil, err
+	}
 	if v := reg.RawGetStr(s, key); v.IsTable() {
-		return s.asTable(v)
+		return s.asTable(v), s.ConsumeMemErr()
 	}
-	t := s.newLibTable(0, 4)
+	t, err := s.NewTable(0, 4)
+	if err != nil {
+		return nil, err
+	}
 	if t == nil {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
 	pin := s.pinRuntime(TableValue(t))
 	defer s.unpinRuntime(pin)
 	reg.RawSetStr(s, key, TableValue(t))
 	if s.memExceeded {
-		return nil
+		return nil, s.ConsumeMemErr()
 	}
-	return t
+	return t, s.ConsumeMemErr()
 }
-
-// Intern interns a Go string into this State's string table.
-func (s *State) Intern(str string) *LuaString { return s.intern.Intern(str) }
 
 // LookupString looks up str without populating the short-string intern cache.
 func (s *State) LookupString(str string) (*LuaString, bool) {
@@ -1240,10 +1251,16 @@ func (s *State) LookupString(str string) (*LuaString, bool) {
 }
 
 // SetGlobal installs a global variable in the current global environment table.
-func (s *State) SetGlobal(name string, v Value) {
+func (s *State) SetGlobal(name string, v Value) error {
 	if env := s.GlobalEnv(); env != nil {
-		env.RawSetStr(s, s.intern.Intern(name), v)
+		nameString, err := s.intern.Intern(name)
+		if err != nil {
+			return err
+		}
+		env.RawSetStr(s, nameString, v)
 	}
+
+	return s.ConsumeMemErr()
 }
 
 // GetGlobal retrieves a global variable from the current global environment table
@@ -1315,11 +1332,19 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaSt
 					if cached, ok := longStrs[c.Str]; ok {
 						ls = cached
 					} else {
-						ls = s.intern.Intern(c.Str)
+						interned, err := s.intern.Intern(c.Str)
+						if err != nil {
+							return nil, nil, err
+						}
+						ls = interned
 						longStrs[c.Str] = ls
 					}
 				} else {
-					ls = s.intern.Intern(c.Str)
+					interned2, err := s.intern.Intern(c.Str)
+					if err != nil {
+						return nil, nil, err
+					}
+					ls = interned2
 				}
 				consts[i] = StringValue(ls)
 			}
@@ -1576,7 +1601,8 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		cLimit = maxCCallsErrHandler
 	}
 	if s.nCcalls >= cLimit {
-		return nil, StringValue(s.intern.Intern("C stack overflow")), false, nil
+		cStackOverflowString := s.intern.fixedString("C stack overflow")
+		return nil, StringValue(cStackOverflowString), false, nil
 	}
 	s.nCcalls++
 	th.nny++
@@ -1766,7 +1792,8 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 		cLimit = maxCCallsErrHandler
 	}
 	if s.nCcalls >= cLimit {
-		return nil, s.materializeLuaError(&LuaError{Val: StringValue(s.intern.Intern("C stack overflow"))})
+		cStackOverflowString := s.intern.fixedString("C stack overflow")
+		return nil, s.materializeLuaError(&LuaError{Val: StringValue(cStackOverflowString)})
 	}
 	s.nCcalls++
 	th.nny++
@@ -1783,14 +1810,22 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 		for depth := 1; depth <= 16; depth++ {
 			tm := s.getTMByObj(fn, TMCall)
 			if tm.IsNil() {
-				le := &LuaError{Val: StringValue(s.intern.Intern(fmt.Sprintf("attempt to call a %s value", fn.TypeName())))}
+				interned, err := s.intern.Intern(fmt.Sprintf("attempt to call a %s value", fn.TypeName()))
+				if err != nil {
+					return nil, err
+				}
+				le := &LuaError{Val: StringValue(interned)}
 				if s.nCcalls == 1 {
 					_ = s.materializeLuaError(le)
 				}
 				return nil, le
 			}
 			if depth > 15 {
-				le := &LuaError{Val: StringValue(s.intern.Intern("'__call' chain too long"))}
+				callChainTooLongString, err := s.intern.Intern("'__call' chain too long")
+				if err != nil {
+					return nil, err
+				}
+				le := &LuaError{Val: StringValue(callChainTooLongString)}
 				if s.nCcalls == 1 {
 					_ = s.materializeLuaError(le)
 				}
@@ -2474,12 +2509,16 @@ func (s *State) TableGetInt(v Value, i int64) (Value, error) { return s.tableGet
 // GetGlobalMM retrieves a global from registry[LUA_RIDX_GLOBALS], honoring `__index`
 // metamethods (matching PUC-Rio `lua_getglobal`).
 func (s *State) GetGlobalMM(name string) (Value, error) {
-	return s.tableGetStrAny(s.globalEnvValue(), s.intern.Intern(name))
+	nameString, err := s.intern.Intern(name)
+	if err != nil {
+		return NilValue(), err
+	}
+	return s.tableGetStrAny(s.globalEnvValue(), nameString)
 }
 
-// TryIntern interns or wraps str as a *LuaString after checking newly allocated string
+// Intern interns or wraps str as a *LuaString after checking newly allocated string
 // storage (and any short-string bucket growth) against the State's memory limit.
-func (s *State) TryIntern(str string) (*LuaString, error) {
+func (s *State) Intern(str string) (*LuaString, error) {
 	if ls, ok := s.intern.lookupExistingShort(str); ok {
 		return ls, nil
 	}
@@ -2493,7 +2532,8 @@ func (s *State) TryIntern(str string) (*LuaString, error) {
 		}
 		if len(str) > 0 && s.MemoryUsage()+need > s.memLimit {
 			// Guard against str aliasing an unrooted Arena slot that emergency GC might sweep.
-			str = strings.Clone(str)
+			clone := strings.Clone(str)
+			str = clone
 		}
 		if err := s.checkMem(need); err != nil {
 			return nil, err
@@ -2501,16 +2541,16 @@ func (s *State) TryIntern(str string) (*LuaString, error) {
 	} else if int64(len(str))+int64(luaStringHeaderSize) > (1 << 30) {
 		return nil, s.memError()
 	}
-	ls, err := s.intern.tryIntern(str)
+	ls, err := s.intern.Intern(str)
 	if err != nil {
 		return nil, s.memError()
 	}
 	return ls, nil
 }
 
-// TryAllocNative checks a dynamically allocated native closure against the State's memory
+// AllocNative checks a dynamically allocated native closure against the State's memory
 // limit, allocates it in State.arena, and returns it as a Value.
-func (s *State) TryAllocNative(nf *NativeFunc) (Value, error) {
+func (s *State) AllocNative(nf *NativeFunc) (Value, error) {
 	if nf == nil {
 		return NilValue(), nil
 	}
@@ -2522,9 +2562,9 @@ func (s *State) TryAllocNative(nf *NativeFunc) (Value, error) {
 	return s.allocArenaNative(nf)
 }
 
-// TryNewUserdata allocates a full noscan Lua userdata in State.arena carrying data via
+// NewUserdata allocates a full noscan Lua userdata in State.arena carrying data via
 // State.goRefs with nUValues Lua user values after checking State memory limits.
-func (s *State) TryNewUserdata(data any, nUValues int) (Value, error) {
+func (s *State) NewUserdata(data any, nUValues int) (Value, error) {
 	if nUValues < 0 {
 		nUValues = 0
 	}
@@ -2558,7 +2598,11 @@ func (s *State) TryNewUserdata(data any, nUValues int) (Value, error) {
 // SetGlobalMM assigns a global in registry[LUA_RIDX_GLOBALS], honoring `__newindex`
 // metamethods (matching PUC-Rio `lua_setglobal`).
 func (s *State) SetGlobalMM(name string, val Value) error {
-	return s.tableSetStr(s.globalEnvValue(), s.intern.Intern(name), val)
+	nameString, err := s.intern.Intern(name)
+	if err != nil {
+		return err
+	}
+	return s.tableSetStr(s.globalEnvValue(), nameString, val)
 }
 
 // tableSetStr assigns keyStr = val on a Lua table honoring `__newindex` metamethods

@@ -51,19 +51,38 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, hookCount int) (
 		t.Fatalf("compile %s: %v", file, err)
 	}
 
-	s := vm.NewState()
+	s, err := vm.NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	var out bytes.Buffer
 	s.SetOutput(&out)
 	s.SetErrOutput(&out)
 
 	// Set official Lua 5.5.1 portable test profile (_U = true)
-	s.SetGlobal("_U", vm.TrueValue())
-	s.SetGlobal("_soft", vm.TrueValue())
-	s.SetGlobal("_port", vm.TrueValue())
-	s.SetGlobal("_nomsg", vm.TrueValue())
+	if err := s.SetGlobal("_U", vm.TrueValue()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetGlobal("_soft", vm.TrueValue()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetGlobal("_port", vm.TrueValue()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetGlobal("_nomsg", vm.TrueValue()); err != nil {
+		t.Fatal(err)
+	}
 	pkg := s.AsTable(s.GetGlobal("package"))
-	pkg.RawSetStr(s, s.Intern("path"), vm.StringValue(s.Intern(filepath.Join(dir, "?.lua")+";./?.lua")))
+	pathString, err := s.Intern("path")
+	if err != nil {
+		t.Fatal(err)
+	}
+	interned, err := s.Intern(filepath.Join(dir, "?.lua") + ";./?.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg.RawSetStr(s, pathString, vm.StringValue(interned))
 
 	cl, err := s.Load(proto)
 	if err != nil {
@@ -75,7 +94,9 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, hookCount int) (
 		}
 	}()
 	// Run via a tiny Lua xpcall wrapper (non-tailcall!) so frameXPCall catches errors while full Lua stack is live!
-	s.SetGlobal("__moelua_test_chunk", vm.ClosureValue(cl))
+	if err := s.SetGlobal("__moelua_test_chunk", vm.ClosureValue(cl)); err != nil {
+		t.Fatal(err)
+	}
 	harness := `local ok, err = xpcall(__moelua_test_chunk, debug.traceback); return ok, err`
 	if hookCount > 0 {
 		harness = `debug.sethook(function() end, "", 100000); local ok, err = xpcall(__moelua_test_chunk, debug.traceback); debug.sethook(); return ok, err`

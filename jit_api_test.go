@@ -10,7 +10,10 @@ import (
 
 func TestWithJITOptInAndClose(t *testing.T) {
 	// Default State must NOT enable JIT (zero overhead for noJIT callers).
-	sDefault := moelua.New()
+	sDefault, err := moelua.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer sDefault.Close()
 	if sDefault.JITEnabled() {
 		t.Fatalf("expected default State to have JITEnabled() == false")
@@ -18,7 +21,10 @@ func TestWithJITOptInAndClose(t *testing.T) {
 
 	// Opt-in State activates JIT when supported by build/OS and runs Lua identically.
 	var out bytes.Buffer
-	sJIT := moelua.New(moelua.WithJIT(), moelua.WithOutput(&out))
+	sJIT, err := moelua.New(moelua.WithJIT(), moelua.WithOutput(&out))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if moelua.JITSupported() && !sJIT.JITEnabled() {
 		t.Logf("JITSupported() is true but runtime W^X probe declined PROT_EXEC; fell back cleanly")
 	}

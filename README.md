@@ -70,7 +70,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	s := moelua.New(
+	s, err := moelua.New(
 		moelua.WithJIT(), // optional native JIT on arm64/amd64 (works with WithContext; falls back cleanly)
 		moelua.WithContext(ctx),
 		moelua.WithMemoryLimit(32<<20),
@@ -78,6 +78,9 @@ func main() {
 		// (dispatches through the pure-Go hooked interpreter instead of JIT/asm).
 		moelua.WithFS(scriptsFS),
 	)
+	if err != nil {
+		panic(err)
+	}
 	defer s.Close()
 
 	// Zero-allocation single-return Go callback:

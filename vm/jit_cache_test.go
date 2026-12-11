@@ -37,7 +37,11 @@ return sum
 		go func(g int) {
 			defer wg.Done()
 			for k := range statesPerG {
-				s := NewState()
+				s, err := NewState()
+				if err != nil {
+					errs <- err
+					return
+				}
 				s.SetJITEnabled(true)
 				cl, err := s.Load(p)
 				if err != nil {
@@ -110,7 +114,10 @@ return t.tag
 		if err != nil {
 			t.Fatal(err)
 		}
-		s := NewState()
+		s, err := NewState()
+		if err != nil {
+			t.Fatal(err)
+		}
 		s.SetJITEnabled(true)
 		cl, err := s.Load(p)
 		if err != nil {
@@ -183,7 +190,10 @@ return a[32]
 		t.Fatal(err)
 	}
 
-	s1 := NewState()
+	s1, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s1.Close()
 	s1.SetJITEnabled(true)
 	s1.SetJITSIMDEnabled(true)
@@ -193,7 +203,10 @@ return a[32]
 		t.Fatalf("s1 failed: %v %v", r1, err)
 	}
 
-	s2 := NewState()
+	s2, err := NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s2.Close()
 	s2.SetJITEnabled(true)
 	s2.SetJITSIMDEnabled(false)

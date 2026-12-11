@@ -102,6 +102,7 @@ type Template struct {
 var (
 	stdTmplAllOnce sync.Once
 	stdTmplAll     *Template
+	stdTmplAllErr  error
 
 	stdTmplMu    sync.RWMutex
 	stdTmplCache = make(map[LibMask]*Template, 8)
@@ -109,39 +110,33 @@ var (
 
 const maxCachedLibTemplates = 32
 
-func getStdTemplate(mask LibMask) *Template {
+func getStdTemplate(mask LibMask) (*Template, error) {
 	mask = normalizeLibMask(mask)
 	if mask == LibAll {
-		stdTmplAllOnce.Do(func() {
-			t, err := BuildTemplate(LibAll, nil)
-			if err != nil {
-				panic(err)
-			}
-			stdTmplAll = t
-		})
-		return stdTmplAll
+		stdTmplAllOnce.Do(func() { stdTmplAll, stdTmplAllErr = BuildTemplate(LibAll, nil) })
+		return stdTmplAll, stdTmplAllErr
 	}
 	stdTmplMu.RLock()
 	if t, ok := stdTmplCache[mask]; ok {
 		stdTmplMu.RUnlock()
-		return t
+		return t, nil
 	}
 	stdTmplMu.RUnlock()
 
 	t, err := BuildTemplate(mask, nil)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 	stdTmplMu.Lock()
 	if existing, ok := stdTmplCache[mask]; ok {
 		stdTmplMu.Unlock()
-		return existing
+		return existing, nil
 	}
 	if len(stdTmplCache) < maxCachedLibTemplates {
 		stdTmplCache[mask] = t
 	}
 	stdTmplMu.Unlock()
-	return t
+	return t, nil
 }
 
 // BuildTemplate constructs a fresh bootstrap State with the selected standard libraries,
@@ -149,7 +144,10 @@ func getStdTemplate(mask LibMask) *Template {
 // collects temporary setup garbage, freezes bootstrap strings, and compacts the Arena
 // snapshot into a concurrency-safe reusable *Template.
 func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
-	b := newBootstrapStateWithLibs(mask)
+	b, err := newBootstrapStateWithLibs(mask)
+	if err != nil {
+		return nil, err
+	}
 	if setup != nil {
 		if err := setup(b); err != nil {
 			b.Close()
@@ -293,6 +291,13 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 	b.closeJIT()
 	b.SetHost(nil)
 
+	clone := slices.Clone(b.freeProtoIDs)
+	clone2 := maps.Clone(b.shapes.metaRoots)
+	clone3 := maps.Clone(b.shapes.metaTrans)
+	clone4 := slices.Clone(b.shapes.transShapes)
+	clone5 := slices.Clone(b.shapes.proxyShapes)
+	clone6 := slices.Clone(b.hashedTables)
+	clone7 := slices.Clone(b.twups)
 	return &Template{
 		strArena:              strArena,
 		frozenBuckets:         frozenBuckets,
@@ -320,15 +325,15 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		protoEpoch:            b.protoEpoch,
 		extraMemBytes:         b.extraMemBytes,
 		protos:                protos,
-		freeProtoIDs:          slices.Clone(b.freeProtoIDs),
+		freeProtoIDs:          clone,
 		nextShapeID:           b.shapes.nextID,
 		shapesRootRef:         b.shapes.rootRef,
-		metaRoots:             maps.Clone(b.shapes.metaRoots),
-		metaTrans:             maps.Clone(b.shapes.metaTrans),
-		transShapes:           slices.Clone(b.shapes.transShapes),
-		proxyShapes:           slices.Clone(b.shapes.proxyShapes),
-		hashedTables:          slices.Clone(b.hashedTables),
-		twups:                 slices.Clone(b.twups),
+		metaRoots:             clone2,
+		metaTrans:             clone3,
+		transShapes:           clone4,
+		proxyShapes:           clone5,
+		hashedTables:          clone6,
+		twups:                 clone7,
 		hasDeadHashKeys:       b.hasDeadHashKeys,
 		warnOn:                b.warnOn,
 		immUpvalTokens:        cloneUpvalTokens(b.immUpvalTokens),
@@ -345,7 +350,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 
 // Clone instantiates an isolated Lua 5.5.1 State from tmpl via zero-relocation Arena copy.
 // Safe to call concurrently from multiple goroutines.
-func (tmpl *Template) Clone(noEnv bool) *State {
+func (tmpl *Template) Clone(noEnv bool) (*State, error) {
 	a := tmpl.arena.CloneSnapshot()
 
 	var protos []*boundProto
@@ -389,6 +394,13 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		protos = []*boundProto{nil}
 	}
 
+	clone := slices.Clone(tmpl.freeProtoIDs)
+	clone2 := maps.Clone(tmpl.metaRoots)
+	clone3 := maps.Clone(tmpl.metaTrans)
+	clone4 := slices.Clone(tmpl.transShapes)
+	clone5 := slices.Clone(tmpl.proxyShapes)
+	clone6 := slices.Clone(tmpl.hashedTables)
+	clone7 := slices.Clone(tmpl.twups)
 	s := &State{
 		arena:         a,
 		mainThreadRef: tmpl.mainThreadRef,
@@ -406,7 +418,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		fsSearchers:   tmpl.fsSearchers,
 		protoEpoch:    tmpl.protoEpoch,
 		protos:        protos,
-		freeProtoIDs:  slices.Clone(tmpl.freeProtoIDs),
+		freeProtoIDs:  clone,
 		extraMemBytes: tmpl.extraMemBytes,
 		intern: stringInterner{
 			seed:          globalStrSeed,
@@ -419,13 +431,13 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		shapes: shapeRegistry{
 			nextID:      tmpl.nextShapeID,
 			rootRef:     tmpl.shapesRootRef,
-			metaRoots:   maps.Clone(tmpl.metaRoots),
-			metaTrans:   maps.Clone(tmpl.metaTrans),
-			transShapes: slices.Clone(tmpl.transShapes),
-			proxyShapes: slices.Clone(tmpl.proxyShapes),
+			metaRoots:   clone2,
+			metaTrans:   clone3,
+			transShapes: clone4,
+			proxyShapes: clone5,
 		},
-		hashedTables:          slices.Clone(tmpl.hashedTables),
-		twups:                 slices.Clone(tmpl.twups),
+		hashedTables:          clone6,
+		twups:                 clone7,
 		hasDeadHashKeys:       tmpl.hasDeadHashKeys,
 		warnOn:                tmpl.warnOn,
 		immUpvalTokens:        cloneUpvalTokens(tmpl.immUpvalTokens),
@@ -466,7 +478,8 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 			}
 		})
 	} else {
-		goRefs = tmpl.goRefs.Clone()
+		clone8 := tmpl.goRefs.Clone()
+		goRefs = clone8
 	}
 	s.goRefs = goRefs
 
@@ -491,29 +504,45 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 
 	if !noEnv {
 		if !s.isNoEnv() {
-			s.applyPackageEnv()
+			if err := s.applyPackageEnv(); err != nil {
+				return nil, err
+			}
 		}
 	} else {
-		s.registry().RawSetStr(s, s.intern.Intern("LUA_NOENV"), TrueValue())
+		lUANOENVString, err := s.intern.Intern("LUA_NOENV")
+		if err != nil {
+			return nil, err
+		}
+		s.registry().RawSetStr(s, lUANOENVString, TrueValue())
 	}
-	return s
+	return s, nil
 }
 
 // SetNoEnv marks this State to ignore LUA_PATH/LUA_CPATH environment variables (LUA_NOENV).
-func (s *State) SetNoEnv() {
+func (s *State) SetNoEnv() error {
 	if reg := s.registry(); reg != nil {
-		reg.RawSetStr(s, s.intern.Intern("LUA_NOENV"), TrueValue())
+		lUANOENVString, err := s.intern.Intern("LUA_NOENV")
+		if err != nil {
+			return err
+		}
+		reg.RawSetStr(s, lUANOENVString, TrueValue())
 	}
+
+	return s.ConsumeMemErr()
 }
 
 // ApplyPackageEnv applies LUA_PATH_5_5/LUA_PATH and LUA_CPATH_5_5/LUA_CPATH to package
 // (when OS package searchers are enabled and LUA_NOENV is unset) and enables environment
 // application if LibPackage is subsequently opened during template setup.
-func (s *State) ApplyPackageEnv() {
+func (s *State) ApplyPackageEnv() error {
 	s.applyEnvInSetup = true
 	if !s.isNoEnv() {
-		s.applyPackageEnv()
+		if err := s.applyPackageEnv(); err != nil {
+			return err
+		}
 	}
+
+	return s.ConsumeMemErr()
 }
 
 func cloneUpvalTokens(src map[uint32][]uint64) map[uint32][]uint64 {
@@ -527,8 +556,12 @@ func cloneUpvalTokens(src map[uint32][]uint64) map[uint32][]uint64 {
 	return dst
 }
 
-func cloneFromStdTemplate(mask LibMask, noEnv bool) *State {
-	return getStdTemplate(mask).Clone(noEnv)
+func cloneFromStdTemplate(mask LibMask, noEnv bool) (*State, error) {
+	template, err := getStdTemplate(mask)
+	if err != nil {
+		return nil, err
+	}
+	return template.Clone(noEnv)
 }
 
 const (
@@ -539,24 +572,58 @@ const (
 // applyPackageEnv applies LUA_PATH_5_5 / LUA_PATH and LUA_CPATH_5_5 / LUA_CPATH
 // with Lua 5.5 ';;' default-path substitution. Fast no-op when OS package is disabled
 // or env vars are unset.
-func (s *State) applyPackageEnv() {
+func (s *State) applyPackageEnv() error {
 	if !s.pkgAllowOS {
-		return
+		return s.ConsumeMemErr()
 	}
 	pkg := s.pkgTbl()
 	if pkg == nil {
-		return
+		return s.ConsumeMemErr()
 	}
 	if v, ok := os.LookupEnv("LUA_PATH_5_5"); ok {
-		pkg.RawSetStr(s, s.intern.Intern("path"), StringValue(s.intern.Intern(expandDefaultPath(v, defaultLuaPath))))
+		pathString, err := s.intern.Intern("path")
+		if err != nil {
+			return err
+		}
+		interned, err := s.intern.Intern(expandDefaultPath(v, defaultLuaPath))
+		if err != nil {
+			return err
+		}
+		pkg.RawSetStr(s, pathString, StringValue(interned))
 	} else if v, ok := os.LookupEnv("LUA_PATH"); ok {
-		pkg.RawSetStr(s, s.intern.Intern("path"), StringValue(s.intern.Intern(expandDefaultPath(v, defaultLuaPath))))
+		pathString2, err := s.intern.Intern("path")
+		if err != nil {
+			return err
+		}
+		interned2, err := s.intern.Intern(expandDefaultPath(v, defaultLuaPath))
+		if err != nil {
+			return err
+		}
+		pkg.RawSetStr(s, pathString2, StringValue(interned2))
 	}
 	if v, ok := os.LookupEnv("LUA_CPATH_5_5"); ok {
-		pkg.RawSetStr(s, s.intern.Intern("cpath"), StringValue(s.intern.Intern(expandDefaultPath(v, defaultLuaCPath))))
+		cpathString, err := s.intern.Intern("cpath")
+		if err != nil {
+			return err
+		}
+		interned3, err := s.intern.Intern(expandDefaultPath(v, defaultLuaCPath))
+		if err != nil {
+			return err
+		}
+		pkg.RawSetStr(s, cpathString, StringValue(interned3))
 	} else if v, ok := os.LookupEnv("LUA_CPATH"); ok {
-		pkg.RawSetStr(s, s.intern.Intern("cpath"), StringValue(s.intern.Intern(expandDefaultPath(v, defaultLuaCPath))))
+		cpathString2, err := s.intern.Intern("cpath")
+		if err != nil {
+			return err
+		}
+		interned4, err := s.intern.Intern(expandDefaultPath(v, defaultLuaCPath))
+		if err != nil {
+			return err
+		}
+		pkg.RawSetStr(s, cpathString2, StringValue(interned4))
 	}
+
+	return s.ConsumeMemErr()
 }
 
 func expandDefaultPath(val, dflt string) string {
