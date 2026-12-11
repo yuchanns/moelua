@@ -4828,7 +4828,8 @@ func TestCodexReviewRound21VMRegressions(t *testing.T) {
 				t.Fatalf("table.%s expected InstructionsExecuted > 2000, got %d", op, s.InstructionsExecuted())
 			}
 
-			// Context timeout without instruction limit aborts promptly rather than shifting the full array.
+			// An expired context must stop both the public entry and the native loop.
+			// Do not race the operation against timer scheduling on fast or single-P runners.
 			s.SetInstructionLimit(0)
 			s.ResetInstructionCount()
 			bigTbl, err := s.NewTable(2_000_000, 0)
@@ -4842,12 +4843,25 @@ func TestCodexReviewRound21VMRegressions(t *testing.T) {
 			if op == "insert" {
 				bigArgs = append(bigArgs, IntValue(0))
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+			ctx, cancel := context.WithDeadline(context.Background(), time.Time{})
 			defer cancel()
 			s.SetContext(ctx)
 			_, err = s.Call(fn, bigArgs...)
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("table.%s expected context.DeadlineExceeded, got %v", op, err)
+			}
+
+			// Bypass State.Call's entry check to exercise the loop's own polling.
+			// Keep the argument rooted across any allocation in the native function.
+			s.SetGlobal("cancel_table", TableValue(bigTbl))
+			s.SetContext(ctx)
+			if op == "insert" {
+				_, err = nativeTableInsert(s, bigArgs)
+			} else {
+				_, err = nativeTableRemove(s, bigArgs)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("native table.%s expected context.DeadlineExceeded, got %v", op, err)
 			}
 		}
 
