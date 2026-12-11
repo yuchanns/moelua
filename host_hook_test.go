@@ -27,13 +27,15 @@ func TestHostHookYieldCountInterleavedCoroutines(t *testing.T) {
 			s := moelua.New(opts...)
 			defer s.Close()
 
-			s.RegisterFunc("set_yield_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			if err := s.RegisterFunc("set_yield_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 				count := int(args[0].Int())
 				st.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
 					return moelua.ErrHookYield
 				}, moelua.HookMaskCount, count)
 				return nil, nil
-			})
+			}); err != nil {
+				t.Fatal(err)
+			}
 
 			res, err := s.DoString(`
 				local turn
@@ -97,7 +99,7 @@ func TestHostHookYieldMultretAndPerturbedStack(t *testing.T) {
 	perturbPin := s.Pin(perturbFn[0])
 	defer perturbPin.Release()
 
-	s.RegisterFunc("set_step1_hook", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+	if err := s.RegisterFunc("set_step1_hook", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		st.SetHostHook(func(hs *moelua.State, _ moelua.HookEvent, _ int) error {
 			// Call a Lua function from inside the host hook to actively perturb the stack
 			// and verify th.top is preserved across MULTRET instructions like {table.unpack(a)}.
@@ -107,7 +109,9 @@ func TestHostHookYieldMultretAndPerturbedStack(t *testing.T) {
 			return moelua.ErrHookYield
 		}, moelua.HookMaskCount, 1)
 		return nil, nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	_, err = s.DoString(`
 		local done
@@ -138,17 +142,21 @@ func TestHostHookYieldLineByLineAndCount(t *testing.T) {
 	s := moelua.New()
 	defer s.Close()
 
-	s.RegisterFunc("set_line_hook", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+	if err := s.RegisterFunc("set_line_hook", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		st.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
 			if ev == moelua.HookLine {
-				hs.SetGlobal("X", moelua.Int(int64(line)))
+				if err := hs.SetGlobal("X", moelua.Int(int64(line))); err != nil {
+					return err
+				}
 				return moelua.ErrHookYield
 			}
 			return nil
 		}, moelua.HookMaskLine, 0)
 		return nil, nil
-	})
-	s.RegisterFunc("set_count_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterFunc("set_count_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		n := int(args[0].Int())
 		st.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
 			if ev == moelua.HookCount {
@@ -157,7 +165,9 @@ func TestHostHookYieldLineByLineAndCount(t *testing.T) {
 			return nil
 		}, moelua.HookMaskCount, n)
 		return nil, nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	_, err := s.DoString(`
 		local line = debug.getinfo(1, "l").currentline + 2
@@ -206,7 +216,7 @@ func TestHostHookYieldDebugInspectSuspendedCoroutine(t *testing.T) {
 	s := moelua.New()
 	defer s.Close()
 
-	s.RegisterFunc("set_line_yield", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+	if err := s.RegisterFunc("set_line_yield", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		st.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
 			if ev == moelua.HookLine {
 				return moelua.ErrHookYield
@@ -214,7 +224,9 @@ func TestHostHookYieldDebugInspectSuspendedCoroutine(t *testing.T) {
 			return nil
 		}, moelua.HookMaskLine, 0)
 		return nil, nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	_, err := s.DoString(`
 		local c = coroutine.create(function(a, ...)
@@ -272,7 +284,7 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 				}
 			}()
 
-			s.RegisterFunc("install_debugger_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			if err := s.RegisterFunc("install_debugger_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 				if cbHandle != nil {
 					cbHandle.Release()
 					cbHandle = nil
@@ -283,7 +295,11 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 				}
 				cbHandle = st.Pin(args[0])
 				st.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
-					res, cerr := hs.Call1(cbHandle.Value(), hs.String(ev.String()), moelua.Int(int64(line)))
+					eventValue, err := hs.NewString(ev.String())
+					if err != nil {
+						return err
+					}
+					res, cerr := hs.Call1(cbHandle.Value(), eventValue, moelua.Int(int64(line)))
 					if cerr != nil {
 						return cerr
 					}
@@ -293,7 +309,9 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 					return nil
 				}, moelua.HookMaskLine, 0)
 				return nil, nil
-			})
+			}); err != nil {
+				t.Fatal(err)
+			}
 
 			// 1. Direct frame inspection (level 2 == interrupted Lua frame) + yield inside pcall & __add.
 			fn, err := s.DoString(`
@@ -349,7 +367,11 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 
 			co.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
 				seenLines = append(seenLines, line)
-				res, cerr := hs.Call1(cbPin.Value(), hs.String(ev.String()), moelua.Int(int64(line)))
+				eventValue, err := hs.NewString(ev.String())
+				if err != nil {
+					return err
+				}
+				res, cerr := hs.Call1(cbPin.Value(), eventValue, moelua.Int(int64(line)))
 				if cerr != nil {
 					return cerr
 				}
@@ -446,7 +468,9 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.SetGlobal("INITED", moelua.Bool(false))
+			if err := s.SetGlobal("INITED", moelua.Bool(false)); err != nil {
+				t.Fatal(err)
+			}
 			co3.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
 				if ev == moelua.HookLine {
 					return moelua.ErrHookYield
@@ -568,11 +592,13 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 
 	// 5. ErrHookYield across non-yieldable Go callback boundary raises C-call boundary error.
 	inInner := false
-	s.RegisterFunc("call_from_go", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if err := s.RegisterFunc("call_from_go", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		inInner = true
 		defer func() { inInner = false }()
 		return st.Call(args[0])
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	fnNonYield, err := s.DoString(`
 		return function()
 			return call_from_go(function()

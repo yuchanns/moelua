@@ -129,8 +129,15 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 		WithLibs(LibSafe|LibPackageSafe),
 		WithFS(vfs),
 		WithPreload("pmod", func(s *State, args []Value) ([]Value, error) {
-			tbl := s.NewTable(0, 2)
-			_ = tbl.SetString("from", s.String("preload"))
+			tbl, err := s.NewTable(0, 2)
+			if err != nil {
+				return nil, err
+			}
+			preloadSource, err := s.NewString("preload")
+			if err != nil {
+				return nil, err
+			}
+			_ = tbl.SetString("from", preloadSource)
 			return []Value{tbl.Value()}, nil
 		}),
 	)
@@ -139,15 +146,29 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 	s.AddSearcher("custom_searcher", func(s *State, args []Value) ([]Value, error) {
 		if len(args) > 0 {
 			if name, ok := s.ToString(args[0]); ok && name == "cmod" {
-				loader := s.NewFunc1("cmod_loader", func(s *State, _ []Value) (Value, error) {
-					tbl := s.NewTable(0, 2)
-					_ = tbl.SetString("from", s.String("searcher"))
+				loader, err := s.NewFunc1("cmod_loader", func(s *State, _ []Value) (Value, error) {
+					tbl, err := s.NewTable(0, 2)
+					if err != nil {
+						return Nil(), err
+					}
+					searcherSource, err := s.NewString("searcher")
+					if err != nil {
+						return Nil(), err
+					}
+					_ = tbl.SetString("from", searcherSource)
 					return tbl.Value(), nil
 				})
+				if err != nil {
+					return nil, err
+				}
 				return []Value{loader}, nil
 			}
 		}
-		return []Value{s.String("\n\tno custom module")}, nil
+		searcherMessage, err := s.NewString("\n\tno custom module")
+		if err != nil {
+			return nil, err
+		}
+		return []Value{searcherMessage}, nil
 	})
 
 	res, err := s.DoString(`
@@ -260,7 +281,10 @@ func TestRequireLib(t *testing.T) {
 		if len(args) != 1 || !ok || name != "svc" {
 			t.Errorf("RequireLib loader args = %v, want ['svc']", args)
 		}
-		tbl := st.NewTable(0, 2)
+		tbl, err := st.NewTable(0, 2)
+		if err != nil {
+			return nil, err
+		}
 		_ = tbl.SetString("answer", Int(42))
 		return []Value{tbl.Value()}, nil
 	}, true)
@@ -336,45 +360,72 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		// Eagerly load a custom host module whose functions dynamically resolve the calling
 		// cloned State rather than capturing the bootstrap State.
 		if _, err := s.RequireLib("host", func(st *State, args []Value) ([]Value, error) {
-			mod := st.NewTable(0, 4)
-			_ = mod.SetString("worker_id", st.NewFunc1("host.worker_id", func(cur *State, _ []Value) (Value, error) {
+			mod, err := st.NewTable(0, 4)
+			if err != nil {
+				return nil, err
+			}
+			workerIDFunc, err := st.NewFunc1("host.worker_id", func(cur *State, _ []Value) (Value, error) {
 				return cur.GetGlobal("worker_id"), nil
-			}))
-			_ = mod.SetString("tag", st.String(longConst))
+			})
+			if err != nil {
+				return nil, err
+			}
+			_ = mod.SetString("worker_id", workerIDFunc)
+			tagValue, err := st.NewString(longConst)
+			if err != nil {
+				return nil, err
+			}
+			_ = mod.SetString("tag", tagValue)
 			return []Value{mod.Value()}, nil
 		}, true); err != nil {
 			return err
 		}
 
 		// Register both multi-return and zero-alloc single-return Go globals in the template.
-		s.RegisterFunc("echo_worker", func(cur *State, args []Value) ([]Value, error) {
+		if err := s.RegisterFunc("echo_worker", func(cur *State, args []Value) ([]Value, error) {
 			id, _ := cur.ToString(cur.GetGlobal("worker_id"))
 			n, _ := args[0].ToInt()
-			return []Value{cur.String(id), Int(n * 10)}, nil
-		})
-		s.RegisterFunc1("bump", func(cur *State, args []Value) (Value, error) {
+			idValue, err := cur.NewString(id)
+			if err != nil {
+				return nil, err
+			}
+			return []Value{idValue, Int(n * 10)}, nil
+		}); err != nil {
+			return err
+		}
+		if err := s.RegisterFunc1("bump", func(cur *State, args []Value) (Value, error) {
 			curCount := cur.GetGlobal("counter").Int() + 1
-			cur.SetGlobal("counter", Int(curCount))
+			if err := cur.SetGlobal("counter", Int(curCount)); err != nil {
+				return Nil(), err
+			}
 			return Int(curCount), nil
-		})
+		}); err != nil {
+			return err
+		}
 
 		// Register a userdata metatable with a __gc finalizer and store one instance per State.
-		mt, created, err := s.TryNewMetatable("worker_guard")
+		mt, created, err := s.NewMetatable("worker_guard")
 		if err != nil || !created {
-			t.Fatalf("TryNewMetatable = (%v, %v, %v)", mt, created, err)
+			t.Fatalf("NewMetatable = (%v, %v, %v)", mt, created, err)
 		}
-		_ = mt.SetString("__gc", s.NewFunc1("worker_guard.__gc", func(cur *State, args []Value) (Value, error) {
+		finalizer, err := s.NewFunc1("worker_guard.__gc", func(cur *State, args []Value) (Value, error) {
 			// Verify cur is the cloned State with its own worker_id intact during Close().
 			if cur.GetGlobal("worker_id").IsString() {
 				finalized.Add(1)
 			}
 			return Nil(), nil
-		}))
+		})
+		if err != nil {
+			return err
+		}
+		_ = mt.SetString("__gc", finalizer)
 		guardUD, err := s.NewUserdataWithMeta("guard-payload", mt)
 		if err != nil {
 			return err
 		}
-		s.SetGlobal("_guard", guardUD)
+		if err := s.SetGlobal("_guard", guardUD); err != nil {
+			return err
+		}
 
 		// Define Lua helper closures, allocate temporary garbage, and switch GC mode to verify
 		// BuildTemplate cleanly reclaims temp chunks and normalizes GC snapshot state.
@@ -393,7 +444,10 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		WithLibs(LibSafe|LibPackageSafe),
 		WithFS(vfs),
 		WithPreload("lazy_service", func(cur *State, args []Value) ([]Value, error) {
-			tbl := cur.NewTable(0, 2)
+			tbl, err := cur.NewTable(0, 2)
+			if err != nil {
+				return nil, err
+			}
 			_ = tbl.SetString("who", cur.GetGlobal("worker_id"))
 			return []Value{tbl.Value()}, nil
 		}),
@@ -419,7 +473,17 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 				}
 				s := tmpl.NewState(opts...)
 				wid := strings.Join([]string{"w", string(rune('A' + gid)), string(rune('0' + i))}, "-")
-				s.SetGlobal("worker_id", s.String(wid))
+				workerID, err := s.NewString(wid)
+				if err != nil {
+					s.Close()
+					errCh <- err
+					return
+				}
+				if err := s.SetGlobal("worker_id", workerID); err != nil {
+					s.Close()
+					errCh <- err
+					return
+				}
 
 				res, err := s.DoString(`
 					assert(os == nil and io == nil and debug == nil and loadfile == nil)
@@ -487,8 +551,14 @@ func TestNewTemplateErrorPaths(t *testing.T) {
 	t.Run("LeakedOpenFile", func(t *testing.T) {
 		f := filepath.Join(t.TempDir(), "leak.txt")
 		_, err := NewTemplate(func(s *State) error {
-			s.SetGlobal("p", s.String(f))
-			_, err := s.DoString(`leaked = assert(io.open(p, "w"))`)
+			pathValue, err := s.NewString(f)
+			if err != nil {
+				return err
+			}
+			if err := s.SetGlobal("p", pathValue); err != nil {
+				return err
+			}
+			_, err = s.DoString(`leaked = assert(io.open(p, "w"))`)
 			return err
 		}, WithLibs(LibBase|LibIO))
 		if err == nil || !strings.Contains(err.Error(), "open file") {
@@ -498,7 +568,11 @@ func TestNewTemplateErrorPaths(t *testing.T) {
 
 	t.Run("LeakedPin", func(t *testing.T) {
 		_, err := NewTemplate(func(s *State) error {
-			_ = s.Pin(s.NewTable(0, 0).Value())
+			pinnedTable, err := s.NewTable(0, 0)
+			if err != nil {
+				return err
+			}
+			_ = s.Pin(pinnedTable.Value())
 			return nil
 		}, WithLibs(LibSafe))
 		if err == nil || !strings.Contains(err.Error(), "pinned") {
@@ -574,7 +648,10 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 		WithLibs(LibBase|LibPackageSafe|LibMath),
 		WithPreloadLibs(LibMath|LibUTF8),
 		WithPreload("utf8", func(st *State, _ []Value) ([]Value, error) {
-			tbl := st.NewTable(0, 1)
+			tbl, err := st.NewTable(0, 1)
+			if err != nil {
+				return nil, err
+			}
 			_ = tbl.SetString("custom", Bool(true))
 			return []Value{tbl.Value()}, nil
 		}),
@@ -616,7 +693,11 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	if reg == nil {
 		t.Fatalf("Registry() returned nil")
 	}
-	if err := reg.SetString("host_secret", s.String("token-xyz")); err != nil {
+	secretValue, err := s.NewString("token-xyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetString("host_secret", secretValue); err != nil {
 		t.Fatalf("Registry().SetString failed: %v", err)
 	}
 	if got, ok := s.ToString(reg.GetString("host_secret")); !ok || got != "token-xyz" {
@@ -628,12 +709,22 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	}
 
 	// GetMetafield & CallMeta (luaL_getmetafield / luaL_callmeta).
-	tbl := s.NewTable(0, 1)
+	tbl, err := s.NewTable(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_ = tbl.SetString("v", Int(21))
-	mt := s.NewTable(0, 1)
-	_ = mt.SetString("__double", s.NewFunc1("double", func(cur *State, args []Value) (Value, error) {
+	mt, err := s.NewTable(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doubleFunc, err := s.NewFunc1("double", func(cur *State, args []Value) (Value, error) {
 		return Int(cur.TableOf(args[0]).GetString("v").Int() * 2), nil
-	}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mt.SetString("__double", doubleFunc)
 	if err := tbl.SetMetatable(mt); err != nil {
 		t.Fatalf("SetMetatable: %v", err)
 	}
@@ -653,10 +744,16 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 
 	// Traceback on active State (inside Go callback) and on a suspended coroutine Thread.
 	var activeTB string
-	s.RegisterFunc1("capture_tb", func(cur *State, _ []Value) (Value, error) {
+	if err := s.RegisterFunc1("capture_tb", func(cur *State, _ []Value) (Value, error) {
 		activeTB = cur.Traceback(nil, "from-go", 0)
-		return cur.String(activeTB), nil
-	})
+		tracebackValue, err := cur.NewString(activeTB)
+		if err != nil {
+			return Nil(), err
+		}
+		return tracebackValue, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.DoStringNamed("=tb_active.lua", `
 		local function inner() local v = capture_tb(); return v end
 		local function outer() local v = inner(); return v end
@@ -834,8 +931,14 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 	t.Run("SetupClosedFileAllowed", func(t *testing.T) {
 		f := filepath.Join(t.TempDir(), "setup.txt")
 		tmpl, err := NewTemplate(func(s *State) error {
-			s.SetGlobal("setup_path", s.String(f))
-			_, err := s.DoString(`
+			setupPath, err := s.NewString(f)
+			if err != nil {
+				return err
+			}
+			if err := s.SetGlobal("setup_path", setupPath); err != nil {
+				return err
+			}
+			_, err = s.DoString(`
 				local fh = assert(io.open(setup_path, "w"))
 				assert(fh:write("initialized"))
 				assert(fh:close())
@@ -933,11 +1036,11 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 		// must preserve its extraMemBytes reservation in clones so materializing cannot bypass memLimit.
 		const bigSeq = 1 << 20 // 8 MiB array reservation
 		tmpl, err := NewTemplate(func(s *State) error {
-			tbl, err := s.TryNewTable(bigSeq, 0)
+			tbl, err := s.NewTable(bigSeq, 0)
 			if err != nil {
 				return err
 			}
-			return s.TrySetGlobal("big", tbl.Value())
+			return s.SetGlobal("big", tbl.Value())
 		}, WithLibs(LibSafe))
 		if err != nil {
 			t.Fatalf("NewTemplate with pre-sized table failed: %v", err)
@@ -977,7 +1080,9 @@ func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 		}
 
 		// Clearing _G.math BEFORE opening LibPackageSafe must still preserve require("math").
-		s.SetGlobal("math", Nil())
+		if err := s.SetGlobal("math", Nil()); err != nil {
+			t.Fatal(err)
+		}
 		if err := s.OpenLibs(LibPackageSafe); err != nil {
 			t.Fatalf("OpenLibs(LibPackageSafe) failed: %v", err)
 		}
@@ -1034,9 +1139,9 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 			`); err != nil {
 				return err
 			}
-			mt, created, err := s.TryNewMetatable("host_res")
+			mt, created, err := s.NewMetatable("host_res")
 			if err != nil || !created {
-				t.Fatalf("TryNewMetatable = (%v, %v, %v)", mt, created, err)
+				t.Fatalf("NewMetatable = (%v, %v, %v)", mt, created, err)
 			}
 			// Allocate several host userdatas so at least one reuses the collected std-file slot.
 			for i := range 4 {
@@ -1044,7 +1149,7 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if err := s.TrySetGlobal("res_"+string(rune('0'+i)), ud); err != nil {
+				if err := s.SetGlobal("res_"+string(rune('0'+i)), ud); err != nil {
 					return err
 				}
 			}
@@ -1058,9 +1163,9 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 		defer s.Close()
 		for i := range 4 {
 			name := "res_" + string(rune('0'+i))
-			hp, ok := s.CheckUserdata[*hostPayload](s.GetGlobal(name), "host_res")
+			hp, ok := s.TestUserdata[*hostPayload](s.GetGlobal(name), "host_res")
 			if !ok {
-				t.Fatalf("CheckUserdata(%s) failed", name)
+				t.Fatalf("TestUserdata(%s) failed", name)
 			}
 			if hp != want {
 				t.Fatalf("cloned %s payload corrupted: got %v, want %v", name, hp, want)
@@ -1102,8 +1207,14 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 	t.Run("LargeGMatchTemplateClonesShareImmutableText", func(t *testing.T) {
 		const size = 2 << 20 // 2 MiB subject
 		tmpl, err := NewTemplate(func(s *State) error {
-			s.SetGlobal("big_s", s.String(strings.Repeat("ab", size/2)))
-			_, err := s.DoString(`
+			subjectValue, err := s.NewString(strings.Repeat("ab", size/2))
+			if err != nil {
+				return err
+			}
+			if err := s.SetGlobal("big_s", subjectValue); err != nil {
+				return err
+			}
+			_, err = s.DoString(`
 				iter = string.gmatch(big_s, ".")
 				big_s = nil
 			`)
@@ -1149,12 +1260,17 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 		// a tight memory limit that fails while allocating _LOADED must keep prevGlobal live.
 		for _, headroom := range []int64{256, 1024, 2048, 4096, 5697, 6144} {
 			s := New(WithLibs(LibNone))
-			orig := s.NewTable(0, 2)
+			orig, err := s.NewTable(0, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
 			_ = orig.SetString("sentinel", Int(777))
-			s.SetGlobal("math", orig.Value())
+			if err := s.SetGlobal("math", orig.Value()); err != nil {
+				t.Fatal(err)
+			}
 
 			s.SetMemoryLimit(s.MemoryUsage() + headroom)
-			err := s.OpenLibs(LibMath)
+			err = s.OpenLibs(LibMath)
 			s.SetMemoryLimit(0)
 
 			if err != nil {
@@ -1242,10 +1358,17 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 func BenchmarkTemplateNewState(b *testing.B) {
 	tmpl, err := NewTemplate(func(s *State) error {
 		if _, err := s.RequireLib("svc", func(st *State, _ []Value) ([]Value, error) {
-			t := st.NewTable(0, 2)
-			_ = t.SetString("ping", st.NewFunc1("svc.ping", func(_ *State, _ []Value) (Value, error) {
+			t, err := st.NewTable(0, 2)
+			if err != nil {
+				return nil, err
+			}
+			pingFunc, err := st.NewFunc1("svc.ping", func(_ *State, _ []Value) (Value, error) {
 				return Int(1), nil
-			}))
+			})
+			if err != nil {
+				return nil, err
+			}
+			_ = t.SetString("ping", pingFunc)
 			return []Value{t.Value()}, nil
 		}, true); err != nil {
 			return err

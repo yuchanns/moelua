@@ -81,11 +81,13 @@ func main() {
 	defer s.Close()
 
 	// Zero-allocation single-return Go callback:
-	s.RegisterFunc1("add", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	if err := s.RegisterFunc1("add", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		a, _ := args[0].ToInt()
 		b, _ := args[1].ToInt()
 		return moelua.Int(a + b), nil
-	})
+	}); err != nil {
+		panic(err)
+	}
 
 	chunk, err := moelua.Compile("=example", `return add(20, 22)`)
 	if err != nil {
