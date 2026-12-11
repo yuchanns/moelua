@@ -281,10 +281,14 @@ func TestRegisterFuncReportsFailures(t *testing.T) {
 					if err := register.call(s, name); err == nil || !strings.Contains(err.Error(), "not enough memory") {
 						t.Fatalf("registration error = %v, want memory error", err)
 					}
-					if !s.GetGlobal(name).IsNil() {
+					s.SetMemoryLimit(0)
+					registered, err := s.GetGlobal(name)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !registered.IsNil() {
 						t.Fatal("failed registration installed a global")
 					}
-					s.SetMemoryLimit(0)
 					if err := register.call(s, "recovered"); err != nil {
 						t.Fatalf("registration after failure: %v", err)
 					}

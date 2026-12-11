@@ -393,8 +393,12 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if co.StatusString() != "suspended" {
 				t.Fatalf("expected suspended status, got %q", co.StatusString())
 			}
-			if s.GetGlobal("CAPTURED_LINE").Int() <= 0 {
-				t.Fatalf("expected debug.getinfo(2) currentline > 0, got %v", s.GetGlobal("CAPTURED_LINE"))
+			capturedLine, err := s.GetGlobal("CAPTURED_LINE")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if capturedLine.Int() <= 0 {
+				t.Fatalf("expected debug.getinfo(2) currentline > 0, got %v", capturedLine)
 			}
 
 			// Disable hook while suspended, then resume to completion (must NOT stall or re-fire).
@@ -445,11 +449,19 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 				if rerr != nil || !y {
 					t.Fatalf("expected suspended step before close: y=%v err=%v", y, rerr)
 				}
-				if s.GetGlobal("INITED").IsTrue() {
+				initialized, err := s.GetGlobal("INITED")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if initialized.IsTrue() {
 					break
 				}
 			}
-			if !s.GetGlobal("INITED").IsTrue() {
+			initialized, err := s.GetGlobal("INITED")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !initialized.IsTrue() {
 				t.Fatalf("coroutine did not reach INITED=true before closing")
 			}
 			// Clear the debugger hook before closing so __close runs cleanly without yielding.
@@ -457,9 +469,13 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if err := co2.Close(); err != nil {
 				t.Fatalf("co2.Close failed: %v", err)
 			}
-			if co2.StatusString() != "dead" || !s.GetGlobal("CLOSED").IsTrue() {
+			closed, err := s.GetGlobal("CLOSED")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if co2.StatusString() != "dead" || !closed.IsTrue() {
 				t.Fatalf("expected dead coroutine with CLOSED=true, got status=%q CLOSED=%v",
-					co2.StatusString(), s.GetGlobal("CLOSED"))
+					co2.StatusString(), closed)
 			}
 
 			// 3. Closing a hook-suspended coroutine while a yielding hook remains active rejects
@@ -482,7 +498,11 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 				if rerr != nil || !y {
 					t.Fatalf("expected suspended step before close: y=%v err=%v", y, rerr)
 				}
-				if s.GetGlobal("INITED").IsTrue() {
+				initialized, err := s.GetGlobal("INITED")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if initialized.IsTrue() {
 					break
 				}
 			}
@@ -809,8 +829,12 @@ func TestHostHookZeroAllocPerInvocation(t *testing.T) {
 	if _, err := s.Call1(fnPin.Value()); err != nil {
 		t.Fatal(err)
 	}
-	if hits < 100 || s.GetGlobal("SUM").Int() != 20100 {
-		t.Fatalf("expected host hook hits >= 100 and SUM=20100, got hits=%d SUM=%v", hits, s.GetGlobal("SUM"))
+	sum, err := s.GetGlobal("SUM")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits < 100 || sum.Int() != 20100 {
+		t.Fatalf("expected host hook hits >= 100 and SUM=20100, got hits=%d SUM=%v", hits, sum)
 	}
 
 	allocs := testing.AllocsPerRun(50, func() {
