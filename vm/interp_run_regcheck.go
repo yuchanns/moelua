@@ -7,7 +7,6 @@ package vm
 
 import (
 	"math"
-	"sync/atomic"
 
 	"github.com/yuchanns/moelua/bytecode"
 )
@@ -1084,7 +1083,7 @@ func execIntrinsic1(s *State, intr uint8, regs *[256]Value, a uint8, nargs int) 
 			k := regs[a+2]
 			if t.hasHash() && k.IsString() {
 				ls := s.asString(k)
-				if !ls.IsShort() && int(ls.Len) > strHashCancelChunk && atomic.LoadUint32(&ls.Hash) == 0 {
+				if !ls.IsShort() && int(ls.Len) > strHashCancelChunk && ls.Hash == 0 {
 					return false
 				}
 			}

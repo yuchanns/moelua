@@ -9,7 +9,6 @@ import (
 	"math/bits"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -1063,10 +1062,7 @@ func nativeMathRandom(s *State, args []Value) ([]Value, error) {
 	}
 }
 
-var (
-	globalRandSalt    uint64
-	globalRandCounter atomic.Uint64
-)
+var globalRandSalt uint64
 
 func init() {
 	var b [8]byte
@@ -1078,8 +1074,7 @@ func init() {
 }
 
 func makeRandomSeed(s *State) uint64 {
-	seq := globalRandCounter.Add(1)
-	x := globalRandSalt ^ uint64(time.Now().UnixNano()) ^ (seq * 0x9e3779b97f4a7c15) ^ uint64(uintptr(unsafe.Pointer(s)))
+	x := globalRandSalt ^ uint64(time.Now().UnixNano()) ^ uint64(uintptr(unsafe.Pointer(s)))
 	x ^= x >> 30
 	x *= 0xbf58476d1ce4e5b9
 	x ^= x >> 27
