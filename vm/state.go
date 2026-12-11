@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -704,11 +705,10 @@ func (s *State) ConsumeMemErr() error {
 // On limit pressure it runs an emergency GC cycle (without invoking __gc finalizers,
 // matching PUC-Rio Lua's emergency collector).
 func (s *State) checkMem(delta int64) error {
-	const hardSingleAllocLimit = 1 << 30 // 1 GiB single allocation guard against Go OOM fatal
-	if delta < 0 || delta > hardSingleAllocLimit {
+	if delta < 0 {
 		return s.memError()
 	}
-	if s.memLimit > 0 && s.MemoryUsage()+delta > s.memLimit {
+	if s.memLimit > 0 && (delta > s.memLimit || s.MemoryUsage() > s.memLimit-delta) {
 		if delta > s.memLimit {
 			return s.memError()
 		}
@@ -716,7 +716,7 @@ func (s *State) checkMem(delta int64) error {
 		if s.abortErr != nil {
 			return s.abortErr
 		}
-		if s.MemoryUsage()+delta > s.memLimit {
+		if s.MemoryUsage() > s.memLimit-delta {
 			return s.memError()
 		}
 	}
@@ -726,7 +726,10 @@ func (s *State) checkMem(delta int64) error {
 // checkMemWithRoots behaves like checkMem, temporarily rooting up to three live Values
 // across emergency GC when allocation pressure triggers a collection.
 func (s *State) checkMemWithRoots(delta int64, r1, r2, r3 Value) error {
-	if s.memLimit > 0 && s.MemoryUsage()+delta > s.memLimit {
+	if delta < 0 {
+		return s.memError()
+	}
+	if s.memLimit > 0 && (delta > s.memLimit || s.MemoryUsage() > s.memLimit-delta) {
 		if delta > s.memLimit {
 			return s.memError()
 		}
@@ -2500,6 +2503,9 @@ func (s *State) Intern(str string) (*LuaString, error) {
 	if ls, ok := s.intern.lookupExistingShort(str); ok {
 		return ls, nil
 	}
+	if len(str) > maxLuaStringLen {
+		return nil, s.memError()
+	}
 	need := arenaAllocSize(int64(len(str)) + int64(luaStringHeaderSize))
 	if len(str) <= maxShortStringLen {
 		need += s.intern.nextBucketGrowDelta()
@@ -2508,15 +2514,13 @@ func (s *State) Intern(str string) (*LuaString, error) {
 		if need > s.memLimit {
 			return nil, s.memError()
 		}
-		if len(str) > 0 && s.MemoryUsage()+need > s.memLimit {
+		if len(str) > 0 && s.MemoryUsage() > s.memLimit-need {
 			// Guard against str aliasing an unrooted Arena slot that emergency GC might sweep.
 			str = strings.Clone(str)
 		}
 		if err := s.checkMem(need); err != nil {
 			return nil, err
 		}
-	} else if int64(len(str))+int64(luaStringHeaderSize) > (1 << 30) {
-		return nil, s.memError()
 	}
 	ls, err := s.intern.Intern(str)
 	if err != nil {
@@ -2548,6 +2552,9 @@ func (s *State) NewNative(nf *NativeFunc) (Value, error) {
 func (s *State) NewUserdata(data any, nUValues int) (Value, error) {
 	if nUValues < 0 {
 		nUValues = 0
+	}
+	if uint64(nUValues) > math.MaxUint32 || nUValues > arena.MaxAllocSize/int(unsafe.Sizeof(Value{})) {
+		return NilValue(), s.memError()
 	}
 	if s.memLimit > 0 {
 		if err := s.checkMem(int64(unsafe.Sizeof(Userdata{})) + int64(nUValues)*16); err != nil {

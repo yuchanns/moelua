@@ -1774,9 +1774,10 @@ func TestCodexReviewRound8VMRegressions(t *testing.T) {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 
-		// Also verify huge nrec hits hardSingleAllocLimit even without memLimit.
+		// Also verify huge nrec hits explicit memory limit cleanly with "not enough memory".
 		s2 := NewState()
 		defer s2.Close()
+		s2.SetMemoryLimit(1 << 30)
 		cl2, err := s2.LoadChunk([]byte(`
 			local ok, err = pcall(table.create, 0, 50000000)
 			assert(not ok and tostring(err):find("not enough memory", 1, true), tostring(err))
@@ -5823,9 +5824,10 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("p0_string_pack_huge_c_catchable_without_memlimit", func(t *testing.T) {
+	t.Run("p0_string_pack_huge_c_catchable_with_memlimit", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
+		s.SetMemoryLimit(1 << 20)
 		cl, err := s.LoadChunk([]byte(`
 			local ok, msg = pcall(string.pack, "c9223372036854775807", "")
 			assert(ok == false and tostring(msg):find("not enough memory", 1, true), "got: " .. tostring(msg))

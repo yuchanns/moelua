@@ -185,9 +185,9 @@
 #define TH_NFRAME     80
 #define TH_HIGHFRAMES 88
 
-// LuaString layout (sizeof == 32)
+// LuaString layout (sizeof == 40)
 #define STR_KIND        4
-#define STR_LEN         20
+#define STR_LEN         16
 #define GCKIND_SHORTSTR 1
 
 // VM stack headroom and bytecode immediate offsets

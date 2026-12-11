@@ -31,24 +31,28 @@ func initGlobalStrSeed() uint32 {
 }
 
 // LuaString is a noscan Lua 5.5 string stored contiguously inside an Arena slab page
-// or dedicated large span: 32-byte header followed immediately by Len inline payload bytes.
+// or dedicated large span: 40-byte header followed immediately by Len inline payload bytes.
 // ptrdata(LuaString) == 0 so Go's GC never scans Lua strings.
 // Short strings (Len <= 40) are interned per State via intrusive HNext chains so ObjRef
 // equality == string equality and hash/ID lookups never touch string bytes.
 type LuaString struct {
 	hdr   arena.GCHeader // 8B: Next (allgc list), Kind (short/long), Mark, Class, Flags
 	ID    uint64         // 8B: monotonically unique per-State short-string ID (0 for long strings)
+	Len   uint64         // 8B: exact byte length (64-bit, aligned with Lua 5.5 size_t)
 	Hash  uint32         // 4B: FNV-1a hash (eager for short strings, lazy for long strings)
-	Len   uint32         // 4B: exact byte length
 	HNext arena.ObjRef   // 4B: intrusive hash bucket chain in stringInterner.buckets (short only)
 	self  arena.ObjRef   // 4B: own ObjRef inside frozenArena (if strFlagFixed) or State.arena
+	_     uint32         // 4B pad -> 40B exact (8-byte aligned payload)
 }
 
-const luaStringHeaderSize = int(unsafe.Sizeof(LuaString{}))
+const (
+	luaStringHeaderSize = int(unsafe.Sizeof(LuaString{}))
+	maxLuaStringLen     = arena.MaxAllocSize - luaStringHeaderSize
+)
 
 const (
-	_ = uint(32 - unsafe.Sizeof(LuaString{}))
-	_ = uint(unsafe.Sizeof(LuaString{}) - 32)
+	_ = uint(40 - unsafe.Sizeof(LuaString{}))
+	_ = uint(unsafe.Sizeof(LuaString{}) - 40)
 )
 
 // Str returns a zero-copy string view of ls's inline Arena payload bytes.
@@ -78,7 +82,7 @@ func newTransientLongString(str string) *LuaString {
 	ls := (*LuaString)(unsafe.Pointer(unsafe.SliceData(buf)))
 	ls.hdr.Kind = gcKindLongStr
 	ls.hdr.Flags = strFlagFixed
-	ls.Len = uint32(len(str))
+	ls.Len = uint64(len(str))
 	copy(buf[luaStringHeaderSize:], str)
 	return ls
 }
@@ -661,7 +665,7 @@ func (si *stringInterner) lookupFrozenShort(s string) (*LuaString, bool) {
 	h := hashString(s, si.seed)
 	for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
 		ls := arena.AsSmall[LuaString](si.frozenArena, ref)
-		if ls.Hash == h && ls.Len == uint32(len(s)) && ls.Str() == s {
+		if ls.Hash == h && ls.Len == uint64(len(s)) && ls.Str() == s {
 			return ls, true
 		}
 		ref = ls.HNext
@@ -784,7 +788,7 @@ func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 	if len(si.frozenBuckets) > 0 {
 		for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
 			ls := arena.AsSmall[LuaString](si.frozenArena, ref)
-			if ls.Hash == h && ls.Len == uint32(len(s)) && ls.Str() == s {
+			if ls.Hash == h && ls.Len == uint64(len(s)) && ls.Str() == s {
 				return ls, true
 			}
 			ref = ls.HNext
@@ -795,7 +799,7 @@ func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 		mask := uint32(len(si.buckets) - 1)
 		for ref := si.buckets[h&mask]; ref != arena.NullRef; {
 			ls := arena.AsSmall[LuaString](a, ref)
-			if ls.Hash == h && ls.Len == uint32(len(s)) && ls.Str() == s {
+			if ls.Hash == h && ls.Len == uint64(len(s)) && ls.Str() == s {
 				if !si.bootstrapping && si.collector != nil && ls.hdr.IsDead(si.collector.OtherWhite()) {
 					// Resurrect dead-but-unswept short string during incremental sweep (lstring.c:internshrstr).
 					ls.hdr.SetWhite(si.collector.CurrentWhite())
@@ -818,7 +822,7 @@ func (si *stringInterner) Intern(s string) (*LuaString, error) {
 		if len(si.frozenBuckets) > 0 {
 			for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
 				ls := arena.AsSmall[LuaString](si.frozenArena, ref)
-				if ls.Hash == h && ls.Len == uint32(len(s)) && ls.Str() == s {
+				if ls.Hash == h && ls.Len == uint64(len(s)) && ls.Str() == s {
 					return ls, nil
 				}
 				ref = ls.HNext
@@ -829,7 +833,7 @@ func (si *stringInterner) Intern(s string) (*LuaString, error) {
 			mask := uint32(len(si.buckets) - 1)
 			for ref := si.buckets[h&mask]; ref != arena.NullRef; {
 				ls := arena.AsSmall[LuaString](a, ref)
-				if ls.Hash == h && ls.Len == uint32(len(s)) && ls.Str() == s {
+				if ls.Hash == h && ls.Len == uint64(len(s)) && ls.Str() == s {
 					if !si.bootstrapping && si.collector != nil && ls.hdr.IsDead(si.collector.OtherWhite()) {
 						// Resurrect dead-but-unswept short string during incremental sweep (lstring.c:internshrstr).
 						ls.hdr.SetWhite(si.collector.CurrentWhite())
@@ -857,7 +861,7 @@ func (si *stringInterner) Intern(s string) (*LuaString, error) {
 		ls.ID = si.nextID
 		si.nextID++
 		ls.Hash = h
-		ls.Len = uint32(len(s))
+		ls.Len = uint64(len(s))
 		ls.self = ref
 		if si.bootstrapping {
 			ls.hdr.Flags |= strFlagFixed
@@ -878,6 +882,9 @@ func (si *stringInterner) Intern(s string) (*LuaString, error) {
 		si.nuse++
 		return ls, nil
 	}
+	if len(s) > maxLuaStringLen {
+		return nil, arena.ErrOutOfMemory
+	}
 	total := luaStringHeaderSize + len(s)
 	a := si.activeArena()
 	var (
@@ -893,7 +900,7 @@ func (si *stringInterner) Intern(s string) (*LuaString, error) {
 		return nil, err
 	}
 	ls := arena.AsFast[LuaString](a, ref)
-	ls.Len = uint32(len(s))
+	ls.Len = uint64(len(s))
 	ls.self = ref
 	if si.bootstrapping {
 		ls.hdr.Flags |= strFlagFixed

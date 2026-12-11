@@ -1,0 +1,197 @@
+package vm
+
+import (
+	"math"
+	"strings"
+	"testing"
+	"unsafe"
+
+	"github.com/yuchanns/moelua/internal/arena"
+)
+
+func TestPR01StringAndTableBounds(t *testing.T) {
+	// 1. LuaString.Len is 64-bit (aligned to Lua 5.5 size_t on 64-bit).
+	if got := unsafe.Sizeof(LuaString{}.Len); got != 8 {
+		t.Fatalf("LuaString.Len size = %d, want 8", got)
+	}
+	if got := unsafe.Sizeof(LuaString{}); got != 40 {
+		t.Fatalf("LuaString size = %d, want 40", got)
+	}
+
+	// 2. Table bounds match 64-bit PUC-Rio Lua 5.5.1 (MAXABITS=31, MAXHBITS=30).
+	if maxArrBits != 31 || maxArrSize != 1<<31 {
+		t.Fatalf("unexpected array bounds: bits=%d size=%d", maxArrBits, maxArrSize)
+	}
+	if maxHashBits != 30 || maxHashSize != 1<<30 {
+		t.Fatalf("unexpected hash bounds: bits=%d size=%d", maxHashBits, maxHashSize)
+	}
+
+	// 3. tableCounters.countInt and computeSizes handle keys up to 2^31 without uint32 shift overflow.
+	var ct tableCounters
+	ct.countInt(1 << 29)
+	ct.countInt(1 << 30)
+	ct.countInt(maxArrSize)     // 2^31: must be counted in bucket 31
+	ct.countInt(maxArrSize + 1) // > 2^31: must be ignored
+	if ct.na != 3 {
+		t.Fatalf("ct.na = %d, want 3", ct.na)
+	}
+	if ct.nums[29] != 1 || ct.nums[30] != 1 || ct.nums[31] != 1 {
+		t.Fatalf("unexpected high-bucket counts: [29]=%d [30]=%d [31]=%d", ct.nums[29], ct.nums[30], ct.nums[31])
+	}
+	// Verify computeSizes reaches bucket 31 without wrapping twotoi.
+	var dense tableCounters
+	dense.nums[31] = 1 << 30 // >= 1/3 occupancy of 2^31
+	dense.na = 1 << 30
+	if opt := dense.computeSizes(); opt != maxArrSize {
+		t.Fatalf("computeSizes() = %d, want %d", opt, maxArrSize)
+	}
+
+	// 4. nextCap clamps at maxArrSize instead of overflowing uint32.
+	if got := nextCap(1<<30, (1<<30)+1); got != maxArrSize {
+		t.Fatalf("nextCap(1<<30, 1<<30+1) = %d, want %d", got, maxArrSize)
+	}
+	if got := nextCap(maxArrSize, maxArrSize); got != maxArrSize {
+		t.Fatalf("nextCap(maxArrSize, maxArrSize) = %d, want %d", got, maxArrSize)
+	}
+
+	// 5. hashCapFor and hashCapForLive scale up to maxHashSize (2^30) without overflow.
+	if got := hashCapFor(1 << 27); got != 1<<28 {
+		t.Fatalf("hashCapFor(1<<27) = %d, want %d", got, 1<<28)
+	}
+	if got := hashCapFor(maxHashSize); got != maxHashSize {
+		t.Fatalf("hashCapFor(maxHashSize) = %d, want %d", got, maxHashSize)
+	}
+	if got := hashCapForLive(1<<28, false); got != 1<<29 {
+		t.Fatalf("hashCapForLive(1<<28, false) = %d, want %d", got, 1<<29)
+	}
+	if got := hashCapForLive(maxHashSize, true); got != maxHashSize {
+		t.Fatalf("hashCapForLive(maxHashSize, true) = %d, want %d", got, maxHashSize)
+	}
+}
+
+func TestPR01NoArtificial1GiBCapAndOverflowSafety(t *testing.T) {
+	// Unlimited State accepts checkMem > 1 GiB (no artificial 1 GiB cap).
+	s := NewState()
+	defer s.Close()
+	if err := s.checkMem((1 << 30) + 64); err != nil {
+		t.Fatalf("unlimited checkMem(>1GiB) unexpectedly failed: %v", err)
+	}
+	if err := s.checkMem(-1); err == nil {
+		t.Fatal("checkMem(-1) should fail")
+	}
+
+	// Explicit memory limit rejects > limit cleanly, including near-MaxInt64 deltas without wraparound.
+	s.SetMemoryLimit(1 << 20)
+	if err := s.checkMem((1 << 20) + 1); err == nil || !strings.Contains(err.Error(), "not enough memory") {
+		t.Fatalf("checkMem(>limit) = %v, want not enough memory", err)
+	}
+	if err := s.checkMem(math.MaxInt64); err == nil || !strings.Contains(err.Error(), "not enough memory") {
+		t.Fatalf("checkMem(MaxInt64) = %v, want not enough memory", err)
+	}
+
+	// NewTable accepts nseq/nrec above old 2^28 / 2^26 caps as valid bounds (rejected by memLimit, not "table overflow"),
+	// and rejects > maxArrSize / maxHashSize with "table overflow".
+	if _, err := s.NewTable((1<<28)+1, 0); err == nil || !strings.Contains(err.Error(), "not enough memory") {
+		t.Fatalf("NewTable(2^28+1, 0) under 1MiB limit = %v, want not enough memory", err)
+	}
+	if _, err := s.NewTable(0, (1<<26)+1); err == nil || !strings.Contains(err.Error(), "not enough memory") {
+		t.Fatalf("NewTable(0, 2^26+1) under 1MiB limit = %v, want not enough memory", err)
+	}
+	if _, err := s.NewTable(maxArrSize+1, 0); err == nil || !strings.Contains(err.Error(), "table overflow") {
+		t.Fatalf("NewTable(maxArrSize+1, 0) = %v, want table overflow", err)
+	}
+	if _, err := s.NewTable(0, maxHashSize+1); err == nil || !strings.Contains(err.Error(), "table overflow") {
+		t.Fatalf("NewTable(0, maxHashSize+1) = %v, want table overflow", err)
+	}
+
+	// allocArrBuf rejects multiplication overflow cleanly.
+	if _, err := s.allocArrBuf(16, arena.MaxAllocSize/16+1); err == nil {
+		t.Fatal("allocArrBuf overflow should fail")
+	}
+
+	// string.rep and string.pack overflow/limit checks via Lua.
+	cl, err := s.LoadChunk([]byte(`
+		local ok1, err1 = pcall(string.rep, "ab", math.maxinteger)
+		assert(not ok1 and tostring(err1):find("resulting string too large", 1, true), tostring(err1))
+		local ok2, err2 = pcall(string.rep, "ab", 1000000)
+		assert(not ok2 and tostring(err2):find("not enough memory", 1, true), tostring(err2))
+		local ok3, err3 = pcall(string.pack, "c9223372036854775807", "")
+		assert(not ok3 and tostring(err3):find("not enough memory", 1, true), tostring(err3))
+		local ok4, err4 = pcall(table.create, (1 << 28) + 1, 0)
+		assert(not ok4 and tostring(err4):find("not enough memory", 1, true), tostring(err4))
+		return "ok"
+	`), "=pr01_bounds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.Call(cl)
+	if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		t.Fatalf("Call failed: res=%v err=%v", res, err)
+	}
+}
+
+func TestArrayHighWaterAtMaxSize(t *testing.T) {
+	s := NewState()
+	defer s.Close()
+	tbl, err := s.NewTable(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Next only needs the saved high-water mark when resuming after a deleted tail.
+	// No payload is read at this boundary, so a small backing buffer suffices.
+	tbl.RawSetInt(s, 1, IntValue(1))
+	tbl.RawSetInt(s, 1, NilValue())
+	tbl.arrHint = math.MinInt32
+	key, _, err := tbl.Next(s, IntValue(maxArrSize))
+	if err != nil || !key.IsNil() {
+		t.Fatalf("Next at deleted maximum array key: key=%v err=%v", key, err)
+	}
+}
+
+func TestFullHashProbeTerminates(t *testing.T) {
+	s := NewState()
+	defer s.Close()
+	tbl, err := s.NewTable(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tbl.initHashCap(s, 4) {
+		t.Fatal("initialize hash")
+	}
+	for i := int64(-4); i < 0; i++ {
+		tbl.hashPutNoGrow(s, IntValue(i), IntValue(i))
+	}
+	if _, found := tbl.hashFindSlot(s, IntValue(-5)); found {
+		t.Fatal("missing integer key found")
+	}
+	str, err := s.Intern("missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found := tbl.hashFindStrSlot(s, str); found {
+		t.Fatal("missing string key found")
+	}
+	if _, found := tbl.hashFindSlotForNext(s, IntValue(-5)); found {
+		t.Fatal("missing iteration key found")
+	}
+	slot, found := tbl.hashFindSlot(s, IntValue(-1))
+	if !found {
+		t.Fatal("existing key not found")
+	}
+	h := arena.AsSmall[tableHash](s.arena, tbl.hashRef)
+	h.markDead(s.arena, slot)
+	tbl.hashPutNoGrow(s, IntValue(-5), IntValue(5))
+	if slot, found := tbl.hashFindSlot(s, IntValue(-5)); !found || h.nodesSlice(s.arena)[slot].val != IntValue(5) {
+		t.Fatal("tombstone was not reused")
+	}
+}
+
+func TestUserdataValueCountBounds(t *testing.T) {
+	s := NewState()
+	defer s.Close()
+	for _, n := range []int{math.MaxInt, math.MaxInt/16 + 1, int(uint64(math.MaxUint32) + 1)} {
+		if _, err := s.NewUserdata(nil, n); err == nil {
+			t.Fatalf("NewUserdata(nil, %d) accepted an unrepresentable value count", n)
+		}
+	}
+}

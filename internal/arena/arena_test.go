@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"testing"
@@ -1000,4 +1001,45 @@ func BenchmarkArenaPtrDeref(b *testing.B) {
 			b.Fatal(sum)
 		}
 	})
+}
+
+func TestArenaAllocBoundsNoArtificial1GiBCap(t *testing.T) {
+	a := arena.New()
+	defer a.Close()
+
+	// No artificial 1 GiB cap when limit == 0 on 64-bit platforms.
+	if ^uint(0)>>63 == 1 {
+		if !a.CanAlloc((1 << 30) + 8) {
+			t.Fatal("CanAlloc(1GiB+8) should be true when unlimited on 64-bit")
+		}
+		if !a.CanAlloc(arena.MaxAllocSize) {
+			t.Fatal("CanAlloc(MaxAllocSize) should be true when unlimited")
+		}
+	}
+
+	// Sizes exceeding MaxAllocSize or overflowing alignment must fail with ErrOutOfMemory.
+	if a.CanAlloc(arena.MaxAllocSize + 1) {
+		t.Fatal("CanAlloc(MaxAllocSize+1) must be false")
+	}
+	if _, err := a.Alloc(arena.MaxAllocSize + 1); !errors.Is(err, arena.ErrOutOfMemory) {
+		t.Fatalf("Alloc(MaxAllocSize+1) = %v, want ErrOutOfMemory", err)
+	}
+	if a.CanAlloc(math.MaxInt) {
+		t.Fatal("CanAlloc(math.MaxInt) must be false")
+	}
+	if _, err := a.Alloc(math.MaxInt); !errors.Is(err, arena.ErrOutOfMemory) {
+		t.Fatalf("Alloc(math.MaxInt) = %v, want ErrOutOfMemory", err)
+	}
+	if cls, sz := arena.SizeClassFor(arena.MaxAllocSize); cls != arena.LargeClass || sz != arena.MaxAllocSize {
+		t.Fatalf("SizeClassFor(MaxAllocSize) = (%d, %d), want (%d, %d)", cls, sz, arena.LargeClass, arena.MaxAllocSize)
+	}
+
+	// Explicit memory limit is strictly enforced.
+	a.SetLimit(1 << 20)
+	if a.CanAlloc((1 << 20) + 8) {
+		t.Fatal("CanAlloc(>limit) must be false")
+	}
+	if _, err := a.Alloc((1 << 20) + 8); !errors.Is(err, arena.ErrOutOfMemory) {
+		t.Fatalf("Alloc(>limit) = %v, want ErrOutOfMemory", err)
+	}
 }

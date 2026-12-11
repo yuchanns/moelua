@@ -643,7 +643,7 @@ func (s *State) readBoundedStream(r io.Reader) ([]byte, error) {
 			if merr := s.checkMem(int64(n)); merr != nil {
 				return nil, merr
 			}
-			if readBytes+int64(n) > (1 << 30) {
+			if int64(n) > int64(maxLuaStringLen)-readBytes {
 				return nil, s.memError()
 			}
 			prevStride := readBytes / 4096
@@ -1738,7 +1738,7 @@ func nativeFileSetvbuf(s *State, args []Value) ([]Value, error) {
 	if err := lf.flushWriter(); err != nil {
 		return ioFail(s, err)
 	}
-	const maxSetVBufSize = int64(1 << 28)
+	const maxSetVBufSize = int64(math.MaxInt)
 	oldSz := int64(0)
 	if lf.w != nil {
 		oldSz = int64(lf.w.Size())
@@ -2052,7 +2052,7 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 		if n < 0 {
 			return NilValue(), false, fmt.Errorf("invalid read count")
 		}
-		const maxReadBytes = int64(1 << 30)
+		const maxReadBytes = int64(maxLuaStringLen)
 		if n > maxReadBytes {
 			if s.memLimit > 0 {
 				return NilValue(), false, s.memError()
@@ -2060,7 +2060,7 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 			return NilValue(), false, fmt.Errorf("resulting string too large")
 		}
 		if s.memLimit > 0 {
-			if err := s.checkMem(n + 64); err != nil {
+			if err := s.checkMem(n + int64(luaStringHeaderSize)); err != nil {
 				return NilValue(), false, err
 			}
 		}

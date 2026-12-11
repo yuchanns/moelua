@@ -2207,7 +2207,7 @@ len_check_str:
 	CMPQ	CX, $TAG_STRING
 	JNE	exit_cold
 	RESOLVE_FAST(SI, SI, DX, len_str_large, len_str_ready)
-	MOVL	STR_LEN(SI), AX
+	MOVQ	STR_LEN(SI), AX
 	MOVL	R11, DX
 	SHRL	$7, DX
 	MOVBLZX	DL, DX

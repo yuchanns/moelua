@@ -1833,7 +1833,7 @@ len_check_str:
 	CMP	$TAG_STRING, R6
 	BNE	exit_cold
 	RESOLVE_FAST(R5, R7, R8, len_str_large, len_str_ready)
-	MOVWU	STR_LEN(R7), R11
+	MOVD	STR_LEN(R7), R11
 	UBFX	$7, R25, $8, R2
 	ADD	R2<<4, R21, R12
 	STP	(R11, ZR), (R12)
