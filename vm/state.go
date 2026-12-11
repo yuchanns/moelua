@@ -66,7 +66,7 @@ const (
 )
 
 // NativeFunc represents a direct-Value Go builtin or host function descriptor.
-// Static stdlib builtins live in the process-wide immutable staticNatives table;
+// Static stdlib builtin descriptors live in the owning State native registry;
 // dynamic host/C closures are bridged per-State via ArenaNative + GoRefs.
 type NativeFunc struct {
 	Name        string
@@ -106,11 +106,14 @@ const (
 	_ = uint(unsafe.Sizeof(Upvalue{}) - 48)
 )
 
-var globalUpvalTokenID atomic.Uint64
+func (s *State) newUpvalTokenID() uint64 {
+	s.lastUpvalTokenID++
+	return s.lastUpvalTokenID
+}
 
-func (u *Upvalue) tokenID() uint64 {
+func (u *Upvalue) tokenID(s *State) uint64 {
 	if u.id == 0 {
-		u.id = globalUpvalTokenID.Add(1)
+		u.id = s.newUpvalTokenID()
 	}
 	return u.id
 }
@@ -223,7 +226,7 @@ func (an *ArenaNative) upvalID(s *State, idx int) (uint64, error) {
 	}
 	ids := arena.SliceFast[uint64](s.arena, an.upvalIDsRef, 0, total)
 	if ids[idx] == 0 {
-		ids[idx] = globalUpvalTokenID.Add(1)
+		ids[idx] = s.newUpvalTokenID()
 	}
 	return ids[idx], nil
 }
@@ -303,7 +306,10 @@ type State struct {
 	compilerFn       CompileFunc
 	compilerReaderFn func(name string, r io.Reader, opts ...compiler.Option) (*bytecode.Proto, error)
 
-	// Cached immutable stdlib builtin identities for TFORCALL / pcall / debug fast paths.
+	natives          nativeRegistry
+	lastUpvalTokenID uint64
+
+	// Cached stdlib builtin identities for TFORCALL / pcall / debug fast paths.
 	builtinNext           *NativeFunc
 	builtinIPairsIter     *NativeFunc
 	builtinDebugGetInfo   *NativeFunc
@@ -396,7 +402,7 @@ func (s *State) asArenaNative(v Value) *ArenaNative {
 
 func (s *State) asNative(v Value) *NativeFunc {
 	if v.tag == tagStaticNative {
-		return lookupStaticNative(v.staticNativeIdx())
+		return s.natives.entries[v.staticNativeIdx()]
 	}
 	return s.asDynNative(v)
 }
@@ -1090,9 +1096,9 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 	return nil
 }
 
-// allocStaticNative registers a process-wide immutable stdlib builtin and returns its Value.
+// allocStaticNative registers a State-owned stdlib descriptor and returns its Value.
 func (s *State) allocStaticNative(nf *NativeFunc) Value {
-	return staticNativeValue(registerStaticNative(nf))
+	return staticNativeValue(s.natives.register(nf))
 }
 
 func (s *State) allocArenaNative(nf *NativeFunc) (Value, error) {
@@ -2520,9 +2526,7 @@ func (s *State) NewNative(nf *NativeFunc) (Value, error) {
 	if nf == nil {
 		return NilValue(), nil
 	}
-	staticNativeMu.Lock()
-	idx, ok := staticNativeBy[nf]
-	staticNativeMu.Unlock()
+	idx, ok := s.natives.byFunc[nf]
 	if ok {
 		return staticNativeValue(idx), nil
 	}

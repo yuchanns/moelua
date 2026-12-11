@@ -89,6 +89,8 @@ type Template struct {
 	warnOn          bool
 	immUpvalTokens  map[uint32][]uint64
 
+	natives               nativeRegistry
+	lastUpvalTokenID      uint64
 	builtinNext           *NativeFunc
 	builtinIPairsIter     *NativeFunc
 	builtinDebugGetInfo   *NativeFunc
@@ -293,7 +295,10 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 	b.closeJIT()
 	b.SetHost(nil)
 
+	natives := b.natives.clone()
 	return &Template{
+		natives:               natives,
+		lastUpvalTokenID:      b.lastUpvalTokenID,
 		strArena:              strArena,
 		frozenBuckets:         frozenBuckets,
 		frozenMask:            frozenMask,
@@ -332,14 +337,14 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		hasDeadHashKeys:       b.hasDeadHashKeys,
 		warnOn:                b.warnOn,
 		immUpvalTokens:        cloneUpvalTokens(b.immUpvalTokens),
-		builtinNext:           b.builtinNext,
-		builtinIPairsIter:     b.builtinIPairsIter,
-		builtinDebugGetInfo:   b.builtinDebugGetInfo,
-		builtinDebugTraceback: b.builtinDebugTraceback,
-		builtinDebugGetLocal:  b.builtinDebugGetLocal,
-		builtinDebugSetLocal:  b.builtinDebugSetLocal,
-		builtinDebugSetHook:   b.builtinDebugSetHook,
-		builtinCoroYield:      b.builtinCoroYield,
+		builtinNext:           natives.descriptor(b.builtinNext),
+		builtinIPairsIter:     natives.descriptor(b.builtinIPairsIter),
+		builtinDebugGetInfo:   natives.descriptor(b.builtinDebugGetInfo),
+		builtinDebugTraceback: natives.descriptor(b.builtinDebugTraceback),
+		builtinDebugGetLocal:  natives.descriptor(b.builtinDebugGetLocal),
+		builtinDebugSetLocal:  natives.descriptor(b.builtinDebugSetLocal),
+		builtinDebugSetHook:   natives.descriptor(b.builtinDebugSetHook),
+		builtinCoroYield:      natives.descriptor(b.builtinCoroYield),
 	}, nil
 }
 
@@ -389,25 +394,28 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		protos = []*boundProto{nil}
 	}
 
+	natives := tmpl.natives.clone()
 	s := &State{
-		arena:         a,
-		mainThreadRef: tmpl.mainThreadRef,
-		curRef:        tmpl.mainThreadRef,
-		registryRef:   tmpl.registryRef,
-		stringMetaRef: tmpl.stringMetaRef,
-		fileMetaRef:   tmpl.fileMetaRef,
-		pkgRef:        tmpl.pkgRef,
-		stdinRef:      tmpl.stdinRef,
-		stdoutRef:     tmpl.stdoutRef,
-		stderrRef:     tmpl.stderrRef,
-		typeMetaRefs:  tmpl.typeMetaRefs,
-		openedLibs:    tmpl.openedLibs,
-		pkgAllowOS:    tmpl.pkgAllowOS,
-		fsSearchers:   tmpl.fsSearchers,
-		protoEpoch:    tmpl.protoEpoch,
-		protos:        protos,
-		freeProtoIDs:  slices.Clone(tmpl.freeProtoIDs),
-		extraMemBytes: tmpl.extraMemBytes,
+		natives:          natives,
+		lastUpvalTokenID: tmpl.lastUpvalTokenID,
+		arena:            a,
+		mainThreadRef:    tmpl.mainThreadRef,
+		curRef:           tmpl.mainThreadRef,
+		registryRef:      tmpl.registryRef,
+		stringMetaRef:    tmpl.stringMetaRef,
+		fileMetaRef:      tmpl.fileMetaRef,
+		pkgRef:           tmpl.pkgRef,
+		stdinRef:         tmpl.stdinRef,
+		stdoutRef:        tmpl.stdoutRef,
+		stderrRef:        tmpl.stderrRef,
+		typeMetaRefs:     tmpl.typeMetaRefs,
+		openedLibs:       tmpl.openedLibs,
+		pkgAllowOS:       tmpl.pkgAllowOS,
+		fsSearchers:      tmpl.fsSearchers,
+		protoEpoch:       tmpl.protoEpoch,
+		protos:           protos,
+		freeProtoIDs:     slices.Clone(tmpl.freeProtoIDs),
+		extraMemBytes:    tmpl.extraMemBytes,
 		intern: stringInterner{
 			seed:          globalStrSeed,
 			nextID:        tmpl.nextStrID,
@@ -435,14 +443,14 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		startTime:             time.Now(),
 		compilerFn:            defaultCompileFunc,
 		compilerReaderFn:      defaultCompileReaderFunc,
-		builtinNext:           tmpl.builtinNext,
-		builtinIPairsIter:     tmpl.builtinIPairsIter,
-		builtinDebugGetInfo:   tmpl.builtinDebugGetInfo,
-		builtinDebugTraceback: tmpl.builtinDebugTraceback,
-		builtinDebugGetLocal:  tmpl.builtinDebugGetLocal,
-		builtinDebugSetLocal:  tmpl.builtinDebugSetLocal,
-		builtinDebugSetHook:   tmpl.builtinDebugSetHook,
-		builtinCoroYield:      tmpl.builtinCoroYield,
+		builtinNext:           natives.descriptor(tmpl.builtinNext),
+		builtinIPairsIter:     natives.descriptor(tmpl.builtinIPairsIter),
+		builtinDebugGetInfo:   natives.descriptor(tmpl.builtinDebugGetInfo),
+		builtinDebugTraceback: natives.descriptor(tmpl.builtinDebugTraceback),
+		builtinDebugGetLocal:  natives.descriptor(tmpl.builtinDebugGetLocal),
+		builtinDebugSetLocal:  natives.descriptor(tmpl.builtinDebugSetLocal),
+		builtinDebugSetHook:   natives.descriptor(tmpl.builtinDebugSetHook),
+		builtinCoroYield:      natives.descriptor(tmpl.builtinCoroYield),
 	}
 	var goRefs *arena.GoRefs
 	if tmpl.hasMutableGoRefs {

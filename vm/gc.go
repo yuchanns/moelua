@@ -1456,6 +1456,7 @@ func (s *State) Close() {
 	s.closeOpenFiles()
 	if !wasInFin {
 		s.closeJIT()
+		s.natives = nativeRegistry{}
 		s.pinnedRefs = nil
 		s.tempRoots = nil
 		s.hashedTables = nil

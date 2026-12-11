@@ -1622,7 +1622,7 @@ func nativeDebugUpvalueID(s *State, args []Value) ([]Value, error) {
 	if idx < 1 || int(idx) > s.closureUpvalCount(cl) {
 		return []Value{NilValue()}, nil
 	}
-	return []Value{LightUDTokenValue(s.closureUpval(cl, int(idx)-1).tokenID())}, nil
+	return []Value{LightUDTokenValue(s.closureUpval(cl, int(idx)-1).tokenID(s))}, nil
 }
 
 func nativeDebugUpvalueJoin(s *State, args []Value) ([]Value, error) {
