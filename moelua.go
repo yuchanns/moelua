@@ -490,7 +490,7 @@ func (s *State) AddSearcher(name string, fn GoFunc) {
 	if !s.ready() || fn == nil {
 		return
 	}
-	v, err := s.TryNewFunc(name, fn)
+	v, err := s.NewFunc(name, fn)
 	if err != nil {
 		return
 	}
@@ -520,7 +520,7 @@ func (s *State) Preload(name string, loader GoFunc) error {
 		}
 		// Root the interned name across the loader allocation (emergency GC recount).
 		s.vm.PinTemp(vm.StringValue(ls))
-		v, err = s.TryNewFunc(name, loader)
+		v, err = s.NewFunc(name, loader)
 		if err != nil {
 			return err
 		}
@@ -683,9 +683,9 @@ func Int(i int64) Value { return vm.IntValue(i) }
 // Float returns a Lua 64-bit floating-point value.
 func Float(f float64) Value { return vm.FloatValue(f) }
 
-// TryString interns or wraps a Go string as a Lua string Value owned by s after checking
+// NewString interns or wraps a Go string as a Lua string Value owned by s after checking
 // and accounting for newly allocated string storage against the State's memory limit.
-func (s *State) TryString(str string) (Value, error) {
+func (s *State) NewString(str string) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
@@ -696,35 +696,13 @@ func (s *State) TryString(str string) (Value, error) {
 	return vm.StringValue(ls), nil
 }
 
-// String interns or wraps a Go string as a Lua string Value owned by s.
-// Returns Nil() if the State is closed or if allocating the string would exceed the
-// configured memory limit (use TryString to inspect allocation errors).
-func (s *State) String(str string) Value {
-	v, err := s.TryString(str)
-	if err != nil {
-		return vm.NilValue()
-	}
-	return v
-}
-
-// TryNewUserdata creates a full Lua userdata carrying arbitrary Go data after checking and
+// NewUserdata creates a full Lua userdata carrying arbitrary Go data after checking and
 // accounting for its wrapper storage against the State's memory limit.
-func (s *State) TryNewUserdata(data any) (Value, error) {
+func (s *State) NewUserdata(data any) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
 	return s.vm.TryNewUserdata(data, 0)
-}
-
-// NewUserdata creates a full Lua userdata carrying arbitrary Go data.
-// Returns Nil if the State is closed or allocation exceeds the configured memory limit
-// (use TryNewUserdata to inspect allocation errors).
-func (s *State) NewUserdata(data any) Value {
-	u, err := s.TryNewUserdata(data)
-	if err != nil {
-		return vm.NilValue()
-	}
-	return u
 }
 
 // NewUserdataWithMeta creates a full Lua userdata carrying arbitrary Go data and
@@ -744,7 +722,7 @@ func (s *State) NewUserdataWithMeta(data any, mt *Table) (Value, error) {
 		}
 		s.vm.PinTemp(vm.TableValue(mt.raw))
 	}
-	u, err := s.TryNewUserdata(data)
+	u, err := s.NewUserdata(data)
 	if err != nil {
 		return vm.NilValue(), err
 	}
@@ -794,12 +772,12 @@ func (s *State) SetMetatable(v Value, mt *Table) error {
 	return s.vm.ConsumeMemErr()
 }
 
-// TryNewMetatable creates and registers a named metatable in the Lua registry (analogous to
+// NewMetatable creates and registers a named metatable in the Lua registry (analogous to
 // luaL_newmetatable). If a table is already registered under name, it returns (existing, false, nil);
 // otherwise it allocates a new table with __name = name, stores it in the registry, and returns
 // (mt, true, nil). Returns an error if the State is closed or the memory limit prevents allocation
 // or registration, consuming any deferred VM memory error.
-func (s *State) TryNewMetatable(name string) (*Table, bool, error) {
+func (s *State) NewMetatable(name string) (*Table, bool, error) {
 	if !s.ready() {
 		return nil, false, ErrStateClosed
 	}
@@ -834,19 +812,6 @@ func (s *State) TryNewMetatable(name string) (*Table, bool, error) {
 		return nil, false, err
 	}
 	return &Table{state: s, raw: mt}, true, nil
-}
-
-// NewMetatable creates and registers a named metatable in the Lua registry (analogous to
-// luaL_newmetatable). If a table is already registered under name, it returns (existing, false);
-// otherwise it creates a new table with __name = name, stores it in the registry, and returns (mt, true).
-// Returns (nil, false) if the State is closed or the memory limit prevents allocation or registration
-// (use TryNewMetatable to inspect the error).
-func (s *State) NewMetatable(name string) (*Table, bool) {
-	mt, created, err := s.TryNewMetatable(name)
-	if err != nil {
-		return nil, false
-	}
-	return mt, created
 }
 
 // GetMetatableByName retrieves a named metatable previously created with NewMetatable
@@ -941,10 +906,10 @@ func (s *State) Traceback(th *Thread, msg string, level int) string {
 	return s.vm.Traceback(rawTh, msg, level)
 }
 
-// CheckUserdata verifies that v is a userdata whose metatable matches the registry
+// TestUserdata verifies that v is a userdata whose metatable matches the registry
 // metatable named name (analogous to luaL_testudata) and whose Go payload is non-nil
 // and assignable to T.
-func (s *State) CheckUserdata[T any](v Value, name string) (T, bool) {
+func (s *State) TestUserdata[T any](v Value, name string) (T, bool) {
 	var zero T
 	if !s.ready() || !v.IsUserdata() {
 		return zero, false
@@ -1003,9 +968,9 @@ type GoFunc func(s *State, args []Value) ([]Value, error)
 // GoFunc1 is a zero-allocation single-return Go function callable from Lua.
 type GoFunc1 func(s *State, args []Value) (Value, error)
 
-// TryNewFunc wraps a GoFunc as a Lua callable Value after checking and accounting for
+// NewFunc wraps a GoFunc as a Lua callable Value after checking and accounting for
 // the dynamically allocated native closure against the State's memory limit.
-func (s *State) TryNewFunc(name string, fn GoFunc) (Value, error) {
+func (s *State) NewFunc(name string, fn GoFunc) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
@@ -1021,20 +986,9 @@ func (s *State) TryNewFunc(name string, fn GoFunc) (Value, error) {
 	})
 }
 
-// NewFunc wraps a GoFunc as a Lua callable Value.
-// Returns Nil if the State is closed, fn is nil, or allocation exceeds the configured
-// memory limit (use TryNewFunc to inspect allocation errors).
-func (s *State) NewFunc(name string, fn GoFunc) Value {
-	v, err := s.TryNewFunc(name, fn)
-	if err != nil {
-		return vm.NilValue()
-	}
-	return v
-}
-
-// TryNewFunc1 wraps a single-return GoFunc1 as a Lua callable Value with zero per-call
+// NewFunc1 wraps a single-return GoFunc1 as a Lua callable Value with zero per-call
 // return-slice allocation after checking and accounting against the State's memory limit.
-func (s *State) TryNewFunc1(name string, fn GoFunc1) (Value, error) {
+func (s *State) NewFunc1(name string, fn GoFunc1) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
@@ -1050,44 +1004,39 @@ func (s *State) TryNewFunc1(name string, fn GoFunc1) (Value, error) {
 	})
 }
 
-// NewFunc1 wraps a single-return GoFunc1 as a Lua callable Value with zero per-call return-slice allocation.
-// Returns Nil if the State is closed, fn is nil, or allocation exceeds the configured
-// memory limit (use TryNewFunc1 to inspect allocation errors).
-func (s *State) NewFunc1(name string, fn GoFunc1) Value {
-	v, err := s.TryNewFunc1(name, fn)
-	if err != nil {
-		return vm.NilValue()
-	}
-	return v
-}
-
 // RegisterFunc installs a GoFunc as a global variable in _G.
-func (s *State) RegisterFunc(name string, fn GoFunc) {
-	if !s.ready() || fn == nil {
-		return
+func (s *State) RegisterFunc(name string, fn GoFunc) error {
+	if !s.ready() {
+		return ErrStateClosed
 	}
-	v, err := s.TryNewFunc(name, fn)
+	if fn == nil {
+		return nil
+	}
+	v, err := s.NewFunc(name, fn)
 	if err != nil {
-		return
+		return err
 	}
-	s.SetGlobal(name, v)
+	return s.SetGlobal(name, v)
 }
 
 // RegisterFunc1 installs a zero-allocation single-return GoFunc1 as a global variable in _G.
-func (s *State) RegisterFunc1(name string, fn GoFunc1) {
-	if !s.ready() || fn == nil {
-		return
+func (s *State) RegisterFunc1(name string, fn GoFunc1) error {
+	if !s.ready() {
+		return ErrStateClosed
 	}
-	v, err := s.TryNewFunc1(name, fn)
+	if fn == nil {
+		return nil
+	}
+	v, err := s.NewFunc1(name, fn)
 	if err != nil {
-		return
+		return err
 	}
-	s.SetGlobal(name, v)
+	return s.SetGlobal(name, v)
 }
 
-// TrySetGlobal sets a global variable in _G after checking and accounting for the key string
+// SetGlobal sets a global variable in _G after checking and accounting for the key string
 // and any table growth against the State's memory limit.
-func (s *State) TrySetGlobal(name string, v Value) error {
+func (s *State) SetGlobal(name string, v Value) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
@@ -1114,13 +1063,6 @@ func (s *State) TrySetGlobal(name string, v Value) error {
 	}
 	s.vm.GlobalEnv().RawSetStr(s.vm, ls, v)
 	return s.vm.ConsumeMemErr()
-}
-
-// SetGlobal sets a global variable in _G.
-// If the State is closed or allocating the key/storage exceeds the configured memory limit,
-// the assignment is skipped without leaving an unconsumed VM memory error (use TrySetGlobal to inspect errors).
-func (s *State) SetGlobal(name string, v Value) {
-	_ = s.TrySetGlobal(name, v)
 }
 
 // GetGlobal retrieves a global variable from _G.
@@ -1276,21 +1218,10 @@ func (t *Table) ready() bool {
 	return t != nil && t.raw != nil && t.state.ready()
 }
 
-// NewTable allocates a new Lua table with optional sequence/record capacity hints.
-// Returns nil if the State is closed or if allocating the requested capacity would
-// exceed the configured memory limit (use TryNewTable to inspect allocation errors).
-func (s *State) NewTable(nseq, nrec int) *Table {
-	t, err := s.TryNewTable(nseq, nrec)
-	if err != nil {
-		return nil
-	}
-	return t
-}
-
-// TryNewTable allocates a new Lua table after checking and accounting for its requested
+// NewTable allocates a new Lua table after checking and accounting for its requested
 // storage against the State's memory limit, returning an error if the State is closed or
 // allocation exceeds the limit.
-func (s *State) TryNewTable(nseq, nrec int) (*Table, error) {
+func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
