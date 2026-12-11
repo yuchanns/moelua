@@ -1446,7 +1446,7 @@ func (c *a64Baseline) emitTableSetIdx(ipc int, allowAppend bool) {
 	)
 	// Reject prototype tables (isProto bit 0).
 	c.a.LDRB(arm64.X4, tblReg, jitTblFlags)
-	c.branchBitSet(arm64.X4, 0, c.cold(ipc))
+	c.branchBitSet(arm64.X4, jitTblFlagIsProtoBit, c.cold(ipc))
 
 	c.a.LDRW(arm64.X4, tblReg, jitTblArrLen) // n = arrLen
 	lInBounds := c.a.NewLabel()
@@ -1748,7 +1748,7 @@ func (c *a64Baseline) emitSetField(ipc int, w bytecode.Instruction) {
 	c.a.BCond(arm64.NE, c.cold(ipc))
 	c.emitResolveSmall(arm64.X8, arm64.X2, arm64.X3) // X2 = *Table
 	c.a.LDRB(arm64.X3, arm64.X2, jitTblFlags)
-	c.branchBitSet(arm64.X3, 0, c.cold(ipc)) // reject isProto
+	c.branchBitSet(arm64.X3, jitTblFlagIsProtoBit, c.cold(ipc)) // reject isProto
 
 	c.a.LDRW(arm64.X3, arm64.X2, jitTblShapeRef)
 	c.a.LDRW(arm64.X5, arm64.X4, jitICShapeRef)
@@ -1890,7 +1890,7 @@ func (c *a64Baseline) emitSetTabUp(ipc int, w bytecode.Instruction) {
 	c.a.BCond(arm64.NE, c.cold(ipc))
 	c.emitResolveSmall(arm64.X8, arm64.X2, arm64.X3) // X2 = *Table
 	c.a.LDRB(arm64.X3, arm64.X2, jitTblFlags)
-	c.branchBitSet(arm64.X3, 0, c.cold(ipc))
+	c.branchBitSet(arm64.X3, jitTblFlagIsProtoBit, c.cold(ipc))
 
 	c.loadRegOrConst(w.K(), w.C(), arm64.X0, arm64.X1)
 	c.a.CMPImm(arm64.X1, uint32(tagNil))

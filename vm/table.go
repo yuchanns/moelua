@@ -20,7 +20,8 @@ const (
 )
 
 const (
-	tblFlagIsProto       uint8 = 1 << 0
+	tblFlagIsProtoBit          = 0
+	tblFlagIsProto       uint8 = 1 << tblFlagIsProtoBit
 	tblFlagGCWeakCand    uint8 = 1 << 1
 	tblFlagHasDeadKeys   uint8 = 1 << 2
 	tblFlagTrackedHash   uint8 = 1 << 3

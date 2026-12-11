@@ -17,19 +17,26 @@ const (
 	// NullRef is the invalid/nil arena reference.
 	NullRef ObjRef = 0
 
-	largeFlag ObjRef = 1 << 31
+	// LargeBit is the ObjRef bit position distinguishing large-object spans from slab pages.
+	LargeBit         = 31
+	largeFlag ObjRef = 1 << LargeBit
 	largeMask ObjRef = ^largeFlag
 
-	// PageSize is the fixed size (64 KiB) of each noscan arena slab page.
-	PageSize   = 1 << pageShift
-	pageShift  = 16
-	alignShift = 3
-	// Align is the minimum alignment (8 bytes) guaranteed for every arena allocation.
-	Align     = 1 << alignShift
-	wordBits  = pageShift - alignShift // 13 bits (8192 words per 64 KiB page)
-	pageWords = 1 << wordBits
-	wordMask  = pageWords - 1
-	maxPageID = (1 << (31 - wordBits)) - 1 // 262,143 pages (~16 GiB)
+	// PageShift and PageSize define the fixed 64 KiB noscan arena slab page size.
+	PageShift = 16
+	PageSize  = 1 << PageShift
+	pageShift = PageShift
+	// AlignShift and Align define the 8-byte alignment guaranteed for every arena allocation.
+	AlignShift = 3
+	alignShift = AlignShift
+	Align      = 1 << AlignShift
+	// WordBits and WordMask define the within-page 8-byte word offset encoding in ObjRef.
+	WordBits  = PageShift - AlignShift // 13 bits (8192 words per 64 KiB page)
+	wordBits  = WordBits
+	pageWords = 1 << WordBits
+	WordMask  = pageWords - 1
+	wordMask  = WordMask
+	maxPageID = (1 << (LargeBit - WordBits)) - 1 // 262,143 pages (~16 GiB)
 
 	// LargeClass marks a GCHeader belonging to a dedicated large []byte span.
 	LargeClass uint8 = 0xFF
@@ -61,8 +68,9 @@ func largeRefIndex(r ObjRef) uint32 {
 const (
 	MarkWhite0    uint8 = 1 << 0 // object is white (type 0)
 	MarkWhite1    uint8 = 1 << 1 // object is white (type 1)
-	MarkBlack     uint8 = 1 << 2 // object is black (visited)
-	MarkFinalized uint8 = 1 << 3 // object has been separated for finalization (FINALIZEDBIT)
+	MarkBlackBit        = 2
+	MarkBlack     uint8 = 1 << MarkBlackBit // object is black (visited)
+	MarkFinalized uint8 = 1 << 3            // object has been separated for finalization (FINALIZEDBIT)
 	MarkWhiteBits uint8 = MarkWhite0 | MarkWhite1
 	MarkColorMask uint8 = MarkWhiteBits | MarkBlack
 
@@ -124,7 +132,9 @@ func (h *GCHeader) SetBlack() { h.Mark = (h.Mark &^ MarkColorMask) | MarkBlack }
 
 // SetWhite transitions the object to the specified white bit (MarkWhite0 or MarkWhite1)
 // while preserving FINALIZEDBIT and age.
-func (h *GCHeader) SetWhite(white uint8) { h.Mark = (h.Mark &^ MarkColorMask) | (white & MarkWhiteBits) }
+func (h *GCHeader) SetWhite(white uint8) {
+	h.Mark = (h.Mark &^ MarkColorMask) | (white & MarkWhiteBits)
+}
 
 // Age returns the generational age (AgeNew..AgeTouched2).
 func (h *GCHeader) Age() uint8 { return (h.Mark & AgeMask) >> AgeShift }
