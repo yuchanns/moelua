@@ -1279,7 +1279,7 @@ func (e *x64OptEmit) emitBlockInsts(blk *ir.Block) {
 			e.a.CMPQ(amd64.RCX, amd64.RDX)
 			e.a.JCC(amd64.NE, e.deopt)
 			e.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(tblR, jitTblFlags))
-			e.a.TESTQImm(amd64.RCX, 1)
+			e.a.TESTQImm(amd64.RCX, 1<<jitTblFlagIsProtoBit)
 			e.a.JCC(amd64.NE, e.deopt)
 			if in.ImmI != 0 {
 				// Reject tables with metatables before any OpStoreSlot* (preserves __newindex on nil own slots).

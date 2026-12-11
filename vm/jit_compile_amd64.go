@@ -1472,7 +1472,7 @@ func (c *x64Baseline) emitTableSetIdx(ipc int, allowAppend bool) {
 		idxReg  = amd64.RDI
 	)
 	c.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(tblReg, jitTblFlags))
-	c.a.TESTQImm(amd64.RCX, 1)
+	c.a.TESTQImm(amd64.RCX, 1<<jitTblFlagIsProtoBit)
 	c.a.JCC(amd64.NE, c.cold(ipc))
 
 	c.a.MOVLLoad(amd64.RCX, amd64.BaseDisp(tblReg, jitTblArrLen))
@@ -1779,7 +1779,7 @@ func (c *x64Baseline) emitSetField(ipc int, w bytecode.Instruction) {
 	c.a.JCC(amd64.NE, c.cold(ipc))
 	c.emitResolveSmall(amd64.RAX, amd64.RSI, amd64.RCX) // RSI = *Table
 	c.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(amd64.RSI, jitTblFlags))
-	c.a.TESTQImm(amd64.RCX, 1)
+	c.a.TESTQImm(amd64.RCX, 1<<jitTblFlagIsProtoBit)
 	c.a.JCC(amd64.NE, c.cold(ipc))
 
 	c.a.MOVLLoad(amd64.RCX, amd64.BaseDisp(amd64.RSI, jitTblShapeRef))
@@ -1923,7 +1923,7 @@ func (c *x64Baseline) emitSetTabUp(ipc int, w bytecode.Instruction) {
 	c.a.JCC(amd64.NE, c.cold(ipc))
 	c.emitResolveSmall(amd64.R9, amd64.RSI, amd64.RCX)
 	c.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(amd64.RSI, jitTblFlags))
-	c.a.TESTQImm(amd64.RCX, 1)
+	c.a.TESTQImm(amd64.RCX, 1<<jitTblFlagIsProtoBit)
 	c.a.JCC(amd64.NE, c.cold(ipc))
 
 	c.loadRegOrConst(w.K(), w.C(), amd64.RAX, amd64.RDX, amd64.RCX)

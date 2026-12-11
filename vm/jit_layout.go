@@ -200,13 +200,14 @@ const (
 	jitStrKind = int32(unsafe.Offsetof(LuaString{}.hdr) + unsafe.Offsetof(arena.GCHeader{}.Kind))
 	jitStrLen  = int32(unsafe.Offsetof(LuaString{}.Len))
 
-	// Arena ObjRef & slab constants
-	jitArenaWordBits   = 13
-	jitArenaWordMask   = (1 << jitArenaWordBits) - 1
-	jitArenaAlignShift = 3
-	jitArenaLargeBit   = 31
-	jitMarkBlackBit    = 2
-	jitSliceHeaderSize = 24
+	// Arena ObjRef, Table flag & slab constants (derived from canonical package constants)
+	jitArenaWordBits     = arena.WordBits
+	jitArenaWordMask     = arena.WordMask
+	jitArenaAlignShift   = arena.AlignShift
+	jitArenaLargeBit     = arena.LargeBit
+	jitMarkBlackBit      = arena.MarkBlackBit
+	jitTblFlagIsProtoBit = tblFlagIsProtoBit
+	jitSliceHeaderSize   = int32(unsafe.Sizeof([]byte(nil)))
 )
 
 // Compile-time invariants required by JIT code generation.
@@ -217,13 +218,16 @@ const (
 	_ = uint(jitValTag - 8)
 	_ = uint(tagInt - 0)
 	_ = uint(tagFloat - 1)
-	_ = uint(arena.PageSize - (1 << 16))
-	_ = uint((1 << 16) - arena.PageSize)
+	_ = uint(arena.PageSize - (1 << arena.PageShift))
+	_ = uint((1 << arena.PageShift) - arena.PageSize)
 	_ = uint(arena.Align - (1 << jitArenaAlignShift))
 	_ = uint((1 << jitArenaAlignShift) - arena.Align)
 	_ = uint(arena.MarkBlack - (1 << jitMarkBlackBit))
 	_ = uint((1 << jitMarkBlackBit) - arena.MarkBlack)
-	_ = uint(unsafe.Sizeof([]byte(nil)) - jitSliceHeaderSize)
-	_ = uint(jitSliceHeaderSize - unsafe.Sizeof([]byte(nil)))
-	_ = uint(jitCtxSize % 8)
+	_ = uint(tblFlagIsProto - (1 << jitTblFlagIsProtoBit))
+	_ = uint((1 << jitTblFlagIsProtoBit) - tblFlagIsProto)
+	_ = uint(jitSliceHeaderSize - 24)
+	_ = uint(24 - jitSliceHeaderSize)
+	_ = uint(-(jitCtxSize % 8))
+	_ = uint(-(jitCFSize % 8))
 )
