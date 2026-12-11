@@ -256,7 +256,7 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 
 func (s *State) nativeUpvalCount(fn Value) int {
 	if fn.IsStaticNative() {
-		nf := lookupStaticNative(fn.staticNativeIdx())
+		nf := s.natives.entries[fn.staticNativeIdx()]
 		if nf == nil {
 			return 0
 		}
@@ -313,7 +313,7 @@ func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
 		s.immUpvalTokens[sidx] = ids
 	}
 	if ids[idx] == 0 {
-		ids[idx] = globalUpvalTokenID.Add(1)
+		ids[idx] = s.newUpvalTokenID()
 	}
 	return ids[idx], nil
 }

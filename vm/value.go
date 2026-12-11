@@ -3,11 +3,8 @@ package vm
 import (
 	"fmt"
 	"math"
-	"reflect"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
@@ -26,7 +23,7 @@ import (
 //	4:    True        (bits == 0) -> IsBool:  tag-3 <= 1
 //	5:    LightUD     (bits == opaque pointer address, 0 for nil light userdata)
 //	6:    TokenLightUD(bits == non-owning debug.upvalueid token)
-//	7:    StaticNative(bits == 1-based index into process-wide immutable staticNatives table)
+//	7:    StaticNative(bits == 1-based index into the owning State native registry)
 //	8:    FrozenString(bits == arena.ObjRef in process-wide read-only stdTemplate.strArena)
 //	--- Per-State Arena GC-managed ObjRefs (tag >= tagFirstGC && tag <= tagLastGC) ---
 //	9:    String      (bits == arena.ObjRef in State.arena, gcKindShortStr / gcKindLongStr)
@@ -82,97 +79,8 @@ const (
 	gcKindProto    uint8 = 10
 )
 
-type staticNativeKey struct {
-	name      string
-	fnPC      uintptr
-	fastFnPC  uintptr
-	intrinsic uint8
-	numUpvals uint8
-}
-
-func makeStaticNativeKey(nf *NativeFunc) (staticNativeKey, bool) {
-	if nf == nil || nf.Collectable || len(nf.upvals) != 0 {
-		return staticNativeKey{}, false
-	}
-	var fnPC, fastPC uintptr
-	if nf.Fn != nil {
-		fnPC = reflect.ValueOf(nf.Fn).Pointer()
-	}
-	if nf.FastFn != nil {
-		fastPC = reflect.ValueOf(nf.FastFn).Pointer()
-	}
-	return staticNativeKey{
-		name:      nf.Name,
-		fnPC:      fnPC,
-		fastFnPC:  fastPC,
-		intrinsic: nf.Intrinsic,
-		numUpvals: nf.NumUpvals,
-	}, true
-}
-
-// Process-wide immutable registry of non-collectable stdlib builtins (1-based index).
-// Backed by an atomic copy-on-write slice snapshot so concurrent lookupStaticNative calls
-// are lock-free and race-free while deduplicating identical stdlib builtin descriptors.
-var (
-	staticNativeMu    sync.Mutex
-	staticNatives     atomic.Pointer[[]*NativeFunc]
-	staticNativeBy    = map[*NativeFunc]uint32{}
-	staticNativeByKey = map[staticNativeKey]uint32{}
-	staticMathSqrtIdx atomic.Uint32
-	staticMathAbsIdx  atomic.Uint32
-)
-
-func init() {
-	initSlice := []*NativeFunc{nil} // index 0 is unused sentinel
-	staticNatives.Store(&initSlice)
-}
-
-func registerStaticNative(nf *NativeFunc) uint32 {
-	if nf == nil {
-		return 0
-	}
-	staticNativeMu.Lock()
-	defer staticNativeMu.Unlock()
-	if idx, ok := staticNativeBy[nf]; ok {
-		return idx
-	}
-	key, hasKey := makeStaticNativeKey(nf)
-	if hasKey {
-		if idx, ok := staticNativeByKey[key]; ok {
-			return idx
-		}
-	}
-	cur := *staticNatives.Load()
-	idx := uint32(len(cur))
-	next := make([]*NativeFunc, len(cur)+1)
-	copy(next, cur)
-	next[idx] = nf
-	staticNatives.Store(&next)
-	staticNativeBy[nf] = idx
-	if hasKey {
-		staticNativeByKey[key] = idx
-	}
-	switch nf.Intrinsic {
-	case intrMathSqrt:
-		staticMathSqrtIdx.CompareAndSwap(0, idx)
-	case intrMathAbs:
-		staticMathAbsIdx.CompareAndSwap(0, idx)
-	}
-	return idx
-}
-
 func staticNativeValue(idx uint32) Value {
 	return Value{bits: uint64(idx), tag: tagStaticNative}
-}
-
-func lookupStaticNative(idx uint32) *NativeFunc {
-	if p := staticNatives.Load(); p != nil {
-		list := *p
-		if int(idx) < len(list) {
-			return list[idx]
-		}
-	}
-	return nil
 }
 
 // Userdata is a 48-byte noscan Lua full userdata stored inside State.arena.
@@ -815,7 +723,7 @@ func (s *State) valueAddr(v Value) uintptr {
 	case tagLightUD, tagTokenLightUD:
 		return uintptr(v.bits)
 	case tagStaticNative:
-		return uintptr(unsafe.Pointer(lookupStaticNative(v.staticNativeIdx())))
+		return uintptr(unsafe.Pointer(s.natives.entries[v.staticNativeIdx()]))
 	case tagFrozenString:
 		if s.intern.frozenArena != nil {
 			return uintptr(s.intern.frozenArena.PtrFast(v.Ref()))

@@ -572,7 +572,7 @@ func (s *State) initBaseLib() {
 	s.registerFunc(env, "collectgarbage", intrNone, nativeCollectGarbage)
 
 	s.builtinNext = s.registerFunc(env, "next", intrNext, nativeNext)
-	s.builtinIPairsIter = lookupStaticNative(registerStaticNative(&NativeFunc{Name: "ipairs_iter", Fn: nativeIPairsIter, Intrinsic: intrIPairsIter}))
+	s.builtinIPairsIter = s.asNative(s.allocStaticNative(&NativeFunc{Name: "ipairs_iter", Fn: nativeIPairsIter, Intrinsic: intrIPairsIter}))
 	s.registerFunc(env, "pairs", intrPairs, nativePairs)
 	s.registerFunc(env, "ipairs", intrNone, nativeIPairs)
 
@@ -739,8 +739,8 @@ func (s *State) initUTF8Lib() *Table {
 	s.registerFunc(utf8Tbl, "len", intrNone, nativeUTF8Len)
 	s.registerFunc(utf8Tbl, "codes", intrNone, nativeUTF8Codes)
 	s.registerFunc(utf8Tbl, "offset", intrNone, nativeUTF8Offset)
-	registerStaticNative(utf8CodesStrictIter)
-	registerStaticNative(utf8CodesLaxIter)
+	s.allocStaticNative(utf8CodesStrictIter)
+	s.allocStaticNative(utf8CodesLaxIter)
 	return utf8Tbl
 }
 
