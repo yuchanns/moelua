@@ -25,17 +25,15 @@ const (
 	// PageShift and PageSize define the fixed 64 KiB noscan arena slab page size.
 	PageShift = 16
 	PageSize  = 1 << PageShift
-	pageShift = PageShift
+
 	// AlignShift and Align define the 8-byte alignment guaranteed for every arena allocation.
 	AlignShift = 3
-	alignShift = AlignShift
 	Align      = 1 << AlignShift
+
 	// WordBits and WordMask define the within-page 8-byte word offset encoding in ObjRef.
 	WordBits  = PageShift - AlignShift // 13 bits (8192 words per 64 KiB page)
-	wordBits  = WordBits
 	pageWords = 1 << WordBits
 	WordMask  = pageWords - 1
-	wordMask  = WordMask
 	maxPageID = (1 << (LargeBit - WordBits)) - 1 // 262,143 pages (~16 GiB)
 
 	// LargeClass marks a GCHeader belonging to a dedicated large []byte span.
@@ -49,11 +47,11 @@ func (r ObjRef) IsNull() bool { return r == NullRef }
 func (r ObjRef) IsLarge() bool { return r&largeFlag != 0 }
 
 func makePageRef(pid uint32, wordOff uint16) ObjRef {
-	return ObjRef((pid << wordBits) | uint32(wordOff))
+	return ObjRef((pid << WordBits) | uint32(wordOff))
 }
 
 func splitPageRef(r ObjRef) (pid uint32, wordOff uint16) {
-	return uint32(r >> wordBits), uint16(r & wordMask)
+	return uint32(r >> WordBits), uint16(r & WordMask)
 }
 
 func makeLargeRef(idx uint32) ObjRef {

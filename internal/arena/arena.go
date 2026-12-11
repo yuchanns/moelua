@@ -41,12 +41,12 @@ func init() {
 		if sz < 16 || sz%Align != 0 {
 			panic("arena: invalid size class alignment")
 		}
-		classWords[i] = uint16(sz >> alignShift)
+		classWords[i] = uint16(sz >> AlignShift)
 		classSlotsPerPg[i] = uint16(PageSize / sz)
 	}
 	cls := 0
 	for w := 0; w < len(smallSizeToClass); w++ {
-		req := uint32(w << alignShift)
+		req := uint32(w << AlignShift)
 		if req == 0 {
 			req = 16
 		}
@@ -64,7 +64,7 @@ func SizeClassFor(size int) (uint8, int) {
 		if size <= 16 {
 			return 0, int(classSizes[0])
 		}
-		cls := smallSizeToClass[(size+Align-1)>>alignShift]
+		cls := smallSizeToClass[(size+Align-1)>>AlignShift]
 		return cls, int(classSizes[cls])
 	}
 	if size > MaxSmallSize {
@@ -331,7 +331,7 @@ func (a *Arena) allocSmall(cls uint8, need int) (ObjRef, error) {
 	if meta.freeHead != NullRef {
 		ref = meta.freeHead
 		_, wordOff = splitPageRef(ref)
-		byteOff := int(wordOff) << alignShift
+		byteOff := int(wordOff) << AlignShift
 		meta.freeHead = ObjRef(binary.LittleEndian.Uint32(page[byteOff : byteOff+4]))
 	} else {
 		wordOff = meta.bumpOff
@@ -383,7 +383,7 @@ func (a *Arena) allocPage(cls uint8) (uint32, error) {
 	bitWords := (slots + 63) >> 6
 	pm := pageMeta{
 		liveBits: make([]uint64, bitWords),
-		capWords: uint16(len(buf) >> alignShift),
+		capWords: uint16(len(buf) >> AlignShift),
 		class:    cls,
 		active:   true,
 	}
@@ -507,7 +507,7 @@ func (a *Arena) Free(ref ObjRef) {
 	}
 
 	page := a.pages[pid]
-	byteOff := int(wordOff) << alignShift
+	byteOff := int(wordOff) << AlignShift
 	binary.LittleEndian.PutUint32(page[byteOff:byteOff+4], uint32(meta.freeHead))
 	meta.freeHead = ref
 	if !meta.inAvail {
@@ -560,7 +560,7 @@ func (a *Arena) slotBytes(ref ObjRef) []byte {
 		return a.largeSpans[largeRefIndex(ref)]
 	}
 	pid, wordOff := splitPageRef(ref)
-	byteOff := int(wordOff) << alignShift
+	byteOff := int(wordOff) << AlignShift
 	sz := int(classSizes[a.pageMeta[pid].class])
 	return a.pages[pid][byteOff : byteOff+sz]
 }
@@ -586,7 +586,7 @@ func (a *Arena) Bytes(ref ObjRef, n int) []byte {
 	if pid == 0 || int(pid) >= len(a.pages) || !a.pageMeta[pid].active {
 		panic("arena: invalid slab Bytes ref")
 	}
-	byteOff := int(wordOff) << alignShift
+	byteOff := int(wordOff) << AlignShift
 	if n > int(classSizes[a.pageMeta[pid].class]) || byteOff+n > len(a.pages[pid]) {
 		panic("arena: Bytes length exceeds slot size")
 	}
@@ -611,7 +611,7 @@ func (a *Arena) Ptr(ref ObjRef) unsafe.Pointer {
 	if pid == 0 || int(pid) >= len(a.pages) || !a.pageMeta[pid].active {
 		panic("arena: invalid slab Ptr ref")
 	}
-	byteOff := uintptr(wordOff) << alignShift
+	byteOff := uintptr(wordOff) << AlignShift
 	return unsafe.Add(a.pagePtrs[pid], byteOff)
 }
 
@@ -632,7 +632,7 @@ func (a *Arena) LargeSpans() [][]byte {
 // PtrInPages resolves a live non-large slab ObjRef directly against a cached PagePtrs slice.
 // Caller must guarantee ref != NullRef, !ref.IsLarge(), and that ref addresses a live slab slot.
 func PtrInPages(pagePtrs []unsafe.Pointer, ref ObjRef) unsafe.Pointer {
-	return unsafe.Add(pagePtrs[ref>>wordBits], uintptr(ref&wordMask)<<alignShift)
+	return unsafe.Add(pagePtrs[ref>>WordBits], uintptr(ref&WordMask)<<AlignShift)
 }
 
 // PtrSmall resolves a live non-large slab ObjRef without large-span branching or pageMeta
@@ -642,7 +642,7 @@ func (a *Arena) PtrSmall(ref ObjRef) unsafe.Pointer {
 	if ref == NullRef {
 		return nil
 	}
-	return unsafe.Add(a.pagePtrs[ref>>wordBits], uintptr(ref&wordMask)<<alignShift)
+	return unsafe.Add(a.pagePtrs[ref>>WordBits], uintptr(ref&WordMask)<<AlignShift)
 }
 
 // PtrFast resolves any live slab or large ObjRef with minimal branching.
@@ -652,7 +652,7 @@ func (a *Arena) PtrFast(ref ObjRef) unsafe.Pointer {
 		return nil
 	}
 	if !ref.IsLarge() {
-		return unsafe.Add(a.pagePtrs[ref>>wordBits], uintptr(ref&wordMask)<<alignShift)
+		return unsafe.Add(a.pagePtrs[ref>>WordBits], uintptr(ref&WordMask)<<AlignShift)
 	}
 	return unsafe.Pointer(unsafe.SliceData(a.largeSpans[largeRefIndex(ref)]))
 }
@@ -784,7 +784,7 @@ func (a *Arena) CompactSnapshot() {
 		if !meta.active || a.pages[pid] == nil {
 			continue
 		}
-		usedBytes := int(meta.bumpOff) << alignShift
+		usedBytes := int(meta.bumpOff) << AlignShift
 		totalBytes += usedBytes
 		slots := int(meta.bumpOff / classWords[meta.class])
 		totalBitWords += (slots + 63) >> 6
@@ -812,7 +812,7 @@ func (a *Arena) CompactSnapshot() {
 		if !meta.active || a.pages[pid] == nil {
 			continue
 		}
-		usedBytes := int(meta.bumpOff) << alignShift
+		usedBytes := int(meta.bumpOff) << AlignShift
 		sub := flatSlab[byteOff : byteOff+usedBytes : byteOff+usedBytes]
 		copy(sub, a.pages[pid][:usedBytes])
 		byteOff += usedBytes
