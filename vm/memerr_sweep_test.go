@@ -285,7 +285,7 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 		// Also exercise AddSearcher under tight memory.
 		beforeLen := origSearchers.Len(s)
 		nf := &NativeFunc{Name: "custom_searcher", Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}
-		s.AddSearcher(nf)
+		_ = s.AddSearcher(nf)
 		if leaked := s.ConsumeMemErr(); leaked != nil {
 			s.Close()
 			t.Fatalf("AddSearcher delta=%d leaked mem error: %v", delta, leaked)
