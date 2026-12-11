@@ -6,8 +6,9 @@ import (
 )
 
 func (s *State) initCoroLib() *Table {
-	coro := s.newLibTable(0, 10)
-	if coro == nil {
+	coro, err := s.NewTable(0, 10)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pin := s.pinRuntime(TableValue(coro))

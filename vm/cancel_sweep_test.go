@@ -657,7 +657,7 @@ func TestNumericConcatRespectsMemLimit(t *testing.T) {
 }
 
 // TestIOPopenOOMDoesNotWaitOnLongChild verifies PR #4 Round 39 P2:
-// io.popen and tryNewFileUD OOM error paths terminate any started child before waiting,
+// io.popen and newFileUD OOM error paths terminate any started child before waiting,
 // returning promptly with "not enough memory" instead of blocking until the child finishes.
 func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 	sleepCmd := "sleep 3"
@@ -684,7 +684,7 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 		}
 	})
 
-	t.Run("tryNewFileUD_kills_started_child_before_wait", func(t *testing.T) {
+	t.Run("newFileUD_kills_started_child_before_wait", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
 		cmd := shellCommand(context.Background(), sleepCmd)
@@ -702,13 +702,13 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 
 		s.SetMemoryLimit(1)
 		start := time.Now()
-		_, err = s.tryNewFileUD(&luaFile{f: pr, cmd: cmd})
+		_, err = s.newFileUD(&luaFile{f: pr, cmd: cmd})
 		elapsed := time.Since(start)
 		if err == nil || err.Error() != "not enough memory" {
 			t.Fatalf("expected 'not enough memory', got %v", err)
 		}
 		if elapsed > time.Second {
-			t.Fatalf("tryNewFileUD OOM waited for child instead of killing it: %v", elapsed)
+			t.Fatalf("newFileUD OOM waited for child instead of killing it: %v", elapsed)
 		}
 	})
 }

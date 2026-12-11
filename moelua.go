@@ -792,7 +792,7 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 	mark := s.vm.PinTempMark()
 	defer s.vm.UnpinTemp(mark)
 	s.vm.PinTemp(vm.StringValue(key))
-	mt, err := s.vm.TryNewTable(0, 4)
+	mt, err := s.vm.NewTable(0, 4)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1224,7 +1224,7 @@ func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	raw, err := s.vm.TryNewTable(nseq, nrec)
+	raw, err := s.vm.NewTable(nseq, nrec)
 	if err != nil {
 		return nil, err
 	}

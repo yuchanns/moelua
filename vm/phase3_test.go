@@ -748,16 +748,28 @@ func TestCodexReviewRound3VMRegressions(t *testing.T) {
 	t.Run("weak_metatable_shapes_reclaimed", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		mt1 := s.NewTable(0, 1)
+		mt1, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
 		mt1.RawSetStr(s, s.intern.Intern("payload"), StringValue(s.intern.Intern("empty_tbl_mt")))
 		mt1Ref := mt1.self
-		t1 := s.NewTable(0, 0)
+		t1, err := s.NewTable(0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		s.SetMetatable(t1, mt1)
 
-		mt2 := s.NewTable(0, 1)
+		mt2, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
 		mt2.RawSetStr(s, s.intern.Intern("payload"), StringValue(s.intern.Intern("shaped_tbl_mt")))
 		mt2Ref := mt2.self
-		t2 := s.NewTable(0, 2)
+		t2, err := s.NewTable(0, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
 		t2.RawSetStr(s, s.intern.Intern("x"), IntValue(1))
 		s.SetMetatable(t2, mt2)
 		_ = t1
@@ -932,13 +944,22 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 	t.Run("weak_key_tombstone_reclaimed", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		wt := s.NewTable(0, 4)
-		mt := s.NewTable(0, 1)
+		wt, err := s.NewTable(0, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mt, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
 		mt.RawSetStr(s, s.intern.Intern("__mode"), StringValue(s.intern.Intern("k")))
 		s.SetMetatable(wt, mt)
 		s.SetGlobal("wt", TableValue(wt))
 
-		k := s.NewTable(0, 1)
+		k, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
 		k.RawSetStr(s, s.intern.Intern("tag"), StringValue(s.intern.Intern("ephemeral")))
 		kRef := k.self
 		_ = wt.RawSet(s, TableValue(k), IntValue(42))
@@ -953,18 +974,27 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 	t.Run("weak_shape_transitions_reclaimed", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		parent := s.NewTable(0, 2)
+		parent, err := s.NewTable(0, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
 		parent.RawSetStr(s, s.intern.Intern("base"), IntValue(1))
 		s.SetGlobal("parent_keep", TableValue(parent))
 		var rootChildRef, nestedChildRef arena.ObjRef
 		for i := range 20 {
-			tmp := s.NewTable(0, 2)
+			tmp, err := s.NewTable(0, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
 			k := s.intern.Intern(fmt.Sprintf("transient_root_%d", i))
 			tmp.RawSetStr(s, k, IntValue(int64(i)))
 			if i == 0 {
 				rootChildRef = tmp.shapeRef
 			}
-			tmp2 := s.NewTable(0, 2)
+			tmp2, err := s.NewTable(0, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
 			tmp2.RawSetStr(s, s.intern.Intern("base"), IntValue(1))
 			k2 := s.intern.Intern(fmt.Sprintf("transient_nested_%d", i))
 			tmp2.RawSetStr(s, k2, IntValue(int64(i)))
@@ -4050,7 +4080,10 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		for _, kind := range []string{"int", "float"} {
 			s := NewState()
 			defer s.Close()
-			tTbl := s.NewTable(100000, 0)
+			tTbl, err := s.NewTable(100000, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for i := int64(1); i <= 100000; i++ {
 				if kind == "int" {
 					tTbl.RawSetInt(s, i, IntValue(100001-i))
@@ -4694,7 +4727,10 @@ func TestCodexReviewRound21VMRegressions(t *testing.T) {
 		for _, op := range []string{"insert", "remove"} {
 			s := NewState()
 			defer s.Close()
-			tbl := s.NewTable(n, 0)
+			tbl, err := s.NewTable(n, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for i := int64(1); i <= n; i++ {
 				tbl.RawSetInt(s, i, IntValue(i))
 			}
@@ -4706,7 +4742,7 @@ func TestCodexReviewRound21VMRegressions(t *testing.T) {
 			}
 
 			s.SetInstructionLimit(2000)
-			_, err := s.Call(fn, callArgs...)
+			_, err = s.Call(fn, callArgs...)
 			if !errors.Is(err, ErrInstructionLimit) {
 				t.Fatalf("table.%s expected ErrInstructionLimit, got %v", op, err)
 			}
@@ -4717,7 +4753,10 @@ func TestCodexReviewRound21VMRegressions(t *testing.T) {
 			// Context timeout without instruction limit aborts promptly rather than shifting the full array.
 			s.SetInstructionLimit(0)
 			s.ResetInstructionCount()
-			bigTbl := s.NewTable(2_000_000, 0)
+			bigTbl, err := s.NewTable(2_000_000, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for i := int64(1); i <= 2_000_000; i++ {
 				bigTbl.RawSetInt(s, i, IntValue(i))
 			}
@@ -5113,7 +5152,10 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 
-		mt := s.NewTable(0, 1)
+		mt, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
 		native4, err := s.NewNative(&NativeFunc{
 			Name: "noop_gc",
 			Fn:   func(_ *State, _ []Value) ([]Value, error) { return nil, nil },
@@ -5126,7 +5168,10 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 
 		// First finalize 100 empty tables to establish a large toBeFnz backing array.
 		for range 100 {
-			tbl := s.NewTable(0, 0)
+			tbl, err := s.NewTable(0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
 			s.SetMetatable(tbl, mt)
 			_ = s.ConsumeMemErr()
 		}
@@ -5135,7 +5180,10 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 		// Separately finalize 8 tables containing fresh 32 KiB strings and verify Arena GC reclaims all of them.
 		var tableRefs []arena.ObjRef
 		for i := range 8 {
-			tbl := s.NewTable(0, 1)
+			tbl, err := s.NewTable(0, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
 			payload := strings.Repeat(string(byte('A'+i)), 32768)
 			ls, err := s.TryIntern(payload)
 			if err != nil {
@@ -5946,7 +5994,10 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				mt := s.NewTable(0, 1)
+				mt, err := s.NewTable(0, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
 				mt.RawSetStr(s, s.Intern("__gc"), gcFn)
 				s.SetGlobal("fin_mt", TableValue(mt))
 
@@ -5963,7 +6014,10 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 				maker, err := s.NewNative(&NativeFunc{
 					Name: "make_pair",
 					Fn: func(st *State, _ []Value) ([]Value, error) {
-						tbl := st.NewTable(0, 1)
+						tbl, err := st.NewTable(0, 1)
+						if err != nil {
+							return nil, err
+						}
 						tbl.RawSetStr(st, st.Intern("tag"), StringValue(st.Intern("alive")))
 						st.SetMetatableOf(TableValue(tbl), mt)
 						big, err := st.TryIntern(strings.Repeat("x", 128*1024))

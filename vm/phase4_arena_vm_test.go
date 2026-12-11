@@ -430,10 +430,16 @@ func TestPhase4ShapeTransitionCacheCapsWithoutOverflow(t *testing.T) {
 	// sharing the root shape; transition cache must cap cleanly instead of overflowing uint16.
 	s.collector.Stop()
 	const n = 33000
-	holder := s.NewTable(n, 0)
+	holder, err := s.NewTable(n, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.SetGlobal("HOLDER", TableValue(holder))
 	for i := range n {
-		tbl := s.NewTable(0, 0)
+		tbl, err := s.NewTable(0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		k := s.Intern(fmt.Sprintf("k%d", i))
 		tbl.RawSetStr(s, k, IntValue(int64(i+1)))
 		holder.RawSetInt(s, int64(i+1), TableValue(tbl))

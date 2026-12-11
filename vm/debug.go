@@ -90,8 +90,9 @@ func shortSrc(source string) string {
 }
 
 func (s *State) initDebugLib() *Table {
-	dbg := s.newLibTable(0, 16)
-	if dbg == nil {
+	dbg, err := s.NewTable(0, 16)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pinDbg := s.pinRuntime(TableValue(dbg))
@@ -453,7 +454,7 @@ func parseGetInfoWhat(what string, cancelFn func() error) (uint8, error) {
 }
 
 func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, ftransfer, ntransfer int64) (*Table, error) {
-	info, err := s.TryNewTable(0, 10)
+	info, err := s.NewTable(0, 10)
 	if err != nil {
 		return nil, err
 	}
@@ -618,7 +619,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 		}
 	}
 
-	info, err := s.TryNewTable(0, 12)
+	info, err := s.NewTable(0, 12)
 	if err != nil {
 		return nil, err
 	}
@@ -704,7 +705,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			info.RawSetStr(s, s.intern.Intern("func"), fn)
 		}
 		if flags&infoFlagActL != 0 {
-			al, err := s.TryNewTable(0, 16)
+			al, err := s.NewTable(0, 16)
 			if err != nil {
 				return nil, err
 			}

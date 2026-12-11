@@ -119,7 +119,10 @@ func TestAuditP0_JIT_OpGuardShape_GCInvalidation(t *testing.T) {
 				break
 			}
 		}
-		va := s.NewTable(1, 0)
+		va, err := s.NewTable(1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		va.RawSetInt(s, 1, victimVal)
 		if _, err := s.Call(auditGlobal(s, "bump_f6"), TableValue(va), IntValue(1)); err != nil {
 			t.Fatal(err)

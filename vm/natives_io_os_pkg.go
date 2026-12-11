@@ -947,15 +947,17 @@ func nativeDoFile(s *State, args []Value) ([]Value, error) {
 // --- io library ---
 
 func (s *State) initIOLib() *Table {
-	fileMT := s.newLibTable(0, 12)
-	if fileMT == nil {
+	fileMT, err := s.NewTable(0, 12)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pinMT := s.pinRuntime(TableValue(fileMT))
 	defer s.unpinRuntime(pinMT)
 
-	fileMethods := s.newLibTable(0, 10)
-	if fileMethods == nil {
+	fileMethods, err := s.NewTable(0, 10)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pinMethods := s.pinRuntime(TableValue(fileMethods))
@@ -987,13 +989,28 @@ func (s *State) initIOLib() *Table {
 	s.fileMetaRef = fileMT.self
 	fileMT.markProto(s)
 
-	stdinUD := s.newFileUD(&luaFile{f: os.Stdin, isStd: true})
+	stdinUD, err := s.newFileUD(&luaFile{f: os.Stdin, isStd: true})
+	if err != nil {
+		s.fileMetaRef = prevFileMeta
+		s.memExceeded = true
+		return nil
+	}
 	pinIn := s.pinRuntime(stdinUD)
 	defer s.unpinRuntime(pinIn)
-	stdoutUD := s.newFileUD(&luaFile{f: os.Stdout, isStd: true})
+	stdoutUD, err := s.newFileUD(&luaFile{f: os.Stdout, isStd: true})
+	if err != nil {
+		s.fileMetaRef = prevFileMeta
+		s.memExceeded = true
+		return nil
+	}
 	pinOut := s.pinRuntime(stdoutUD)
 	defer s.unpinRuntime(pinOut)
-	stderrUD := s.newFileUD(&luaFile{f: os.Stderr, isStd: true})
+	stderrUD, err := s.newFileUD(&luaFile{f: os.Stderr, isStd: true})
+	if err != nil {
+		s.fileMetaRef = prevFileMeta
+		s.memExceeded = true
+		return nil
+	}
 	pinErr := s.pinRuntime(stderrUD)
 	defer s.unpinRuntime(pinErr)
 	if s.memExceeded {
@@ -1001,8 +1018,9 @@ func (s *State) initIOLib() *Table {
 		return nil
 	}
 
-	ioTbl := s.newLibTable(0, 16)
-	if ioTbl == nil {
+	ioTbl, err := s.NewTable(0, 16)
+	if err != nil {
+		s.memExceeded = true
 		s.fileMetaRef = prevFileMeta
 		return nil
 	}
@@ -1066,15 +1084,7 @@ func (s *State) allocFileUD(lf *luaFile) (Value, error) {
 	return UserdataValue(u), nil
 }
 
-func (s *State) newFileUD(lf *luaFile) Value {
-	v, err := s.allocFileUD(lf)
-	if err != nil {
-		panic(err)
-	}
-	return v
-}
-
-func (s *State) tryNewFileUD(lf *luaFile) (Value, error) {
+func (s *State) newFileUD(lf *luaFile) (Value, error) {
 	closeFailed := func() {
 		if !lf.isStd {
 			if lf.f != nil {
@@ -1262,7 +1272,7 @@ func nativeIOOpen(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return ioFail(s, err)
 	}
-	ud, err := s.tryNewFileUD(lf)
+	ud, err := s.newFileUD(lf)
 	if err != nil {
 		return nil, err
 	}
@@ -1286,7 +1296,7 @@ func nativeIOInput(s *State, args []Value) ([]Value, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cannot open file '%s' (%v)", fname, err)
 		}
-		ud, err := s.tryNewFileUD(lf)
+		ud, err := s.newFileUD(lf)
 		if err != nil {
 			return nil, err
 		}
@@ -1314,7 +1324,7 @@ func nativeIOOutput(s *State, args []Value) ([]Value, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cannot open file '%s' (%v)", fname, err)
 		}
-		ud, err := s.tryNewFileUD(lf)
+		ud, err := s.newFileUD(lf)
 		if err != nil {
 			return nil, err
 		}
@@ -1372,7 +1382,7 @@ func nativeIOTmpfile(s *State, _ []Value) ([]Value, error) {
 		bufMode:    bufModeFull,
 		removePath: remPath,
 	}
-	ud, err := s.tryNewFileUD(lf)
+	ud, err := s.newFileUD(lf)
 	if err != nil {
 		return nil, err
 	}
@@ -1509,9 +1519,9 @@ func nativeIOPopen(s *State, args []Value) ([]Value, error) {
 		_ = pw.Close()
 		f = pr
 	}
-	ud, err := s.tryNewFileUD(&luaFile{f: f, cmd: cmd})
+	ud, err := s.newFileUD(&luaFile{f: f, cmd: cmd})
 	if err != nil {
-		// tryNewFileUD already closed f and terminated+reaped cmd on allocation error.
+		// newFileUD already closed f and terminated+reaped cmd on allocation error.
 		return nil, err
 	}
 	return []Value{ud}, nil
@@ -2566,7 +2576,7 @@ func nativeIOLines(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot open file '%s' (%v)", s.FormatValue(args[0]), err)
 	}
-	ud, err := s.tryNewFileUD(lf)
+	ud, err := s.newFileUD(lf)
 	if err != nil {
 		return nil, err
 	}
@@ -2583,8 +2593,9 @@ func nativeIOLines(s *State, args []Value) ([]Value, error) {
 // --- os library ---
 
 func (s *State) initOSLib() *Table {
-	osTbl := s.newLibTable(0, 12)
-	if osTbl == nil {
+	osTbl, err := s.NewTable(0, 12)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pin := s.pinRuntime(TableValue(osTbl))
@@ -2847,7 +2858,7 @@ func nativeOSDate(s *State, args []Value) ([]Value, error) {
 		fmtStr = fmtStr[1:]
 	}
 	if fmtStr == "*t" {
-		tbl, err := s.TryNewTable(0, 10)
+		tbl, err := s.NewTable(0, 10)
 		if err != nil {
 			return nil, err
 		}

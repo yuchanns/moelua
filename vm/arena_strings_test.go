@@ -201,7 +201,10 @@ func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tbl := s.NewTable(0, 2)
+		tbl, err := s.NewTable(0, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
 		tbl.RawSetStr(s, s.Intern("payload"), ud)
 		if v, err := s.Call1(idFn, vm.TableValue(tbl)); err != nil || v.Int() != 1 {
 			t.Fatalf("Call1(idFn) failed: %v %v", v, err)

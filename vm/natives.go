@@ -1128,7 +1128,10 @@ func nativeTableCreate(s *State, args []Value) ([]Value, error) {
 	if err := s.checkMem(checkBytes); err != nil {
 		return nil, err
 	}
-	t := s.NewTable(int(nseq), int(nrec))
+	t, err := s.NewTable(int(nseq), int(nrec))
+	if err != nil {
+		return nil, err
+	}
 	if t == nil {
 		return nil, s.memError()
 	}
@@ -1714,7 +1717,10 @@ func nativeTablePack(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	cancelFn := s.nativeCancelFunc()
-	t := s.NewTable(len(args), 1)
+	t, err := s.NewTable(len(args), 1)
+	if err != nil {
+		return nil, err
+	}
 	for i, a := range args {
 		if cancelFn != nil && ((i+1)&1023) == 0 {
 			if err := cancelFn(); err != nil {

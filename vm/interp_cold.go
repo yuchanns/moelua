@@ -2517,7 +2517,7 @@ func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 			}
 		} else {
 			cnt = uint64(initV) - uint64(lim)
-			cnt /= uint64(-(step+1)) + 1
+			cnt /= uint64(-(step + 1)) + 1
 		}
 		regs[a].SetInt(int64(cnt))
 		regs[a+1].SetInt(step)
@@ -2665,12 +2665,12 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		if err := s.checkMem(estBytes); err != nil {
 			return coldContinue, pc, err
 		}
-		t := s.NewTable(nseq, nrec)
-		if err := s.ConsumeMemErr(); err != nil {
+		t, err := s.NewTable(nseq, nrec)
+		if err != nil {
 			return coldContinue, pc, err
 		}
-		if t == nil {
-			return coldContinue, pc, s.memError()
+		if err := s.ConsumeMemErr(); err != nil {
+			return coldContinue, pc, err
 		}
 		regs[a] = TableValue(t)
 		s.recordNewTableAlloc(estBytes, ev.base+int(a)+1)
@@ -3848,12 +3848,12 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			if err := s.checkPreallocMem(tablePreallocBytes(int64(nextra), 1)); err != nil {
 				return coldContinue, pc, err
 			}
-			vt := s.NewTable(nextra, 1)
-			if err := s.ConsumeMemErr(); err != nil {
+			vt, err := s.NewTable(nextra, 1)
+			if err != nil {
 				return coldContinue, pc, err
 			}
-			if vt == nil {
-				return coldContinue, pc, s.memError()
+			if err := s.ConsumeMemErr(); err != nil {
+				return coldContinue, pc, err
 			}
 			cancelFn := s.nativeCancelFunc()
 			for i := 0; i < nextra; i++ {

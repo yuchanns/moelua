@@ -161,18 +161,6 @@ func (s *State) unpinRuntime(id int) {
 	}
 }
 
-func (s *State) newLibTable(nseq, nrec int) *Table {
-	if s.memLimit > 0 {
-		t, err := s.TryNewTable(nseq, nrec)
-		if err != nil {
-			s.memExceeded = true
-			return nil
-		}
-		return t
-	}
-	return s.NewTable(nseq, nrec)
-}
-
 func (s *State) openStdTableLib(bit LibMask, name string, initFn func() *Table) bool {
 	if s.memExceeded {
 		return false
@@ -461,8 +449,9 @@ func (s *State) LoadedTable() *Table {
 	if v := reg.RawGetStr(s, key); v.IsTable() {
 		return s.asTable(v)
 	}
-	t := s.newLibTable(0, 16)
-	if t == nil {
+	t, err := s.NewTable(0, 16)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pin := s.pinRuntime(TableValue(t))
@@ -579,8 +568,9 @@ func (s *State) initBaseFileLib() {
 }
 
 func (s *State) initMathLib() *Table {
-	mathTbl := s.newLibTable(0, 32)
-	if mathTbl == nil {
+	mathTbl, err := s.NewTable(0, 32)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pin := s.pinRuntime(TableValue(mathTbl))
@@ -618,8 +608,9 @@ func (s *State) initMathLib() *Table {
 }
 
 func (s *State) initTableLib() *Table {
-	tableTbl := s.newLibTable(0, 12)
-	if tableTbl == nil {
+	tableTbl, err := s.NewTable(0, 12)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pin := s.pinRuntime(TableValue(tableTbl))
@@ -636,8 +627,9 @@ func (s *State) initTableLib() *Table {
 }
 
 func (s *State) initStringLib() *Table {
-	strTbl := s.newLibTable(0, 20)
-	if strTbl == nil {
+	strTbl, err := s.NewTable(0, 20)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pinStr := s.pinRuntime(TableValue(strTbl))
@@ -664,8 +656,9 @@ func (s *State) initStringLib() *Table {
 		return nil
 	}
 
-	strMeta := s.newLibTable(0, 12)
-	if strMeta == nil {
+	strMeta, err := s.NewTable(0, 12)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pinMeta := s.pinRuntime(TableValue(strMeta))
@@ -684,8 +677,9 @@ func (s *State) initStringLib() *Table {
 }
 
 func (s *State) initUTF8Lib() *Table {
-	utf8Tbl := s.newLibTable(0, 8)
-	if utf8Tbl == nil {
+	utf8Tbl, err := s.NewTable(0, 8)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pin := s.pinRuntime(TableValue(utf8Tbl))
@@ -707,8 +701,10 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 	if lv := reg.RawGetStr(s, s.intern.Intern("_LOADED")); lv.IsTable() {
 		loaded = s.asTable(lv)
 	} else {
-		loaded = s.newLibTable(0, 16)
-		if loaded == nil {
+		var err error
+		loaded, err = s.NewTable(0, 16)
+		if err != nil {
+			s.memExceeded = true
 			return nil
 		}
 	}
@@ -718,8 +714,10 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 	if pv := reg.RawGetStr(s, s.intern.Intern("_PRELOAD")); pv.IsTable() {
 		preload = s.asTable(pv)
 	} else {
-		preload = s.newLibTable(0, 8)
-		if preload == nil {
+		var err error
+		preload, err = s.NewTable(0, 8)
+		if err != nil {
+			s.memExceeded = true
 			return nil
 		}
 	}
@@ -729,8 +727,10 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 	// Preserve existing package table if upgrading from LibPackageSafe -> LibPackage.
 	pkg := s.pkgTbl()
 	if pkg == nil {
-		pkg = s.newLibTable(0, 10)
-		if pkg == nil {
+		var err error
+		pkg, err = s.NewTable(0, 10)
+		if err != nil {
+			s.memExceeded = true
 			return nil
 		}
 	}
@@ -769,8 +769,10 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 	if sv := pkg.RawGetStr(s, s.intern.Intern("searchers")); sv.IsTable() {
 		searchers = s.asTable(sv)
 	} else {
-		searchers = s.newLibTable(4, 0)
-		if searchers == nil {
+		var err error
+		searchers, err = s.NewTable(4, 0)
+		if err != nil {
+			s.memExceeded = true
 			return nil
 		}
 		pinSearchers := s.pinRuntime(TableValue(searchers))

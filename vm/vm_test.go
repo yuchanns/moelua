@@ -329,7 +329,7 @@ func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 				st.SetGlobal("G", vm.NilValue())
 				st.SetGlobal("C", vm.NilValue())
 				// Allocate a fresh table reachable only via the returned slice and weak W.k.
-				tbl, err := st.TryNewTable(8, 0)
+				tbl, err := st.NewTable(8, 0)
 				if err != nil {
 					return nil, err
 				}
@@ -1525,7 +1525,10 @@ func TestLargeStringCopyCancelAndBudget(t *testing.T) {
 		s := vm.NewState()
 		defer s.Close()
 		tblConcat := s.AsTable(s.GetGlobal("table")).RawGetStr(s, s.Intern("concat"))
-		arr := s.NewTable(1, 0)
+		arr, err := s.NewTable(1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		arr.RawSetInt(s, 1, vm.StringValue(s.Intern(bigStr)))
 
 		s.SetInstructionLimit(100)
@@ -1539,7 +1542,10 @@ func TestLargeStringCopyCancelAndBudget(t *testing.T) {
 		s2 := vm.NewState()
 		defer s2.Close()
 		tblConcat2 := s2.AsTable(s2.GetGlobal("table")).RawGetStr(s2, s2.Intern("concat"))
-		arr2 := s2.NewTable(1, 0)
+		arr2, err := s2.NewTable(1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		arr2.RawSetInt(s2, 1, vm.StringValue(s2.Intern(bigStr)))
 		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 		defer cancel()
@@ -1961,7 +1967,10 @@ return w.oldLoaded == nil, w.oldPreload == nil, w.mod == nil, w.pre == nil, #fin
 
 	// Also retain a Go weak reference to a host payload stored in original package.loaded
 	// via userdata (GoRefs) plus an Arena liveness canary to confirm both Arena GC and Go GC reclaim it.
-	goMod := s.NewTable(0, 2)
+	goMod, err := s.NewTable(0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
 	goMod.RawSetStr(s, s.Intern("buf"), vm.StringValue(s.Intern(strings.Repeat("z", 1024*1024))))
 	hostBuf := make([]byte, 64*1024)
 	wpMod := weak.Make(&hostBuf[0])
@@ -2250,7 +2259,10 @@ print("dofile_ok")
 	s2 := vm.NewState()
 	defer s2.Close()
 	s2.SetGlobal("marker", vm.IntValue(7))
-	envTbl := s2.NewTable(0, 1)
+	envTbl, err := s2.NewTable(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	envTbl.RawSetStr(s2, s2.Intern("marker"), vm.IntValue(99))
 	dofileFn := s2.GetGlobal("dofile")
 	res, err := s2.Call(dofileFn, vm.StringValue(s2.Intern(path)), vm.StringValue(s2.Intern("b")), vm.TableValue(envTbl))
@@ -2673,7 +2685,10 @@ func TestRequireDiagnosticsAndStringFormatErrorsCancelAndBudget(t *testing.T) {
 		defer s.Close()
 		bigVal := vm.StringValue(s.Intern(bigDiag))
 		pkgTbl := s.AsTable(s.GetGlobal("package"))
-		searchers := s.NewTable(1, 0)
+		searchers, err := s.NewTable(1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		native5, err := s.NewNative(&vm.NativeFunc{
 			Name: "big_diag_searcher",
 			Fn: func(*vm.State, []vm.Value) ([]vm.Value, error) {
@@ -2688,7 +2703,7 @@ func TestRequireDiagnosticsAndStringFormatErrorsCancelAndBudget(t *testing.T) {
 
 		reqFn := s.GetGlobal("require")
 		s.SetInstructionLimit(100)
-		_, err := s.Call(reqFn, vm.StringValue(s.Intern("missing_mod")))
+		_, err = s.Call(reqFn, vm.StringValue(s.Intern("missing_mod")))
 		if !errors.Is(err, vm.ErrInstructionLimit) {
 			t.Fatalf("require(64-chunk diag) expected ErrInstructionLimit, got %v", err)
 		}
@@ -2702,7 +2717,10 @@ func TestRequireDiagnosticsAndStringFormatErrorsCancelAndBudget(t *testing.T) {
 		defer s.Close()
 		bigVal := vm.StringValue(s.Intern(bigDiag))
 		pkgTbl := s.AsTable(s.GetGlobal("package"))
-		searchers := s.NewTable(1, 0)
+		searchers, err := s.NewTable(1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		native6, err := s.NewNative(&vm.NativeFunc{
 			Name: "big_diag_searcher",
 			Fn: func(*vm.State, []vm.Value) ([]vm.Value, error) {
@@ -2719,7 +2737,7 @@ func TestRequireDiagnosticsAndStringFormatErrorsCancelAndBudget(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		s.SetContext(ctx)
-		_, err := s.Call(reqFn, vm.StringValue(s.Intern("missing_mod")))
+		_, err = s.Call(reqFn, vm.StringValue(s.Intern("missing_mod")))
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("require(64-chunk diag) expected context.Canceled, got %v", err)
 		}
@@ -2729,7 +2747,10 @@ func TestRequireDiagnosticsAndStringFormatErrorsCancelAndBudget(t *testing.T) {
 		s := vm.NewState()
 		defer s.Close()
 		pkgTbl := s.AsTable(s.GetGlobal("package"))
-		searchers := s.NewTable(2, 0)
+		searchers, err := s.NewTable(2, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		native7, err := s.NewNative(&vm.NativeFunc{
 			Name: "s1",
 			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
@@ -2753,7 +2774,7 @@ func TestRequireDiagnosticsAndStringFormatErrorsCancelAndBudget(t *testing.T) {
 		pkgTbl.RawSetStr(s, s.Intern("searchers"), vm.TableValue(searchers))
 
 		reqFn := s.GetGlobal("require")
-		_, err := s.Call(reqFn, vm.StringValue(s.Intern("demo")))
+		_, err = s.Call(reqFn, vm.StringValue(s.Intern("demo")))
 		want := "module 'demo' not found:\n\tno foo\n\tno bar"
 		if err == nil || err.Error() != want {
 			t.Fatalf("require not-found message = %v, want %q", err, want)
@@ -2777,12 +2798,18 @@ func TestRequireDiagnosticsAndStringFormatErrorsCancelAndBudget(t *testing.T) {
 	t.Run("tostring_big_name_limit", func(t *testing.T) {
 		s := vm.NewState()
 		defer s.Close()
-		tbl := s.NewTable(0, 0)
-		mt := s.NewTable(0, 1)
+		tbl, err := s.NewTable(0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mt, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
 		mt.RawSetStr(s, s.Intern("__name"), vm.StringValue(s.Intern(bigDiag)))
 		s.SetMetatable(tbl, mt)
 		s.SetInstructionLimit(100)
-		_, err := s.Call(s.GetGlobal("tostring"), vm.TableValue(tbl))
+		_, err = s.Call(s.GetGlobal("tostring"), vm.TableValue(tbl))
 		if !errors.Is(err, vm.ErrInstructionLimit) {
 			t.Fatalf("tostring(big __name) expected ErrInstructionLimit, got %v", err)
 		}
@@ -2907,7 +2934,10 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 			}
 
 			// Also verify Go State.LoadChunk / GlobalEnv / GetGlobal / GetGlobalMM observe registry[2] replacement.
-			alt := s.NewTable(0, 1)
+			alt, err := s.NewTable(0, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
 			alt.RawSetStr(s, s.Intern("marker"), vm.IntValue(123))
 			s.Registry().RawSetInt(s, 2, vm.TableValue(alt))
 			if s.GlobalEnv() != alt {

@@ -13,7 +13,10 @@ func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
 	// verify exact insertion order, mid-iteration deletions, mixed array+shape+hash,
 	// and invalid key error parity with Lua 5.5.1.
 	for _, nProps := range []int{1, 4, 8, 9, 24, 64} {
-		tbl := s.NewTable(2, nProps)
+		tbl, err := s.NewTable(2, nProps)
+		if err != nil {
+			t.Fatal(err)
+		}
 		tbl.RawSetInt(s, 1, IntValue(101))
 		tbl.RawSetInt(s, 2, IntValue(202))
 
@@ -104,7 +107,10 @@ func TestTableNextShapeZeroAllocs(t *testing.T) {
 	s := NewState()
 	defer s.Close()
 
-	tbl := s.NewTable(0, 32)
+	tbl, err := s.NewTable(0, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := range 32 {
 		tbl.RawSetStr(s, s.Intern(fmt.Sprintf("prop_%02d", i)), IntValue(int64(i)))
 	}
@@ -147,7 +153,10 @@ func BenchmarkTableNextShape(b *testing.B) {
 			s := NewState()
 			defer s.Close()
 
-			tbl := s.NewTable(0, nProps)
+			tbl, err := s.NewTable(0, nProps)
+			if err != nil {
+				b.Fatal(err)
+			}
 			for i := range nProps {
 				tbl.RawSetStr(s, s.Intern(fmt.Sprintf("field_%02d", i)), IntValue(int64(i)))
 			}

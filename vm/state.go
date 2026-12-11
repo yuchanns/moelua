@@ -1194,8 +1194,9 @@ func (s *State) PreloadTable() *Table {
 	if v := reg.RawGetStr(s, key); v.IsTable() {
 		return s.asTable(v)
 	}
-	t := s.newLibTable(0, 4)
-	if t == nil {
+	t, err := s.NewTable(0, 4)
+	if err != nil {
+		s.memExceeded = true
 		return nil
 	}
 	pin := s.pinRuntime(TableValue(t))
