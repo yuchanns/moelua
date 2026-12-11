@@ -170,20 +170,36 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		proto.RawSetStr(s, s.intern.Intern("v"), IntValue(7))
-		s.GlobalEnv().RawSetStr(s, s.intern.Intern("PROTO"), TableValue(proto))
+		str1, err := s.intern.Intern("v")
+		if err != nil {
+			t.Fatal(err)
+		}
+		proto.RawSetStr(s, str1, IntValue(7))
+		str2, err := s.intern.Intern("PROTO")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.GlobalEnv().RawSetStr(s, str2, TableValue(proto))
 
 		mt, err := s.NewTable(0, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		mt.RawSetStr(s, s.intern.Intern("__index"), TableValue(proto))
+		str3, err := s.intern.Intern("__index")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mt.RawSetStr(s, str3, TableValue(proto))
 		mtRef := mt.self
 		obj, err := s.NewTable(0, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj.RawSetStr(s, s.intern.Intern("x"), IntValue(1))
+		str4, err := s.intern.Intern("x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj.RawSetStr(s, str4, IntValue(1))
 		s.SetMetatable(obj, mt)
 		mt = nil
 		obj = nil

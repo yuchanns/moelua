@@ -161,16 +161,28 @@ func (s *State) takeYieldVals(co *Thread) []Value {
 func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 	s.lastResumeErrIsMem = false
 	if co == s.cur() || co.closing {
-		return false, []Value{StringValue(s.intern.Intern("cannot resume non-suspended coroutine"))}, nil
+		str1, err := s.intern.Intern("cannot resume non-suspended coroutine")
+		if err != nil {
+			return false, nil, err
+		}
+		return false, []Value{StringValue(str1)}, nil
 	}
 	if co.status == ThreadDead {
-		return false, []Value{StringValue(s.intern.Intern("cannot resume dead coroutine"))}, nil
+		str2, err := s.intern.Intern("cannot resume dead coroutine")
+		if err != nil {
+			return false, nil, err
+		}
+		return false, []Value{StringValue(str2)}, nil
 	}
 	if co.status == ThreadNormal || (co.status == ThreadOK && co.nframe > 0) {
-		return false, []Value{StringValue(s.intern.Intern("cannot resume non-suspended coroutine"))}, nil
+		str3, err := s.intern.Intern("cannot resume non-suspended coroutine")
+		if err != nil {
+			return false, nil, err
+		}
+		return false, []Value{StringValue(str3)}, nil
 	}
 	if s.nCcalls >= maxCCalls {
-		return false, []Value{StringValue(s.intern.Intern("C stack overflow"))}, nil
+		return false, []Value{StringValue(s.intern.fixedErrorString("C stack overflow"))}, nil
 	}
 	if s.ctx != nil {
 		if err := s.ctx.Err(); err != nil {
@@ -201,7 +213,11 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		if fn.IsNil() {
 			co.status = ThreadDead
 			co.clearDeadRefs(s)
-			return false, []Value{StringValue(s.intern.Intern("cannot resume dead coroutine"))}, nil
+			str4, err := s.intern.Intern("cannot resume dead coroutine")
+			if err != nil {
+				return false, nil, err
+			}
+			return false, []Value{StringValue(str4)}, nil
 		}
 		if fn.IsNative() {
 			nf := s.asNative(fn)
@@ -274,7 +290,11 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 					} else if len(loaded) > 1 {
 						ev = loaded[1]
 					} else {
-						ev = StringValue(s.intern.Intern("dofile failed"))
+						str5, err := s.intern.Intern("dofile failed")
+						if err != nil {
+							return false, nil, err
+						}
+						ev = StringValue(str5)
 					}
 					co.errObj = ev
 					return false, []Value{ev}, nil
@@ -417,7 +437,11 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		if !fn.IsClosure() {
 			co.status = ThreadDead
 			co.clearDeadRefs(s)
-			return false, []Value{StringValue(s.intern.Intern("cannot resume non-function coroutine"))}, nil
+			str6, err := s.intern.Intern("cannot resume non-function coroutine")
+			if err != nil {
+				return false, nil, err
+			}
+			return false, []Value{StringValue(str6)}, nil
 		}
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
@@ -750,9 +774,17 @@ func nativeCoroYield(s *State, args []Value) ([]Value, error) {
 	th := s.cur()
 	if !th.IsYieldable() {
 		if s.isMainThread(th) {
-			return nil, &LuaError{Val: StringValue(s.intern.Intern("attempt to yield from outside a coroutine"))}
+			str7, err := s.intern.Intern("attempt to yield from outside a coroutine")
+			if err != nil {
+				return nil, err
+			}
+			return nil, &LuaError{Val: StringValue(str7)}
 		}
-		return nil, &LuaError{Val: StringValue(s.intern.Intern("attempt to yield across a C-call boundary"))}
+		str8, err := s.intern.Intern("attempt to yield across a C-call boundary")
+		if err != nil {
+			return nil, err
+		}
+		return nil, &LuaError{Val: StringValue(str8)}
 	}
 	if err := th.setYieldVals(s, args); err != nil {
 		return nil, s.memError()
@@ -768,7 +800,11 @@ func nativeCoroStatus(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'status' (thread expected, got %s)", got)
 	}
-	return []Value{StringValue(s.intern.Intern(s.asThread(args[0]).StatusString(s)))}, nil
+	str9, err := s.intern.Intern(s.asThread(args[0]).StatusString(s))
+	if err != nil {
+		return nil, err
+	}
+	return []Value{StringValue(str9)}, nil
 }
 
 func nativeCoroRunning(s *State, _ []Value) ([]Value, error) {
@@ -832,7 +868,11 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				if len(res) > 0 {
 					errVal = res[0]
 				} else {
-					errVal = StringValue(s.intern.Intern("error in wrapped coroutine"))
+					str10, err := s.intern.Intern("error in wrapped coroutine")
+					if err != nil {
+						return nil, err
+					}
+					errVal = StringValue(str10)
 				}
 				if !wasActive {
 					co.closing = true
@@ -852,7 +892,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				}
 				if errVal.IsString() {
 					if where := s.errorWhere(1); where != "" {
-						if ls, ierr := s.TryIntern(where + s.asString(errVal).Str()); ierr == nil {
+						if ls, ierr := s.Intern(where + s.asString(errVal).Str()); ierr == nil {
 							errVal = StringValue(ls)
 						} else {
 							return nil, ierr

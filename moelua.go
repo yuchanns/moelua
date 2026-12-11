@@ -513,7 +513,7 @@ func (s *State) Preload(name string, loader GoFunc) error {
 	var ls *vm.LuaString
 	if loader != nil {
 		var err error
-		ls, err = s.vm.TryIntern(name)
+		ls, err = s.vm.Intern(name)
 		if err != nil {
 			return err
 		}
@@ -688,7 +688,7 @@ func (s *State) NewString(str string) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	ls, err := s.vm.TryIntern(str)
+	ls, err := s.vm.Intern(str)
 	if err != nil {
 		return vm.NilValue(), err
 	}
@@ -780,7 +780,7 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 	if !s.ready() {
 		return nil, false, ErrStateClosed
 	}
-	key, err := s.vm.TryIntern(name)
+	key, err := s.vm.Intern(name)
 	if err != nil {
 		return nil, false, err
 	}
@@ -797,7 +797,7 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 		return nil, false, err
 	}
 	s.vm.PinTemp(vm.TableValue(mt))
-	nameKey, err := s.vm.TryIntern("__name")
+	nameKey, err := s.vm.Intern("__name")
 	if err != nil {
 		return nil, false, err
 	}
@@ -1051,10 +1051,10 @@ func (s *State) SetGlobal(name string, v Value) error {
 		s.vm.PinTemp(vm.StringValue(ls))
 	} else {
 		// Root v (held only by Go) across key allocation so an emergency GC triggered by
-		// TryIntern recounts it against the memory limit.
+		// Intern recounts it against the memory limit.
 		s.vm.PinTemp(v)
 		var err error
-		ls, err = s.vm.TryIntern(name)
+		ls, err = s.vm.Intern(name)
 		if err != nil {
 			return err
 		}
@@ -1342,11 +1342,11 @@ func (t *Table) SetString(key string, val Value) error {
 		t.state.vm.PinTemp(vm.StringValue(ls))
 	} else {
 		// Root val and t (possibly held only by Go) across key allocation so an emergency GC
-		// triggered by TryIntern recounts them against the memory limit.
+		// triggered by Intern recounts them against the memory limit.
 		t.state.vm.PinTemp(val)
 		t.state.vm.PinTemp(vm.TableValue(t.raw))
 		var err error
-		ls, err = t.state.vm.TryIntern(key)
+		ls, err = t.state.vm.Intern(key)
 		if err != nil {
 			return err
 		}

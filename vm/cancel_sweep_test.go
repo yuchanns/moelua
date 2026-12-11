@@ -246,7 +246,11 @@ func TestLua55SemanticParityRegressions(t *testing.T) {
 
 	s := NewState()
 	defer s.Close()
-	s.SetGlobal("NONEXIST_PATH", StringValue(s.Intern(nonExist)))
+	str1, err := s.Intern(nonExist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetGlobal("NONEXIST_PATH", StringValue(str1))
 	cl, err := s.LoadChunk([]byte(`
 		-- 1. Coroutine uncaught runtime errors retain chunk:line: prefix (resume + wrap + post-yield).
 		do
@@ -423,8 +427,16 @@ func TestBulkFileWriteCancelAndBudget(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.bin")
 			s := NewState()
 			defer s.Close()
-			s.SetGlobal("OUT_PATH", StringValue(s.Intern(path)))
-			s.SetGlobal("BUF_MODE", StringValue(s.Intern(bufMode)))
+			str2, err := s.Intern(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetGlobal("OUT_PATH", StringValue(str2))
+			str3, err := s.Intern(bufMode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetGlobal("BUF_MODE", StringValue(str3))
 			setup, err := s.LoadChunk([]byte(`
 				F = assert(io.open(OUT_PATH, "wb"))
 				F:setvbuf(BUF_MODE)
@@ -453,8 +465,16 @@ func TestBulkFileWriteCancelAndBudget(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.bin")
 			s := NewState()
 			defer s.Close()
-			s.SetGlobal("OUT_PATH", StringValue(s.Intern(path)))
-			s.SetGlobal("BUF_MODE", StringValue(s.Intern(bufMode)))
+			str4, err := s.Intern(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetGlobal("OUT_PATH", StringValue(str4))
+			str5, err := s.Intern(bufMode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetGlobal("BUF_MODE", StringValue(str5))
 			setup, err := s.LoadChunk([]byte(`
 				F = assert(io.open(OUT_PATH, "wb"))
 				F:setvbuf(BUF_MODE)
@@ -526,7 +546,11 @@ func TestCanceledGCSeparationPreservesAllFinalizers(t *testing.T) {
 
 	s := NewState()
 	defer s.Close()
-	s.SetGlobal("PROBE_PATH", StringValue(s.Intern(tmpFile)))
+	str6, err := s.Intern(tmpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetGlobal("PROBE_PATH", StringValue(str6))
 	cl, err := s.LoadChunk([]byte(`
 		collectgarbage("stop")
 		TBL_FNZ = 0

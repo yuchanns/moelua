@@ -35,7 +35,7 @@ func captureToValue(s *State, c luastdlib.CaptureVal, srcLen int) (Value, error)
 			return NilValue(), err
 		}
 	}
-	ls, err := s.TryIntern(str)
+	ls, err := s.Intern(str)
 	if err != nil {
 		return NilValue(), err
 	}
@@ -205,7 +205,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 	if args[0].IsString() {
 		strVal = args[0]
 	} else {
-		ls, ierr := s.TryIntern(str)
+		ls, ierr := s.Intern(str)
 		if ierr != nil {
 			return nil, ierr
 		}
@@ -219,7 +219,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 	if args[1].IsString() {
 		patVal = args[1]
 	} else {
-		ls, ierr := s.TryIntern(pat)
+		ls, ierr := s.Intern(pat)
 		if ierr != nil {
 			return nil, ierr
 		}
@@ -374,7 +374,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	if !replaced && args[0].IsString() {
 		return []Value{args[0], IntValue(int64(count))}, nil
 	}
-	ls, err := s.TryIntern(outStr)
+	ls, err := s.Intern(outStr)
 	if err != nil {
 		return nil, err
 	}
@@ -416,7 +416,7 @@ func nativeStringPack(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	ls, err := s.TryIntern(res)
+	ls, err := s.Intern(res)
 	if err != nil {
 		return nil, err
 	}
@@ -525,7 +525,7 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 						return cerr
 					}
 				}
-				ls, ierr := s.TryIntern(str)
+				ls, ierr := s.Intern(str)
 				if ierr != nil {
 					return ierr
 				}
@@ -563,7 +563,7 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 					return cerr
 				}
 			}
-			ls, ierr := s.TryIntern(str)
+			ls, ierr := s.Intern(str)
 			if ierr != nil {
 				return ierr
 			}
@@ -656,7 +656,7 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	ls, err := s.TryIntern(res)
+	ls, err := s.Intern(res)
 	if err != nil {
 		return nil, err
 	}
@@ -693,7 +693,7 @@ func nativeUTF8Char(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	ls, err := s.TryIntern(res)
+	ls, err := s.Intern(res)
 	if err != nil {
 		return nil, err
 	}
@@ -865,7 +865,7 @@ func nativeUTF8Codes(s *State, args []Value) ([]Value, error) {
 	if args[0].IsString() {
 		strVal = args[0]
 	} else {
-		ls, ierr := s.TryIntern(str)
+		ls, ierr := s.Intern(str)
 		if ierr != nil {
 			return nil, ierr
 		}
@@ -1087,7 +1087,7 @@ func nativeStringDump(s *State, args []Value) ([]Value, error) {
 	if err := bytecode.DumpTo(&w, p, strip); err != nil {
 		return nil, err
 	}
-	ls, err := s.TryIntern(w.sb.String())
+	ls, err := s.Intern(w.sb.String())
 	if err != nil {
 		return nil, err
 	}

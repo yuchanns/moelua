@@ -440,7 +440,10 @@ func TestPhase4ShapeTransitionCacheCapsWithoutOverflow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		k := s.Intern(fmt.Sprintf("k%d", i))
+		k, err := s.Intern(fmt.Sprintf("k%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
 		tbl.RawSetStr(s, k, IntValue(int64(i+1)))
 		holder.RawSetInt(s, int64(i+1), TableValue(tbl))
 	}
@@ -456,7 +459,11 @@ func TestPhase4ShapeTransitionCacheCapsWithoutOverflow(t *testing.T) {
 		if !tv.IsTable() {
 			t.Fatalf("holder[%d] is not a table: %v", idx+1, tv)
 		}
-		got := s.asTable(tv).RawGetStr(s, s.Intern(fmt.Sprintf("k%d", idx)))
+		str1, err := s.Intern(fmt.Sprintf("k%d", idx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := s.asTable(tv).RawGetStr(s, str1)
 		if !got.IsInt() || got.Int() != int64(idx+1) {
 			t.Fatalf("table %d key k%d = %v, want %d", idx, idx, got, idx+1)
 		}

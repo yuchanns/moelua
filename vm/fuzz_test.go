@@ -20,12 +20,28 @@ func newBoundedFuzzState(stepLimit int) (*vm.State, error) {
 	s.SetGlobal("loadfile", vm.NilValue())
 	if pkgVal := s.GetGlobal("package"); pkgVal.IsTable() {
 		pkg := s.AsTable(pkgVal)
-		if loadedVal := pkg.RawGetStr(s, s.Intern("loaded")); loadedVal.IsTable() {
-			loaded := s.AsTable(loadedVal)
-			loaded.RawSetStr(s, s.Intern("io"), vm.NilValue())
-			loaded.RawSetStr(s, s.Intern("os"), vm.NilValue())
+		str1, err := s.Intern("loaded")
+		if err != nil {
+			return nil, err
 		}
-		if searchersVal := pkg.RawGetStr(s, s.Intern("searchers")); searchersVal.IsTable() {
+		if loadedVal := pkg.RawGetStr(s, str1); loadedVal.IsTable() {
+			loaded := s.AsTable(loadedVal)
+			str2, err := s.Intern("io")
+			if err != nil {
+				return nil, err
+			}
+			loaded.RawSetStr(s, str2, vm.NilValue())
+			str3, err := s.Intern("os")
+			if err != nil {
+				return nil, err
+			}
+			loaded.RawSetStr(s, str3, vm.NilValue())
+		}
+		str4, err := s.Intern("searchers")
+		if err != nil {
+			return nil, err
+		}
+		if searchersVal := pkg.RawGetStr(s, str4); searchersVal.IsTable() {
 			// Keep only searcher_preload (slot 1); drop filesystem/C searchers.
 			searchers := s.AsTable(searchersVal)
 			searchers.RawSetInt(s, 2, vm.NilValue())

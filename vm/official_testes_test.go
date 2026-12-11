@@ -63,7 +63,15 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, hookCount int) (
 	s.SetGlobal("_port", vm.TrueValue())
 	s.SetGlobal("_nomsg", vm.TrueValue())
 	pkg := s.AsTable(s.GetGlobal("package"))
-	pkg.RawSetStr(s, s.Intern("path"), vm.StringValue(s.Intern(filepath.Join(dir, "?.lua")+";./?.lua")))
+	str1, err := s.Intern("path")
+	if err != nil {
+		t.Fatal(err)
+	}
+	str2, err := s.Intern(filepath.Join(dir, "?.lua") + ";./?.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg.RawSetStr(s, str1, vm.StringValue(str2))
 
 	cl, err := s.Load(proto)
 	if err != nil {

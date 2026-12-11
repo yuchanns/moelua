@@ -305,7 +305,7 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 }
 
 // TestMemLimitStringBucketsAndNoPanic verifies string bucket accounting,
-// emergency GC bucket shrinking, TryIntern bounds (including memLimit==0 >1GiB),
+// emergency GC bucket shrinking, Intern bounds (including memLimit==0 >1GiB),
 // ioFail memory enforcement, and no panic/NullRef fallback on Arena failure.
 func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 	t.Run("buckets_accounted_and_shrunk_on_emergency_gc", func(t *testing.T) {
@@ -316,8 +316,8 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 
 		// Create enough unique short strings to grow si.buckets past minStrBuckets.
 		for i := range 2000 {
-			if _, err := s.TryIntern(fmt.Sprintf("sh_%d", i)); err != nil {
-				t.Fatalf("TryIntern(%d): %v", i, err)
+			if _, err := s.Intern(fmt.Sprintf("sh_%d", i)); err != nil {
+				t.Fatalf("Intern(%d): %v", i, err)
 			}
 		}
 		if got := s.intern.bucketBytes(); got < 2048*4 {
@@ -334,7 +334,7 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 		}
 	})
 
-	t.Run("tryintern_arena_limit_no_panic_no_nullref", func(t *testing.T) {
+	t.Run("intern_arena_limit_no_panic_no_nullref", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
 		s.CollectFull()
@@ -343,21 +343,20 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 		s.arena.SetLimit(s.arena.AllocBytes())
 		defer s.arena.SetLimit(0)
 
-		if ls, err := s.TryIntern("brand_new_short_str_1"); err == nil || ls != nil || !isMemError(err) {
-			t.Fatalf("short TryIntern under Arena limit: ls=%v err=%v", ls, err)
+		if ls, err := s.Intern("brand_new_short_str_1"); err == nil || ls != nil || !isMemError(err) {
+			t.Fatalf("short Intern under Arena limit: ls=%v err=%v", ls, err)
 		}
-		if ls, err := s.TryIntern(strings.Repeat("x", 128)); err == nil || ls != nil || !isMemError(err) {
-			t.Fatalf("long TryIntern under Arena limit: ls=%v err=%v", ls, err)
+		if ls, err := s.Intern(strings.Repeat("x", 128)); err == nil || ls != nil || !isMemError(err) {
+			t.Fatalf("long Intern under Arena limit: ls=%v err=%v", ls, err)
 		}
-		// Intern() fallback must not panic or produce a NullRef frozen string.
-		fb := s.intern.Intern("brand_new_short_str_2")
-		if fb == nil || fb.self == 0 {
-			t.Fatalf("Intern fallback returned invalid LuaString: %+v", fb)
+		// The interner itself reports allocation failure instead of substituting an error string.
+		for _, input := range []string{"brand_new_short_str_2", strings.Repeat("y", 128)} {
+			ls, err := s.intern.Intern(input)
+			if err == nil || ls != nil {
+				t.Fatalf("Intern under Arena limit: ls=%v err=%v", ls, err)
+			}
 		}
-		fbLong := s.intern.Intern(strings.Repeat("y", 128))
-		if fbLong == nil || fbLong.self == 0 {
-			t.Fatalf("Intern long fallback returned invalid LuaString: %+v", fbLong)
-		}
+
 	})
 
 	t.Run("io_fail_honors_memlimit", func(t *testing.T) {

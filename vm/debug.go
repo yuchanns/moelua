@@ -129,7 +129,10 @@ func (s *State) initDebugLib() *Table {
 // as its own metatable (matching PUC-Rio ldblib.c:checkstack/makemask/db_sethook).
 func (s *State) getOrCreateHookTable() (*Table, error) {
 	reg := s.registry()
-	key := s.intern.Intern("_HOOKKEY")
+	key, err := s.intern.Intern("_HOOKKEY")
+	if err != nil {
+		return nil, err
+	}
 	if v := reg.RawGetStr(s, key); v.IsTable() {
 		return s.asTable(v), nil
 	}
@@ -141,7 +144,11 @@ func (s *State) getOrCreateHookTable() (*Table, error) {
 	ht := s.NewDictTable(4)
 	pinHT := s.pinRuntime(TableValue(ht))
 	defer s.unpinRuntime(pinHT)
-	ht.RawSetStr(s, s.intern.tms[TMMode], StringValue(s.intern.Intern("k")))
+	str1, err := s.intern.Intern("k")
+	if err != nil {
+		return nil, err
+	}
+	ht.RawSetStr(s, s.intern.tms[TMMode], StringValue(str1))
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -168,7 +175,11 @@ func (s *State) lookupLuaHook(th *Thread) Value {
 	if th == nil {
 		return NilValue()
 	}
-	if v := s.registry().RawGetStr(s, s.intern.Intern("_HOOKKEY")); v.IsTable() {
+	key, ok := s.LookupString("_HOOKKEY")
+	if !ok {
+		return NilValue()
+	}
+	if v := s.registry().RawGetStr(s, key); v.IsTable() {
 		return s.asTable(v).RawGet(s, ThreadValue(th))
 	}
 	return NilValue()
@@ -394,7 +405,7 @@ func nativeDebugTraceback(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	ls, err := s.TryIntern(tb)
+	ls, err := s.Intern(tb)
 	if err != nil {
 		return nil, err
 	}
@@ -464,36 +475,120 @@ func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, 
 	}
 	nups := int64(s.nativeUpvalueCountVal(cfunc))
 	if flags&infoFlagS != 0 {
-		info.RawSetStr(s, s.intern.Intern("what"), StringValue(s.intern.Intern("C")))
-		info.RawSetStr(s, s.intern.Intern("source"), StringValue(s.intern.Intern("=[C]")))
-		info.RawSetStr(s, s.intern.Intern("short_src"), StringValue(s.intern.Intern("[C]")))
-		info.RawSetStr(s, s.intern.Intern("linedefined"), IntValue(-1))
-		info.RawSetStr(s, s.intern.Intern("lastlinedefined"), IntValue(-1))
+		str2, err := s.intern.Intern("what")
+		if err != nil {
+			return nil, err
+		}
+		str3, err := s.intern.Intern("C")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str2, StringValue(str3))
+		str4, err := s.intern.Intern("source")
+		if err != nil {
+			return nil, err
+		}
+		str5, err := s.intern.Intern("=[C]")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str4, StringValue(str5))
+		str6, err := s.intern.Intern("short_src")
+		if err != nil {
+			return nil, err
+		}
+		str7, err := s.intern.Intern("[C]")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str6, StringValue(str7))
+		str8, err := s.intern.Intern("linedefined")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str8, IntValue(-1))
+		str9, err := s.intern.Intern("lastlinedefined")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str9, IntValue(-1))
 	}
 	if flags&infoFlagL != 0 {
-		info.RawSetStr(s, s.intern.Intern("currentline"), IntValue(-1))
+		str10, err := s.intern.Intern("currentline")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str10, IntValue(-1))
 	}
 	if flags&infoFlagN != 0 {
 		if cname != "" || namewhat != "" {
-			info.RawSetStr(s, s.intern.Intern("name"), StringValue(s.intern.Intern(cname)))
+			str11, err := s.intern.Intern("name")
+			if err != nil {
+				return nil, err
+			}
+			str12, err := s.intern.Intern(cname)
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str11, StringValue(str12))
 		}
-		info.RawSetStr(s, s.intern.Intern("namewhat"), StringValue(s.intern.Intern(namewhat)))
+		str13, err := s.intern.Intern("namewhat")
+		if err != nil {
+			return nil, err
+		}
+		str14, err := s.intern.Intern(namewhat)
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str13, StringValue(str14))
 	}
 	if flags&infoFlagU != 0 {
-		info.RawSetStr(s, s.intern.Intern("nups"), IntValue(nups))
-		info.RawSetStr(s, s.intern.Intern("nparams"), IntValue(0))
-		info.RawSetStr(s, s.intern.Intern("isvararg"), TrueValue())
+		str15, err := s.intern.Intern("nups")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str15, IntValue(nups))
+		str16, err := s.intern.Intern("nparams")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str16, IntValue(0))
+		str17, err := s.intern.Intern("isvararg")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str17, TrueValue())
 	}
 	if flags&infoFlagT != 0 {
-		info.RawSetStr(s, s.intern.Intern("istailcall"), FalseValue())
-		info.RawSetStr(s, s.intern.Intern("extraargs"), IntValue(0))
+		str18, err := s.intern.Intern("istailcall")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str18, FalseValue())
+		str19, err := s.intern.Intern("extraargs")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str19, IntValue(0))
 	}
 	if flags&infoFlagR != 0 {
-		info.RawSetStr(s, s.intern.Intern("ftransfer"), IntValue(ftransfer))
-		info.RawSetStr(s, s.intern.Intern("ntransfer"), IntValue(ntransfer))
+		str20, err := s.intern.Intern("ftransfer")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str20, IntValue(ftransfer))
+		str21, err := s.intern.Intern("ntransfer")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str21, IntValue(ntransfer))
 	}
 	if flags&infoFlagF != 0 {
-		info.RawSetStr(s, s.intern.Intern("func"), cfunc)
+		str22, err := s.intern.Intern("func")
+		if err != nil {
+			return nil, err
+		}
+		info.RawSetStr(s, str22, cfunc)
 	}
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
@@ -634,23 +729,47 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			if p.NoSource {
 				src = "=?"
 			}
-			srcLS, serr := s.TryIntern(src)
+			srcLS, serr := s.Intern(src)
 			if serr != nil {
 				return nil, serr
 			}
-			shortLS, serr := s.TryIntern(shortSrc(src))
+			shortLS, serr := s.Intern(shortSrc(src))
 			if serr != nil {
 				return nil, serr
 			}
-			info.RawSetStr(s, s.intern.Intern("source"), StringValue(srcLS))
-			info.RawSetStr(s, s.intern.Intern("short_src"), StringValue(shortLS))
-			info.RawSetStr(s, s.intern.Intern("linedefined"), IntValue(int64(p.LineDefined)))
-			info.RawSetStr(s, s.intern.Intern("lastlinedefined"), IntValue(int64(p.LastLineDefined)))
+			str23, err := s.intern.Intern("source")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str23, StringValue(srcLS))
+			str24, err := s.intern.Intern("short_src")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str24, StringValue(shortLS))
+			str25, err := s.intern.Intern("linedefined")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str25, IntValue(int64(p.LineDefined)))
+			str26, err := s.intern.Intern("lastlinedefined")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str26, IntValue(int64(p.LastLineDefined)))
 			w := "Lua"
 			if p.LineDefined == 0 {
 				w = "main"
 			}
-			info.RawSetStr(s, s.intern.Intern("what"), StringValue(s.intern.Intern(w)))
+			str27, err := s.intern.Intern("what")
+			if err != nil {
+				return nil, err
+			}
+			str28, err := s.intern.Intern(w)
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str27, StringValue(str28))
 		}
 		if flags&infoFlagL != 0 {
 			line := -1
@@ -661,12 +780,28 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 				}
 				line = getFuncLine(p, pc)
 			}
-			info.RawSetStr(s, s.intern.Intern("currentline"), IntValue(int64(line)))
+			str29, err := s.intern.Intern("currentline")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str29, IntValue(int64(line)))
 		}
 		if flags&infoFlagU != 0 {
-			info.RawSetStr(s, s.intern.Intern("nups"), IntValue(int64(len(p.Upvalues))))
-			info.RawSetStr(s, s.intern.Intern("nparams"), IntValue(int64(p.NumParams)))
-			info.RawSetStr(s, s.intern.Intern("isvararg"), BoolValue(p.IsVararg()))
+			str30, err := s.intern.Intern("nups")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str30, IntValue(int64(len(p.Upvalues))))
+			str31, err := s.intern.Intern("nparams")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str31, IntValue(int64(p.NumParams)))
+			str32, err := s.intern.Intern("isvararg")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str32, BoolValue(p.IsVararg()))
 		}
 		if flags&infoFlagT != 0 {
 			tc := false
@@ -675,8 +810,16 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 				tc = cf.isTailCall
 				ea = int64(cf.extraArgs)
 			}
-			info.RawSetStr(s, s.intern.Intern("istailcall"), BoolValue(tc))
-			info.RawSetStr(s, s.intern.Intern("extraargs"), IntValue(ea))
+			str33, err := s.intern.Intern("istailcall")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str33, BoolValue(tc))
+			str34, err := s.intern.Intern("extraargs")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str34, IntValue(ea))
 		}
 		if flags&infoFlagN != 0 {
 			name, namewhat := "", ""
@@ -684,13 +827,25 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 				name, namewhat = s.funcNameFromCall(th, cfIdx)
 			}
 			if name != "" || namewhat != "" {
-				nameLS, nerr := s.TryIntern(name)
+				nameLS, nerr := s.Intern(name)
 				if nerr != nil {
 					return nil, nerr
 				}
-				info.RawSetStr(s, s.intern.Intern("name"), StringValue(nameLS))
+				str35, err := s.intern.Intern("name")
+				if err != nil {
+					return nil, err
+				}
+				info.RawSetStr(s, str35, StringValue(nameLS))
 			}
-			info.RawSetStr(s, s.intern.Intern("namewhat"), StringValue(s.intern.Intern(namewhat)))
+			str36, err := s.intern.Intern("namewhat")
+			if err != nil {
+				return nil, err
+			}
+			str37, err := s.intern.Intern(namewhat)
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str36, StringValue(str37))
 		}
 		if flags&infoFlagR != 0 {
 			ft, nt := int64(0), int64(0)
@@ -698,18 +853,34 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 				ft = int64(cf.ftransfer)
 				nt = int64(cf.ntransfer)
 			}
-			info.RawSetStr(s, s.intern.Intern("ftransfer"), IntValue(ft))
-			info.RawSetStr(s, s.intern.Intern("ntransfer"), IntValue(nt))
+			str38, err := s.intern.Intern("ftransfer")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str38, IntValue(ft))
+			str39, err := s.intern.Intern("ntransfer")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str39, IntValue(nt))
 		}
 		if flags&infoFlagF != 0 {
-			info.RawSetStr(s, s.intern.Intern("func"), fn)
+			str40, err := s.intern.Intern("func")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str40, fn)
 		}
 		if flags&infoFlagActL != 0 {
 			al, err := s.NewTable(0, 16)
 			if err != nil {
 				return nil, err
 			}
-			info.RawSetStr(s, s.intern.Intern("activelines"), TableValue(al))
+			str41, err := s.intern.Intern("activelines")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str41, TableValue(al))
 			if err := s.ConsumeMemErr(); err != nil {
 				return nil, err
 			}
@@ -735,34 +906,110 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 		}
 	} else {
 		if flags&infoFlagS != 0 {
-			info.RawSetStr(s, s.intern.Intern("source"), StringValue(s.intern.Intern("=[C]")))
-			info.RawSetStr(s, s.intern.Intern("short_src"), StringValue(s.intern.Intern("[C]")))
-			info.RawSetStr(s, s.intern.Intern("linedefined"), IntValue(-1))
-			info.RawSetStr(s, s.intern.Intern("lastlinedefined"), IntValue(-1))
-			info.RawSetStr(s, s.intern.Intern("what"), StringValue(s.intern.Intern("C")))
+			str42, err := s.intern.Intern("source")
+			if err != nil {
+				return nil, err
+			}
+			str43, err := s.intern.Intern("=[C]")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str42, StringValue(str43))
+			str44, err := s.intern.Intern("short_src")
+			if err != nil {
+				return nil, err
+			}
+			str45, err := s.intern.Intern("[C]")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str44, StringValue(str45))
+			str46, err := s.intern.Intern("linedefined")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str46, IntValue(-1))
+			str47, err := s.intern.Intern("lastlinedefined")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str47, IntValue(-1))
+			str48, err := s.intern.Intern("what")
+			if err != nil {
+				return nil, err
+			}
+			str49, err := s.intern.Intern("C")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str48, StringValue(str49))
 		}
 		if flags&infoFlagL != 0 {
-			info.RawSetStr(s, s.intern.Intern("currentline"), IntValue(-1))
+			str50, err := s.intern.Intern("currentline")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str50, IntValue(-1))
 		}
 		if flags&infoFlagU != 0 {
 			nups := int64(s.nativeUpvalueCountVal(fn))
-			info.RawSetStr(s, s.intern.Intern("nups"), IntValue(nups))
-			info.RawSetStr(s, s.intern.Intern("nparams"), IntValue(0))
-			info.RawSetStr(s, s.intern.Intern("isvararg"), TrueValue())
+			str51, err := s.intern.Intern("nups")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str51, IntValue(nups))
+			str52, err := s.intern.Intern("nparams")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str52, IntValue(0))
+			str53, err := s.intern.Intern("isvararg")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str53, TrueValue())
 		}
 		if flags&infoFlagN != 0 {
-			info.RawSetStr(s, s.intern.Intern("namewhat"), StringValue(s.intern.Intern("")))
+			str54, err := s.intern.Intern("namewhat")
+			if err != nil {
+				return nil, err
+			}
+			str55, err := s.intern.Intern("")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str54, StringValue(str55))
 		}
 		if flags&infoFlagT != 0 {
-			info.RawSetStr(s, s.intern.Intern("istailcall"), FalseValue())
-			info.RawSetStr(s, s.intern.Intern("extraargs"), IntValue(0))
+			str56, err := s.intern.Intern("istailcall")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str56, FalseValue())
+			str57, err := s.intern.Intern("extraargs")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str57, IntValue(0))
 		}
 		if flags&infoFlagR != 0 {
-			info.RawSetStr(s, s.intern.Intern("ftransfer"), IntValue(0))
-			info.RawSetStr(s, s.intern.Intern("ntransfer"), IntValue(0))
+			str58, err := s.intern.Intern("ftransfer")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str58, IntValue(0))
+			str59, err := s.intern.Intern("ntransfer")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str59, IntValue(0))
 		}
 		if flags&infoFlagF != 0 {
-			info.RawSetStr(s, s.intern.Intern("func"), fn)
+			str60, err := s.intern.Intern("func")
+			if err != nil {
+				return nil, err
+			}
+			info.RawSetStr(s, str60, fn)
 		}
 	}
 	if err := s.ConsumeMemErr(); err != nil {
@@ -1088,7 +1335,11 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 			return []Value{NilValue()}, nil
 		}
 		if name, ok := findLocalName(p, int(idx), 0); ok {
-			return []Value{StringValue(s.intern.Intern(name))}, nil
+			str61, err := s.intern.Intern(name)
+			if err != nil {
+				return nil, err
+			}
+			return []Value{StringValue(str61)}, nil
 		}
 		return []Value{NilValue()}, nil
 	}
@@ -1106,7 +1357,11 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 		if idx < 1 || int(idx) > len(args) {
 			return []Value{NilValue()}, nil
 		}
-		return []Value{StringValue(s.intern.Intern("(C temporary)")), args[idx-1]}, nil
+		str62, err := s.intern.Intern("(C temporary)")
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str62), args[idx-1]}, nil
 	}
 	cfIdx := resolveFrameIndex(s, th, int(lv), s.builtinDebugGetLocal)
 	if cfIdx < 0 {
@@ -1122,7 +1377,11 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 		if idx < 1 || int(idx) > maxSlot || cf.base+int(idx)-1 >= len(stack) {
 			return []Value{NilValue()}, nil
 		}
-		return []Value{StringValue(s.intern.Intern("(C temporary)")), stack[cf.base+int(idx)-1]}, nil
+		str63, err := s.intern.Intern("(C temporary)")
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str63), stack[cf.base+int(idx)-1]}, nil
 	}
 	p := s.boundProtoOf(s.frameClosure(cf)).proto
 	if idx < 0 {
@@ -1131,7 +1390,11 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 		}
 		vi := -idx
 		if vi >= 1 && vi <= int64(cf.nextraargs) {
-			return []Value{StringValue(s.intern.Intern("(vararg)")), stack[cf.base-cf.nextraargs+int(vi)-1]}, nil
+			str64, err := s.intern.Intern("(vararg)")
+			if err != nil {
+				return nil, err
+			}
+			return []Value{StringValue(str64), stack[cf.base-cf.nextraargs+int(vi)-1]}, nil
 		}
 		return []Value{NilValue()}, nil
 	}
@@ -1147,9 +1410,17 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 		return []Value{NilValue()}, nil
 	}
 	if name, ok := findLocalName(p, int(idx), pc); ok {
-		return []Value{StringValue(s.intern.Intern(name)), th.localSlotValue(s, cf.base+int(idx)-1)}, nil
+		str65, err := s.intern.Intern(name)
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str65), th.localSlotValue(s, cf.base+int(idx)-1)}, nil
 	}
-	return []Value{StringValue(s.intern.Intern("(temporary)")), th.localSlotValue(s, cf.base+int(idx)-1)}, nil
+	str66, err := s.intern.Intern("(temporary)")
+	if err != nil {
+		return nil, err
+	}
+	return []Value{StringValue(str66), th.localSlotValue(s, cf.base+int(idx)-1)}, nil
 }
 
 func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
@@ -1183,7 +1454,11 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 			return []Value{NilValue()}, nil
 		}
 		stack[cf.base+int(idx)-1] = rest[2]
-		return []Value{StringValue(s.intern.Intern("(C temporary)"))}, nil
+		str67, err := s.intern.Intern("(C temporary)")
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str67)}, nil
 	}
 	p := s.boundProtoOf(s.frameClosure(cf)).proto
 	if idx < 0 {
@@ -1193,7 +1468,11 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 		vi := -idx
 		if vi >= 1 && vi <= int64(cf.nextraargs) {
 			stack[cf.base-cf.nextraargs+int(vi)-1] = rest[2]
-			return []Value{StringValue(s.intern.Intern("(vararg)"))}, nil
+			str68, err := s.intern.Intern("(vararg)")
+			if err != nil {
+				return nil, err
+			}
+			return []Value{StringValue(str68)}, nil
 		}
 		return []Value{NilValue()}, nil
 	}
@@ -1207,9 +1486,17 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 		pc--
 	}
 	if name, ok := findLocalName(p, int(idx), pc); ok {
-		return []Value{StringValue(s.intern.Intern(name))}, nil
+		str69, err := s.intern.Intern(name)
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str69)}, nil
 	}
-	return []Value{StringValue(s.intern.Intern("(temporary)"))}, nil
+	str70, err := s.intern.Intern("(temporary)")
+	if err != nil {
+		return nil, err
+	}
+	return []Value{StringValue(str70)}, nil
 }
 
 func nativeDebugGetUpvalue(s *State, args []Value) ([]Value, error) {
@@ -1230,7 +1517,11 @@ func nativeDebugGetUpvalue(s *State, args []Value) ([]Value, error) {
 		n := s.nativeUpvalueCountVal(args[0])
 		if idx >= 1 && int(idx) <= n {
 			val, _ := s.nativeUpvalGet(args[0], int(idx)-1)
-			return []Value{StringValue(s.intern.Intern("")), val}, nil
+			str71, err := s.intern.Intern("")
+			if err != nil {
+				return nil, err
+			}
+			return []Value{StringValue(str71), val}, nil
 		}
 		return nil, nil
 	}
@@ -1247,7 +1538,11 @@ func nativeDebugGetUpvalue(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	uv := s.closureUpval(cl, int(idx)-1)
-	return []Value{StringValue(s.intern.Intern(name)), uv.Get(s)}, nil
+	str72, err := s.intern.Intern(name)
+	if err != nil {
+		return nil, err
+	}
+	return []Value{StringValue(str72), uv.Get(s)}, nil
 }
 
 func nativeDebugSetUpvalue(s *State, args []Value) ([]Value, error) {
@@ -1268,7 +1563,11 @@ func nativeDebugSetUpvalue(s *State, args []Value) ([]Value, error) {
 		n := s.nativeUpvalueCountVal(args[0])
 		if idx >= 1 && int(idx) <= n {
 			s.nativeUpvalSet(args[0], int(idx)-1, args[2])
-			return []Value{StringValue(s.intern.Intern(""))}, nil
+			str73, err := s.intern.Intern("")
+			if err != nil {
+				return nil, err
+			}
+			return []Value{StringValue(str73)}, nil
 		}
 		return nil, nil
 	}
@@ -1287,7 +1586,11 @@ func nativeDebugSetUpvalue(s *State, args []Value) ([]Value, error) {
 			name = ud.Name
 		}
 	}
-	return []Value{StringValue(s.intern.Intern(name))}, nil
+	str74, err := s.intern.Intern(name)
+	if err != nil {
+		return nil, err
+	}
+	return []Value{StringValue(str74)}, nil
 }
 
 func nativeDebugUpvalueID(s *State, args []Value) ([]Value, error) {
@@ -1636,11 +1939,19 @@ func nativeDebugGetHook(s *State, args []Value) ([]Value, error) {
 	}
 	var hookVal Value
 	if th.hostHookRef != arena.NullGoHandle {
-		hookVal = StringValue(s.intern.Intern("external hook"))
+		str75, err := s.intern.Intern("external hook")
+		if err != nil {
+			return nil, err
+		}
+		hookVal = StringValue(str75)
 	} else {
 		hookVal = s.lookupLuaHook(th)
 	}
-	return []Value{hookVal, StringValue(s.intern.Intern(sb.String())), IntValue(int64(th.baseHookCount))}, nil
+	str76, err := s.intern.Intern(sb.String())
+	if err != nil {
+		return nil, err
+	}
+	return []Value{hookVal, StringValue(str76), IntValue(int64(th.baseHookCount))}, nil
 }
 
 // nativeDebugDebug implements Lua 5.5 debug.debug() interactive prompt (main.lua:284).
