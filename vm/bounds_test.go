@@ -195,3 +195,26 @@ func TestUserdataValueCountBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestStringRepIntegerOverflow(t *testing.T) {
+	s := NewState()
+	defer s.Close()
+	cl, err := s.LoadChunk([]byte(`
+		local function too_large(value, count, separator)
+			local ok, err = pcall(string.rep, value, count, separator)
+			assert(not ok and tostring(err):find("resulting string too large", 1, true), tostring(err))
+		end
+		too_large("abcd", 1 << 62, "")
+		too_large("", 1 << 62, "abcd")
+		too_large("ab", (1 << 61) + 1, "ab")
+		assert(string.rep("", math.maxinteger, "") == "")
+		assert(string.rep("ab", 3, "-") == "ab-ab-ab")
+		assert(string.rep("", 3, "-") == "--")
+	`), "=string_rep_integer_overflow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Call(cl); err != nil {
+		t.Fatal(err)
+	}
+}
