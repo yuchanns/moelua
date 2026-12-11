@@ -95,7 +95,7 @@ func TestFastNativeFuncSemantics(t *testing.T) {
 	s := NewState()
 	defer s.Close()
 
-	s.SetGlobal("fast_add", s.NativeValue(&NativeFunc{
+	native1, err := s.NewNative(&NativeFunc{
 		Name: "fast_add",
 		FastFn: func(_ *State, args []Value) (Value, error) {
 			if len(args) < 2 {
@@ -103,7 +103,11 @@ func TestFastNativeFuncSemantics(t *testing.T) {
 			}
 			return IntValue(args[0].Int() + args[1].Int()), nil
 		},
-	}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetGlobal("fast_add", native1)
 
 	cl, err := s.LoadChunk([]byte(`
 		-- Fixed 1 result (c == 2)
@@ -1226,7 +1230,7 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 		defer s.Close()
 		s.SetMemoryLimit(65536)
 		var peakMem int64
-		s.SetGlobal("recordMem", s.NativeValue(&NativeFunc{
+		native2, err := s.NewNative(&NativeFunc{
 			Name: "recordMem",
 			Fn: func(s *State, _ []Value) ([]Value, error) {
 				if u := s.MemoryUsage(); u > peakMem {
@@ -1234,7 +1238,11 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 				}
 				return nil, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("recordMem", native2)
 		cl, err := s.LoadChunk([]byte(`
 			local payload = string.rep("a", 1024)
 			local n = 0
@@ -1987,13 +1995,17 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 	t.Run("os_clock_measures_cpu_not_wall_sleep", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		s.SetGlobal("hostSleep", s.NativeValue(&NativeFunc{
+		native3, err := s.NewNative(&NativeFunc{
 			Name: "hostSleep",
 			Fn: func(_ *State, _ []Value) ([]Value, error) {
 				time.Sleep(150 * time.Millisecond)
 				return nil, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("hostSleep", native3)
 		cl, err := s.LoadChunk([]byte(`
 			local t0 = os.clock()
 			hostSleep()
@@ -3254,7 +3266,7 @@ func TestCodexReviewRound15VMRegressions(t *testing.T) {
 		}
 		tblVal := res[0]
 		liveDuringCall := false
-		consumer := s.NativeValue(&NativeFunc{
+		consumer, err := s.NewNative(&NativeFunc{
 			Name: "gc_consumer",
 			Fn: func(st *State, args []Value) ([]Value, error) {
 				st.CollectFull()
@@ -3263,6 +3275,9 @@ func TestCodexReviewRound15VMRegressions(t *testing.T) {
 				return []Value{BoolValue(liveDuringCall)}, nil
 			},
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		out, err := s.Call(consumer, tblVal)
 		if err != nil || len(out) != 1 || !out[0].IsTrue() || !liveDuringCall {
 			t.Fatalf("native argument finalized prematurely during State.Call: out=%v live=%v err=%v", out, liveDuringCall, err)
@@ -5099,10 +5114,14 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 		s.SetMemoryLimit(131072)
 
 		mt := s.NewTable(0, 1)
-		mt.RawSetStr(s, s.Intern("__gc"), s.NativeValue(&NativeFunc{
+		native4, err := s.NewNative(&NativeFunc{
 			Name: "noop_gc",
 			Fn:   func(_ *State, _ []Value) ([]Value, error) { return nil, nil },
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mt.RawSetStr(s, s.Intern("__gc"), native4)
 		s.SetGlobal("mt", TableValue(mt))
 
 		// First finalize 100 empty tables to establish a large toBeFnz backing array.
@@ -5917,13 +5936,16 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 				s := NewState()
 				defer s.Close()
 				var finalized bool
-				gcFn := s.NativeValue(&NativeFunc{
+				gcFn, err := s.NewNative(&NativeFunc{
 					Name: "mark_gc",
 					Fn: func(_ *State, _ []Value) ([]Value, error) {
 						finalized = true
 						return nil, nil
 					},
 				})
+				if err != nil {
+					t.Fatal(err)
+				}
 				mt := s.NewTable(0, 1)
 				mt.RawSetStr(s, s.Intern("__gc"), gcFn)
 				s.SetGlobal("fin_mt", TableValue(mt))
@@ -5938,7 +5960,7 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 					}
 				}
 
-				maker := s.NativeValue(&NativeFunc{
+				maker, err := s.NewNative(&NativeFunc{
 					Name: "make_pair",
 					Fn: func(st *State, _ []Value) ([]Value, error) {
 						tbl := st.NewTable(0, 1)
@@ -5951,6 +5973,9 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 						return []Value{TableValue(tbl), StringValue(big)}, nil
 					},
 				})
+				if err != nil {
+					t.Fatal(err)
+				}
 				res, err := s.Call(maker)
 				if err != nil {
 					t.Fatalf("State.Call(maker) failed: %v", err)
@@ -6029,13 +6054,17 @@ return "ok"
 	t.Run("file_and_table_finalizer_lifo_order", func(t *testing.T) {
 		s := NewState()
 		var closeOrder []string
-		s.SetGlobal("record_close", s.NativeValue(&NativeFunc{
+		native5, err := s.NewNative(&NativeFunc{
 			Name: "record_close",
 			Fn: func(st *State, args []Value) ([]Value, error) {
 				closeOrder = append(closeOrder, st.FormatValue(args[0]))
 				return nil, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("record_close", native5)
 		cl, err := s.LoadChunk([]byte(`
 			local log = {}
 			local mt = debug.getmetatable(io.stdout)
@@ -6157,7 +6186,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		s.SetMemoryLimit(131072)
 
 		var watched []arena.ObjRef
-		s.SetGlobal("watch_str", s.NativeValue(&NativeFunc{
+		native6, err := s.NewNative(&NativeFunc{
 			Name: "watch_str",
 			Fn: func(_ *State, args []Value) ([]Value, error) {
 				if len(args) > 0 && args[0].IsString() {
@@ -6165,7 +6194,11 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 				}
 				return args, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("watch_str", native6)
 
 		cl, err := s.LoadChunk([]byte(`
 			local rep, char = string.rep, string.char
@@ -6283,7 +6316,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		s := NewState()
 		defer s.Close()
 
-		s.SetGlobal("force_go_gc", s.NativeValue(&NativeFunc{
+		native7, err := s.NewNative(&NativeFunc{
 			Name: "force_go_gc",
 			Fn: func(_ *State, _ []Value) ([]Value, error) {
 				for range 4 {
@@ -6291,7 +6324,11 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 				}
 				return nil, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("force_go_gc", native7)
 
 		cl, err := s.LoadChunk([]byte(`
 			local count = 0
@@ -6327,7 +6364,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		s.SetMemoryLimit(131072)
 
 		var watched []arena.ObjRef
-		s.SetGlobal("watch_str", s.NativeValue(&NativeFunc{
+		native8, err := s.NewNative(&NativeFunc{
 			Name: "watch_str",
 			Fn: func(_ *State, args []Value) ([]Value, error) {
 				if len(args) > 0 && args[0].IsString() {
@@ -6335,7 +6372,11 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 				}
 				return args, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("watch_str", native8)
 		s.SetGlobal("null_lud", LightUDValue(nil))
 
 		cl, err := s.LoadChunk([]byte(`
@@ -6667,7 +6708,7 @@ func TestCodexReviewRound32VMRegressions(t *testing.T) {
 		func() {
 			buf := make([]byte, 1<<20)
 			wp = weak.Make(&buf[0])
-			ud, err := s.TryNewUserdata(buf, 0)
+			ud, err := s.NewUserdata(buf, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

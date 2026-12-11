@@ -486,19 +486,18 @@ func (s *State) AddFS(fsys fs.FS) {
 }
 
 // AddSearcher appends a custom Go searcher function to package.searchers.
-func (s *State) AddSearcher(name string, fn GoFunc) {
+func (s *State) AddSearcher(name string, fn GoFunc) error {
 	if !s.ready() || fn == nil {
-		return
+		return nil
 	}
 	v, err := s.NewFunc(name, fn)
 	if err != nil {
-		return
+		return err
 	}
 	mark := s.vm.PinTempMark()
 	defer s.vm.UnpinTemp(mark)
 	s.vm.PinTemp(v)
-	s.vm.AddSearcher(s.vm.AsNative(v))
-	_ = s.vm.ConsumeMemErr()
+	return s.vm.AddSearcher(s.vm.AsNative(v))
 }
 
 // Preload registers a Go module loader into package.preload[name] so Lua require(name)
@@ -702,7 +701,7 @@ func (s *State) NewUserdata(data any) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	return s.vm.TryNewUserdata(data, 0)
+	return s.vm.NewUserdata(data, 0)
 }
 
 // NewUserdataWithMeta creates a full Lua userdata carrying arbitrary Go data and
@@ -977,7 +976,7 @@ func (s *State) NewFunc(name string, fn GoFunc) (Value, error) {
 	if fn == nil {
 		return vm.NilValue(), nil
 	}
-	return s.vm.TryAllocNative(&vm.NativeFunc{
+	return s.vm.NewNative(&vm.NativeFunc{
 		Name:        name,
 		Collectable: true,
 		Fn: func(raw *vm.State, args []vm.Value) ([]vm.Value, error) {
@@ -995,7 +994,7 @@ func (s *State) NewFunc1(name string, fn GoFunc1) (Value, error) {
 	if fn == nil {
 		return vm.NilValue(), nil
 	}
-	return s.vm.TryAllocNative(&vm.NativeFunc{
+	return s.vm.NewNative(&vm.NativeFunc{
 		Name:        name,
 		Collectable: true,
 		FastFn: func(raw *vm.State, args []vm.Value) (vm.Value, error) {

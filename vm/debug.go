@@ -532,7 +532,11 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			if th == s.cur() && lvl == 0 {
 				cfunc := NilValue()
 				if s.builtinDebugGetInfo != nil {
-					cfunc = s.NativeValue(s.builtinDebugGetInfo)
+					native1, err := s.NewNative(s.builtinDebugGetInfo)
+					if err != nil {
+						return nil, err
+					}
+					cfunc = native1
 				}
 				info, err := fillCFrameInfo(s, flags, cfunc, "getinfo", "field", 0, 0)
 				if err != nil {
@@ -543,7 +547,11 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			if th != s.cur() && th.status == ThreadSuspended && !th.hookYielded && lvl == 0 {
 				cfunc := NilValue()
 				if s.builtinCoroYield != nil {
-					cfunc = s.NativeValue(s.builtinCoroYield)
+					native2, err := s.NewNative(s.builtinCoroYield)
+					if err != nil {
+						return nil, err
+					}
+					cfunc = native2
 				}
 				info, err := fillCFrameInfo(s, flags, cfunc, "yield", "field", 0, 0)
 				if err != nil {

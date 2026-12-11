@@ -487,13 +487,13 @@ func TestBulkFileWriteCancelAndBudget(t *testing.T) {
 	}
 }
 
-// TestTryNewUserdataInitializesUValuesToNil verifies PR #4 Round 37 P2:
-// TryNewUserdata(data, nUValues) initializes every user value slot to Lua nil
+// TestNewUserdataInitializesUValuesToNil verifies PR #4 Round 37 P2:
+// NewUserdata(data, nUValues) initializes every user value slot to Lua nil
 // across both default (intnil) and moeluafloatnil build modes.
-func TestTryNewUserdataInitializesUValuesToNil(t *testing.T) {
+func TestNewUserdataInitializesUValuesToNil(t *testing.T) {
 	s := NewState()
 	defer s.Close()
-	u, err := s.TryNewUserdata(nil, 2)
+	u, err := s.NewUserdata(nil, 2)
 	if err != nil {
 		t.Fatal(err)
 	}

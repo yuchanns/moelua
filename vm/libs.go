@@ -498,7 +498,7 @@ func (s *State) RequireLib(name string, loader *NativeFunc, global bool) (Value,
 
 	mod := loaded.RawGetStr(s, nameLS)
 	if mod.IsFalsy() {
-		fnVal, err := s.TryAllocNative(loader)
+		fnVal, err := s.NewNative(loader)
 		if err != nil {
 			return NilValue(), err
 		}

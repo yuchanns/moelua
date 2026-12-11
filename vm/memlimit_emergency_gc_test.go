@@ -249,13 +249,13 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 
 		// Create a dynamic native closure with many upvalues so upvalIDsRef is noticeable.
 		ups := make([]Value, 1024)
-		fn, err := s.TryAllocNative(&NativeFunc{
+		fn, err := s.NewNative(&NativeFunc{
 			Name:   "many_ups",
 			upvals: ups,
 			Fn:     func(*State, []Value) ([]Value, error) { return nil, nil },
 		})
 		if err != nil {
-			t.Fatalf("TryAllocNative: %v", err)
+			t.Fatalf("NewNative: %v", err)
 		}
 		pin := s.Ref(fn)
 		defer s.Unref(pin)
@@ -278,9 +278,9 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 		defer s.Close()
 		s.CollectFull()
 
-		udVal, err := s.TryNewUserdata("payload", 0)
+		udVal, err := s.NewUserdata("payload", 0)
 		if err != nil {
-			t.Fatalf("TryNewUserdata: %v", err)
+			t.Fatalf("NewUserdata: %v", err)
 		}
 		pin := s.Ref(udVal)
 		defer s.Unref(pin)

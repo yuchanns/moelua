@@ -516,7 +516,11 @@ func nativePairs(s *State, args []Value) ([]Value, error) {
 		copy(out, res)
 		return out, nil
 	}
-	return []Value{s.NativeValue(s.builtinNext), args[0], NilValue(), NilValue()}, nil
+	native1, err := s.NewNative(s.builtinNext)
+	if err != nil {
+		return nil, err
+	}
+	return []Value{native1, args[0], NilValue(), NilValue()}, nil
 }
 
 func nativeIPairsIter(s *State, args []Value) ([]Value, error) {
@@ -559,7 +563,11 @@ func nativeIPairs(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'ipairs'")
 	}
-	return []Value{s.NativeValue(s.builtinIPairsIter), args[0], IntValue(0)}, nil
+	native2, err := s.NewNative(s.builtinIPairsIter)
+	if err != nil {
+		return nil, err
+	}
+	return []Value{native2, args[0], IntValue(0)}, nil
 }
 
 // --- math ---

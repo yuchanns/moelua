@@ -188,7 +188,7 @@ func TestPhase4GoRefsUserdataAndDynamicNativeReclamation(t *testing.T) {
 	func() {
 		udBuf := make([]byte, 32*1024)
 		wpUD = weak.Make(&udBuf[0])
-		udVal, err := s.TryNewUserdata(udBuf, 0)
+		udVal, err := s.NewUserdata(udBuf, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -198,12 +198,15 @@ func TestPhase4GoRefsUserdataAndDynamicNativeReclamation(t *testing.T) {
 		fnBuf := make([]byte, 32*1024)
 		wpFn = weak.Make(&fnBuf[0])
 		captured := fnBuf
-		fnVal := s.NativeValue(&NativeFunc{
+		fnVal, err := s.NewNative(&NativeFunc{
 			Name: "ephemeral_cb",
 			Fn: func(_ *State, _ []Value) ([]Value, error) {
 				return []Value{IntValue(int64(len(captured)))}, nil
 			},
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		fnCanary = fnVal
 		s.SetGlobal("HOST_FN", fnVal)
 

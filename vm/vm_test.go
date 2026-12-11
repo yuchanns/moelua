@@ -321,7 +321,7 @@ func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 		kStr := s.Intern("k")
 		cStr := s.Intern("c")
 		wTbl := s.AsTable(s.GetGlobal("W"))
-		cb := s.NativeValue(&vm.NativeFunc{
+		cb, err := s.NewNative(&vm.NativeFunc{
 			Name: "make_many",
 			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
 				// Release 512 KiB garbage + canary so emergency GC during stack growth succeeds
@@ -353,6 +353,9 @@ func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 				return res, nil
 			},
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		s.SetGlobal("make_many", cb)
 
 		// Tight memory limit: 70 KiB debt allocation fits, but growing th.stack for 5000
@@ -1318,19 +1321,27 @@ assert(callXP == 1 and retXP == 1, "expected 1 call/return hook for xpcall, got 
 	}
 	// Verify nativePCall inside an outer xpcall does NOT trigger the outer xpcall's handler.
 	outerCalled := false
-	s.SetGlobal("GO_CALL_PCALL", s.NativeValue(&vm.NativeFunc{
+	native1, err := s.NewNative(&vm.NativeFunc{
 		Name: "go_call_pcall",
 		Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
 			return st.Call(st.GetGlobal("pcall"), st.GetGlobal("FAILING"))
 		},
-	}))
-	s.SetGlobal("OUTER_MSGH", s.NativeValue(&vm.NativeFunc{
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetGlobal("GO_CALL_PCALL", native1)
+	native2, err := s.NewNative(&vm.NativeFunc{
 		Name: "outer_msgh",
 		Fn: func(_ *vm.State, args []vm.Value) ([]vm.Value, error) {
 			outerCalled = true
 			return args, nil
 		},
-	}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetGlobal("OUTER_MSGH", native2)
 	checkInner, err := s.LoadChunk([]byte(`
 local ok, innerOk, innerErr = xpcall(GO_CALL_PCALL, OUTER_MSGH)
 assert(ok == true and innerOk == false and string.find(innerErr, "boom_go_xpcall", 1, true))
@@ -1954,7 +1965,7 @@ return w.oldLoaded == nil, w.oldPreload == nil, w.mod == nil, w.pre == nil, #fin
 	goMod.RawSetStr(s, s.Intern("buf"), vm.StringValue(s.Intern(strings.Repeat("z", 1024*1024))))
 	hostBuf := make([]byte, 64*1024)
 	wpMod := weak.Make(&hostBuf[0])
-	udVal, err := s.TryNewUserdata(hostBuf, 0)
+	udVal, err := s.NewUserdata(hostBuf, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2025,7 +2036,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 			t.Fatal(err)
 		}
 		growFn := growRes[0]
-		echoGrow := s.NativeValue(&vm.NativeFunc{
+		echoGrow, err := s.NewNative(&vm.NativeFunc{
 			Name: "echo_grow",
 			Fn: func(st *vm.State, args []vm.Value) ([]vm.Value, error) {
 				if _, err := st.Call(growFn, vm.IntValue(400)); err != nil {
@@ -2034,6 +2045,9 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 				return args, nil
 			},
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		s.SetGlobal("echo_grow", echoGrow)
 		return s, echoGrow
 	}
@@ -2077,7 +2091,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 	t.Run("lua_call_and_nested_native", func(t *testing.T) {
 		s, echoGrow := makeState(t)
 		defer s.Close()
-		outer := s.NativeValue(&vm.NativeFunc{
+		outer, err := s.NewNative(&vm.NativeFunc{
 			Name: "outer_echo",
 			Fn: func(st *vm.State, args []vm.Value) ([]vm.Value, error) {
 				innerRes, err := st.Call(echoGrow, args...)
@@ -2090,6 +2104,9 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 				return args, nil
 			},
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		s.SetGlobal("outer_echo", outer)
 		cl, err := s.LoadChunk([]byte(`
 			local a, b = echo_grow(42, "lua")
@@ -2365,13 +2382,17 @@ func TestColdOpcodeCallbackSwitchesToHookedDispatch(t *testing.T) {
 	t.Run("native_index_enables_instruction_limit", func(t *testing.T) {
 		s := vm.NewState()
 		defer s.Close()
-		s.SetGlobal("arm_limit", s.NativeValue(&vm.NativeFunc{
+		native3, err := s.NewNative(&vm.NativeFunc{
 			Name: "arm_limit",
 			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
 				st.SetInstructionLimit(10)
 				return []vm.Value{vm.IntValue(1)}, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("arm_limit", native3)
 		cl, err := s.LoadChunk([]byte(`
 			local t = setmetatable({}, { __index = arm_limit })
 			local v = t.trigger
@@ -2393,13 +2414,17 @@ func TestColdOpcodeCallbackSwitchesToHookedDispatch(t *testing.T) {
 	t.Run("native_add_cold_opcode_enables_instruction_limit", func(t *testing.T) {
 		s := vm.NewState()
 		defer s.Close()
-		s.SetGlobal("arm_limit", s.NativeValue(&vm.NativeFunc{
+		native4, err := s.NewNative(&vm.NativeFunc{
 			Name: "arm_limit",
 			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
 				st.SetInstructionLimit(10)
 				return []vm.Value{vm.IntValue(1)}, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("arm_limit", native4)
 		cl, err := s.LoadChunk([]byte(`
 			local t = setmetatable({}, { __add = arm_limit })
 			local v = t + 1
@@ -2649,12 +2674,16 @@ func TestRequireDiagnosticsAndStringFormatErrorsCancelAndBudget(t *testing.T) {
 		bigVal := vm.StringValue(s.Intern(bigDiag))
 		pkgTbl := s.AsTable(s.GetGlobal("package"))
 		searchers := s.NewTable(1, 0)
-		searchers.RawSetInt(s, 1, s.NativeValue(&vm.NativeFunc{
+		native5, err := s.NewNative(&vm.NativeFunc{
 			Name: "big_diag_searcher",
 			Fn: func(*vm.State, []vm.Value) ([]vm.Value, error) {
 				return []vm.Value{bigVal}, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		searchers.RawSetInt(s, 1, native5)
 		pkgTbl.RawSetStr(s, s.Intern("searchers"), vm.TableValue(searchers))
 
 		reqFn := s.GetGlobal("require")
@@ -2674,12 +2703,16 @@ func TestRequireDiagnosticsAndStringFormatErrorsCancelAndBudget(t *testing.T) {
 		bigVal := vm.StringValue(s.Intern(bigDiag))
 		pkgTbl := s.AsTable(s.GetGlobal("package"))
 		searchers := s.NewTable(1, 0)
-		searchers.RawSetInt(s, 1, s.NativeValue(&vm.NativeFunc{
+		native6, err := s.NewNative(&vm.NativeFunc{
 			Name: "big_diag_searcher",
 			Fn: func(*vm.State, []vm.Value) ([]vm.Value, error) {
 				return []vm.Value{bigVal}, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		searchers.RawSetInt(s, 1, native6)
 		pkgTbl.RawSetStr(s, s.Intern("searchers"), vm.TableValue(searchers))
 
 		reqFn := s.GetGlobal("require")
@@ -2697,18 +2730,26 @@ func TestRequireDiagnosticsAndStringFormatErrorsCancelAndBudget(t *testing.T) {
 		defer s.Close()
 		pkgTbl := s.AsTable(s.GetGlobal("package"))
 		searchers := s.NewTable(2, 0)
-		searchers.RawSetInt(s, 1, s.NativeValue(&vm.NativeFunc{
+		native7, err := s.NewNative(&vm.NativeFunc{
 			Name: "s1",
 			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
 				return []vm.Value{vm.StringValue(st.Intern("no foo"))}, nil
 			},
-		}))
-		searchers.RawSetInt(s, 2, s.NativeValue(&vm.NativeFunc{
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		searchers.RawSetInt(s, 1, native7)
+		native8, err := s.NewNative(&vm.NativeFunc{
 			Name: "s2",
 			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
 				return []vm.Value{vm.StringValue(st.Intern("no bar"))}, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		searchers.RawSetInt(s, 2, native8)
 		pkgTbl.RawSetStr(s, s.Intern("searchers"), vm.TableValue(searchers))
 
 		reqFn := s.GetGlobal("require")

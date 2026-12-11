@@ -863,7 +863,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 			return res, nil
 		},
 	}
-	val, err := s.allocDynNative(wrapper)
+	val, err := s.NewNative(wrapper)
 	if err != nil {
 		return nil, s.memError()
 	}

@@ -197,7 +197,7 @@ func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
 		}
 		buf := make([]byte, 4096)
 		wp = weak.Make(&buf[0])
-		ud, err := s.TryNewUserdata(buf, 0)
+		ud, err := s.NewUserdata(buf, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -284,7 +284,7 @@ func TestArenaStringAutoPaceInNativeCallLoops(t *testing.T) {
 	defer s.Close()
 
 	var peakDirect, peakPCall, peakGMatch int64
-	s.SetGlobal("sample_arena", s.NativeValue(&vm.NativeFunc{
+	native1, err := s.NewNative(&vm.NativeFunc{
 		Name: "sample_arena",
 		FastFn: func(st *vm.State, args []vm.Value) (vm.Value, error) {
 			cur := st.ArenaStats().AllocBytes
@@ -304,7 +304,11 @@ func TestArenaStringAutoPaceInNativeCallLoops(t *testing.T) {
 			}
 			return vm.IntValue(cur), nil
 		},
-	}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetGlobal("sample_arena", native1)
 
 	// 1. Tight Tier-0 loop allocating strings via string.rep (no OP_CONCAT).
 	cl, err := s.LoadChunk([]byte(`

@@ -2411,10 +2411,10 @@ func nativeFileWrite(s *State, args []Value) ([]Value, error) {
 					written := max(int64(0), totalBytes-int64(lf.w.Buffered()))
 					lf.w.Reset(lf.f)
 					res, ferr := ioFail(s, err)
-				if ferr != nil {
-					return nil, ferr
-				}
-				return append(res, IntValue(written)), nil
+					if ferr != nil {
+						return nil, ferr
+					}
+					return append(res, IntValue(written)), nil
 				}
 			}
 			return nil, nil
@@ -2516,7 +2516,7 @@ func makeLinesIter(s *State, fileVal Value, fmts []Value, autoClose bool) ([]Val
 			return res, nil
 		},
 	}
-	iterVal, err := s.TryAllocNative(nf)
+	iterVal, err := s.NewNative(nf)
 	if err != nil {
 		return nil, err
 	}
@@ -3793,7 +3793,7 @@ func (s *State) AddFS(fsys fs.FS) {
 		return
 	}
 	st := s.asTable(sv)
-	searcher, err := s.TryAllocNative(&NativeFunc{
+	searcher, err := s.NewNative(&NativeFunc{
 		Name:        "searcher_fs",
 		Collectable: true,
 		Fn: func(s *State, args []Value) ([]Value, error) {
@@ -3836,23 +3836,26 @@ func (s *State) AddFS(fsys fs.FS) {
 }
 
 // AddSearcher appends a custom module searcher function to package.searchers.
-func (s *State) AddSearcher(fn *NativeFunc) {
+func (s *State) AddSearcher(fn *NativeFunc) error {
 	pkg := s.pkgTbl()
 	if fn == nil || pkg == nil {
-		return
+		return nil
 	}
 	sv := pkg.RawGetStr(s, s.intern.Intern("searchers"))
 	if !sv.IsTable() {
-		return
+		return nil
 	}
 	st := s.asTable(sv)
-	v := s.NativeValue(fn)
+	v, err := s.NewNative(fn)
+	if err != nil {
+		return err
+	}
 	if s.memLimit > 0 {
 		id := s.Ref(v)
 		defer s.Unref(id)
 	}
 	st.RawSetInt(s, st.Len(s)+1, v)
-	_ = s.ConsumeMemErr()
+	return s.ConsumeMemErr()
 }
 
 func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {

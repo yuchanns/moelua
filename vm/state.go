@@ -1090,27 +1090,6 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 	return nil
 }
 
-// NativeValue wraps a Go *NativeFunc as a Lua Value owned by this State.
-// Stdlib static builtins use the immutable process-wide static table; all other
-// native callbacks allocate a per-State ArenaNative bridged via GoRefs.
-func (s *State) NativeValue(nf *NativeFunc) Value {
-	if nf == nil {
-		return NilValue()
-	}
-	staticNativeMu.Lock()
-	idx, ok := staticNativeBy[nf]
-	staticNativeMu.Unlock()
-	if ok {
-		return staticNativeValue(idx)
-	}
-	v, err := s.allocArenaNative(nf)
-	if err != nil {
-		s.memExceeded = true
-		return NilValue()
-	}
-	return v
-}
-
 // allocStaticNative registers a process-wide immutable stdlib builtin and returns its Value.
 func (s *State) allocStaticNative(nf *NativeFunc) Value {
 	return staticNativeValue(registerStaticNative(nf))
@@ -2508,11 +2487,17 @@ func (s *State) TryIntern(str string) (*LuaString, error) {
 	return ls, nil
 }
 
-// TryAllocNative checks a dynamically allocated native closure against the State's memory
-// limit, allocates it in State.arena, and returns it as a Value.
-func (s *State) TryAllocNative(nf *NativeFunc) (Value, error) {
+// NewNative returns an existing static builtin or allocates a native callback in this State.
+// Dynamic allocation failures are returned to the caller.
+func (s *State) NewNative(nf *NativeFunc) (Value, error) {
 	if nf == nil {
 		return NilValue(), nil
+	}
+	staticNativeMu.Lock()
+	idx, ok := staticNativeBy[nf]
+	staticNativeMu.Unlock()
+	if ok {
+		return staticNativeValue(idx), nil
 	}
 	if s.memLimit > 0 {
 		if err := s.checkMem(int64(unsafe.Sizeof(ArenaNative{})) + int64(len(nf.upvals))*16); err != nil {
@@ -2522,9 +2507,9 @@ func (s *State) TryAllocNative(nf *NativeFunc) (Value, error) {
 	return s.allocArenaNative(nf)
 }
 
-// TryNewUserdata allocates a full noscan Lua userdata in State.arena carrying data via
+// NewUserdata allocates a full noscan Lua userdata in State.arena carrying data via
 // State.goRefs with nUValues Lua user values after checking State memory limits.
-func (s *State) TryNewUserdata(data any, nUValues int) (Value, error) {
+func (s *State) NewUserdata(data any, nUValues int) (Value, error) {
 	if nUValues < 0 {
 		nUValues = 0
 	}

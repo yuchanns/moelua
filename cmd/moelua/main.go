@@ -193,7 +193,7 @@ type cliState struct {
 	msgh vm.Value
 }
 
-func newCLIState(noEnv, jit bool) *cliState {
+func newCLIState(noEnv, jit bool) (*cliState, error) {
 	var s *vm.State
 	if noEnv {
 		s = vm.NewStateNoEnv()
@@ -240,9 +240,13 @@ func newCLIState(noEnv, jit bool) *cliState {
 			return []vm.Value{vm.StringValue(s.Intern(tb))}, nil
 		},
 	}
-	msgh := s.NativeValue(msghNF)
+	msgh, err := s.NewNative(msghNF)
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
 	s.Ref(msgh)
-	return &cliState{s: s, msgh: msgh}
+	return &cliState{s: s, msgh: msgh}, nil
 }
 
 func (c *cliState) doCall(progName string, fn vm.Value, args ...vm.Value) ([]vm.Value, bool) {
@@ -564,7 +568,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	c := newCLIState(flags.hasNoE, flags.hasJIT)
+	c, err := newCLIState(flags.hasNoE, flags.hasJIT)
+	if err != nil {
+		lMessage(progName, err.Error())
+		os.Exit(1)
+	}
 	s := c.s
 
 	if flags.hasV {
