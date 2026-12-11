@@ -1000,7 +1000,7 @@ func (c *x64Baseline) emitLen(ipc int, w bytecode.Instruction) {
 	c.a.CMPQImm(amd64.RDX, int32(tagString))
 	c.a.JCC(amd64.NE, c.cold(ipc))
 	c.emitResolveFast(amd64.RAX, amd64.RCX, amd64.RSI)
-	c.a.MOVLLoad(amd64.RAX, amd64.BaseDisp(amd64.RCX, jitStrLen))
+	c.a.MOVQLoad(amd64.RAX, amd64.BaseDisp(amd64.RCX, jitStrLen))
 	c.storeRegTagImm(w.A(), amd64.RAX, int32(tagInt))
 	c.a.Bind(lDone)
 }

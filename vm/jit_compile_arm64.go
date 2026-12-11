@@ -1003,7 +1003,7 @@ func (c *a64Baseline) emitLen(ipc int, w bytecode.Instruction) {
 	c.a.CMPImm(arm64.X1, uint32(tagString))
 	c.a.BCond(arm64.NE, c.cold(ipc))
 	c.emitResolveFast(arm64.X0, arm64.X2, arm64.X3)
-	c.a.LDRW(arm64.X0, arm64.X2, jitStrLen)
+	c.a.LDR(arm64.X0, arm64.X2, jitStrLen)
 	c.storeReg(w.A(), arm64.X0, arm64.XZR)
 	c.a.Bind(lDone)
 }

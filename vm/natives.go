@@ -1149,7 +1149,7 @@ func nativeTableCreate(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("bad argument #2 to 'create' (out of range)")
 		}
 	}
-	if nrec > (1<<26) || nseq > (1<<28) {
+	if nrec > maxHashSize || nseq > maxArrSize {
 		return nil, fmt.Errorf("table overflow")
 	}
 	checkBytes := s.tableCreateCheckBytes(nseq, nrec)
@@ -2684,7 +2684,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(str11)}, nil
 	}
-	const maxRepSize = 1 << 30 // 1 GiB guard matching checkMem hardSingleAllocLimit
+	const maxRepSize = int64(maxLuaStringLen)
 	l := int64(len(str))
 	ls := int64(len(sep))
 	if l == 0 && ls == 0 {
@@ -2695,14 +2695,21 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 		return []Value{StringValue(str12)}, nil
 	}
 	cancelFn := s.nativeCancelFunc()
-	if l+ls > 0 {
-		if n > maxRepSize || (l > 0 && n > maxRepSize/l) || (ls > 0 && n-1 > maxRepSize/ls) || n*l+(n-1)*ls > maxRepSize {
+	var totalBytes int64
+	if l != 0 || ls != 0 {
+		// Check both products before evaluating them, then check their sum by
+		// subtraction. maxRepSize also leaves room for the Lua string header
+		// and arena alignment, so the complete allocation fits in an int.
+		// This is a representation bound, not a memory quota or a promise that
+		// Go can allocate the result. MemoryLimit is checked separately; Go
+		// allocation-size panics and fatal OOM are not translated here.
+		if n > maxRepSize || (l > 0 && n > maxRepSize/l) || (ls > 0 && n-1 > maxRepSize/ls) || n*l > maxRepSize-(n-1)*ls {
 			return nil, fmt.Errorf("resulting string too large")
 		}
-		totalBytes := n*l + (n-1)*ls
+		totalBytes = n*l + (n-1)*ls
 		if cancelFn != nil {
 			if s.memLimit > 0 {
-				if err := s.checkMem(totalBytes + 48); err != nil {
+				if err := s.checkMem(totalBytes + int64(luaStringHeaderSize)); err != nil {
 					return nil, err
 				}
 			}
@@ -2793,7 +2800,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 			return []Value{StringValue(interned)}, nil
 		}
 		if s.memLimit > 0 {
-			if err := s.checkMem(totalBytes + 48); err != nil {
+			if err := s.checkMem(totalBytes + int64(luaStringHeaderSize)); err != nil {
 				return nil, err
 			}
 		}
@@ -2803,7 +2810,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 		out = strings.Repeat(str, int(n))
 	} else {
 		var sb strings.Builder
-		sb.Grow(int(n)*len(str) + int(n-1)*len(sep))
+		sb.Grow(int(totalBytes))
 		for i := int64(0); i < n; i++ {
 			if i > 0 {
 				sb.WriteString(sep)

@@ -4218,9 +4218,16 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 	for i := 0; i < n; i++ {
 		v := st[start+i]
 		if v.IsString() {
-			totalLen += len(s.asString(v).Str())
+			n := len(s.asString(v).Str())
+			if n > maxLuaStringLen-totalLen {
+				return false, s.memError()
+			}
+			totalLen += n
 		} else if v.IsNumber() {
 			ns := s.FormatValue(v)
+			if len(ns) > maxLuaStringLen-totalLen {
+				return false, s.memError()
+			}
 			totalLen += len(ns)
 			numStrs = append(numStrs, ns)
 		} else {
@@ -4229,8 +4236,9 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 		}
 	}
 	if allSimple {
-		if totalLen > (1<<30) || (s.memLimit > 0 && int64(totalLen)+48 > s.memLimit-s.MemoryUsage()) {
-			if err := s.checkMem(int64(totalLen) + 48); err != nil {
+		need := int64(totalLen) + int64(luaStringHeaderSize)
+		if s.memLimit > 0 && (need > s.memLimit || s.MemoryUsage() > s.memLimit-need) {
+			if err := s.checkMem(need); err != nil {
 				return false, err
 			}
 			st = th.stackSlice(s.arena)

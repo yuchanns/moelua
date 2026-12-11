@@ -343,11 +343,11 @@ const (
 	_ = uint((unsafe.Offsetof(Thread{}.highFrames)) - 88)
 	_ = uint(88 - (unsafe.Offsetof(Thread{}.highFrames)))
 
-	// LuaString layout (sizeof == 32)
+	// LuaString layout (sizeof == 40)
 	_ = uint((unsafe.Offsetof(LuaString{}.hdr) + unsafe.Offsetof(arena.GCHeader{}.Kind)) - 4)
 	_ = uint(4 - (unsafe.Offsetof(LuaString{}.hdr) + unsafe.Offsetof(arena.GCHeader{}.Kind)))
-	_ = uint((unsafe.Offsetof(LuaString{}.Len)) - 20)
-	_ = uint(20 - (unsafe.Offsetof(LuaString{}.Len)))
+	_ = uint((unsafe.Offsetof(LuaString{}.Len)) - 16)
+	_ = uint(16 - (unsafe.Offsetof(LuaString{}.Len)))
 	_ = uint((gcKindShortStr) - 1)
 	_ = uint(1 - (gcKindShortStr))
 

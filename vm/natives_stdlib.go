@@ -405,7 +405,10 @@ func nativeStringPack(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	checkSize := func(n int64) error {
-		return s.checkMem(n + 48)
+		if n < 0 || n > int64(maxLuaStringLen) {
+			return s.memError()
+		}
+		return s.checkMem(n + int64(luaStringHeaderSize))
 	}
 	var res string
 	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {

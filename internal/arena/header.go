@@ -11,6 +11,12 @@ import "unsafe"
 //     Bits 12..0  (13 bits): 8-byte word offset within the 64 KiB page (0..8191).
 //   - Bit 31 == 1: dedicated large-object span (> MaxSmallSize).
 //     Bits 30..0  (31 bits): 1-based large span index.
+//
+// Stability contract (co-designed with metadata tail shrinking):
+//   - Live ObjRef values are never renumbered or compacted.
+//   - Index slices (pages/pagePtrs/pageMeta and largeSpans) may shrink only by
+//     trimming contiguous trailing unused (nil) slots and pruning free-ID lists
+//     above the new high-water mark.
 type ObjRef uint32
 
 const (

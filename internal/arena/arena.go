@@ -15,8 +15,9 @@ var ErrOutOfMemory = errors.New("not enough memory")
 // Allocations strictly larger than MaxSmallSize are backed by dedicated large []byte spans.
 const MaxSmallSize = 32768
 
-// hardMaxAllocSize guards against integer overflow and pathological single allocations (1 GiB).
-const hardMaxAllocSize = 1 << 30
+// MaxAllocSize is the largest size whose 8-byte alignment fits in an int.
+// Available memory and an explicit Arena limit determine whether it can be allocated.
+const MaxAllocSize = math.MaxInt &^ (Align - 1)
 
 // classSizes defines 26 segregated 8-byte-aligned size classes spanning 16 B .. 32 KiB.
 // Every class packs >= 93.75% of each 64 KiB slab page with zero external free-list overhead.
@@ -68,8 +69,8 @@ func SizeClassFor(size int) (uint8, int) {
 		return cls, int(classSizes[cls])
 	}
 	if size > MaxSmallSize {
-		if size > math.MaxInt-(Align-1) {
-			return LargeClass, math.MaxInt &^ (Align - 1)
+		if size > MaxAllocSize {
+			return LargeClass, MaxAllocSize
 		}
 		aligned := (size + Align - 1) &^ (Align - 1)
 		return LargeClass, aligned
@@ -221,10 +222,13 @@ func (a *Arena) BackingBytes() int64 {
 // CanAlloc reports whether allocating size bytes would stay within the configured limit
 // and single-allocation bounds without mutating Arena state.
 func (a *Arena) CanAlloc(size int) bool {
-	if size <= 0 || size > hardMaxAllocSize {
+	if size <= 0 || size > MaxAllocSize {
 		return false
 	}
 	_, need := SizeClassFor(size)
+	if a.allocBytes > math.MaxInt64-int64(need) {
+		return false
+	}
 	if a.limit > 0 && (int64(need) > a.limit || a.allocBytes > a.limit-int64(need)) {
 		return false
 	}
@@ -246,11 +250,14 @@ func (a *Arena) ensureInit() {
 // Returned memory may contain stale bytes from prior freed allocations; use AllocZeroed
 // or AllocGC when zero-initialized memory is required.
 func (a *Arena) Alloc(size int) (ObjRef, error) {
-	if size <= 0 || size > hardMaxAllocSize {
+	if size <= 0 || size > MaxAllocSize {
 		return NullRef, ErrOutOfMemory
 	}
 	a.ensureInit()
 	cls, need := SizeClassFor(size)
+	if a.allocBytes > math.MaxInt64-int64(need) {
+		return NullRef, ErrOutOfMemory
+	}
 	if a.limit > 0 && (int64(need) > a.limit || a.allocBytes > a.limit-int64(need)) {
 		return NullRef, ErrOutOfMemory
 	}
@@ -298,7 +305,7 @@ func (a *Arena) allocLarge(alignedSize int) (ObjRef, error) {
 		idx = a.freeLargeIDs[n-1]
 		a.freeLargeIDs = a.freeLargeIDs[:n-1]
 	} else {
-		if len(a.largeSpans) > math.MaxInt32 {
+		if uint64(len(a.largeSpans)) > uint64(largeMask) {
 			return NullRef, ErrOutOfMemory
 		}
 		idx = uint32(len(a.largeSpans))

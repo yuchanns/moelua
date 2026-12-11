@@ -10,6 +10,11 @@ import "slices"
 //   - NullGoHandle (0): invalid/empty handle.
 //   - Low 32 bits:  1-based slot index inside GoRefs.slots.
 //   - High 32 bits: non-zero generation counter preventing ABA / stale-handle access after Free.
+//
+// Tail-shrinking & generation contract (co-designed with metadata shrinking):
+//   - Trimming trailing free slots must never reset previously used indices back to
+//     an earlier generation (a monotonic floor/epoch must be preserved and overflow
+//     must avoid wrapping back into a retired/live generation).
 type GoHandle uint64
 
 // NullGoHandle represents the absence of a Go host reference.
