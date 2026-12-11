@@ -89,6 +89,7 @@ type Template struct {
 	warnOn          bool
 	immUpvalTokens  map[uint32][]uint64
 
+	staticNativeIDs       map[*NativeFunc]uint32
 	builtinNext           *NativeFunc
 	builtinIPairsIter     *NativeFunc
 	builtinDebugGetInfo   *NativeFunc
@@ -332,6 +333,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		hasDeadHashKeys:       b.hasDeadHashKeys,
 		warnOn:                b.warnOn,
 		immUpvalTokens:        cloneUpvalTokens(b.immUpvalTokens),
+		staticNativeIDs:       maps.Clone(b.staticNativeIDs),
 		builtinNext:           b.builtinNext,
 		builtinIPairsIter:     b.builtinIPairsIter,
 		builtinDebugGetInfo:   b.builtinDebugGetInfo,
@@ -435,6 +437,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		startTime:             time.Now(),
 		compilerFn:            defaultCompileFunc,
 		compilerReaderFn:      defaultCompileReaderFunc,
+		staticNativeIDs:       maps.Clone(tmpl.staticNativeIDs),
 		builtinNext:           tmpl.builtinNext,
 		builtinIPairsIter:     tmpl.builtinIPairsIter,
 		builtinDebugGetInfo:   tmpl.builtinDebugGetInfo,

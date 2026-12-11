@@ -304,6 +304,7 @@ type State struct {
 	compilerReaderFn func(name string, r io.Reader, opts ...compiler.Option) (*bytecode.Proto, error)
 
 	// Cached immutable stdlib builtin identities for TFORCALL / pcall / debug fast paths.
+	staticNativeIDs       map[*NativeFunc]uint32
 	builtinNext           *NativeFunc
 	builtinIPairsIter     *NativeFunc
 	builtinDebugGetInfo   *NativeFunc
@@ -1092,7 +1093,13 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 
 // allocStaticNative registers a process-wide immutable stdlib builtin and returns its Value.
 func (s *State) allocStaticNative(nf *NativeFunc) Value {
-	return staticNativeValue(registerStaticNative(nf))
+	idx := registerStaticNative(nf)
+	if s.staticNativeIDs == nil {
+		s.staticNativeIDs = make(map[*NativeFunc]uint32)
+	}
+	s.staticNativeIDs[nf] = idx
+	s.staticNativeIDs[lookupStaticNative(idx)] = idx
+	return staticNativeValue(idx)
 }
 
 func (s *State) allocArenaNative(nf *NativeFunc) (Value, error) {
@@ -2494,9 +2501,7 @@ func (s *State) NewNative(nf *NativeFunc) (Value, error) {
 	if nf == nil {
 		return NilValue(), nil
 	}
-	staticNativeMu.Lock()
-	idx, ok := staticNativeBy[nf]
-	staticNativeMu.Unlock()
+	idx, ok := s.staticNativeIDs[nf]
 	if ok {
 		return staticNativeValue(idx), nil
 	}
