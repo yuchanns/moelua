@@ -418,7 +418,7 @@ func TestPublicAPIFSModuleLoaderAndCustomSearcher(t *testing.T) {
 	s := moelua.New(moelua.WithNoEnv(), moelua.WithFS(fs1), moelua.WithFS(fs2))
 	defer s.Close()
 
-	s.AddSearcher("virtual", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if err := s.AddSearcher("virtual", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		name := st.FormatValue(args[0])
 		if name == "virtual.cfg" {
 			loader, err := st.NewFunc("virtual_loader", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -447,7 +447,9 @@ func TestPublicAPIFSModuleLoaderAndCustomSearcher(t *testing.T) {
 			return nil, err
 		}
 		return []moelua.Value{searcherMessage}, nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	res, err := s.DoString(`
 		-- First WithFS layer wins over second layer; BOM + shebang supported.

@@ -1563,7 +1563,11 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			prev = "generational"
 		}
 		s.collector.SetMode(arena.ModeIncremental)
-		return []Value{StringValue(s.intern.Intern(prev))}, nil
+		str1, err := s.intern.Intern(prev)
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str1)}, nil
 	case "generational":
 		if inFin {
 			return []Value{NilValue()}, nil
@@ -1573,7 +1577,11 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			prev = "generational"
 		}
 		s.collector.SetMode(arena.ModeGenMinor)
-		return []Value{StringValue(s.intern.Intern(prev))}, nil
+		str2, err := s.intern.Intern(prev)
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str2)}, nil
 	case "param":
 		if len(args) < 2 || !args[1].IsString() {
 			got := "no value"

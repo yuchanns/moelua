@@ -13,7 +13,10 @@ func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
 	// verify exact insertion order, mid-iteration deletions, mixed array+shape+hash,
 	// and invalid key error parity with Lua 5.5.1.
 	for _, nProps := range []int{1, 4, 8, 9, 24, 64} {
-		tbl := s.NewTable(2, nProps)
+		tbl, err := s.NewTable(2, nProps)
+		if err != nil {
+			t.Fatal(err)
+		}
 		tbl.RawSetInt(s, 1, IntValue(101))
 		tbl.RawSetInt(s, 2, IntValue(202))
 
@@ -23,7 +26,11 @@ func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
 			k := fmt.Sprintf("k%02d", i)
 			wantKeys[i] = k
 			wantVals[k] = int64(i + 1000)
-			tbl.RawSetStr(s, s.Intern(k), IntValue(int64(i+1000)))
+			str1, err := s.Intern(k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tbl.RawSetStr(s, str1, IntValue(int64(i+1000)))
 		}
 
 		// 1. Full traversal via Next() must visit array keys 1..2 then all shape keys in slot order.
@@ -90,7 +97,11 @@ func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
 		}
 
 		// 3. Invalid key must still raise "invalid key to 'next'".
-		missing := StringValue(s.Intern("definitely_absent"))
+		str2, err := s.Intern("definitely_absent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		missing := StringValue(str2)
 		if _, _, err := tbl.Next(s, missing); err == nil {
 			t.Fatalf("nProps=%d expected error for absent key in Next()", nProps)
 		}
@@ -104,9 +115,16 @@ func TestTableNextShapeZeroAllocs(t *testing.T) {
 	s := NewState()
 	defer s.Close()
 
-	tbl := s.NewTable(0, 32)
+	tbl, err := s.NewTable(0, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := range 32 {
-		tbl.RawSetStr(s, s.Intern(fmt.Sprintf("prop_%02d", i)), IntValue(int64(i)))
+		str3, err := s.Intern(fmt.Sprintf("prop_%02d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tbl.RawSetStr(s, str3, IntValue(int64(i)))
 	}
 	// Warm lazy shape index (built on 2nd lookup when shape length > 8).
 	for range 2 {
@@ -147,9 +165,16 @@ func BenchmarkTableNextShape(b *testing.B) {
 			s := NewState()
 			defer s.Close()
 
-			tbl := s.NewTable(0, nProps)
+			tbl, err := s.NewTable(0, nProps)
+			if err != nil {
+				b.Fatal(err)
+			}
 			for i := range nProps {
-				tbl.RawSetStr(s, s.Intern(fmt.Sprintf("field_%02d", i)), IntValue(int64(i)))
+				str4, err := s.Intern(fmt.Sprintf("field_%02d", i))
+				if err != nil {
+					b.Fatal(err)
+				}
+				tbl.RawSetStr(s, str4, IntValue(int64(i)))
 			}
 			b.ReportAllocs()
 			b.ResetTimer()

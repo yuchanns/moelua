@@ -29,11 +29,11 @@ func auditDoString(t *testing.T, s *State, src string) []Value {
 }
 
 func auditGlobal(s *State, name string) Value {
-	return s.GlobalEnv().RawGetStr(s, s.intern.Intern(name))
+	return s.GetGlobal(name)
 }
 
 func auditSetGlobal(s *State, name string, v Value) {
-	s.GlobalEnv().RawSetStr(s, s.intern.Intern(name), v)
+	s.SetGlobal(name, v)
 }
 
 func TestAuditP0_JIT_OpGuardShape_GCInvalidation(t *testing.T) {
@@ -119,13 +119,20 @@ func TestAuditP0_JIT_OpGuardShape_GCInvalidation(t *testing.T) {
 				break
 			}
 		}
-		va := s.NewTable(1, 0)
+		va, err := s.NewTable(1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		va.RawSetInt(s, 1, victimVal)
 		if _, err := s.Call(auditGlobal(s, "bump_f6"), TableValue(va), IntValue(1)); err != nil {
 			t.Fatal(err)
 		}
 		// Victim itself must now have f6 = 987654321 and adjacent Table must remain untouched.
-		got := s.asTable(victimVal).RawGetStr(s, s.intern.Intern("f6"))
+		str3, err := s.intern.Intern("f6")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := s.asTable(victimVal).RawGetStr(s, str3)
 		if !got.IsInt() || got.Int() != 987654321 {
 			t.Fatalf("victim.f6 = %v, want 987654321", got)
 		}
@@ -238,7 +245,11 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 		if !s.RawEqual(k1, k2) {
 			t.Fatalf("[JIT=%v] (*State).RawEqual(K1, K2) = false, want true", useJIT)
 		}
-		dynVal := StringValue(s.intern.Intern(strings.Repeat("A", 50)))
+		str4, err := s.intern.Intern(strings.Repeat("A", 50))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dynVal := StringValue(str4)
 		if !s.RawEqual(k1, dynVal) || !s.RawEqual(dynVal, k1) {
 			t.Fatalf("[JIT=%v] (*State).RawEqual(frozen, dynamic) = false, want true", useJIT)
 		}
@@ -449,8 +460,16 @@ func TestAuditP1_StdlibIOAndPackageParity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	auditSetGlobal(s, "TMP_DIR", StringValue(s.intern.Intern(tmpDir)))
-	auditSetGlobal(s, "TMP_FILE", StringValue(s.intern.Intern(tmpFile)))
+	str5, err := s.intern.Intern(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditSetGlobal(s, "TMP_DIR", StringValue(str5))
+	str6, err := s.intern.Intern(tmpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditSetGlobal(s, "TMP_FILE", StringValue(str6))
 
 	auditDoString(t, s, `
 		-- 1. io.close(nil) must error (not close default output!)

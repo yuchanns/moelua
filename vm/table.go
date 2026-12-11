@@ -268,9 +268,8 @@ func (t *Table) slotsGrowthDelta(s *State) int64 {
 	return newBytes - oldBytes
 }
 
-// TryNewTable allocates a Lua table after enforcing State memory limits and accounting
-// the requested backing capacity. Suitable for host embedding APIs and table.create.
-func (s *State) TryNewTable(nseq, nrec int) (*Table, error) {
+// NewTable allocates a Lua table after checking its capacity and State memory budget.
+func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 	if nseq < 0 {
 		nseq = 0
 	}
@@ -288,19 +287,9 @@ func (s *State) TryNewTable(nseq, nrec int) (*Table, error) {
 	if err := s.checkMem(checkBytes); err != nil {
 		return nil, err
 	}
-	t := s.NewTable(nseq, nrec)
-	if t == nil {
-		return nil, s.memError()
-	}
-	return t, nil
-}
-
-// NewTable allocates a noscan Lua table inside State.arena with sequence/record capacity hints.
-func (s *State) NewTable(nseq, nrec int) *Table {
 	ref, err := s.collector.Alloc(int(unsafe.Sizeof(Table{})), gcKindTable)
 	if err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, s.memError()
 	}
 	t := arena.AsSmall[Table](s.arena, ref)
 	t.self = ref
@@ -319,8 +308,7 @@ func (s *State) NewTable(nseq, nrec int) *Table {
 		} else if nrec <= maxShapeProps {
 			sref, serr := s.allocArrBuf(16, nrec)
 			if serr != nil {
-				s.memExceeded = true
-				return t
+				return nil, serr
 			}
 			fillNil(arena.SliceFast[Value](s.arena, sref, 0, nrec))
 			t.slotsRef = sref
@@ -329,14 +317,16 @@ func (s *State) NewTable(nseq, nrec int) *Table {
 			t.shapeRef = arena.NullRef
 			t.initHash(s, nrec)
 		}
-		return t
+		if err := s.ConsumeMemErr(); err != nil {
+			return nil, err
+		}
+		return t, nil
 	}
 	// Faithful mode (Gate 1): direct Arena []Value + hash table.
 	if nseq > 0 {
 		aref, aerr := s.allocArrBuf(16, nseq)
 		if aerr != nil {
-			s.memExceeded = true
-			return t
+			return nil, aerr
 		}
 		fillNil(arena.SliceFast[Value](s.arena, aref, 0, nseq))
 		t.arrRef = aref
@@ -347,7 +337,10 @@ func (s *State) NewTable(nseq, nrec int) *Table {
 	if nrec > 0 {
 		t.initHash(s, nrec)
 	}
-	return t
+	if err := s.ConsumeMemErr(); err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 // newSmallRecordTable is the fast inlineable OP_NEWTABLE helper for empty/small record tables (<= 2 fields).

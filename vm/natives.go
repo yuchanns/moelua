@@ -19,7 +19,12 @@ func (s *State) registerFunc(tbl *Table, name string, intr uint8, fn func(*State
 		return nil
 	}
 	val := s.allocStaticNative(&NativeFunc{Name: name, Fn: fn, Intrinsic: intr})
-	tbl.RawSetStr(s, s.intern.Intern(name), val)
+	str1, err := s.intern.Intern(name)
+	if err != nil {
+		s.memExceeded = true
+		return nil
+	}
+	tbl.RawSetStr(s, str1, val)
 	return s.asNative(val)
 }
 
@@ -141,7 +146,11 @@ func (s *State) toStringValue(v Value) (string, error) {
 		return s.FormatValue(v), nil
 	}
 	if mt := s.getMetatableOf(v); mt != nil {
-		if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
+		str2, err := s.intern.Intern("__name")
+		if err != nil {
+			return "", err
+		}
+		if nm := mt.RawGetStr(s, str2); nm.IsString() {
 			if v.IsLightUD() {
 				return s.joinStringsWithCancel(s.asString(nm).Str(), ": ", v.formatLightUDAddr())
 			}
@@ -157,7 +166,11 @@ func nativeAssert(s *State, args []Value) ([]Value, error) {
 	}
 	if args[0].IsFalsy() {
 		if len(args) == 1 {
-			return nativeError(s, []Value{StringValue(s.intern.Intern("assertion failed!"))})
+			str3, err := s.intern.Intern("assertion failed!")
+			if err != nil {
+				return nil, err
+			}
+			return nativeError(s, []Value{StringValue(str3)})
 		}
 		return nativeError(s, []Value{args[1]})
 	}
@@ -223,7 +236,7 @@ func nativeError(s *State, args []Value) ([]Value, error) {
 			if err != nil {
 				return nil, err
 			}
-			ls, err := s.TryIntern(joined)
+			ls, err := s.Intern(joined)
 			if err != nil {
 				return nil, err
 			}
@@ -271,7 +284,11 @@ func nativeType(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'type' (value expected)")
 	}
-	return []Value{StringValue(s.intern.Intern(args[0].TypeName()))}, nil
+	str4, err := s.intern.Intern(args[0].TypeName())
+	if err != nil {
+		return nil, err
+	}
+	return []Value{StringValue(str4)}, nil
 }
 
 func nativeToString(s *State, args []Value) ([]Value, error) {
@@ -285,7 +302,7 @@ func nativeToString(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	ls, err := s.TryIntern(str)
+	ls, err := s.Intern(str)
 	if err != nil {
 		return nil, err
 	}
@@ -450,7 +467,11 @@ func nativeSetMetatable(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #2 to 'setmetatable' (nil or table expected, got %s)", got)
 	}
 	t := s.asTable(args[0])
-	if mt := t.Metatable(s); mt != nil && !mt.RawGetStr(s, s.intern.Intern("__metatable")).IsNil() {
+	str5, err := s.intern.Intern("__metatable")
+	if err != nil {
+		return nil, err
+	}
+	if mt := t.Metatable(s); mt != nil && !mt.RawGetStr(s, str5).IsNil() {
 		return nil, fmt.Errorf("cannot change a protected metatable")
 	}
 	if args[1].IsNil() {
@@ -475,7 +496,11 @@ func nativeGetMetatable(s *State, args []Value) ([]Value, error) {
 	if mt == nil {
 		return []Value{NilValue()}, nil
 	}
-	if protected := mt.RawGetStr(s, s.intern.Intern("__metatable")); !protected.IsNil() {
+	str6, err := s.intern.Intern("__metatable")
+	if err != nil {
+		return nil, err
+	}
+	if protected := mt.RawGetStr(s, str6); !protected.IsNil() {
 		return []Value{protected}, nil
 	}
 	return []Value{TableValue(mt)}, nil
@@ -516,7 +541,11 @@ func nativePairs(s *State, args []Value) ([]Value, error) {
 		copy(out, res)
 		return out, nil
 	}
-	return []Value{s.NativeValue(s.builtinNext), args[0], NilValue(), NilValue()}, nil
+	native1, err := s.NewNative(s.builtinNext)
+	if err != nil {
+		return nil, err
+	}
+	return []Value{native1, args[0], NilValue(), NilValue()}, nil
 }
 
 func nativeIPairsIter(s *State, args []Value) ([]Value, error) {
@@ -559,7 +588,11 @@ func nativeIPairs(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'ipairs'")
 	}
-	return []Value{s.NativeValue(s.builtinIPairsIter), args[0], IntValue(0)}, nil
+	native2, err := s.NewNative(s.builtinIPairsIter)
+	if err != nil {
+		return nil, err
+	}
+	return []Value{native2, args[0], IntValue(0)}, nil
 }
 
 // --- math ---
@@ -920,10 +953,18 @@ func nativeMathType(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #1 to 'math.type'")
 	}
 	if args[0].IsInt() {
-		return []Value{StringValue(s.intern.Intern("integer"))}, nil
+		str7, err := s.intern.Intern("integer")
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str7)}, nil
 	}
 	if args[0].IsFloat() {
-		return []Value{StringValue(s.intern.Intern("float"))}, nil
+		str8, err := s.intern.Intern("float")
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str8)}, nil
 	}
 	return []Value{NilValue()}, nil
 }
@@ -1120,7 +1161,10 @@ func nativeTableCreate(s *State, args []Value) ([]Value, error) {
 	if err := s.checkMem(checkBytes); err != nil {
 		return nil, err
 	}
-	t := s.NewTable(int(nseq), int(nrec))
+	t, err := s.NewTable(int(nseq), int(nrec))
+	if err != nil {
+		return nil, err
+	}
 	if t == nil {
 		return nil, s.memError()
 	}
@@ -1554,7 +1598,7 @@ func nativeTableConcat(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	outStr := sb.String()
-	ls, err := s.TryIntern(outStr)
+	ls, err := s.Intern(outStr)
 	if err != nil {
 		return nil, err
 	}
@@ -1706,7 +1750,10 @@ func nativeTablePack(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	cancelFn := s.nativeCancelFunc()
-	t := s.NewTable(len(args), 1)
+	t, err := s.NewTable(len(args), 1)
+	if err != nil {
+		return nil, err
+	}
 	for i, a := range args {
 		if cancelFn != nil && ((i+1)&1023) == 0 {
 			if err := cancelFn(); err != nil {
@@ -1718,7 +1765,11 @@ func nativeTablePack(s *State, args []Value) ([]Value, error) {
 			return nil, err
 		}
 	}
-	t.RawSetStr(s, s.intern.Intern("n"), IntValue(int64(len(args))))
+	str9, err := s.intern.Intern("n")
+	if err != nil {
+		return nil, err
+	}
+	t.RawSetStr(s, str9, IntValue(int64(len(args))))
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
@@ -2457,7 +2508,7 @@ func nativeStringChar(s *State, args []Value) ([]Value, error) {
 			}
 			buf = append(buf, b)
 		}
-		ls, err := s.TryIntern(string(buf))
+		ls, err := s.Intern(string(buf))
 		if err != nil {
 			return nil, err
 		}
@@ -2476,7 +2527,7 @@ func nativeStringChar(s *State, args []Value) ([]Value, error) {
 		}
 		buf[i] = b
 	}
-	ls, err := s.TryIntern(string(buf))
+	ls, err := s.Intern(string(buf))
 	if err != nil {
 		return nil, err
 	}
@@ -2563,7 +2614,11 @@ func nativeStringSub(s *State, args []Value) ([]Value, error) {
 		j = n
 	}
 	if i > j {
-		return []Value{StringValue(s.intern.Intern(""))}, nil
+		str10, err := s.intern.Intern("")
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str10)}, nil
 	}
 	sub := str[i-1 : j]
 	if len(sub) == len(str) && args[0].IsString() {
@@ -2579,13 +2634,13 @@ func nativeStringSub(s *State, args []Value) ([]Value, error) {
 		if err != nil {
 			return nil, err
 		}
-		ls, err := s.TryIntern(cloned)
+		ls, err := s.Intern(cloned)
 		if err != nil {
 			return nil, err
 		}
 		return []Value{StringValue(ls)}, nil
 	}
-	ls, err := s.TryIntern(sub)
+	ls, err := s.Intern(sub)
 	if err != nil {
 		return nil, err
 	}
@@ -2628,13 +2683,21 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	if n <= 0 {
-		return []Value{StringValue(s.intern.Intern(""))}, nil
+		str11, err := s.intern.Intern("")
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str11)}, nil
 	}
 	const maxRepSize = 1 << 30 // 1 GiB guard matching checkMem hardSingleAllocLimit
 	l := int64(len(str))
 	ls := int64(len(sep))
 	if l == 0 && ls == 0 {
-		return []Value{StringValue(s.intern.Intern(""))}, nil
+		str12, err := s.intern.Intern("")
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(str12)}, nil
 	}
 	cancelFn := s.nativeCancelFunc()
 	if l+ls > 0 {
@@ -2670,7 +2733,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 					}
 					out = sb.String()
 				}
-				interned, err := s.TryIntern(out)
+				interned, err := s.Intern(out)
 				if err != nil {
 					return nil, err
 				}
@@ -2728,7 +2791,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 					}
 				}
 			}
-			interned, err := s.TryIntern(sb.String())
+			interned, err := s.Intern(sb.String())
 			if err != nil {
 				return nil, err
 			}
@@ -2754,7 +2817,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 		}
 		out = sb.String()
 	}
-	interned, err := s.TryIntern(out)
+	interned, err := s.Intern(out)
 	if err != nil {
 		return nil, err
 	}
@@ -2781,7 +2844,7 @@ func nativeStringReverse(s *State, args []Value) ([]Value, error) {
 				}
 			}
 		}
-		ls, err := s.TryIntern(string(b))
+		ls, err := s.Intern(string(b))
 		if err != nil {
 			return nil, err
 		}
@@ -2796,7 +2859,7 @@ func nativeStringReverse(s *State, args []Value) ([]Value, error) {
 	for i, j := 0, len(b)-1; i < j; i, j = i+1, j-1 {
 		b[i], b[j] = b[j], b[i]
 	}
-	ls, err := s.TryIntern(string(b))
+	ls, err := s.Intern(string(b))
 	if err != nil {
 		return nil, err
 	}
@@ -2828,7 +2891,7 @@ func nativeStringLower(s *State, args []Value) ([]Value, error) {
 				}
 			}
 		}
-		ls, err := s.TryIntern(string(b))
+		ls, err := s.Intern(string(b))
 		if err != nil {
 			return nil, err
 		}
@@ -2845,7 +2908,7 @@ func nativeStringLower(s *State, args []Value) ([]Value, error) {
 			b[i] = c + ('a' - 'A')
 		}
 	}
-	ls, err := s.TryIntern(string(b))
+	ls, err := s.Intern(string(b))
 	if err != nil {
 		return nil, err
 	}
@@ -2876,7 +2939,7 @@ func nativeStringUpper(s *State, args []Value) ([]Value, error) {
 				}
 			}
 		}
-		ls, err := s.TryIntern(string(b))
+		ls, err := s.Intern(string(b))
 		if err != nil {
 			return nil, err
 		}
@@ -2893,7 +2956,7 @@ func nativeStringUpper(s *State, args []Value) ([]Value, error) {
 			b[i] = c - ('a' - 'A')
 		}
 	}
-	ls, err := s.TryIntern(string(b))
+	ls, err := s.Intern(string(b))
 	if err != nil {
 		return nil, err
 	}

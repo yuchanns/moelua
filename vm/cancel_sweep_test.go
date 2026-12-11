@@ -246,7 +246,11 @@ func TestLua55SemanticParityRegressions(t *testing.T) {
 
 	s := NewState()
 	defer s.Close()
-	s.SetGlobal("NONEXIST_PATH", StringValue(s.Intern(nonExist)))
+	str1, err := s.Intern(nonExist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetGlobal("NONEXIST_PATH", StringValue(str1))
 	cl, err := s.LoadChunk([]byte(`
 		-- 1. Coroutine uncaught runtime errors retain chunk:line: prefix (resume + wrap + post-yield).
 		do
@@ -423,8 +427,16 @@ func TestBulkFileWriteCancelAndBudget(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.bin")
 			s := NewState()
 			defer s.Close()
-			s.SetGlobal("OUT_PATH", StringValue(s.Intern(path)))
-			s.SetGlobal("BUF_MODE", StringValue(s.Intern(bufMode)))
+			str2, err := s.Intern(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetGlobal("OUT_PATH", StringValue(str2))
+			str3, err := s.Intern(bufMode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetGlobal("BUF_MODE", StringValue(str3))
 			setup, err := s.LoadChunk([]byte(`
 				F = assert(io.open(OUT_PATH, "wb"))
 				F:setvbuf(BUF_MODE)
@@ -453,8 +465,16 @@ func TestBulkFileWriteCancelAndBudget(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.bin")
 			s := NewState()
 			defer s.Close()
-			s.SetGlobal("OUT_PATH", StringValue(s.Intern(path)))
-			s.SetGlobal("BUF_MODE", StringValue(s.Intern(bufMode)))
+			str4, err := s.Intern(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetGlobal("OUT_PATH", StringValue(str4))
+			str5, err := s.Intern(bufMode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetGlobal("BUF_MODE", StringValue(str5))
 			setup, err := s.LoadChunk([]byte(`
 				F = assert(io.open(OUT_PATH, "wb"))
 				F:setvbuf(BUF_MODE)
@@ -487,13 +507,13 @@ func TestBulkFileWriteCancelAndBudget(t *testing.T) {
 	}
 }
 
-// TestTryNewUserdataInitializesUValuesToNil verifies PR #4 Round 37 P2:
-// TryNewUserdata(data, nUValues) initializes every user value slot to Lua nil
+// TestNewUserdataInitializesUValuesToNil verifies PR #4 Round 37 P2:
+// NewUserdata(data, nUValues) initializes every user value slot to Lua nil
 // across both default (intnil) and moeluafloatnil build modes.
-func TestTryNewUserdataInitializesUValuesToNil(t *testing.T) {
+func TestNewUserdataInitializesUValuesToNil(t *testing.T) {
 	s := NewState()
 	defer s.Close()
-	u, err := s.TryNewUserdata(nil, 2)
+	u, err := s.NewUserdata(nil, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +546,11 @@ func TestCanceledGCSeparationPreservesAllFinalizers(t *testing.T) {
 
 	s := NewState()
 	defer s.Close()
-	s.SetGlobal("PROBE_PATH", StringValue(s.Intern(tmpFile)))
+	str6, err := s.Intern(tmpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetGlobal("PROBE_PATH", StringValue(str6))
 	cl, err := s.LoadChunk([]byte(`
 		collectgarbage("stop")
 		TBL_FNZ = 0
@@ -657,7 +681,7 @@ func TestNumericConcatRespectsMemLimit(t *testing.T) {
 }
 
 // TestIOPopenOOMDoesNotWaitOnLongChild verifies PR #4 Round 39 P2:
-// io.popen and tryNewFileUD OOM error paths terminate any started child before waiting,
+// io.popen and newFileUD OOM error paths terminate any started child before waiting,
 // returning promptly with "not enough memory" instead of blocking until the child finishes.
 func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 	sleepCmd := "sleep 3"
@@ -684,7 +708,7 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 		}
 	})
 
-	t.Run("tryNewFileUD_kills_started_child_before_wait", func(t *testing.T) {
+	t.Run("newFileUD_kills_started_child_before_wait", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
 		cmd := shellCommand(context.Background(), sleepCmd)
@@ -702,13 +726,13 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 
 		s.SetMemoryLimit(1)
 		start := time.Now()
-		_, err = s.tryNewFileUD(&luaFile{f: pr, cmd: cmd})
+		_, err = s.newFileUD(&luaFile{f: pr, cmd: cmd})
 		elapsed := time.Since(start)
 		if err == nil || err.Error() != "not enough memory" {
 			t.Fatalf("expected 'not enough memory', got %v", err)
 		}
 		if elapsed > time.Second {
-			t.Fatalf("tryNewFileUD OOM waited for child instead of killing it: %v", elapsed)
+			t.Fatalf("newFileUD OOM waited for child instead of killing it: %v", elapsed)
 		}
 	})
 }

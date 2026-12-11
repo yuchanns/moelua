@@ -39,7 +39,7 @@ func (s *State) setStringMeta(mt *Table) {
 
 func (s *State) gcNeedsStep() bool { return s.collector.NeedsStep() }
 
-func (s *State) recordNewTableAlloc(_ int64, _ int)      {}
+func (s *State) recordNewTableAlloc(_ int64, _ int)           {}
 func (s *State) noteShapeMetaKeyWrite(_ *Table, _ *LuaString) {}
 
 func (s *State) checkPreallocMem(delta int64) error {
@@ -254,10 +254,6 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 
 // --- Dynamic NativeFunc & Userdata helpers ---
 
-func (s *State) allocDynNative(nf *NativeFunc) (Value, error) {
-	return s.allocArenaNative(nf)
-}
-
 func (s *State) nativeUpvalCount(fn Value) int {
 	if fn.IsStaticNative() {
 		nf := lookupStaticNative(fn.staticNativeIdx())
@@ -359,7 +355,7 @@ func (t *Table) setShape(_ *State, sh *Shape) {
 func (t *Table) appendSlotFor(s *State, val Value) bool { return t.appendSlot(s, val) }
 
 func (sh *Shape) lookupKey(s *State, k *LuaString) int32 { return sh.Lookup(s, k) }
-func (sh *Shape) hasMeta() bool { return sh.metaRef != arena.NullRef || sh.isMetaProxy() }
+func (sh *Shape) hasMeta() bool                          { return sh.metaRef != arena.NullRef || sh.isMetaProxy() }
 
 func (s *State) tableHashValAt(t *Table, slot int) Value {
 	h := arena.AsSmall[tableHash](s.arena, t.hashRef)

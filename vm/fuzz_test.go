@@ -20,12 +20,28 @@ func newBoundedFuzzState(stepLimit int) (*vm.State, error) {
 	s.SetGlobal("loadfile", vm.NilValue())
 	if pkgVal := s.GetGlobal("package"); pkgVal.IsTable() {
 		pkg := s.AsTable(pkgVal)
-		if loadedVal := pkg.RawGetStr(s, s.Intern("loaded")); loadedVal.IsTable() {
-			loaded := s.AsTable(loadedVal)
-			loaded.RawSetStr(s, s.Intern("io"), vm.NilValue())
-			loaded.RawSetStr(s, s.Intern("os"), vm.NilValue())
+		str1, err := s.Intern("loaded")
+		if err != nil {
+			return nil, err
 		}
-		if searchersVal := pkg.RawGetStr(s, s.Intern("searchers")); searchersVal.IsTable() {
+		if loadedVal := pkg.RawGetStr(s, str1); loadedVal.IsTable() {
+			loaded := s.AsTable(loadedVal)
+			str2, err := s.Intern("io")
+			if err != nil {
+				return nil, err
+			}
+			loaded.RawSetStr(s, str2, vm.NilValue())
+			str3, err := s.Intern("os")
+			if err != nil {
+				return nil, err
+			}
+			loaded.RawSetStr(s, str3, vm.NilValue())
+		}
+		str4, err := s.Intern("searchers")
+		if err != nil {
+			return nil, err
+		}
+		if searchersVal := pkg.RawGetStr(s, str4); searchersVal.IsTable() {
 			// Keep only searcher_preload (slot 1); drop filesystem/C searchers.
 			searchers := s.AsTable(searchersVal)
 			searchers.RawSetInt(s, 2, vm.NilValue())
@@ -128,8 +144,9 @@ func FuzzRun(f *testing.F) {
 
 // FuzzStructuredProto synthesizes structure-aware *bytecode.Proto values
 // from raw fuzzer bytes and enforces the oracle:
-//   "Any Proto that passes bytecode.Verify executes under regcheck within an instruction
-//    and memory budget with ZERO regcheck violations and ZERO Go panics."
+//
+//	"Any Proto that passes bytecode.Verify executes under regcheck within an instruction
+//	 and memory budget with ZERO regcheck violations and ZERO Go panics."
 func FuzzStructuredProto(f *testing.F) {
 	f.Add([]byte{4, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
 	f.Add([]byte{8, 2, 0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90})

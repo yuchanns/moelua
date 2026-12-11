@@ -156,7 +156,7 @@ func (s *State) finishPCallReturn(th *Thread, entryDepth int) (bool, error) {
 //go:noinline
 func (s *State) callXPCallHandler(th *Thread, xpFrameIdx int, msgh Value, errVal Value) (Value, error) {
 	if s.nCcalls >= maxCCallsErrHandler {
-		return StringValue(s.intern.Intern("error in error handling")), nil
+		return StringValue(s.intern.fixedErrorString("error in error handling")), nil
 	}
 	if xpFrameIdx >= 0 && xpFrameIdx < th.framesLen() {
 		th.framesSlice(s.arena)[xpFrameIdx].errHandling = true
@@ -192,16 +192,16 @@ func (s *State) callXPCallHandler(th *Thread, xpFrameIdx int, msgh Value, errVal
 		if depth == maxCCalls || s.nCcalls >= maxCCalls {
 			// Give msgh one last chance with "C stack overflow" (errors.lua:639) using the
 			// reserved headroom up to maxCCallsErrHandler; never lower s.nCcalls.
-			overflowMsg := StringValue(s.intern.Intern("C stack overflow"))
+			overflowMsg := StringValue(s.intern.fixedErrorString("C stack overflow"))
 			hres, herr := invokeMsgh(overflowMsg)
 			if herr != nil {
 				if errors.Is(herr, errCoroCloseSelf) || isUncatchableErr(herr) {
 					return NilValue(), herr
 				}
-				return StringValue(s.intern.Intern("error in error handling")), nil
+				return StringValue(s.intern.fixedErrorString("error in error handling")), nil
 			}
 			if len(hres) == 0 || hres[0].IsNil() {
-				return StringValue(s.intern.Intern("<no error object>")), nil
+				return StringValue(s.intern.fixedErrorString("<no error object>")), nil
 			}
 			return hres[0], nil
 		}
@@ -215,16 +215,16 @@ func (s *State) callXPCallHandler(th *Thread, xpFrameIdx int, msgh Value, errVal
 			continue
 		}
 		if len(hres) == 0 || hres[0].IsNil() {
-			return StringValue(s.intern.Intern("<no error object>")), nil
+			return StringValue(s.intern.fixedErrorString("<no error object>")), nil
 		}
 		return hres[0], nil
 	}
-	return StringValue(s.intern.Intern("error in error handling")), nil
+	return StringValue(s.intern.fixedErrorString("error in error handling")), nil
 }
 
 func (s *State) normalizeErrVal(v Value) Value {
 	if v.IsNil() {
-		return StringValue(s.intern.Intern("<no error object>"))
+		return StringValue(s.intern.fixedErrorString("<no error object>"))
 	}
 	return v
 }
@@ -278,16 +278,16 @@ func (s *State) rawRuntimeErrorToValue(th *Thread, err error) Value {
 					if isUncatchableErr(jerr) || s.abortErr != nil {
 						return NilValue()
 					}
-					return StringValue(s.intern.Intern("not enough memory"))
+					return StringValue(s.intern.fixedErrorString("not enough memory"))
 				}
 				msg = joined
 			}
 		}
 	}
-	if ls, ierr := s.TryIntern(msg); ierr == nil {
+	if ls, ierr := s.Intern(msg); ierr == nil {
 		return StringValue(ls)
 	}
-	return StringValue(s.intern.Intern("not enough memory"))
+	return StringValue(s.intern.fixedErrorString("not enough memory"))
 }
 
 func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
@@ -2517,7 +2517,7 @@ func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 			}
 		} else {
 			cnt = uint64(initV) - uint64(lim)
-			cnt /= uint64(-(step+1)) + 1
+			cnt /= uint64(-(step + 1)) + 1
 		}
 		regs[a].SetInt(int64(cnt))
 		regs[a+1].SetInt(step)
@@ -2665,12 +2665,12 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		if err := s.checkMem(estBytes); err != nil {
 			return coldContinue, pc, err
 		}
-		t := s.NewTable(nseq, nrec)
-		if err := s.ConsumeMemErr(); err != nil {
+		t, err := s.NewTable(nseq, nrec)
+		if err != nil {
 			return coldContinue, pc, err
 		}
-		if t == nil {
-			return coldContinue, pc, s.memError()
+		if err := s.ConsumeMemErr(); err != nil {
+			return coldContinue, pc, err
 		}
 		regs[a] = TableValue(t)
 		s.recordNewTableAlloc(estBytes, ev.base+int(a)+1)
@@ -3848,12 +3848,12 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			if err := s.checkPreallocMem(tablePreallocBytes(int64(nextra), 1)); err != nil {
 				return coldContinue, pc, err
 			}
-			vt := s.NewTable(nextra, 1)
-			if err := s.ConsumeMemErr(); err != nil {
+			vt, err := s.NewTable(nextra, 1)
+			if err != nil {
 				return coldContinue, pc, err
 			}
-			if vt == nil {
-				return coldContinue, pc, s.memError()
+			if err := s.ConsumeMemErr(); err != nil {
+				return coldContinue, pc, err
 			}
 			cancelFn := s.nativeCancelFunc()
 			for i := 0; i < nextra; i++ {
@@ -3867,7 +3867,11 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 					return coldContinue, pc, err
 				}
 			}
-			vt.RawSetStr(s, s.intern.Intern("n"), IntValue(int64(nextra)))
+			str1, err := s.intern.Intern("n")
+			if err != nil {
+				return coldContinue, pc, err
+			}
+			vt.RawSetStr(s, str1, IntValue(int64(nextra)))
 			if err := s.ConsumeMemErr(); err != nil {
 				return coldContinue, pc, err
 			}
@@ -3973,7 +3977,11 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				return coldContinue, pc, fmt.Errorf("vararg table expected")
 			}
 			vt := s.asTable(vtv)
-			nv := vt.RawGetStr(s, s.intern.Intern("n"))
+			str2, err := s.intern.Intern("n")
+			if err != nil {
+				return coldContinue, pc, err
+			}
+			nv := vt.RawGetStr(s, str2)
 			if !nv.IsInt() || nv.Int() < 0 || nv.Int() > math.MaxInt32/2 {
 				return coldContinue, pc, fmt.Errorf("vararg table has no proper 'n'")
 			}
@@ -4089,7 +4097,11 @@ func (s *State) objTypeName(v Value) string {
 		return "light userdata"
 	}
 	if mt := s.getMetatableOf(v); mt != nil {
-		if nm := mt.RawGetStr(s, s.intern.Intern("__name")); nm.IsString() {
+		key, ok := s.LookupString("__name")
+		if !ok {
+			return v.TypeName()
+		}
+		if nm := mt.RawGetStr(s, key); nm.IsString() {
 			return s.asString(nm).Str()
 		}
 	}
@@ -4251,7 +4263,7 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 			}
 		}
 		out := sb.String()
-		ls, err := s.TryIntern(out)
+		ls, err := s.Intern(out)
 		if err != nil {
 			return false, err
 		}
@@ -4296,7 +4308,7 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur int) (bool, err
 			} else {
 				joined = ls + rs
 			}
-			interned, err := s.TryIntern(joined)
+			interned, err := s.Intern(joined)
 			if err != nil {
 				return false, err
 			}

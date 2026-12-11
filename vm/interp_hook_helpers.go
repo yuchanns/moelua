@@ -34,7 +34,7 @@ func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error
 		if s.intrTicks&0x3ff == 0 || s.intrTicks == 1 {
 			if s.intrFlag != nil && s.intrFlag.Load() {
 				s.intrFlag.Store(false)
-				return &LuaError{Val: StringValue(s.intern.Intern("interrupted!"))}
+				return &LuaError{Val: StringValue(s.intern.fixedErrorString("interrupted!"))}
 			}
 			if s.ctx != nil {
 				if err := s.ctx.Err(); err != nil {
@@ -163,7 +163,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 			return nil
 		}
 		if s.nCcalls >= maxCCalls {
-			return &LuaError{Val: StringValue(s.intern.Intern("C stack overflow"))}
+			return &LuaError{Val: StringValue(s.intern.fixedErrorString("C stack overflow"))}
 		}
 		savedTop := th.top
 		savedNFrame := th.nframe
@@ -186,13 +186,25 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		}
 		if errors.Is(err, ErrHookYield) {
 			if event != HookLine && event != HookCount {
-				return &LuaError{Val: StringValue(s.intern.Intern("attempt to yield across a C-call boundary"))}
+				str1, err := s.intern.Intern("attempt to yield across a C-call boundary")
+				if err != nil {
+					return err
+				}
+				return &LuaError{Val: StringValue(str1)}
 			}
 			if !th.IsYieldable() {
 				if s.isMainThread(th) {
-					return &LuaError{Val: StringValue(s.intern.Intern("attempt to yield from outside a coroutine"))}
+					str2, err := s.intern.Intern("attempt to yield from outside a coroutine")
+					if err != nil {
+						return err
+					}
+					return &LuaError{Val: StringValue(str2)}
 				}
-				return &LuaError{Val: StringValue(s.intern.Intern("attempt to yield across a C-call boundary"))}
+				str3, err := s.intern.Intern("attempt to yield across a C-call boundary")
+				if err != nil {
+					return err
+				}
+				return &LuaError{Val: StringValue(str3)}
 			}
 			th.hookYielded = true
 			th.clearYieldVals()
@@ -242,7 +254,11 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		}
 		stack := th.stackSlice(s.arena)
 		stack[funcIdx] = hookFn
-		stack[funcIdx+1] = StringValue(s.intern.Intern(eventName))
+		str4, err := s.intern.Intern(eventName)
+		if err != nil {
+			return err
+		}
+		stack[funcIdx+1] = StringValue(str4)
 		stack[funcIdx+2] = lineVal
 		th.top = funcIdx + 3
 		entryDepth := th.nframe
@@ -251,7 +267,6 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 			return err
 		}
 		th.framesSlice(s.arena)[th.nframe-1].isHook = true
-		var err error
 		if s.needsHookedRun(th) {
 			err = s.runHooked(th, entryDepth)
 		} else {
@@ -290,6 +305,10 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		th.top = savedTop
 		return nil
 	}
-	_, err := s.callOnThread(th, hookFn, []Value{StringValue(s.intern.Intern(eventName)), lineVal})
+	str5, err := s.intern.Intern(eventName)
+	if err != nil {
+		return err
+	}
+	_, err = s.callOnThread(th, hookFn, []Value{StringValue(str5), lineVal})
 	return err
 }

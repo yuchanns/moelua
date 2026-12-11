@@ -188,7 +188,7 @@ func TestPhase4GoRefsUserdataAndDynamicNativeReclamation(t *testing.T) {
 	func() {
 		udBuf := make([]byte, 32*1024)
 		wpUD = weak.Make(&udBuf[0])
-		udVal, err := s.TryNewUserdata(udBuf, 0)
+		udVal, err := s.NewUserdata(udBuf, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -198,12 +198,15 @@ func TestPhase4GoRefsUserdataAndDynamicNativeReclamation(t *testing.T) {
 		fnBuf := make([]byte, 32*1024)
 		wpFn = weak.Make(&fnBuf[0])
 		captured := fnBuf
-		fnVal := s.NativeValue(&NativeFunc{
+		fnVal, err := s.NewNative(&NativeFunc{
 			Name: "ephemeral_cb",
 			Fn: func(_ *State, _ []Value) ([]Value, error) {
 				return []Value{IntValue(int64(len(captured)))}, nil
 			},
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		fnCanary = fnVal
 		s.SetGlobal("HOST_FN", fnVal)
 
@@ -427,11 +430,20 @@ func TestPhase4ShapeTransitionCacheCapsWithoutOverflow(t *testing.T) {
 	// sharing the root shape; transition cache must cap cleanly instead of overflowing uint16.
 	s.collector.Stop()
 	const n = 33000
-	holder := s.NewTable(n, 0)
+	holder, err := s.NewTable(n, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.SetGlobal("HOLDER", TableValue(holder))
 	for i := range n {
-		tbl := s.NewTable(0, 0)
-		k := s.Intern(fmt.Sprintf("k%d", i))
+		tbl, err := s.NewTable(0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k, err := s.Intern(fmt.Sprintf("k%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
 		tbl.RawSetStr(s, k, IntValue(int64(i+1)))
 		holder.RawSetInt(s, int64(i+1), TableValue(tbl))
 	}
@@ -447,7 +459,11 @@ func TestPhase4ShapeTransitionCacheCapsWithoutOverflow(t *testing.T) {
 		if !tv.IsTable() {
 			t.Fatalf("holder[%d] is not a table: %v", idx+1, tv)
 		}
-		got := s.asTable(tv).RawGetStr(s, s.Intern(fmt.Sprintf("k%d", idx)))
+		str1, err := s.Intern(fmt.Sprintf("k%d", idx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := s.asTable(tv).RawGetStr(s, str1)
 		if !got.IsInt() || got.Int() != int64(idx+1) {
 			t.Fatalf("table %d key k%d = %v, want %d", idx, idx, got, idx+1)
 		}

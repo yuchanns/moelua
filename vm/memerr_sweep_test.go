@@ -30,8 +30,8 @@ func TestMemErrSweepVM(t *testing.T) {
 			op:   `return table.create(200, 32)`,
 		},
 		{
-			name: "table_pack",
-			op:   `return table.pack(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20)`,
+			name:  "table_pack",
+			op:    `return table.pack(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20)`,
 			check: `assert(type(_res) == "table" and _res.n == 20 and _res[20] == 20)`,
 		},
 		{
@@ -103,8 +103,8 @@ func TestMemErrSweepVM(t *testing.T) {
 			check: `assert(#_res == 300)`,
 		},
 		{
-			name: "load_chunk",
-			op:   `local f = assert(load("local x = {1,2,3,4,5}; return x[5]")); return f()`,
+			name:  "load_chunk",
+			op:    `local f = assert(load("local x = {1,2,3,4,5}; return x[5]")); return f()`,
 			check: `assert(_res == 5)`,
 		},
 		{
@@ -181,7 +181,11 @@ func TestMemErrSweepVM(t *testing.T) {
 				}
 
 				// 2. Subsequent unrelated no-alloc global update must not fail spuriously.
-				s.GlobalEnv().RawSetStr(s, s.Intern("_sentinel"), IntValue(2))
+				str1, err := s.Intern("_sentinel")
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.GlobalEnv().RawSetStr(s, str1, IntValue(2))
 				if err := s.ConsumeMemErr(); err != nil {
 					s.Close()
 					t.Fatalf("delta=%d: spurious error on no-alloc write after callErr=%v: %v", delta, callErr, err)
@@ -234,7 +238,11 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 	for _, delta := range []int64{0, 16, 48, 96, 160, 256, 512, 2048} {
 		s := NewState()
 		s.CollectFull()
-		origSearchers := s.AsTable(s.AsTable(s.GetGlobal("package")).RawGetStr(s, s.Intern("searchers")))
+		str2, err := s.Intern("searchers")
+		if err != nil {
+			t.Fatal(err)
+		}
+		origSearchers := s.AsTable(s.AsTable(s.GetGlobal("package")).RawGetStr(s, str2))
 		origLen := origSearchers.Len(s)
 		origVals := make([]Value, origLen)
 		for i := int64(1); i <= origLen; i++ {
@@ -277,7 +285,7 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 		// Also exercise AddSearcher under tight memory.
 		beforeLen := origSearchers.Len(s)
 		nf := &NativeFunc{Name: "custom_searcher", Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}
-		s.AddSearcher(nf)
+		_ = s.AddSearcher(nf)
 		if leaked := s.ConsumeMemErr(); leaked != nil {
 			s.Close()
 			t.Fatalf("AddSearcher delta=%d leaked mem error: %v", delta, leaked)

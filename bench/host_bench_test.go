@@ -81,12 +81,16 @@ return function(n)
 end
 `)
 	s := vm.NewState()
-	s.SetGlobal("host_add", s.NativeValue(&vm.NativeFunc{
+	native1, err := s.NewNative(&vm.NativeFunc{
 		Name: "host_add",
 		Fn: func(_ *vm.State, args []vm.Value) ([]vm.Value, error) {
 			return []vm.Value{vm.IntValue(args[0].Int() + args[1].Int())}, nil
 		},
-	}))
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	s.SetGlobal("host_add", native1)
 	cl, err := s.Load(proto)
 	if err != nil {
 		b.Fatal(err)
@@ -118,12 +122,16 @@ return function(n)
 end
 `)
 	s := vm.NewState()
-	s.SetGlobal("host_add", s.NativeValue(&vm.NativeFunc{
+	native2, err := s.NewNative(&vm.NativeFunc{
 		Name: "host_add",
 		FastFn: func(_ *vm.State, args []vm.Value) (vm.Value, error) {
 			return vm.IntValue(args[0].Int() + args[1].Int()), nil
 		},
-	}))
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	s.SetGlobal("host_add", native2)
 	cl, err := s.Load(proto)
 	if err != nil {
 		b.Fatal(err)

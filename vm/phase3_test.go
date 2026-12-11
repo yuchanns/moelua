@@ -95,7 +95,7 @@ func TestFastNativeFuncSemantics(t *testing.T) {
 	s := NewState()
 	defer s.Close()
 
-	s.SetGlobal("fast_add", s.NativeValue(&NativeFunc{
+	native1, err := s.NewNative(&NativeFunc{
 		Name: "fast_add",
 		FastFn: func(_ *State, args []Value) (Value, error) {
 			if len(args) < 2 {
@@ -103,7 +103,11 @@ func TestFastNativeFuncSemantics(t *testing.T) {
 			}
 			return IntValue(args[0].Int() + args[1].Int()), nil
 		},
-	}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetGlobal("fast_add", native1)
 
 	cl, err := s.LoadChunk([]byte(`
 		-- Fixed 1 result (c == 2)
@@ -474,7 +478,11 @@ func TestCodexReviewVMRegressions(t *testing.T) {
 		s := NewState()
 		defer s.Close()
 		s.SetMemoryLimit(256 * 1024)
-		s.SetGlobal("BIG_PATH", StringValue(s.Intern(tmp)))
+		str1, err := s.Intern(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("BIG_PATH", StringValue(str1))
 		cl, err := s.LoadChunk([]byte(`
 			local f = assert(io.open(BIG_PATH, "rb"))
 			local ok1, e1 = pcall(function() return f:read(400000) end)
@@ -744,17 +752,49 @@ func TestCodexReviewRound3VMRegressions(t *testing.T) {
 	t.Run("weak_metatable_shapes_reclaimed", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		mt1 := s.NewTable(0, 1)
-		mt1.RawSetStr(s, s.intern.Intern("payload"), StringValue(s.intern.Intern("empty_tbl_mt")))
+		mt1, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		str2, err := s.intern.Intern("payload")
+		if err != nil {
+			t.Fatal(err)
+		}
+		str3, err := s.intern.Intern("empty_tbl_mt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mt1.RawSetStr(s, str2, StringValue(str3))
 		mt1Ref := mt1.self
-		t1 := s.NewTable(0, 0)
+		t1, err := s.NewTable(0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		s.SetMetatable(t1, mt1)
 
-		mt2 := s.NewTable(0, 1)
-		mt2.RawSetStr(s, s.intern.Intern("payload"), StringValue(s.intern.Intern("shaped_tbl_mt")))
+		mt2, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		str4, err := s.intern.Intern("payload")
+		if err != nil {
+			t.Fatal(err)
+		}
+		str5, err := s.intern.Intern("shaped_tbl_mt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mt2.RawSetStr(s, str4, StringValue(str5))
 		mt2Ref := mt2.self
-		t2 := s.NewTable(0, 2)
-		t2.RawSetStr(s, s.intern.Intern("x"), IntValue(1))
+		t2, err := s.NewTable(0, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		str6, err := s.intern.Intern("x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t2.RawSetStr(s, str6, IntValue(1))
 		s.SetMetatable(t2, mt2)
 		_ = t1
 		_ = t2
@@ -928,14 +968,39 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 	t.Run("weak_key_tombstone_reclaimed", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		wt := s.NewTable(0, 4)
-		mt := s.NewTable(0, 1)
-		mt.RawSetStr(s, s.intern.Intern("__mode"), StringValue(s.intern.Intern("k")))
+		wt, err := s.NewTable(0, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mt, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		str7, err := s.intern.Intern("__mode")
+		if err != nil {
+			t.Fatal(err)
+		}
+		str8, err := s.intern.Intern("k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mt.RawSetStr(s, str7, StringValue(str8))
 		s.SetMetatable(wt, mt)
 		s.SetGlobal("wt", TableValue(wt))
 
-		k := s.NewTable(0, 1)
-		k.RawSetStr(s, s.intern.Intern("tag"), StringValue(s.intern.Intern("ephemeral")))
+		k, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		str9, err := s.intern.Intern("tag")
+		if err != nil {
+			t.Fatal(err)
+		}
+		str10, err := s.intern.Intern("ephemeral")
+		if err != nil {
+			t.Fatal(err)
+		}
+		k.RawSetStr(s, str9, StringValue(str10))
 		kRef := k.self
 		_ = wt.RawSet(s, TableValue(k), IntValue(42))
 
@@ -949,20 +1014,43 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 	t.Run("weak_shape_transitions_reclaimed", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		parent := s.NewTable(0, 2)
-		parent.RawSetStr(s, s.intern.Intern("base"), IntValue(1))
+		parent, err := s.NewTable(0, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		str11, err := s.intern.Intern("base")
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent.RawSetStr(s, str11, IntValue(1))
 		s.SetGlobal("parent_keep", TableValue(parent))
 		var rootChildRef, nestedChildRef arena.ObjRef
 		for i := range 20 {
-			tmp := s.NewTable(0, 2)
-			k := s.intern.Intern(fmt.Sprintf("transient_root_%d", i))
+			tmp, err := s.NewTable(0, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			k, err := s.intern.Intern(fmt.Sprintf("transient_root_%d", i))
+			if err != nil {
+				t.Fatal(err)
+			}
 			tmp.RawSetStr(s, k, IntValue(int64(i)))
 			if i == 0 {
 				rootChildRef = tmp.shapeRef
 			}
-			tmp2 := s.NewTable(0, 2)
-			tmp2.RawSetStr(s, s.intern.Intern("base"), IntValue(1))
-			k2 := s.intern.Intern(fmt.Sprintf("transient_nested_%d", i))
+			tmp2, err := s.NewTable(0, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			str12, err := s.intern.Intern("base")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmp2.RawSetStr(s, str12, IntValue(1))
+			k2, err := s.intern.Intern(fmt.Sprintf("transient_nested_%d", i))
+			if err != nil {
+				t.Fatal(err)
+			}
 			tmp2.RawSetStr(s, k2, IntValue(int64(i)))
 			if i == 0 {
 				nestedChildRef = tmp2.shapeRef
@@ -1226,7 +1314,7 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 		defer s.Close()
 		s.SetMemoryLimit(65536)
 		var peakMem int64
-		s.SetGlobal("recordMem", s.NativeValue(&NativeFunc{
+		native2, err := s.NewNative(&NativeFunc{
 			Name: "recordMem",
 			Fn: func(s *State, _ []Value) ([]Value, error) {
 				if u := s.MemoryUsage(); u > peakMem {
@@ -1234,7 +1322,11 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 				}
 				return nil, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("recordMem", native2)
 		cl, err := s.LoadChunk([]byte(`
 			local payload = string.rep("a", 1024)
 			local n = 0
@@ -1987,13 +2079,17 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 	t.Run("os_clock_measures_cpu_not_wall_sleep", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		s.SetGlobal("hostSleep", s.NativeValue(&NativeFunc{
+		native3, err := s.NewNative(&NativeFunc{
 			Name: "hostSleep",
 			Fn: func(_ *State, _ []Value) ([]Value, error) {
 				time.Sleep(150 * time.Millisecond)
 				return nil, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("hostSleep", native3)
 		cl, err := s.LoadChunk([]byte(`
 			local t0 = os.clock()
 			hostSleep()
@@ -3254,22 +3350,33 @@ func TestCodexReviewRound15VMRegressions(t *testing.T) {
 		}
 		tblVal := res[0]
 		liveDuringCall := false
-		consumer := s.NativeValue(&NativeFunc{
+		consumer, err := s.NewNative(&NativeFunc{
 			Name: "gc_consumer",
 			Fn: func(st *State, args []Value) ([]Value, error) {
 				st.CollectFull()
-				v := st.AsTable(args[0]).RawGetStr(st, st.Intern("live"))
+				str13, err := st.Intern("live")
+				if err != nil {
+					return nil, err
+				}
+				v := st.AsTable(args[0]).RawGetStr(st, str13)
 				liveDuringCall = v.IsTrue()
 				return []Value{BoolValue(liveDuringCall)}, nil
 			},
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		out, err := s.Call(consumer, tblVal)
 		if err != nil || len(out) != 1 || !out[0].IsTrue() || !liveDuringCall {
 			t.Fatalf("native argument finalized prematurely during State.Call: out=%v live=%v err=%v", out, liveDuringCall, err)
 		}
 		// Once the call returns and the table is no longer referenced in the VM, GC finalizes it.
 		s.CollectFull()
-		if s.AsTable(tblVal).RawGetStr(s, s.Intern("live")).IsTrue() {
+		str14, err := s.Intern("live")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.AsTable(tblVal).RawGetStr(s, str14).IsTrue() {
 			t.Fatalf("expected table to finalize after State.Call returned")
 		}
 	})
@@ -4035,7 +4142,10 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		for _, kind := range []string{"int", "float"} {
 			s := NewState()
 			defer s.Close()
-			tTbl := s.NewTable(100000, 0)
+			tTbl, err := s.NewTable(100000, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for i := int64(1); i <= 100000; i++ {
 				if kind == "int" {
 					tTbl.RawSetInt(s, i, IntValue(100001-i))
@@ -4098,7 +4208,11 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		s2 := NewState()
 		defer s2.Close()
 		s2.SetErrOutput(io.Discard)
-		s2.SetGlobal("big", StringValue(s2.Intern(strings.Repeat("x", 256*1024))))
+		str15, err := s2.Intern(strings.Repeat("x", 256*1024))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2.SetGlobal("big", StringValue(str15))
 		clBig, err := s2.LoadChunk([]byte(`
 			local args = {}
 			for i = 1, 200 do args[i] = big end
@@ -4532,7 +4646,11 @@ func TestCodexReviewRound20VMRegressions(t *testing.T) {
 		// Via Lua load(binaryString, ..., "b")
 		s2 := NewState()
 		defer s2.Close()
-		s2.SetGlobal("bin", StringValue(s2.Intern(string(binBytes))))
+		str16, err := s2.Intern(string(binBytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2.SetGlobal("bin", StringValue(str16))
 		cl, err := s2.LoadChunk([]byte(`
 			local fn, err = load(bin, "=bigconst_str", "b")
 			assert(fn == nil and string.find(tostring(err), "not enough memory", 1, true),
@@ -4568,7 +4686,11 @@ func TestCodexReviewRound20VMRegressions(t *testing.T) {
 		} {
 			s := NewState()
 			defer s.Close()
-			s.SetGlobal("big", StringValue(s.Intern(big)))
+			str17, err := s.Intern(big)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetGlobal("big", StringValue(str17))
 			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
 			if err != nil {
 				t.Fatal(err)
@@ -4679,19 +4801,26 @@ func TestCodexReviewRound21VMRegressions(t *testing.T) {
 		for _, op := range []string{"insert", "remove"} {
 			s := NewState()
 			defer s.Close()
-			tbl := s.NewTable(n, 0)
+			tbl, err := s.NewTable(n, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for i := int64(1); i <= n; i++ {
 				tbl.RawSetInt(s, i, IntValue(i))
 			}
 			tableLib := s.AsTable(s.GetGlobal("table"))
-			fn := tableLib.RawGetStr(s, s.Intern(op))
+			str18, err := s.Intern(op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fn := tableLib.RawGetStr(s, str18)
 			callArgs := []Value{TableValue(tbl), IntValue(1)}
 			if op == "insert" {
 				callArgs = append(callArgs, IntValue(0))
 			}
 
 			s.SetInstructionLimit(2000)
-			_, err := s.Call(fn, callArgs...)
+			_, err = s.Call(fn, callArgs...)
 			if !errors.Is(err, ErrInstructionLimit) {
 				t.Fatalf("table.%s expected ErrInstructionLimit, got %v", op, err)
 			}
@@ -4702,7 +4831,10 @@ func TestCodexReviewRound21VMRegressions(t *testing.T) {
 			// Context timeout without instruction limit aborts promptly rather than shifting the full array.
 			s.SetInstructionLimit(0)
 			s.ResetInstructionCount()
-			bigTbl := s.NewTable(2_000_000, 0)
+			bigTbl, err := s.NewTable(2_000_000, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for i := int64(1); i <= 2_000_000; i++ {
 				bigTbl.RawSetInt(s, i, IntValue(i))
 			}
@@ -4750,50 +4882,110 @@ func TestCodexReviewRound21VMRegressions(t *testing.T) {
 			{
 				name: "string.rep_plain",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("rep")),
-						[]Value{StringValue(s.Intern("a")), IntValue(2_000_000)}
+					str19, err := s.Intern("rep")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str20, err := s.Intern("a")
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str19),
+						[]Value{StringValue(str20), IntValue(2_000_000)}
 				},
 			},
 			{
 				name: "string.rep_sep",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("rep")),
-						[]Value{StringValue(s.Intern("a")), IntValue(2_000_000), StringValue(s.Intern(","))}
+					str21, err := s.Intern("rep")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str22, err := s.Intern("a")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str23, err := s.Intern(",")
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str21),
+						[]Value{StringValue(str22), IntValue(2_000_000), StringValue(str23)}
 				},
 			},
 			{
 				name: "string.byte",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("byte")),
-						[]Value{StringValue(s.Intern(bigStr)), IntValue(1), IntValue(500_000)}
+					str24, err := s.Intern("byte")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str25, err := s.Intern(bigStr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str24),
+						[]Value{StringValue(str25), IntValue(1), IntValue(500_000)}
 				},
 			},
 			{
 				name: "string.reverse",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("reverse")),
-						[]Value{StringValue(s.Intern(bigStr))}
+					str26, err := s.Intern("reverse")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str27, err := s.Intern(bigStr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str26),
+						[]Value{StringValue(str27)}
 				},
 			},
 			{
 				name: "string.lower",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("lower")),
-						[]Value{StringValue(s.Intern(bigStr))}
+					str28, err := s.Intern("lower")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str29, err := s.Intern(bigStr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str28),
+						[]Value{StringValue(str29)}
 				},
 			},
 			{
 				name: "string.upper",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("upper")),
-						[]Value{StringValue(s.Intern(bigStr))}
+					str30, err := s.Intern("upper")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str31, err := s.Intern(bigStr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str30),
+						[]Value{StringValue(str31)}
 				},
 			},
 			{
 				name: "os.date",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("os")).RawGetStr(s, s.Intern("date")),
-						[]Value{StringValue(s.Intern(bigFmt)), IntValue(1_700_000_000)}
+					str32, err := s.Intern("date")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str33, err := s.Intern(bigFmt)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("os")).RawGetStr(s, str32),
+						[]Value{StringValue(str33), IntValue(1_700_000_000)}
 				},
 			},
 		}
@@ -4861,36 +5053,80 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 			{
 				name: "string.packsize_spaces",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("packsize")),
-						[]Value{StringValue(s.Intern(bigSpaces))}
+					str34, err := s.Intern("packsize")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str35, err := s.Intern(bigSpaces)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str34),
+						[]Value{StringValue(str35)}
 				},
 			},
 			{
 				name: "string.pack_spaces",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("pack")),
-						[]Value{StringValue(s.Intern(bigSpaces))}
+					str36, err := s.Intern("pack")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str37, err := s.Intern(bigSpaces)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str36),
+						[]Value{StringValue(str37)}
 				},
 			},
 			{
 				name: "string.unpack_spaces",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("unpack")),
-						[]Value{StringValue(s.Intern(bigSpaces)), StringValue(s.Intern(""))}
+					str38, err := s.Intern("unpack")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str39, err := s.Intern(bigSpaces)
+					if err != nil {
+						t.Fatal(err)
+					}
+					str40, err := s.Intern("")
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str38),
+						[]Value{StringValue(str39), StringValue(str40)}
 				},
 			},
 			{
 				name: "string.format_percent",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("format")),
-						[]Value{StringValue(s.Intern(bigPct))}
+					str41, err := s.Intern("format")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str42, err := s.Intern(bigPct)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str41),
+						[]Value{StringValue(str42)}
 				},
 			},
 			{
 				name: "string.format_literal",
 				fn: func(s *State) (Value, []Value) {
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("format")),
-						[]Value{StringValue(s.Intern(bigLit))}
+					str43, err := s.Intern("format")
+					if err != nil {
+						t.Fatal(err)
+					}
+					str44, err := s.Intern(bigLit)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str43),
+						[]Value{StringValue(str44)}
 				},
 			},
 		}
@@ -5098,16 +5334,30 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 
-		mt := s.NewTable(0, 1)
-		mt.RawSetStr(s, s.Intern("__gc"), s.NativeValue(&NativeFunc{
+		mt, err := s.NewTable(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		native4, err := s.NewNative(&NativeFunc{
 			Name: "noop_gc",
 			Fn:   func(_ *State, _ []Value) ([]Value, error) { return nil, nil },
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		str45, err := s.Intern("__gc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mt.RawSetStr(s, str45, native4)
 		s.SetGlobal("mt", TableValue(mt))
 
 		// First finalize 100 empty tables to establish a large toBeFnz backing array.
 		for range 100 {
-			tbl := s.NewTable(0, 0)
+			tbl, err := s.NewTable(0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
 			s.SetMetatable(tbl, mt)
 			_ = s.ConsumeMemErr()
 		}
@@ -5116,13 +5366,20 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 		// Separately finalize 8 tables containing fresh 32 KiB strings and verify Arena GC reclaims all of them.
 		var tableRefs []arena.ObjRef
 		for i := range 8 {
-			tbl := s.NewTable(0, 1)
-			payload := strings.Repeat(string(byte('A'+i)), 32768)
-			ls, err := s.TryIntern(payload)
+			tbl, err := s.NewTable(0, 1)
 			if err != nil {
-				t.Fatalf("TryIntern #%d failed: %v", i, err)
+				t.Fatal(err)
 			}
-			tbl.RawSetStr(s, s.Intern("data"), StringValue(ls))
+			payload := strings.Repeat(string(byte('A'+i)), 32768)
+			ls, err := s.Intern(payload)
+			if err != nil {
+				t.Fatalf("Intern #%d failed: %v", i, err)
+			}
+			str46, err := s.Intern("data")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tbl.RawSetStr(s, str46, StringValue(ls))
 			if err := s.ConsumeMemErr(); err != nil {
 				t.Fatalf("RawSetStr #%d failed: %v", i, err)
 			}
@@ -5182,10 +5439,22 @@ func TestCodexReviewRound23VMRegressions(t *testing.T) {
 		// Also verify execution controls on many ';' templates.
 		s2 := NewState()
 		defer s2.Close()
-		searchPathFn := s2.AsTable(s2.GetGlobal("package")).RawGetStr(s2, s2.Intern("searchpath"))
-		manySep := StringValue(s2.Intern(strings.Repeat(";", 200_000)))
+		str47, err := s2.Intern("searchpath")
+		if err != nil {
+			t.Fatal(err)
+		}
+		searchPathFn := s2.AsTable(s2.GetGlobal("package")).RawGetStr(s2, str47)
+		str48, err := s2.Intern(strings.Repeat(";", 200_000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		manySep := StringValue(str48)
 		s2.SetInstructionLimit(100)
-		_, err = s2.Call(searchPathFn, StringValue(s2.Intern("m")), manySep)
+		str49, err := s2.Intern("m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s2.Call(searchPathFn, StringValue(str49), manySep)
 		if !errors.Is(err, ErrInstructionLimit) {
 			t.Fatalf("package.searchpath expected ErrInstructionLimit, got %v", err)
 		}
@@ -5374,9 +5643,13 @@ func TestCodexReviewRound24VMRegressions(t *testing.T) {
 		s := NewState()
 		defer s.Close()
 		loadFn := s.GetGlobal("load")
-		src := StringValue(s.Intern(strings.Repeat(" ", 32<<20)))
+		str50, err := s.Intern(strings.Repeat(" ", 32<<20))
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := StringValue(str50)
 		s.SetInstructionLimit(100)
-		_, err := s.Call(loadFn, src)
+		_, err = s.Call(loadFn, src)
 		if !errors.Is(err, ErrInstructionLimit) {
 			t.Fatalf("expected ErrInstructionLimit, got %v", err)
 		}
@@ -5387,7 +5660,11 @@ func TestCodexReviewRound24VMRegressions(t *testing.T) {
 		defer cancel()
 		time.Sleep(2 * time.Millisecond)
 		s2.SetContext(ctx)
-		_, err = s2.Call(s2.GetGlobal("load"), StringValue(s2.Intern(strings.Repeat(" ", 32<<20))))
+		str51, err := s2.Intern(strings.Repeat(" ", 32<<20))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s2.Call(s2.GetGlobal("load"), StringValue(str51))
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected DeadlineExceeded, got %v", err)
 		}
@@ -5594,7 +5871,11 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dumpFn := s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("dump"))
+		str52, err := s.Intern("dump")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dumpFn := s.AsTable(s.GetGlobal("string")).RawGetStr(s, str52)
 		s.SetInstructionLimit(100)
 		_, err = s.Call(dumpFn, fn)
 		if !errors.Is(err, ErrInstructionLimit) {
@@ -5610,7 +5891,11 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		s2.SetContext(ctx)
-		_, err = s2.Call(s2.AsTable(s2.GetGlobal("string")).RawGetStr(s2, s2.Intern("dump")), fn2)
+		str53, err := s2.Intern("dump")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s2.Call(s2.AsTable(s2.GetGlobal("string")).RawGetStr(s2, str53), fn2)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled from string.dump, got %v", err)
 		}
@@ -5917,15 +6202,25 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 				s := NewState()
 				defer s.Close()
 				var finalized bool
-				gcFn := s.NativeValue(&NativeFunc{
+				gcFn, err := s.NewNative(&NativeFunc{
 					Name: "mark_gc",
 					Fn: func(_ *State, _ []Value) ([]Value, error) {
 						finalized = true
 						return nil, nil
 					},
 				})
-				mt := s.NewTable(0, 1)
-				mt.RawSetStr(s, s.Intern("__gc"), gcFn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mt, err := s.NewTable(0, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				str54, err := s.Intern("__gc")
+				if err != nil {
+					t.Fatal(err)
+				}
+				mt.RawSetStr(s, str54, gcFn)
 				s.SetGlobal("fin_mt", TableValue(mt))
 
 				if withHook {
@@ -5938,19 +6233,33 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 					}
 				}
 
-				maker := s.NativeValue(&NativeFunc{
+				maker, err := s.NewNative(&NativeFunc{
 					Name: "make_pair",
 					Fn: func(st *State, _ []Value) ([]Value, error) {
-						tbl := st.NewTable(0, 1)
-						tbl.RawSetStr(st, st.Intern("tag"), StringValue(st.Intern("alive")))
+						tbl, err := st.NewTable(0, 1)
+						if err != nil {
+							return nil, err
+						}
+						str55, err := st.Intern("tag")
+						if err != nil {
+							return nil, err
+						}
+						str56, err := st.Intern("alive")
+						if err != nil {
+							return nil, err
+						}
+						tbl.RawSetStr(st, str55, StringValue(str56))
 						st.SetMetatableOf(TableValue(tbl), mt)
-						big, err := st.TryIntern(strings.Repeat("x", 128*1024))
+						big, err := st.Intern(strings.Repeat("x", 128*1024))
 						if err != nil {
 							return nil, err
 						}
 						return []Value{TableValue(tbl), StringValue(big)}, nil
 					},
 				})
+				if err != nil {
+					t.Fatal(err)
+				}
 				res, err := s.Call(maker)
 				if err != nil {
 					t.Fatalf("State.Call(maker) failed: %v", err)
@@ -6029,13 +6338,17 @@ return "ok"
 	t.Run("file_and_table_finalizer_lifo_order", func(t *testing.T) {
 		s := NewState()
 		var closeOrder []string
-		s.SetGlobal("record_close", s.NativeValue(&NativeFunc{
+		native5, err := s.NewNative(&NativeFunc{
 			Name: "record_close",
 			Fn: func(st *State, args []Value) ([]Value, error) {
 				closeOrder = append(closeOrder, st.FormatValue(args[0]))
 				return nil, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("record_close", native5)
 		cl, err := s.LoadChunk([]byte(`
 			local log = {}
 			local mt = debug.getmetatable(io.stdout)
@@ -6157,7 +6470,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		s.SetMemoryLimit(131072)
 
 		var watched []arena.ObjRef
-		s.SetGlobal("watch_str", s.NativeValue(&NativeFunc{
+		native6, err := s.NewNative(&NativeFunc{
 			Name: "watch_str",
 			Fn: func(_ *State, args []Value) ([]Value, error) {
 				if len(args) > 0 && args[0].IsString() {
@@ -6165,7 +6478,11 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 				}
 				return args, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("watch_str", native6)
 
 		cl, err := s.LoadChunk([]byte(`
 			local rep, char = string.rep, string.char
@@ -6215,11 +6532,15 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		defer s.Close()
 
 		// 1. Huge base-2 numeral aborts promptly under instruction limit and deadline.
-		bigBin := StringValue(s.Intern(strings.Repeat("10", 16*1024*1024)))
+		str57, err := s.Intern(strings.Repeat("10", 16*1024*1024))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bigBin := StringValue(str57)
 		toNumFn := s.GetGlobal("tonumber")
 		s.SetInstructionLimit(100)
 		start := time.Now()
-		_, err := s.Call(toNumFn, bigBin, IntValue(2))
+		_, err = s.Call(toNumFn, bigBin, IntValue(2))
 		if !errors.Is(err, ErrInstructionLimit) {
 			t.Fatalf("expected ErrInstructionLimit from tonumber(32MiB, 2), got %v", err)
 		}
@@ -6240,8 +6561,16 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		}
 
 		// 2. No-base huge decimal and hex numerals also poll cancellation controls.
-		bigDec := StringValue(s.Intern(strings.Repeat("0", 16*1024*1024) + "42"))
-		bigHex := StringValue(s.Intern("0x" + strings.Repeat("0", 16*1024*1024) + "ff"))
+		str58, err := s.Intern(strings.Repeat("0", 16*1024*1024) + "42")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bigDec := StringValue(str58)
+		str59, err := s.Intern("0x" + strings.Repeat("0", 16*1024*1024) + "ff")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bigHex := StringValue(str59)
 		s.SetContext(nil)
 		s.SetInstructionLimit(100)
 		if _, err := s.Call(toNumFn, bigDec); !errors.Is(err, ErrInstructionLimit) {
@@ -6252,7 +6581,11 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 			t.Fatalf("expected ErrInstructionLimit from no-base hex tonumber, got %v", err)
 		}
 		s.SetInstructionLimit(100)
-		mathToInt := s.AsTable(s.GetGlobal("math")).RawGetStr(s, s.Intern("tointeger"))
+		str60, err := s.Intern("tointeger")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mathToInt := s.AsTable(s.GetGlobal("math")).RawGetStr(s, str60)
 		if _, err := s.Call(mathToInt, bigDec); !errors.Is(err, ErrInstructionLimit) {
 			t.Fatalf("expected ErrInstructionLimit from math.tointeger, got %v", err)
 		}
@@ -6283,7 +6616,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		s := NewState()
 		defer s.Close()
 
-		s.SetGlobal("force_go_gc", s.NativeValue(&NativeFunc{
+		native7, err := s.NewNative(&NativeFunc{
 			Name: "force_go_gc",
 			Fn: func(_ *State, _ []Value) ([]Value, error) {
 				for range 4 {
@@ -6291,7 +6624,11 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 				}
 				return nil, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("force_go_gc", native7)
 
 		cl, err := s.LoadChunk([]byte(`
 			local count = 0
@@ -6327,7 +6664,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		s.SetMemoryLimit(131072)
 
 		var watched []arena.ObjRef
-		s.SetGlobal("watch_str", s.NativeValue(&NativeFunc{
+		native8, err := s.NewNative(&NativeFunc{
 			Name: "watch_str",
 			Fn: func(_ *State, args []Value) ([]Value, error) {
 				if len(args) > 0 && args[0].IsString() {
@@ -6335,7 +6672,11 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 				}
 				return args, nil
 			},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetGlobal("watch_str", native8)
 		s.SetGlobal("null_lud", LightUDValue(nil))
 
 		cl, err := s.LoadChunk([]byte(`
@@ -6473,11 +6814,19 @@ func TestCodexReviewRound29VMRegressions(t *testing.T) {
 		defer s.Close()
 		tbl := s.NewDictTable(4)
 		for _, k := range []string{"a", "b", "c"} {
-			tbl.RawSetStr(s, s.intern.Intern(k), TrueValue())
+			str61, err := s.intern.Intern(k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tbl.RawSetStr(s, str61, TrueValue())
 		}
-		key := StringValue(s.intern.Intern(strings.Repeat("k", 32<<20)))
+		str62, err := s.intern.Intern(strings.Repeat("k", 32<<20))
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := StringValue(str62)
 		s.SetInstructionLimit(100)
-		_, err := s.Call(s.GetGlobal("rawget"), TableValue(tbl), key)
+		_, err = s.Call(s.GetGlobal("rawget"), TableValue(tbl), key)
 		if !errors.Is(err, ErrInstructionLimit) {
 			t.Fatalf("rawget with fresh 32MiB key ignored instruction limit: err=%v", err)
 		}
@@ -6499,7 +6848,11 @@ func TestCodexReviewRound29VMRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.SetInstructionLimit(100)
-		_, err = s.Call(s.GetGlobal("collectgarbage"), StringValue(s.intern.Intern("collect")))
+		str63, err := s.intern.Intern("collect")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.Call(s.GetGlobal("collectgarbage"), StringValue(str63))
 		if !errors.Is(err, ErrInstructionLimit) {
 			t.Fatalf("collectgarbage over 2M-ref table ignored instruction limit: err=%v", err)
 		}
@@ -6530,12 +6883,20 @@ func TestCodexReviewRound29VMRegressions(t *testing.T) {
 	t.Run("native_results_aliasing_args_survive_state_call", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		x := StringValue(s.intern.Intern("x"))
+		str64, err := s.intern.Intern("x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		x := StringValue(str64)
 		res, err := s.Call(s.GetGlobal("assert"), TrueValue(), x)
 		if err != nil || len(res) != 2 || !res[0].IsTrue() || res[1] != x {
 			t.Fatalf("assert: res=%v err=%v", res, err)
 		}
-		b := StringValue(s.intern.Intern("b"))
+		str65, err := s.intern.Intern("b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := StringValue(str65)
 		res, err = s.Call(s.GetGlobal("select"), IntValue(2), x, b)
 		if err != nil || len(res) != 1 || res[0] != b {
 			t.Fatalf("select: res=%v err=%v", res, err)
@@ -6595,17 +6956,29 @@ func TestCodexReviewRound30VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res, err := s.Call(cl, StringValue(s.intern.Intern(path)))
+		str66, err := s.intern.Intern(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.Call(cl, StringValue(str66))
 		if err != nil || len(res) != 2 {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 		s.SetInstructionLimit(100)
-		_, err = s.Call(res[1], res[0], StringValue(s.intern.Intern("n")))
+		str67, err := s.intern.Intern("n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.Call(res[1], res[0], StringValue(str67))
 		if !errors.Is(err, ErrInstructionLimit) {
 			t.Fatalf("read('n') over 32MiB whitespace ignored instruction limit: err=%v", err)
 		}
 		s.SetInstructionLimit(0)
-		if _, err := s.Call(s.AsTable(s.GetGlobal("io")).RawGetStr(s, s.intern.Intern("close")), res[0]); err != nil {
+		str68, err := s.intern.Intern("close")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Call(s.AsTable(s.GetGlobal("io")).RawGetStr(s, str68), res[0]); err != nil {
 			t.Fatalf("close: %v", err)
 		}
 	})
@@ -6624,7 +6997,11 @@ func TestCodexReviewRound31VMRegressions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := s.Call(cl, StringValue(s.intern.Intern(path)))
+			str69, err := s.intern.Intern(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := s.Call(cl, StringValue(str69))
 			if err != nil || len(res) != 2 {
 				t.Fatalf("res=%v err=%v", res, err)
 			}
@@ -6632,7 +7009,11 @@ func TestCodexReviewRound31VMRegressions(t *testing.T) {
 			if format[0] == 'n' {
 				arg = IntValue(32 << 20)
 			} else {
-				arg = StringValue(s.intern.Intern(format))
+				str70, err := s.intern.Intern(format)
+				if err != nil {
+					t.Fatal(err)
+				}
+				arg = StringValue(str70)
 			}
 			s.SetInstructionLimit(100)
 			_, err = s.Call(res[1], res[0], arg)
@@ -6653,7 +7034,11 @@ func TestCodexReviewRound31VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl, StringValue(s.intern.Intern(p))); err != nil || len(res) != 1 || res[0].Int() != 2000 {
+		str71, err := s.intern.Intern(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := s.Call(cl, StringValue(str71)); err != nil || len(res) != 1 || res[0].Int() != 2000 {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
@@ -6667,7 +7052,7 @@ func TestCodexReviewRound32VMRegressions(t *testing.T) {
 		func() {
 			buf := make([]byte, 1<<20)
 			wp = weak.Make(&buf[0])
-			ud, err := s.TryNewUserdata(buf, 0)
+			ud, err := s.NewUserdata(buf, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

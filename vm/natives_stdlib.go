@@ -35,7 +35,7 @@ func captureToValue(s *State, c luastdlib.CaptureVal, srcLen int) (Value, error)
 			return NilValue(), err
 		}
 	}
-	ls, err := s.TryIntern(str)
+	ls, err := s.Intern(str)
 	if err != nil {
 		return NilValue(), err
 	}
@@ -205,7 +205,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 	if args[0].IsString() {
 		strVal = args[0]
 	} else {
-		ls, ierr := s.TryIntern(str)
+		ls, ierr := s.Intern(str)
 		if ierr != nil {
 			return nil, ierr
 		}
@@ -219,7 +219,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 	if args[1].IsString() {
 		patVal = args[1]
 	} else {
-		ls, ierr := s.TryIntern(pat)
+		ls, ierr := s.Intern(pat)
 		if ierr != nil {
 			return nil, ierr
 		}
@@ -236,7 +236,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 	// Trace subject and pattern through immutable internal gcRefs so extracting upvalue #3
 	// via debug.getupvalue(iter, 3) still accounts for both retained strings under memLimit
 	// without exposing or allowing mutation via debug.getuservalue/setuservalue.
-	stateUD, uerr := s.TryNewUserdata(&gmatchState{it: it, srcLen: len(str)}, 0)
+	stateUD, uerr := s.NewUserdata(&gmatchState{it: it, srcLen: len(str)}, 0)
 	if uerr != nil {
 		return nil, uerr
 	}
@@ -267,7 +267,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 			return s.capturesToValuesRooted(caps, gs.srcLen)
 		},
 	}
-	val, nerr := s.allocDynNative(fn)
+	val, nerr := s.NewNative(fn)
 	if nerr != nil {
 		return nil, s.memError()
 	}
@@ -374,7 +374,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	if !replaced && args[0].IsString() {
 		return []Value{args[0], IntValue(int64(count))}, nil
 	}
-	ls, err := s.TryIntern(outStr)
+	ls, err := s.Intern(outStr)
 	if err != nil {
 		return nil, err
 	}
@@ -416,7 +416,7 @@ func nativeStringPack(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	ls, err := s.TryIntern(res)
+	ls, err := s.Intern(res)
 	if err != nil {
 		return nil, err
 	}
@@ -525,7 +525,7 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 						return cerr
 					}
 				}
-				ls, ierr := s.TryIntern(str)
+				ls, ierr := s.Intern(str)
 				if ierr != nil {
 					return ierr
 				}
@@ -563,7 +563,7 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 					return cerr
 				}
 			}
-			ls, ierr := s.TryIntern(str)
+			ls, ierr := s.Intern(str)
 			if ierr != nil {
 				return ierr
 			}
@@ -656,7 +656,7 @@ func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	ls, err := s.TryIntern(res)
+	ls, err := s.Intern(res)
 	if err != nil {
 		return nil, err
 	}
@@ -693,7 +693,7 @@ func nativeUTF8Char(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	ls, err := s.TryIntern(res)
+	ls, err := s.Intern(res)
 	if err != nil {
 		return nil, err
 	}
@@ -865,7 +865,7 @@ func nativeUTF8Codes(s *State, args []Value) ([]Value, error) {
 	if args[0].IsString() {
 		strVal = args[0]
 	} else {
-		ls, ierr := s.TryIntern(str)
+		ls, ierr := s.Intern(str)
 		if ierr != nil {
 			return nil, ierr
 		}
@@ -875,7 +875,11 @@ func nativeUTF8Codes(s *State, args []Value) ([]Value, error) {
 	if lax {
 		iter = utf8CodesLaxIter
 	}
-	return []Value{s.NativeValue(iter), strVal, IntValue(0)}, nil
+	native1, err := s.NewNative(iter)
+	if err != nil {
+		return nil, err
+	}
+	return []Value{native1, strVal, IntValue(0)}, nil
 }
 
 // nativeUTF8Offset implements Lua 5.5.1 two-return utf8.offset(s, n [, i]) -> start, end!
@@ -1083,7 +1087,7 @@ func nativeStringDump(s *State, args []Value) ([]Value, error) {
 	if err := bytecode.DumpTo(&w, p, strip); err != nil {
 		return nil, err
 	}
-	ls, err := s.TryIntern(w.sb.String())
+	ls, err := s.Intern(w.sb.String())
 	if err != nil {
 		return nil, err
 	}

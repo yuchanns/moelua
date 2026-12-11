@@ -164,7 +164,7 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			if mt != nil {
 				_, _ = s.NewUserdataWithMeta("payload", mt)
 			}
-			s.AddSearcher("srch_sweep", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			_ = s.AddSearcher("srch_sweep", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 				return nil, nil
 			})
 			s.AddFS(fstest.MapFS{"x.lua": {Data: []byte("return 1")}})

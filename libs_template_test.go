@@ -143,7 +143,7 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 	)
 	defer s.Close()
 
-	s.AddSearcher("custom_searcher", func(s *State, args []Value) ([]Value, error) {
+	if err := s.AddSearcher("custom_searcher", func(s *State, args []Value) ([]Value, error) {
 		if len(args) > 0 {
 			if name, ok := s.ToString(args[0]); ok && name == "cmod" {
 				loader, err := s.NewFunc1("cmod_loader", func(s *State, _ []Value) (Value, error) {
@@ -169,7 +169,9 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 			return nil, err
 		}
 		return []Value{searcherMessage}, nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	res, err := s.DoString(`
 		assert(package.loadlib == nil, "loadlib must be nil in LibPackageSafe")

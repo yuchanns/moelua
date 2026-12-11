@@ -88,16 +88,16 @@ const (
 type finishKind uint8
 
 const (
-	finishNone     finishKind = iota
-	finishSetReg              // store 1st return value into caller R[finishReg]
-	finishCondJump            // evaluate truthiness of 1st return value vs finishFlag (for __eq/__lt/__le)
-	finishCondNot             // negate truthiness of 1st return value vs finishFlag (for __le via not __lt)
-	finishSetDrop             // ignore return value (for __newindex)
-	finishConcat              // resume multi-operand OP_CONCAT loop
-	finishTForCall            // resume OP_TFORCALL -> OP_TFORLOOP
-	finishClose               // resume closing remaining TBC vars after __close returns
-	finishPairs               // normalize __pairs return arity to exactly 4 values
-	finishTailReturn          // finish OP_TAILCALL native yield when next insn is not matching OP_RETURN
+	finishNone       finishKind = iota
+	finishSetReg                // store 1st return value into caller R[finishReg]
+	finishCondJump              // evaluate truthiness of 1st return value vs finishFlag (for __eq/__lt/__le)
+	finishCondNot               // negate truthiness of 1st return value vs finishFlag (for __le via not __lt)
+	finishSetDrop               // ignore return value (for __newindex)
+	finishConcat                // resume multi-operand OP_CONCAT loop
+	finishTForCall              // resume OP_TFORCALL -> OP_TFORLOOP
+	finishClose                 // resume closing remaining TBC vars after __close returns
+	finishPairs                 // normalize __pairs return arity to exactly 4 values
+	finishTailReturn            // finish OP_TAILCALL native yield when next insn is not matching OP_RETURN
 )
 
 // callFrame is a zero-pointer (noscan, ptrdata == 0) entry on a Thread's flat Arena call stack.
@@ -181,9 +181,9 @@ type Thread struct {
 	hookCount     int
 	stackGen      uint32 // window generation counter for -tags moeluaregcheck verification
 
-	errObj        Value // last error object when dead due to error
-	lastErrNative Value // native function that raised an uncaught error on this thread
-	yieldNativeFn Value // yielded native callee (for HookMaskRet frameNative on resume)
+	errObj        Value          // last error object when dead due to error
+	lastErrNative Value          // native function that raised an uncaught error on this thread
+	yieldNativeFn Value          // yielded native callee (for HookMaskRet frameNative on resume)
 	hook          Value          // active Lua debug hook function
 	hostHookRef   arena.GoHandle // GoRefs handle for Go-level HostHookFunc (NullGoHandle if none)
 
@@ -755,7 +755,7 @@ func (th *Thread) markTBC(s *State, idx int) error {
 	}
 	tm := s.getTMByObj(v, TMClose)
 	if tm.IsNil() {
-		return &LuaError{Val: StringValue(s.intern.Intern("variable '?' got a non-closable value"))}
+		return &LuaError{Val: StringValue(s.intern.fixedErrorString("variable '?' got a non-closable value"))}
 	}
 	n := int(th.tbcLen)
 	if n >= int(th.tbcCap) {
@@ -858,7 +858,7 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 	if errSlot < 0 && s.memExceeded {
 		s.memExceeded = false
 		if !errIsMem {
-			errVal = StringValue(s.intern.Intern("not enough memory"))
+			errVal = StringValue(s.intern.fixedErrorString("not enough memory"))
 			hasErr = true
 			raised = true
 			errIsMem = true
@@ -894,11 +894,16 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 		}
 		tm := s.getTMByObj(obj, TMClose)
 		if tm.IsNil() {
-			errVal = StringValue(s.intern.Intern("attempt to call a nil value (metamethod 'close')"))
+			msg, err := s.Intern("attempt to call a nil value (metamethod 'close')")
+			if err != nil {
+				errVal = errorToLuaValue(s, err)
+			} else {
+				errVal = StringValue(msg)
+			}
 			setErrPin(errVal)
 			hasErr = true
 			raised = true
-			errIsMem = false
+			errIsMem = isMemError(err)
 			continue
 		}
 		var args []Value
@@ -1190,14 +1195,14 @@ func errorToLuaValue(s *State, err error) Value {
 	var le *LuaError
 	if errors.As(err, &le) {
 		if le.Val.IsNil() {
-			return StringValue(s.intern.Intern("<no error object>"))
+			return StringValue(s.intern.fixedErrorString("<no error object>"))
 		}
 		return le.Val
 	}
-	if ls, ierr := s.TryIntern(err.Error()); ierr == nil {
+	if ls, ierr := s.Intern(err.Error()); ierr == nil {
 		return StringValue(ls)
 	}
-	return StringValue(s.intern.Intern("not enough memory"))
+	return StringValue(s.intern.fixedErrorString("not enough memory"))
 }
 
 func (th *Thread) FormatStatusError(s *State) error {
