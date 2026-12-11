@@ -39,7 +39,7 @@ func ExampleNewTemplate() {
 				return nil, err
 			}
 			idFunc, err := st.NewFunc1("svc.id", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-				return cur.GetGlobal("worker_id"), nil
+				return cur.GetGlobal("worker_id")
 			})
 			if err != nil {
 				return nil, err

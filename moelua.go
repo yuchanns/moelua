@@ -1033,43 +1033,22 @@ func (s *State) RegisterFunc1(name string, fn GoFunc1) error {
 	return s.SetGlobal(name, v)
 }
 
-// SetGlobal sets a global variable in _G after checking and accounting for the key string
-// and any table growth against the State's memory limit.
+// SetGlobal assigns a global in registry[LUA_RIDX_GLOBALS], honoring __newindex.
+// Allocation and metamethod errors are returned to the caller.
 func (s *State) SetGlobal(name string, v Value) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
-	mark := s.vm.PinTempMark()
-	defer s.vm.UnpinTemp(mark)
-	var ls *vm.LuaString
-	if v.IsNil() {
-		var ok bool
-		ls, ok = s.vm.LookupString(name)
-		if !ok {
-			return nil
-		}
-		s.vm.PinTemp(vm.StringValue(ls))
-	} else {
-		// Root v (held only by Go) across key allocation so an emergency GC triggered by
-		// Intern recounts it against the memory limit.
-		s.vm.PinTemp(v)
-		var err error
-		ls, err = s.vm.Intern(name)
-		if err != nil {
-			return err
-		}
-		s.vm.PinTemp(vm.StringValue(ls))
-	}
-	s.vm.GlobalEnv().RawSetStr(s.vm, ls, v)
-	return s.vm.ConsumeMemErr()
+	return s.vm.SetGlobalMM(name, v)
 }
 
-// GetGlobal retrieves a global variable from _G.
-func (s *State) GetGlobal(name string) Value {
+// GetGlobal retrieves a global from registry[LUA_RIDX_GLOBALS], honoring __index.
+// Allocation and metamethod errors are returned to the caller.
+func (s *State) GetGlobal(name string) (Value, error) {
 	if !s.ready() {
-		return vm.NilValue()
+		return vm.NilValue(), ErrStateClosed
 	}
-	return s.vm.GetGlobal(name)
+	return s.vm.GetGlobalMM(name)
 }
 
 // Compile compiles Lua 5.5.1 source text into a *Chunk while honoring this State's

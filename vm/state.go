@@ -2482,11 +2482,16 @@ func (s *State) TableGetInt(v Value, i int64) (Value, error) { return s.tableGet
 // GetGlobalMM retrieves a global from registry[LUA_RIDX_GLOBALS], honoring `__index`
 // metamethods (matching PUC-Rio `lua_getglobal`).
 func (s *State) GetGlobalMM(name string) (Value, error) {
-	str6, err := s.intern.Intern(name)
+	env := s.globalEnvValue()
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(env)
+	key, err := s.Intern(name)
 	if err != nil {
 		return NilValue(), err
 	}
-	return s.tableGetStrAny(s.globalEnvValue(), str6)
+	s.PinTemp(StringValue(key))
+	return s.tableGetStrAny(env, key)
 }
 
 // Intern interns or wraps str as a *LuaString after checking newly allocated string
@@ -2574,11 +2579,18 @@ func (s *State) NewUserdata(data any, nUValues int) (Value, error) {
 // SetGlobalMM assigns a global in registry[LUA_RIDX_GLOBALS], honoring `__newindex`
 // metamethods (matching PUC-Rio `lua_setglobal`).
 func (s *State) SetGlobalMM(name string, val Value) error {
-	str7, err := s.intern.Intern(name)
+	env := s.globalEnvValue()
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	// The environment and caller-owned value must survive key allocation and callbacks.
+	s.PinTemp(env)
+	s.PinTemp(val)
+	key, err := s.Intern(name)
 	if err != nil {
 		return err
 	}
-	return s.tableSetStr(s.globalEnvValue(), str7, val)
+	s.PinTemp(StringValue(key))
+	return s.tableSetStr(env, key, val)
 }
 
 // tableSetStr assigns keyStr = val on a Lua table honoring `__newindex` metamethods
