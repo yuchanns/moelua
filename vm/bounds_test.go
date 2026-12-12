@@ -178,7 +178,7 @@ func TestFullHashProbeTerminates(t *testing.T) {
 	if !found {
 		t.Fatal("existing key not found")
 	}
-	h := arena.AsSmall[tableHash](s.arena, tbl.hashRef)
+	h := arena.AsSmall[tableHash](s.arena, tbl.storageRef)
 	h.markDead(s.arena, slot)
 	tbl.hashPutNoGrow(s, IntValue(-5), IntValue(5))
 	if slot, found := tbl.hashFindSlot(s, IntValue(-5)); !found || h.nodesSlice(s.arena)[slot].val != IntValue(5) {

@@ -171,7 +171,6 @@ func (fs *funcState) getLocalVarDesc(vidx int) *varDesc {
 
 func (fs *funcState) regLevel(nvar int) uint8 {
 	for nvar > 0 {
-		fs.ls.tickCancel()
 		nvar--
 		vd := fs.getLocalVarDesc(nvar)
 		if vd.inReg() {
@@ -298,7 +297,6 @@ func (fs *funcState) newUpvalue(name string, v *expDesc) int {
 
 func (fs *funcState) searchVar(n string, v *expDesc) int {
 	for i := int(fs.nactvar) - 1; i >= 0; i-- {
-		fs.ls.tickCancel()
 		vd := fs.getLocalVarDesc(i)
 		if vd.isGlobal() {
 			if !vd.hasName { // collective global *
@@ -456,7 +454,6 @@ func (ls *lexState) closeGoto(g int, label *labelDesc, bup bool) {
 
 func (ls *lexState) findLabel(name string, ilb int) *labelDesc {
 	for ; ilb < len(ls.dyd.label); ilb++ {
-		ls.tickCancel()
 		if ls.dyd.label[ilb].name == name {
 			return &ls.dyd.label[ilb]
 		}
@@ -498,7 +495,6 @@ func (fs *funcState) solveGotos(bl *blockCnt) {
 	outlevel := fs.regLevel(int(bl.nactvar))
 	igt := bl.firstgoto
 	for igt < len(ls.dyd.gt) {
-		ls.tickCancel()
 		gt := &ls.dyd.gt[igt]
 		lb := ls.findLabel(gt.name, bl.firstlabel)
 		if lb != nil {

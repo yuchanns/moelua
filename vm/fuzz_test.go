@@ -9,7 +9,7 @@ import (
 	"github.com/yuchanns/moelua/vm"
 )
 
-func newBoundedFuzzState(stepLimit int) (*vm.State, error) {
+func newFuzzState() (*vm.State, error) {
 	s := vm.NewStateNoEnv()
 	s.SetOutput(io.Discard)
 	s.SetErrOutput(io.Discard)
@@ -48,9 +48,7 @@ func newBoundedFuzzState(stepLimit int) (*vm.State, error) {
 			searchers.RawSetInt(s, 3, vm.NilValue())
 		}
 	}
-	// Enforce uncatchable instruction and memory limits so fuzz inputs cannot hang or OOM.
 	s.SetMemoryLimit(2 * 1024 * 1024)
-	s.SetInstructionLimit(int64(stepLimit))
 	return s, nil
 }
 
@@ -72,7 +70,7 @@ var fuzzSeedScripts = []string{
 	`local function g(...) local t = {...}; return table.unpack(t) end; return g(1, nil, 3)`,
 }
 
-// FuzzBytecode mutates raw Lua 5.5.1 binary chunks and asserts that Undump + Verify + bounded VM execution
+// FuzzBytecode mutates raw Lua 5.5.1 binary chunks and asserts that Undump + Verify + VM execution
 // NEVER trigger a Go runtime panic (bounds check, nil pointer, slice OOB, etc.).
 func FuzzBytecode(f *testing.F) {
 	for _, src := range fuzzSeedScripts {
@@ -98,7 +96,7 @@ func FuzzBytecode(f *testing.F) {
 		if err != nil {
 			return
 		}
-		s, err := newBoundedFuzzState(2000)
+		s, err := newFuzzState()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,7 +109,7 @@ func FuzzBytecode(f *testing.F) {
 	})
 }
 
-// FuzzRun feeds arbitrary UTF-8/byte source strings into compiler.Compile + bounded VM execution
+// FuzzRun feeds arbitrary UTF-8/byte source strings into compiler.Compile + VM execution
 // and asserts zero Go panics across lexer, parser, codegen, verifier, and interpreter.
 func FuzzRun(f *testing.F) {
 	for _, src := range fuzzSeedScripts {
@@ -129,7 +127,7 @@ func FuzzRun(f *testing.F) {
 		if err := bytecode.Verify(p); err != nil {
 			t.Fatalf("compiler emitted invalid bytecode for %q: %v", src, err)
 		}
-		s, err := newBoundedFuzzState(2000)
+		s, err := newFuzzState()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,11 +140,7 @@ func FuzzRun(f *testing.F) {
 	})
 }
 
-// FuzzStructuredProto synthesizes structure-aware *bytecode.Proto values
-// from raw fuzzer bytes and enforces the oracle:
-//
-//	"Any Proto that passes bytecode.Verify executes under regcheck within an instruction
-//	 and memory budget with ZERO regcheck violations and ZERO Go panics."
+// FuzzStructuredProto runs verified prototypes under regcheck to detect invalid register access.
 func FuzzStructuredProto(f *testing.F) {
 	f.Add([]byte{4, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
 	f.Add([]byte{8, 2, 0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90})
@@ -212,7 +206,7 @@ func FuzzStructuredProto(f *testing.F) {
 		if err := bytecode.Verify(p); err != nil {
 			return
 		}
-		s, err := newBoundedFuzzState(1500)
+		s, err := newFuzzState()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -226,88 +220,40 @@ func FuzzStructuredProto(f *testing.F) {
 }
 
 func TestFuzzStateSandboxGuards(t *testing.T) {
-	// 1. debug.sethook() cannot disable the fuzz instruction budget.
-	s, err := newBoundedFuzzState(2000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	cl, err := s.LoadChunk([]byte(`debug.sethook(); while true do end`), "=fuzz_loop")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Call(cl); err == nil {
-		t.Fatalf("expected instruction limit error")
-	}
-
-	// 2. require('os') and package.loaded.io are removed from fuzz state.
-	s2, err := newBoundedFuzzState(2000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s2.Close()
-	cl2, err := s2.LoadChunk([]byte(`
-		assert(package.loaded.os == nil and package.loaded.io == nil)
-		local ok = pcall(require, "os")
-		assert(not ok, "require('os') should fail in fuzz state")
-	`), "=fuzz_pkg")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s2.Call(cl2); err != nil {
-		t.Fatalf("fuzz package isolation check failed: %v", err)
-	}
-
-	// 3. Memory limit bounds string.rep allocations in fuzz state.
-	s3, err := newBoundedFuzzState(2000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s3.Close()
-	cl3, err := s3.LoadChunk([]byte(`
-		local ok, err = pcall(function() return string.rep("x", 10 * 1024 * 1024) end)
-		assert(not ok and tostring(err):find("not enough memory", 1, true), tostring(err))
-	`), "=fuzz_mem")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s3.Call(cl3); err != nil {
-		t.Fatalf("fuzz memory limit check failed: %v", err)
-	}
-
-	// 4. Repeated print() output is discarded via io.Discard rather than retained in memory.
-	// Allow enough instruction budget for 50 x 256 KiB chunked print writes (~205k instructions)
-	// while still enforcing the 4 MiB memory limit.
-	s4, err := newBoundedFuzzState(500000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s4.Close()
-	cl4, err := s4.LoadChunk([]byte(`
-		local x = string.rep("x", 256 * 1024)
-		for i = 1, 50 do print(x) end
-	`), "=fuzz_print_discard")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s4.Call(cl4); err != nil {
-		t.Fatalf("fuzz print discard check failed: %v", err)
-	}
-
-	// 5. Memory limit bounds string.pack allocations in fuzz state (exercising runHooked under moeluaregcheck too).
-	s5, err := newBoundedFuzzState(2000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s5.Close()
-	cl5, err := s5.LoadChunk([]byte(`
-		local ok, err = pcall(string.pack, "c1073741824", "")
-		assert(not ok and tostring(err):find("not enough memory", 1, true), tostring(err))
-	`), "=fuzz_pack_mem")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s5.Call(cl5); err != nil {
-		t.Fatalf("fuzz string.pack memory limit check failed: %v", err)
+	for _, tc := range []struct {
+		name, src string
+	}{
+		{"pkg", `
+			assert(package.loaded.os == nil and package.loaded.io == nil)
+			local ok = pcall(require, "os")
+			assert(not ok, "require('os') should fail in fuzz state")
+		`},
+		{"mem", `
+			local ok, err = pcall(function() return string.rep("x", 10 * 1024 * 1024) end)
+			assert(not ok and tostring(err):find("not enough memory", 1, true), tostring(err))
+		`},
+		{"print_discard", `
+			local x = string.rep("x", 256 * 1024)
+			for i = 1, 50 do print(x) end
+		`},
+		{"pack_mem", `
+			local ok, err = pcall(string.pack, "c1073741824", "")
+			assert(not ok and tostring(err):find("not enough memory", 1, true), tostring(err))
+		`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := newFuzzState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			cl, err := s.LoadChunk([]byte(tc.src), "=fuzz_"+tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Call(cl); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

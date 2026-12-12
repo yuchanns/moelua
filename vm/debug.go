@@ -209,21 +209,13 @@ func (s *State) Traceback(th *Thread, msg string, level int) string {
 	if th == nil {
 		return ""
 	}
-	return s.formatTraceback(th, msg, msg != "", level)
+	return s.formatTraceback(th, msg, msg != "", level, "")
 }
 
-func (s *State) formatTraceback(th *Thread, msg string, hasMsg bool, level int) string {
-	tb, _ := s.formatTracebackWithCancel(th, msg, hasMsg, level, "", nil)
-	return tb
-}
-
-func (s *State) formatTracebackWithCancel(th *Thread, msg string, hasMsg bool, level int, selfEntry string, cancelFn func() error) (string, error) {
+func (s *State) formatTraceback(th *Thread, msg string, hasMsg bool, level int, selfEntry string) string {
 	var sb strings.Builder
 	if hasMsg {
-		work := 0
-		if err := writeStringWithCancel(&sb, msg, cancelFn, &work); err != nil {
-			return "", err
-		}
+		sb.WriteString(msg)
 		sb.WriteByte('\n')
 	}
 	sb.WriteString("stack traceback:")
@@ -231,7 +223,7 @@ func (s *State) formatTracebackWithCancel(th *Thread, msg string, hasMsg bool, l
 		sb.WriteString(selfEntry)
 	}
 	if level < 0 {
-		return sb.String(), nil
+		return sb.String()
 	}
 	frames := th.framesSlice(s.arena)
 	var entries []string
@@ -330,7 +322,7 @@ func (s *State) formatTracebackWithCancel(th *Thread, msg string, hasMsg bool, l
 		entries = append(entries, eb.String())
 	}
 	if level >= len(entries) {
-		return sb.String(), nil
+		return sb.String()
 	}
 	shown := entries[level:]
 	const (
@@ -351,7 +343,7 @@ func (s *State) formatTracebackWithCancel(th *Thread, msg string, hasMsg bool, l
 			sb.WriteString(e)
 		}
 	}
-	return sb.String(), nil
+	return sb.String()
 }
 
 func nativeDebugTraceback(s *State, args []Value) ([]Value, error) {
@@ -368,10 +360,7 @@ func nativeDebugTraceback(s *State, args []Value) ([]Value, error) {
 	level := 1
 	explicitLevel := false
 	if len(rest) >= 2 && !rest[1].IsNil() {
-		lv, ok, err := s.coerceInt(rest[1])
-		if err != nil {
-			return nil, err
-		}
+		lv, ok := s.CoerceInt(rest[1])
 		if !ok {
 			return nil, fmt.Errorf("bad argument to 'traceback' (number expected)")
 		}
@@ -401,10 +390,7 @@ func nativeDebugTraceback(s *State, args []Value) ([]Value, error) {
 			}
 		}
 	}
-	tb, err := s.formatTracebackWithCancel(th, msg, hasMsg, level, selfEntry, s.nativeCancelFunc())
-	if err != nil {
-		return nil, err
-	}
+	tb := s.formatTraceback(th, msg, hasMsg, level, selfEntry)
 	ls, err := s.Intern(tb)
 	if err != nil {
 		return nil, err
@@ -429,17 +415,12 @@ const (
 
 const defaultGetInfoFlags = infoFlagF | infoFlagL | infoFlagN | infoFlagS | infoFlagR | infoFlagT | infoFlagU
 
-func parseGetInfoWhat(what string, cancelFn func() error) (uint8, error) {
+func parseGetInfoWhat(what string) (uint8, error) {
 	if len(what) > 0 && what[0] == '>' {
 		return 0, fmt.Errorf("bad argument #2 to 'getinfo' (invalid option '>')")
 	}
 	var flags uint8
 	for i := 0; i < len(what); i++ {
-		if cancelFn != nil && i > 0 && (i&4095) == 0 {
-			if err := cancelFn(); err != nil {
-				return 0, err
-			}
-		}
 		switch what[i] {
 		case 'S':
 			flags |= infoFlagS
@@ -607,7 +588,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("bad argument #2 to 'getinfo' (string expected, got %s)", s.objTypeName(rest[1]))
 		}
 		var err error
-		flags, err = parseGetInfoWhat(s.FormatValue(rest[1]), s.nativeCancelFunc())
+		flags, err = parseGetInfoWhat(s.FormatValue(rest[1]))
 		if err != nil {
 			return nil, err
 		}
@@ -619,10 +600,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 	if rest[0].IsFunction() {
 		fn = rest[0]
 	} else {
-		lv, ok, err := s.coerceInt(rest[0])
-		if err != nil {
-			return nil, err
-		}
+		lv, ok := s.CoerceInt(rest[0])
 		if ok {
 			lvl := int(lv)
 			if th == s.cur() && lvl == 0 {
@@ -888,13 +866,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			if len(p.Code) > 0 && p.Code[0].Op() == bytecode.OP_VARARGPREP {
 				startPC = 1
 			}
-			cancelFn := s.nativeCancelFunc()
 			for pc := startPC; pc < len(p.LineInfo); pc++ {
-				if cancelFn != nil && pc > startPC && ((pc-startPC)&1023) == 0 {
-					if cerr := cancelFn(); cerr != nil {
-						return nil, cerr
-					}
-				}
 				ln := getFuncLine(p, pc)
 				if ln > 0 {
 					al.RawSetInt(s, int64(ln), TrueValue())
@@ -1322,10 +1294,7 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 	if len(rest) < 2 {
 		return nil, fmt.Errorf("bad arguments to 'getlocal'")
 	}
-	idx, ok, err := s.coerceInt(rest[1])
-	if err != nil {
-		return nil, err
-	}
+	idx, ok := s.CoerceInt(rest[1])
 	if !ok {
 		return nil, fmt.Errorf("bad argument to 'getlocal' (number expected)")
 	}
@@ -1346,10 +1315,7 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 	if rest[0].IsNative() {
 		return []Value{NilValue()}, nil
 	}
-	lv, ok, err := s.coerceInt(rest[0])
-	if err != nil {
-		return nil, err
-	}
+	lv, ok := s.CoerceInt(rest[0])
 	if !ok {
 		return nil, fmt.Errorf("bad argument #1 to 'getlocal' (function or level expected)")
 	}
@@ -1428,14 +1394,8 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 	if len(rest) < 3 {
 		return nil, fmt.Errorf("bad arguments to 'setlocal'")
 	}
-	lv, ok1, err := s.coerceInt(rest[0])
-	if err != nil {
-		return nil, err
-	}
-	idx, ok2, err := s.coerceInt(rest[1])
-	if err != nil {
-		return nil, err
-	}
+	lv, ok1 := s.CoerceInt(rest[0])
+	idx, ok2 := s.CoerceInt(rest[1])
 	if !ok1 || !ok2 {
 		return nil, fmt.Errorf("bad arguments to 'setlocal'")
 	}
@@ -1503,10 +1463,7 @@ func nativeDebugGetUpvalue(s *State, args []Value) ([]Value, error) {
 	if len(args) < 2 {
 		return nil, fmt.Errorf("bad argument #2 to 'getupvalue' (number expected, got no value)")
 	}
-	idx, ok, err := s.coerceInt(args[1])
-	if err != nil {
-		return nil, err
-	}
+	idx, ok := s.CoerceInt(args[1])
 	if !ok {
 		return nil, fmt.Errorf("bad argument #2 to 'getupvalue' (number expected, got %s)", s.objTypeName(args[1]))
 	}
@@ -1549,10 +1506,7 @@ func nativeDebugSetUpvalue(s *State, args []Value) ([]Value, error) {
 	if len(args) < 3 {
 		return nil, fmt.Errorf("bad argument #3 to 'setupvalue' (value expected)")
 	}
-	idx, ok, err := s.coerceInt(args[1])
-	if err != nil {
-		return nil, err
-	}
+	idx, ok := s.CoerceInt(args[1])
 	if !ok {
 		return nil, fmt.Errorf("bad argument #2 to 'setupvalue' (number expected, got %s)", s.objTypeName(args[1]))
 	}
@@ -1597,10 +1551,7 @@ func nativeDebugUpvalueID(s *State, args []Value) ([]Value, error) {
 	if len(args) < 2 {
 		return nil, fmt.Errorf("bad arguments to 'upvalueid'")
 	}
-	idx, ok, err := s.coerceInt(args[1])
-	if err != nil {
-		return nil, err
-	}
+	idx, ok := s.CoerceInt(args[1])
 	if !ok {
 		return nil, fmt.Errorf("bad argument #2 to 'upvalueid'")
 	}
@@ -1629,10 +1580,7 @@ func nativeDebugUpvalueJoin(s *State, args []Value) ([]Value, error) {
 	if len(args) < 2 {
 		return nil, fmt.Errorf("bad argument #2 to 'upvaluejoin' (number expected, got no value)")
 	}
-	n1, ok1, err := s.coerceInt(args[1])
-	if err != nil {
-		return nil, err
-	}
+	n1, ok1 := s.CoerceInt(args[1])
 	if !ok1 {
 		return nil, fmt.Errorf("bad argument #2 to 'upvaluejoin' (number expected, got %s)", s.objTypeName(args[1]))
 	}
@@ -1649,10 +1597,7 @@ func nativeDebugUpvalueJoin(s *State, args []Value) ([]Value, error) {
 	if len(args) < 4 {
 		return nil, fmt.Errorf("bad argument #4 to 'upvaluejoin' (number expected, got no value)")
 	}
-	n2, ok2, err := s.coerceInt(args[3])
-	if err != nil {
-		return nil, err
-	}
+	n2, ok2 := s.CoerceInt(args[3])
 	if !ok2 {
 		return nil, fmt.Errorf("bad argument #4 to 'upvaluejoin' (number expected, got %s)", s.objTypeName(args[3]))
 	}
@@ -1714,14 +1659,11 @@ func nativeDebugGetRegistry(s *State, _ []Value) ([]Value, error) {
 func nativeDebugGetUserValue(s *State, args []Value) ([]Value, error) {
 	n := int64(1)
 	if len(args) >= 2 && !args[1].IsNil() {
-		var ok, nonInt bool
-		var err error
-		n, ok, nonInt, err = s.coerceIntKind(args[1])
-		if err != nil {
-			return nil, err
-		}
+		var ok bool
+		number := s.coerceNumber(args[1])
+		n, ok = number.ToInt()
 		if !ok {
-			if nonInt {
+			if number.IsFloat() {
 				return nil, fmt.Errorf("bad argument #2 to 'getuservalue' (number has no integer representation)")
 			}
 			return nil, fmt.Errorf("bad argument #2 to 'getuservalue' (number expected, got %s)", s.objTypeName(args[1]))
@@ -1748,14 +1690,11 @@ func nativeDebugSetUserValue(s *State, args []Value) ([]Value, error) {
 	u := s.asUserdata(args[0])
 	n := int64(1)
 	if len(args) >= 3 && !args[2].IsNil() {
-		var ok, nonInt bool
-		var err error
-		n, ok, nonInt, err = s.coerceIntKind(args[2])
-		if err != nil {
-			return nil, err
-		}
+		var ok bool
+		number := s.coerceNumber(args[2])
+		n, ok = number.ToInt()
 		if !ok {
-			if nonInt {
+			if number.IsFloat() {
 				return nil, fmt.Errorf("bad argument #3 to 'setuservalue' (number has no integer representation)")
 			}
 			return nil, fmt.Errorf("bad argument #3 to 'setuservalue' (number expected, got %s)", s.objTypeName(args[2]))
@@ -1853,14 +1792,8 @@ func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #1 to 'sethook' (function expected, got %s)", s.objTypeName(rest[0]))
 	}
 	var mask HookMask
-	cancelFn := s.nativeCancelFunc()
 	const allMask = HookMaskCall | HookMaskRet | HookMaskLine
 	for i := range len(maskStr) {
-		if cancelFn != nil && i > 0 && (i&4095) == 0 {
-			if err := cancelFn(); err != nil {
-				return nil, err
-			}
-		}
 		switch maskStr[i] {
 		case 'c':
 			mask |= HookMaskCall
@@ -1875,10 +1808,7 @@ func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 	}
 	count := 0
 	if len(rest) >= 3 && !rest[2].IsNil() {
-		c, ok, err := s.coerceInt(rest[2])
-		if err != nil {
-			return nil, err
-		}
+		c, ok := s.CoerceInt(rest[2])
 		if !ok {
 			return nil, fmt.Errorf("bad argument #3 to 'sethook' (number expected, got %s)", s.objTypeName(rest[2]))
 		}

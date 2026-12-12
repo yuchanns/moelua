@@ -1562,30 +1562,6 @@ func TestCoercionsAndEdgePaths(t *testing.T) {
 	}
 }
 
-func TestMatchWithCancelExpensiveLoops(t *testing.T) {
-	cancelErr := fmt.Errorf("cancelled")
-	polls := 0
-	check := func() error {
-		polls++
-		if polls >= 2 {
-			return cancelErr
-		}
-		return nil
-	}
-	// Bracket-class + greedy expansion loop inside a single match() call.
-	_, _, err := MatchWithCancel(strings.Repeat("a", 10000), "^["+strings.Repeat("b", 10000)+"a]*$", 1, check)
-	if err != cancelErr {
-		t.Fatalf("expected cancelErr from expensive bracket loop, got %v (polls=%d)", err, polls)
-	}
-
-	// Balance scan loop inside a single match() call.
-	polls = 0
-	_, _, err = MatchWithCancel("("+strings.Repeat("x", 10000)+")", "^%b()$", 1, check)
-	if err != cancelErr {
-		t.Fatalf("expected cancelErr from expensive balance loop, got %v (polls=%d)", err, polls)
-	}
-}
-
 func TestFormatNaNSignFlags(t *testing.T) {
 	nan := math.NaN()
 	got, err := Format("%+f|% f|%+a|% G|%+10f|% 10A", []FormatArg{
@@ -1609,17 +1585,17 @@ func TestGSubWithLimitsBoundsOutput(t *testing.T) {
 		return nil
 	}
 	src := strings.Repeat("x", 1000)
-	if _, _, err := GSubStringWithLimits(src, ".", src, -1, nil, checkSize); err != limitErr {
+	if _, _, err := GSubStringWithLimits(src, ".", src, -1, checkSize); err != limitErr {
 		t.Fatalf("GSubStringWithLimits expected limitErr, got %v", err)
 	}
 	if _, _, err := GSubTableWithLimits(src, ".", func(CaptureVal) (string, bool, error) {
 		return src, true, nil
-	}, -1, nil, checkSize); err != limitErr {
+	}, -1, checkSize); err != limitErr {
 		t.Fatalf("GSubTableWithLimits expected limitErr, got %v", err)
 	}
 	if _, _, err := GSubWithLimits(src, ".", func([]CaptureVal) (string, bool, error) {
 		return src, true, nil
-	}, -1, nil, checkSize); err != limitErr {
+	}, -1, checkSize); err != limitErr {
 		t.Fatalf("GSubWithLimits expected limitErr, got %v", err)
 	}
 }

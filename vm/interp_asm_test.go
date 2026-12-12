@@ -2,7 +2,6 @@ package vm
 
 import (
 	"bytes"
-	"context"
 	"strings"
 	"testing"
 )
@@ -285,28 +284,7 @@ func TestAsmDifferentialParity(t *testing.T) {
 	}
 }
 
-// TestAsmCancellationAndHooks verifies that instruction limits, context cancellation,
-// and debug.sethook still work seamlessly when Plan 9 asm dispatch is active.
-func TestAsmCancellationAndHooks(t *testing.T) {
-	// 1. Context cancellation on tight loop (must route through runHooked cleanly).
-	s := NewState()
-	defer s.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	s.SetContext(ctx)
-	p, err := defaultCompileFunc("=cancel", `local x = 0; for i = 1, 1000000 do x = x + i end; return x`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cl, err := s.Load(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Call(ClosureValue(cl)); err == nil {
-		t.Fatalf("expected context cancellation error, got nil")
-	}
-
-	// 2. Enabling debug.sethook dynamically from inside an asm-executed Lua function.
+func TestAsmDynamicDebugHook(t *testing.T) {
 	s2 := NewState()
 	defer s2.Close()
 	var out bytes.Buffer

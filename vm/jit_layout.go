@@ -13,7 +13,7 @@ const jitLayoutSupported = true
 // jitExitCode values returned by native JIT code through internal/jit/call.Call.
 const (
 	jitExitDone   uint64 = 0 // Returned below entryDepth; execution complete
-	jitExitPoll   uint64 = 1 // Cooperative safepoint/preemption/context poll
+	jitExitPoll   uint64 = 1 // Return to Go for preemption and SIGINT
 	jitExitReload uint64 = 2 // Active frame/closure changed; reload JIT or interpreter
 	jitExitCold   uint64 = 3 // Fallback to Go interpreter for current PC
 )
@@ -107,9 +107,8 @@ const (
 	jitTblSelf        = int32(unsafe.Offsetof(Table{}.self))
 	jitTblShapeRef    = int32(unsafe.Offsetof(Table{}.shapeRef))
 	jitTblMetaRef     = int32(unsafe.Offsetof(Table{}.metaRef))
-	jitTblHashRef     = int32(unsafe.Offsetof(Table{}.hashRef))
 	jitTblArrRef      = int32(unsafe.Offsetof(Table{}.arrRef))
-	jitTblSlotsRef    = int32(unsafe.Offsetof(Table{}.slotsRef))
+	jitTblStorageRef  = int32(unsafe.Offsetof(Table{}.storageRef))
 	jitTblArrLen      = int32(unsafe.Offsetof(Table{}.arrLen))
 	jitTblArrCap      = int32(unsafe.Offsetof(Table{}.arrCap))
 	jitTblSlotsLen    = int32(unsafe.Offsetof(Table{}.slotsLen))
@@ -207,6 +206,7 @@ const (
 	jitArenaLargeBit     = arena.LargeBit
 	jitMarkBlackBit      = arena.MarkBlackBit
 	jitTblFlagIsProtoBit = tblFlagIsProtoBit
+	jitTblFlagHashBit    = tblFlagHasHashBit
 	jitSliceHeaderSize   = int32(unsafe.Sizeof([]byte(nil)))
 )
 

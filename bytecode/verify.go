@@ -16,42 +16,21 @@ import "fmt"
 // Binary chunks remain trusted host/application input; Verify provides panic-freedom
 // defense in depth rather than a security sandbox boundary.
 func Verify(p *Proto) error {
-	return VerifyWithControls(p, nil, nil)
+	return VerifyWithLimit(p, nil)
 }
 
-// VerifyWithControls validates a Proto tree while honoring optional incremental
-// memory-budget and cooperative cancellation callbacks.
-func VerifyWithControls(p *Proto, checkMem func(int64) error, cancelFn func() error) error {
+// VerifyWithLimit validates a Proto tree with an optional memory budget check.
+func VerifyWithLimit(p *Proto, checkMem func(int64) error) error {
 	var memUsed int64
-	var work int64
-	return verifyDepth(p, 0, checkMem, &memUsed, cancelFn, &work)
+	return verifyDepth(p, 0, checkMem, &memUsed)
 }
 
-func verifyTick(cancelFn func() error, work *int64, delta int64) error {
-	if cancelFn == nil || delta <= 0 {
-		return nil
-	}
-	prev := *work >> 12
-	*work += delta
-	next := *work >> 12
-	for prev < next {
-		if err := cancelFn(); err != nil {
-			return err
-		}
-		prev++
-	}
-	return nil
-}
-
-func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64, cancelFn func() error, work *int64) error {
+func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64) error {
 	if p == nil {
 		return fmt.Errorf("verify: nil proto")
 	}
 	if depth > maxProtoDepth {
 		return fmt.Errorf("verify: proto nesting depth exceeds limit (%d)", maxProtoDepth)
-	}
-	if err := verifyTick(cancelFn, work, 64); err != nil {
-		return err
 	}
 	if len(p.Code) == 0 {
 		return fmt.Errorf("verify: empty code in proto %q", p.Source)
@@ -62,7 +41,7 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 	if p.Flag&(PFVarargHidden|PFVarargTable) == (PFVarargHidden | PFVarargTable) {
 		return fmt.Errorf("verify: conflicting vararg flags 0x%02x", p.Flag)
 	}
-	if p.Flag &^ (PFVarargHidden|PFVarargTable|PFFixed) != 0 {
+	if p.Flag&^(PFVarargHidden|PFVarargTable|PFFixed) != 0 {
 		return fmt.Errorf("verify: invalid proto flags 0x%02x", p.Flag)
 	}
 	if p.MaxStackSize > MaxArgA {
@@ -79,11 +58,6 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			return fmt.Errorf("verify: abslineinfo present without lineinfo")
 		}
 		for i, ali := range p.AbsLineInfo {
-			if i > 0 && (i&4095) == 0 {
-				if err := verifyTick(cancelFn, work, 4096); err != nil {
-					return err
-				}
-			}
 			if ali.PC < 0 || int(ali.PC) >= len(p.LineInfo) {
 				return fmt.Errorf("verify: abslineinfo[%d].PC=%d out of [0,%d)", i, ali.PC, len(p.LineInfo))
 			}
@@ -138,11 +112,6 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 	}
 
 	for pc := 0; pc < n; pc++ {
-		if cancelFn != nil && pc > 0 && (pc&4095) == 0 {
-			if err := verifyTick(cancelFn, work, 4096); err != nil {
-				return err
-			}
-		}
 		inst := p.Code[pc]
 		op := inst.Op()
 		if op >= NumOpcodes {
@@ -610,11 +579,6 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 		return nil
 	}
 	for pc := 0; pc < n; pc++ {
-		if cancelFn != nil && pc > 0 && (pc&4095) == 0 {
-			if err := verifyTick(cancelFn, work, 4096); err != nil {
-				return err
-			}
-		}
 		if isExtraArg[pc] {
 			continue
 		}
@@ -663,7 +627,7 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 	}
 
 	for _, sub := range p.Protos {
-		if err := verifyDepth(sub, depth+1, checkMem, memUsed, cancelFn, work); err != nil {
+		if err := verifyDepth(sub, depth+1, checkMem, memUsed); err != nil {
 			return err
 		}
 	}

@@ -24,7 +24,8 @@ const (
 	tblFlagIsProto       uint8 = 1 << tblFlagIsProtoBit
 	tblFlagGCWeakCand    uint8 = 1 << 1
 	tblFlagHasDeadKeys   uint8 = 1 << 2
-	tblFlagTrackedHash   uint8 = 1 << 3
+	tblFlagHasHashBit          = 3
+	tblFlagHasHash       uint8 = 1 << tblFlagHasHashBit
 	tblFlagIndexProxy    uint8 = 1 << 4 // unmutated single-entry {__index = protoTable} proxy metatable
 	tblFlagProxyPoisoned uint8 = 1 << 5 // proto table had one of its proxy metatables mutated in place
 )
@@ -84,21 +85,22 @@ func (h *tableHash) markDead(a *arena.Arena, slot int) {
 //   - Gate 1 (-tags moeluafaithful): hybrid Arena []Value array + open-addressing hash map
 //   - Gate 2 (default): homogeneous Arena []int64 / []float64 / []bool arrays + Shape/slots + lazy dict fallback
 type Table struct {
-	hdr         arena.GCHeader // 8B: Next, Kind=gcKindTable, Mark, Class, Flags(tblFlag*)
-	self        arena.ObjRef   // 4B: own ObjRef inside State.arena
-	shapeRef    arena.ObjRef   // 4B: Shape ObjRef (NullRef in dict/faithful mode)
-	metaRef     arena.ObjRef   // 4B: metatable Table ObjRef (NullRef if none)
-	hashRef     arena.ObjRef   // 4B: raw Arena tableHash ObjRef (NullRef if none)
-	arrRef      arena.ObjRef   // 4B: raw Arena backing array ObjRef (NullRef if arrEmpty)
-	slotsRef    arena.ObjRef   // 4B: raw Arena []Value for record slots (NullRef => uses inlineSlots)
-	arrLen      uint32         // 4B: active length of array part
-	arrCap      uint32         // 4B: element capacity of arrRef
-	arrHint     int32          // 4B: preallocated capacity hint (>0 when arrRef==0) or -highWater (<0 when arrRef!=0)
-	slotsLen    uint8          // 1B: active record slots (0..64)
-	slotsCap    uint8          // 1B: record slots capacity (2 when inline, <=64 when external)
-	arrKind     arrKind        // 1B: discriminator for arrRef
-	tmFlags     uint8          // 1B: negative metamethod cache (bits 0..5 for TMIndex..TMEq)
-	inlineSlots [2]Value       // 32B: co-allocates up to 2 record fields inline inside the 80B Table!
+	hdr      arena.WorkHeader // 12B: Next, Kind=gcKindTable, Mark, Class, Flags(tblFlag*)
+	self     arena.ObjRef     // 4B: own ObjRef inside State.arena
+	shapeRef arena.ObjRef     // 4B: Shape ObjRef (NullRef in dict/faithful mode)
+	metaRef  arena.ObjRef     // 4B: metatable Table ObjRef (NullRef if none)
+	arrRef   arena.ObjRef     // 4B: raw Arena backing array ObjRef (NullRef if arrEmpty)
+	// A record owns external slots or uses inlineSlots. Demotion replaces
+	// external slots with a tableHash and sets tblFlagHasHash.
+	storageRef  arena.ObjRef
+	arrLen      uint32   // 4B: active length of array part
+	arrCap      uint32   // 4B: element capacity of arrRef
+	arrHint     int32    // 4B: preallocated capacity hint (>0 when arrRef==0) or -highWater (<0 when arrRef!=0)
+	slotsLen    uint8    // 1B: active record slots (0..64)
+	slotsCap    uint8    // 1B: record slots capacity (2 when inline, <=64 when external)
+	arrKind     arrKind  // 1B: discriminator for arrRef
+	tmFlags     uint8    // 1B: negative metamethod cache (bits 0..5 for TMIndex..TMEq)
+	inlineSlots [2]Value // 32B: co-allocates up to 2 record fields inline inside the 80B Table!
 }
 
 // Compile-time assertion: sizeof(Table) == 80 bytes (exact Arena 80B slab class, ptrdata == 0).
@@ -157,24 +159,24 @@ func (t *Table) slotsSlice(a *arena.Arena) []Value {
 	if t.slotsLen == 0 {
 		return nil
 	}
-	if t.slotsRef == arena.NullRef {
+	if t.storageRef == arena.NullRef {
 		return t.inlineSlots[:t.slotsLen]
 	}
-	return arena.SliceFast[Value](a, t.slotsRef, 0, int(t.slotsLen))
+	return arena.SliceFast[Value](a, t.storageRef, 0, int(t.slotsLen))
 }
 
 func (t *Table) slotAt(a *arena.Arena, idx int) Value {
-	if t.slotsRef == arena.NullRef {
+	if t.storageRef == arena.NullRef {
 		return t.inlineSlots[idx]
 	}
-	return *(*Value)(unsafe.Add(a.PtrSmall(t.slotsRef), uintptr(idx)*unsafe.Sizeof(Value{})))
+	return *(*Value)(unsafe.Add(a.PtrSmall(t.storageRef), uintptr(idx)*unsafe.Sizeof(Value{})))
 }
 
 func (t *Table) slotPtr(a *arena.Arena, idx int) *Value {
-	if t.slotsRef == arena.NullRef {
+	if t.storageRef == arena.NullRef {
 		return &t.inlineSlots[idx]
 	}
-	return (*Value)(unsafe.Add(a.PtrSmall(t.slotsRef), uintptr(idx)*unsafe.Sizeof(Value{})))
+	return (*Value)(unsafe.Add(a.PtrSmall(t.storageRef), uintptr(idx)*unsafe.Sizeof(Value{})))
 }
 
 func safeAddInt64(a, b int64) int64 {
@@ -283,8 +285,8 @@ func (t *Table) slotsGrowthDelta(s *State) int64 {
 	newCap := min(max(int(t.slotsCap)*2, 4), maxShapeProps)
 	newBytes := arenaAllocSize(int64(newCap) * 16)
 	var oldBytes int64
-	if t.slotsRef != arena.NullRef {
-		oldBytes = int64(s.arena.SlotSize(t.slotsRef))
+	if t.storageRef != arena.NullRef {
+		oldBytes = int64(s.arena.SlotSize(t.storageRef))
 	}
 	if newBytes <= oldBytes {
 		return 0
@@ -345,7 +347,7 @@ func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 				return nil, serr
 			}
 			fillNil(arena.SliceFast[Value](s.arena, sref, 0, nrec))
-			t.slotsRef = sref
+			t.storageRef = sref
 			t.slotsCap = uint8(nrec)
 		} else {
 			t.shapeRef = arena.NullRef
@@ -441,7 +443,7 @@ func (s *State) tableBarrierRef(t *Table, ref arena.ObjRef) {
 // Sharing Shapes on the target prototype prevents per-instance metatable wrappers
 // (such as setmetatable(obj, {__index = Class})) from thrashing Shapes and ICs.
 func (s *State) pureIndexProxyProto(mt *Table) *Table {
-	if mt == nil || mt.metaRef != arena.NullRef || mt.arrLen != 0 || mt.hashRef != arena.NullRef ||
+	if mt == nil || mt.metaRef != arena.NullRef || mt.arrLen != 0 || mt.hasHash() ||
 		mt.shapeRef == arena.NullRef || mt.slotsLen != 1 {
 		return nil
 	}
@@ -549,6 +551,12 @@ func (t *Table) markProto(_ *State) {
 	}
 }
 
+func (t *Table) installHash(s *State, ref arena.ObjRef) {
+	t.storageRef = ref
+	t.hdr.Flags |= tblFlagHasHash
+	s.hashedTables = append(s.hashedTables, t.self)
+}
+
 func (t *Table) initHashCap(s *State, sz int) bool {
 	if sz < 4 {
 		sz = 4
@@ -559,7 +567,7 @@ func (t *Table) initHashCap(s *State, sz int) bool {
 		return false
 	}
 	var h *tableHash
-	if t.hashRef == arena.NullRef {
+	if !t.hasHash() {
 		href, herr := s.arena.AllocZeroed(int(unsafe.Sizeof(tableHash{})))
 		if herr != nil {
 			s.arena.Free(nref)
@@ -567,10 +575,10 @@ func (t *Table) initHashCap(s *State, sz int) bool {
 			return false
 		}
 		s.collector.AddDebt(int64(s.arena.SlotSize(href)))
-		t.hashRef = href
+		t.installHash(s, href)
 		h = arena.AsSmall[tableHash](s.arena, href)
 	} else {
-		h = arena.AsSmall[tableHash](s.arena, t.hashRef)
+		h = arena.AsSmall[tableHash](s.arena, t.storageRef)
 		if h.nodesRef != arena.NullRef {
 			s.arena.Free(h.nodesRef)
 		}
@@ -582,7 +590,6 @@ func (t *Table) initHashCap(s *State, sz int) bool {
 	h.live = 0
 	h.dictGen++
 	t.hdr.Flags &^= tblFlagHasDeadKeys
-	s.trackHashedTable(t.self)
 	return true
 }
 
@@ -669,10 +676,10 @@ func (t *Table) numUseArray(s *State, ct *tableCounters) {
 }
 
 func (t *Table) numUseHash(s *State, ct *tableCounters) {
-	if t.hashRef == arena.NullRef {
+	if !t.hasHash() {
 		return
 	}
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 	if h.nodesRef == arena.NullRef {
 		return
 	}
@@ -808,11 +815,11 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 	oldArrKind := t.arrKind
 	oldArrLen := t.arrLen
 	oldArrCap := t.arrCap
-	oldHashRef := t.hashRef
+	oldStorage := t.storageRef
 	var oldNodesRef arena.ObjRef
 	var oldHashLen int
-	if oldHashRef != arena.NullRef {
-		h := arena.AsSmall[tableHash](s.arena, oldHashRef)
+	if t.hasHash() {
+		h := arena.AsSmall[tableHash](s.arena, oldStorage)
 		oldNodesRef = h.nodesRef
 		if oldNodesRef != arena.NullRef {
 			oldHashLen = int(h.mask) + 1
@@ -900,7 +907,7 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 			}
 		}
 		if newHashCap > 0 {
-			if oldHashRef == arena.NullRef {
+			if !t.hasHash() {
 				newBytes += arenaAllocSize(int64(unsafe.Sizeof(tableHash{})))
 			}
 			newBytes += arenaAllocSize(int64(newHashCap) * int64(unsafe.Sizeof(hashNode{})))
@@ -908,8 +915,8 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 		if oldNodesRef != arena.NullRef {
 			oldBytes += int64(s.arena.SlotSize(oldNodesRef))
 		}
-		if demoteShape && t.slotsRef != arena.NullRef {
-			oldBytes += int64(s.arena.SlotSize(t.slotsRef))
+		if demoteShape && t.storageRef != arena.NullRef {
+			oldBytes += int64(s.arena.SlotSize(t.storageRef))
 		}
 		if delta := newBytes - oldBytes; delta > 0 {
 			if err := s.checkMemWithRoots(delta, TableValue(t), key, val); err != nil {
@@ -943,7 +950,7 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 		}
 	}
 	var newHashHdrRef arena.ObjRef
-	if newHashCap > 0 && oldHashRef == arena.NullRef {
+	if newHashCap > 0 && !t.hasHash() {
 		var err error
 		newHashHdrRef, err = s.arena.AllocZeroed(int(unsafe.Sizeof(tableHash{})))
 		if err != nil {
@@ -961,11 +968,10 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 
 	// Point of no return: install new hash buffer (keeping oldNodesRef until migrated).
 	if newHashHdrRef != arena.NullRef {
-		t.hashRef = newHashHdrRef
-		s.trackHashedTable(t.self)
+		t.installHash(s, newHashHdrRef)
 	}
-	if t.hashRef != arena.NullRef {
-		h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	if t.hasHash() {
+		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 		h.nodesRef = newNodesRef
 		if newHashCap > 0 {
 			h.mask = uint32(newHashCap - 1)
@@ -1045,26 +1051,8 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 		}
 	}
 
-	// Demote shape slots into hash when needed.
 	if demoteShape {
-		sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
-		var keysBuf [maxShapeProps]Value
-		keys := sh.FillKeys(s.arena, keysBuf[:0])
-		slots := t.slotsSlice(s.arena)
-		for idx, kv := range keys {
-			if idx < len(slots) && !slots[idx].IsNil() {
-				t.hashPutNoGrow(s, kv, slots[idx])
-			}
-		}
-		t.shapeRef = arena.NullRef
-		if t.slotsRef != arena.NullRef {
-			s.arena.Free(t.slotsRef)
-			t.slotsRef = arena.NullRef
-		}
-		t.slotsLen = 0
-		t.slotsCap = 0
-		t.inlineSlots[0] = NilValue()
-		t.inlineSlots[1] = NilValue()
+		t.moveSlotsToHash(s, oldStorage)
 	}
 
 	// Reinsert surviving old hash entries into new array/hash parts, then free old nodes.
@@ -1109,8 +1097,8 @@ func hashShouldRehash(h *tableHash) bool {
 }
 
 func (t *Table) insertNewKey(s *State, key, val Value) bool {
-	if t.hashRef != arena.NullRef {
-		h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	if t.hasHash() {
+		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 		if h.nodesRef != arena.NullRef && !hashShouldRehash(h) {
 			t.hashPutNoGrow(s, key, val)
 			return true
@@ -1152,10 +1140,10 @@ func hashValue(s *State, v Value) uint32 {
 }
 
 func (t *Table) hashFindSlot(s *State, key Value) (int, bool) {
-	if t.hashRef == arena.NullRef {
+	if !t.hasHash() {
 		return -1, false
 	}
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 	if h.nodesRef == arena.NullRef {
 		return -1, false
 	}
@@ -1176,10 +1164,10 @@ func (t *Table) hashFindSlot(s *State, key Value) (int, bool) {
 }
 
 func (t *Table) hashFindStrSlot(s *State, k *LuaString) (int, bool) {
-	if t.hashRef == arena.NullRef {
+	if !t.hasHash() {
 		return -1, false
 	}
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 	if h.nodesRef == arena.NullRef {
 		return -1, false
 	}
@@ -1218,7 +1206,7 @@ func (t *Table) hashFindStrSlot(s *State, k *LuaString) (int, bool) {
 }
 
 func (t *Table) hashPutNoGrow(s *State, key, val Value) int {
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 	nodes := h.nodesSlice(s.arena)
 	mask := h.mask
 	idx := hashValue(s, key) & mask
@@ -1270,21 +1258,21 @@ func (t *Table) hashPutNoGrow(s *State, key, val Value) int {
 func (t *Table) hashSetChecked(s *State, key, val Value) (int, error) {
 	if val.IsNil() {
 		if slot, ok := t.hashFindSlot(s, key); ok {
-			arena.AsSmall[tableHash](s.arena, t.hashRef).markDead(s.arena, slot)
+			arena.AsSmall[tableHash](s.arena, t.storageRef).markDead(s.arena, slot)
 			return slot, nil
 		}
 		return -1, nil
 	}
 	if slot, ok := t.hashFindSlot(s, key); ok {
-		h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 		h.nodesSlice(s.arena)[slot].val = val
 		if val.IsGCObject() && t.hdr.IsBlack() {
 			s.collector.BarrierBack(t.self)
 		}
 		return slot, nil
 	}
-	if t.hashRef != arena.NullRef {
-		h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	if t.hasHash() {
+		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 		if h.nodesRef != arena.NullRef && !hashShouldRehash(h) {
 			return t.hashPutNoGrow(s, key, val), nil
 		}
@@ -1295,14 +1283,36 @@ func (t *Table) hashSetChecked(s *State, key, val Value) (int, error) {
 	return 0, nil
 }
 
+// moveSlotsToHash is called after the new hash has been installed. The
+// previous slot storage remains valid until its last value is migrated.
+func (t *Table) moveSlotsToHash(s *State, oldSlots arena.ObjRef) {
+	sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
+	var buf [maxShapeProps]Value
+	keys := sh.FillKeys(s.arena, buf[:0])
+	slots := t.inlineSlots[:]
+	if oldSlots != arena.NullRef {
+		slots = arena.SliceFast[Value](s.arena, oldSlots, 0, int(t.slotsLen))
+	}
+	for i, v := range slots[:t.slotsLen] {
+		if !v.IsNil() {
+			t.hashPutNoGrow(s, keys[i], v)
+		}
+	}
+	if oldSlots != arena.NullRef {
+		s.arena.Free(oldSlots)
+	} else {
+		t.inlineSlots = [2]Value{NilValue(), NilValue()}
+	}
+	t.shapeRef = arena.NullRef
+	t.slotsLen, t.slotsCap = 0, 0
+}
+
 // demoteToDict converts a Shape-mode table into a dict-mode hash table.
 func (t *Table) demoteToDict(s *State, key, val Value) bool {
 	if t.shapeRef == arena.NullRef {
 		return true
 	}
-	sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
-	var keysBuf [maxShapeProps]Value
-	keys := sh.FillKeys(s.arena, keysBuf[:0])
+	oldSlots := t.storageRef
 	slots := t.slotsSlice(s.arena)
 	var live uint32
 	for i := range slots {
@@ -1315,8 +1325,8 @@ func (t *Table) demoteToDict(s *State, key, val Value) bool {
 		hashBytes := arenaAllocSize(int64(unsafe.Sizeof(tableHash{}))) +
 			arenaAllocSize(int64(sz)*int64(unsafe.Sizeof(hashNode{})))
 		var oldSlotBytes int64
-		if t.slotsRef != arena.NullRef {
-			oldSlotBytes = int64(s.arena.SlotSize(t.slotsRef))
+		if t.storageRef != arena.NullRef {
+			oldSlotBytes = int64(s.arena.SlotSize(t.storageRef))
 		}
 		delta := hashBytes - oldSlotBytes
 		if delta > 0 {
@@ -1329,21 +1339,7 @@ func (t *Table) demoteToDict(s *State, key, val Value) bool {
 	if !t.initHashCap(s, sz) {
 		return false
 	}
-	slots = t.slotsSlice(s.arena)
-	for i, kv := range keys {
-		if i < len(slots) && !slots[i].IsNil() {
-			t.hashPutNoGrow(s, kv, slots[i])
-		}
-	}
-	t.shapeRef = arena.NullRef
-	if t.slotsRef != arena.NullRef {
-		s.arena.Free(t.slotsRef)
-		t.slotsRef = arena.NullRef
-	}
-	t.slotsLen = 0
-	t.slotsCap = 0
-	t.inlineSlots[0] = NilValue()
-	t.inlineSlots[1] = NilValue()
+	t.moveSlotsToHash(s, oldSlots)
 	return true
 }
 
@@ -1372,13 +1368,13 @@ func (t *Table) appendSlot(s *State, val Value) bool {
 	}
 	fillNil(dst[idx+1:])
 	dst[idx] = val
-	if t.slotsRef != arena.NullRef {
-		s.arena.Free(t.slotsRef)
+	if t.storageRef != arena.NullRef {
+		s.arena.Free(t.storageRef)
 	} else {
 		t.inlineSlots[0] = NilValue()
 		t.inlineSlots[1] = NilValue()
 	}
-	t.slotsRef = newRef
+	t.storageRef = newRef
 	t.slotsLen = uint8(idx + 1)
 	t.slotsCap = uint8(newCap)
 	return true
@@ -1395,16 +1391,13 @@ func (t *Table) RawGetStr(s *State, k *LuaString) Value {
 		return NilValue()
 	}
 	if slot, ok := t.hashFindStrSlot(s, k); ok {
-		return arena.AsSmall[tableHash](s.arena, t.hashRef).nodesSlice(s.arena)[slot].val
+		return arena.AsSmall[tableHash](s.arena, t.storageRef).nodesSlice(s.arena)[slot].val
 	}
 	return NilValue()
 }
 
 // RawSetStr stores a LuaString key -> val.
 func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
-	if err := s.ensureWriteStrKeyHash(t, k, val.IsNil()); err != nil {
-		return
-	}
 	if t.isProto() {
 		s.onProtoMutate(t)
 		if k == s.intern.tms[TMIndex] || k == s.intern.tms[TMNewIndex] {
@@ -1466,7 +1459,7 @@ func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
 		// Delete via hashFindStrSlot directly so transient non-Arena long strings
 		// from State.LookupString never enter StringValue(k).
 		if slot, ok := t.hashFindStrSlot(s, k); ok {
-			h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+			h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 			h.markDead(s.arena, slot)
 			t.hdr.Flags |= tblFlagHasDeadKeys
 			s.hasDeadHashKeys = true
@@ -1500,11 +1493,11 @@ func (t *Table) RawGetInt(s *State, i int64) Value {
 			}
 		}
 	}
-	if t.hashRef == arena.NullRef {
+	if !t.hasHash() {
 		return NilValue()
 	}
 	if slot, ok := t.hashFindSlot(s, IntValue(i)); ok {
-		return arena.AsSmall[tableHash](s.arena, t.hashRef).nodesSlice(s.arena)[slot].val
+		return arena.AsSmall[tableHash](s.arena, t.storageRef).nodesSlice(s.arena)[slot].val
 	}
 	return NilValue()
 }
@@ -1577,10 +1570,10 @@ func nextCap(cur, need int) int {
 }
 
 func (t *Table) migrateHashIntRange(s *State, oldLen, newLen int, skipIdx int64) {
-	if t.hashRef == arena.NullRef {
+	if !t.hasHash() {
 		return
 	}
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 	if h.live == 0 || h.nodesRef == arena.NullRef {
 		return
 	}
@@ -1622,7 +1615,7 @@ func (t *Table) writeGenericInCap(s *State, idx int64, val Value) {
 	if newLen > oldLen+1 {
 		fillNil(arr[oldLen : newLen-1])
 	}
-	if t.hashRef != arena.NullRef {
+	if t.hasHash() {
 		t.migrateHashIntRange(s, oldLen, newLen, idx)
 	}
 	arr[idx] = val
@@ -1634,8 +1627,8 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 	if t.isProto() {
 		s.onProtoMutate(t)
 	}
-	if t.hashRef != arena.NullRef && (i < 1 || uint64(i-1) >= uint64(t.arrLen)) {
-		h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	if t.hasHash() && (i < 1 || uint64(i-1) >= uint64(t.arrLen)) {
+		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 		if h.live > 0 {
 			if slot, ok := t.hashFindSlot(s, IntValue(i)); ok {
 				if val.IsNil() {
@@ -1806,7 +1799,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrIntSlice(s.arena)[idx] = val.Int()
 						return
 					}
-					if t.hashRef == arena.NullRef {
+					if !t.hasHash() {
 						nc := nextCap(int(t.arrCap), int(n)+1)
 						if s.memLimit > 0 {
 							if delta := t.arrGrowthDelta(s, nc, 8); delta > 0 {
@@ -1869,7 +1862,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrFloatSlice(s.arena)[idx] = val.Float()
 						return
 					}
-					if t.hashRef == arena.NullRef {
+					if !t.hasHash() {
 						nc := nextCap(int(t.arrCap), int(n)+1)
 						if s.memLimit > 0 {
 							if delta := t.arrGrowthDelta(s, nc, 8); delta > 0 {
@@ -1932,7 +1925,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						t.arrBoolSlice(s.arena)[idx] = val.IsTrue()
 						return
 					}
-					if t.hashRef == arena.NullRef {
+					if !t.hasHash() {
 						nc := nextCap(int(t.arrCap), int(n)+1)
 						if s.memLimit > 0 {
 							if delta := t.arrGrowthDelta(s, nc, 1); delta > 0 {
@@ -2030,14 +2023,14 @@ func (t *Table) RawGet(s *State, key Value) Value {
 			return t.RawGetInt(s, i)
 		}
 		if slot, ok := t.hashFindSlot(s, key); ok {
-			return arena.AsSmall[tableHash](s.arena, t.hashRef).nodesSlice(s.arena)[slot].val
+			return arena.AsSmall[tableHash](s.arena, t.storageRef).nodesSlice(s.arena)[slot].val
 		}
 		return NilValue()
 	case key.IsNil():
 		return NilValue()
 	default:
 		if slot, ok := t.hashFindSlot(s, key); ok {
-			return arena.AsSmall[tableHash](s.arena, t.hashRef).nodesSlice(s.arena)[slot].val
+			return arena.AsSmall[tableHash](s.arena, t.storageRef).nodesSlice(s.arena)[slot].val
 		}
 		return NilValue()
 	}
@@ -2051,9 +2044,6 @@ func (t *Table) RawSet(s *State, key, val Value) error {
 		return s.ConsumeMemErr()
 	case key.IsString():
 		ls := s.asString(key)
-		if err := s.ensureWriteStrKeyHash(t, ls, val.IsNil()); err != nil {
-			return err
-		}
 		t.RawSetStr(s, ls, val)
 		return s.ConsumeMemErr()
 	case key.IsFloat():
@@ -2116,7 +2106,7 @@ func (t *Table) Len(s *State) int64 {
 		switch t.arrKind {
 		case arrInt, arrFloat, arrBool:
 			n := int64(t.arrLen)
-			if t.hashRef == arena.NullRef || t.RawGetInt(s, n+1).IsNil() {
+			if !t.hasHash() || t.RawGetInt(s, n+1).IsNil() {
 				return n
 			}
 			return t.hashBorder(s, n)
@@ -2138,7 +2128,7 @@ func (t *Table) Len(s *State) int64 {
 			return int64(lo)
 		}
 	}
-	if t.hashRef == arena.NullRef || t.RawGetInt(s, int64(n)+1).IsNil() {
+	if !t.hasHash() || t.RawGetInt(s, int64(n)+1).IsNil() {
 		return int64(n)
 	}
 	return t.hashBorder(s, int64(n))
@@ -2187,10 +2177,10 @@ func (t *Table) hashBorder(s *State, asize int64) int64 {
 
 // hashFindSlotForNext finds key in t.hash.nodes including dead/tombstoned keys (needed by Lua's next()).
 func (t *Table) hashFindSlotForNext(s *State, key Value) (int, bool) {
-	if t.hashRef == arena.NullRef {
+	if !t.hasHash() {
 		return -1, false
 	}
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 	if h.nodesRef == arena.NullRef {
 		return -1, false
 	}
@@ -2285,8 +2275,8 @@ func (t *Table) Next(s *State, key Value) (Value, Value, error) {
 		startPhase = 2
 		startIdx = 0
 	}
-	if t.hashRef != arena.NullRef {
-		h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	if t.hasHash() {
+		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 		nodes := h.nodesSlice(s.arena)
 		for idx := startIdx; idx < len(nodes); idx++ {
 			nd := &nodes[idx]

@@ -59,7 +59,7 @@ func ExampleNewTemplate() {
 	}
 
 	// Clone isolated worker States in microseconds without repeating setup.
-	s := tmpl.NewState(moelua.WithInstructionLimit(100_000))
+	s := tmpl.NewState()
 	defer s.Close()
 	workerID, err := s.NewString("alpha")
 	if err != nil {

@@ -48,7 +48,7 @@ func (s *State) NewThread(fn Value) (*Thread, error) {
 // Resume resumes co with args. It returns (results, yielded, err):
 //   - yielded == true, err == nil: co suspended via coroutine.yield(results...)
 //   - yielded == false, err == nil: co returned normally with results
-//   - err != nil: co errored (LuaError) or aborted via uncatchable cancellation/limit.
+//   - err != nil: co errored (LuaError) or closed itself.
 func (s *State) Resume(co *Thread, args ...Value) ([]Value, bool, error) {
 	if co == nil {
 		return nil, false, fmt.Errorf("cannot resume nil thread")
@@ -57,14 +57,14 @@ func (s *State) Resume(co *Thread, args ...Value) ([]Value, bool, error) {
 		return nil, false, fmt.Errorf("cannot resume thread belonging to another State")
 	}
 	if s.nCcalls == 0 {
-		s.abortErr = nil
+		s.closeSelfPending = false
 	}
 	ok, res, uerr := s.resumeThread(co, args)
-	if uerr == nil && s.abortErr != nil {
-		uerr = s.abortErr
+	if uerr == nil && s.closeSelfPending {
+		uerr = errCoroCloseSelf
 	}
 	if s.nCcalls == 0 {
-		s.abortErr = nil
+		s.closeSelfPending = false
 	}
 	if uerr != nil {
 		return nil, false, uerr
@@ -97,7 +97,7 @@ func (s *State) CloseThread(co *Thread) error {
 		return fmt.Errorf("cannot close a running coroutine from Go")
 	case "dead", "suspended":
 		if s.nCcalls == 0 {
-			s.abortErr = nil
+			s.closeSelfPending = false
 		}
 		co.closing = true
 		co.hookYielded = false
@@ -111,11 +111,11 @@ func (s *State) CloseThread(co *Thread) error {
 		co.status = ThreadDead
 		co.clearDeadRefs(s)
 		co.errObj = NilValue()
-		if uerr := s.abortErr; uerr != nil {
+		if s.closeSelfPending {
 			if s.nCcalls == 0 {
-				s.abortErr = nil
+				s.closeSelfPending = false
 			}
-			return uerr
+			return errCoroCloseSelf
 		}
 		if hasErr {
 			return s.materializeLuaError(&LuaError{Val: errVal})
@@ -184,12 +184,6 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 	if s.nCcalls >= maxCCalls {
 		return false, []Value{StringValue(s.intern.fixedErrorString("C stack overflow"))}, nil
 	}
-	if s.ctx != nil {
-		if err := s.ctx.Err(); err != nil {
-			return false, nil, err
-		}
-	}
-
 	parent := s.cur()
 	parentStatus := parent.status
 	parent.status = ThreadNormal
@@ -237,13 +231,10 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 						co.status = ThreadSuspended
 						return true, s.takeYieldVals(co), nil
 					}
-					if errors.Is(err, errCoroCloseSelf) || errors.Is(s.abortErr, errCoroCloseSelf) {
+					if errors.Is(err, errCoroCloseSelf) || s.closeSelfPending {
 						return s.finishCoroCloseSelf(co)
 					}
 					co.status = ThreadDead
-					if isUncatchableErr(err) {
-						return false, nil, err
-					}
 					ev := s.runtimeErrorToValue(co, err)
 					co.errObj = ev
 					return false, []Value{ev}, nil
@@ -266,13 +257,10 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 						co.status = ThreadSuspended
 						return true, s.takeYieldVals(co), nil
 					}
-					if errors.Is(err, errCoroCloseSelf) || errors.Is(s.abortErr, errCoroCloseSelf) {
+					if errors.Is(err, errCoroCloseSelf) || s.closeSelfPending {
 						return s.finishCoroCloseSelf(co)
 					}
 					co.status = ThreadDead
-					if isUncatchableErr(err) {
-						return false, nil, err
-					}
 					ev := s.runtimeErrorToValue(co, err)
 					co.errObj = ev
 					return false, []Value{ev}, nil
@@ -346,11 +334,6 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 							if errors.Is(herr, errCoroCloseSelf) {
 								return s.finishCoroCloseSelf(co)
 							}
-							if isUncatchableErr(herr) {
-								co.status = ThreadDead
-								co.clearDeadRefs(s)
-								return false, nil, herr
-							}
 							co.status = ThreadDead
 							ev := s.runtimeErrorToValue(co, herr)
 							co.clearUnusedRefs(s)
@@ -370,14 +353,8 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 					}
 					co.status = ThreadDead
 					if err != nil {
-						if errors.Is(err, errCoroCloseSelf) || errors.Is(s.abortErr, errCoroCloseSelf) {
+						if errors.Is(err, errCoroCloseSelf) || s.closeSelfPending {
 							return s.finishCoroCloseSelf(co)
-						}
-						if isUncatchableErr(err) {
-							co.discardTBCAtOrAbove(s, 0)
-							co.closeUpvals(s, 0)
-							co.clearDeadRefs(s)
-							return false, nil, err
 						}
 						co.stackSlice(s.arena)[0] = NilValue()
 						ev := s.runtimeErrorToValue(co, err)
@@ -411,14 +388,8 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 			}
 			co.status = ThreadDead
 			if err != nil {
-				if errors.Is(err, errCoroCloseSelf) || errors.Is(s.abortErr, errCoroCloseSelf) {
+				if errors.Is(err, errCoroCloseSelf) || s.closeSelfPending {
 					return s.finishCoroCloseSelf(co)
-				}
-				if isUncatchableErr(err) {
-					co.discardTBCAtOrAbove(s, 0)
-					co.closeUpvals(s, 0)
-					co.clearDeadRefs(s)
-					return false, nil, err
 				}
 				co.stackSlice(s.arena)[0] = NilValue()
 				ev := s.runtimeErrorToValue(co, err)
@@ -465,24 +436,9 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 				if errors.Is(herr, errCoroCloseSelf) {
 					return s.finishCoroCloseSelf(co)
 				}
-				if isUncatchableErr(herr) {
-					co.status = ThreadDead
-					co.discardTBCAtOrAbove(s, 0)
-					co.closeUpvals(s, 0)
-					co.clearDeadRefs(s)
-					return false, nil, herr
-				}
 				if !s.handleError(co, 0, herr) {
-					if errors.Is(s.abortErr, errCoroCloseSelf) {
+					if s.closeSelfPending {
 						return s.finishCoroCloseSelf(co)
-					}
-					if isUncatchableErr(s.abortErr) {
-						uerr := s.abortErr
-						co.status = ThreadDead
-						co.discardTBCAtOrAbove(s, 0)
-						co.closeUpvals(s, 0)
-						co.clearDeadRefs(s)
-						return false, nil, uerr
 					}
 					co.status = ThreadDead
 					ev := s.runtimeErrorToValue(co, herr)
@@ -498,10 +454,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		if co.hookYielded {
 			// Per PUC-Rio ldo.c:927-934: resuming a coroutine suspended inside a line/count
 			// hook discards resume arguments, clears atCurrentPC, and resumes execution at
-			// the interrupted instruction without re-firing its hook or double-counting
-			// instruction limits. Keep hookYielded set whenever runThread will enter
-			// runHooked (hooks or instruction limit active) so checkInstructionHookImpl
-			// consumes it on the resumed instruction.
+			// the interrupted instruction without re-firing its hook.
 			if co.nframe > 0 {
 				co.framesSlice(s.arena)[co.nframe-1].atCurrentPC = false
 			}
@@ -561,24 +514,9 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 				if errors.Is(herr, errCoroCloseSelf) {
 					return s.finishCoroCloseSelf(co)
 				}
-				if isUncatchableErr(herr) {
-					co.status = ThreadDead
-					co.discardTBCAtOrAbove(s, 0)
-					co.closeUpvals(s, 0)
-					co.clearDeadRefs(s)
-					return false, nil, herr
-				}
 				if !s.handleError(co, 0, herr) {
-					if errors.Is(s.abortErr, errCoroCloseSelf) {
+					if s.closeSelfPending {
 						return s.finishCoroCloseSelf(co)
-					}
-					if isUncatchableErr(s.abortErr) {
-						uerr := s.abortErr
-						co.status = ThreadDead
-						co.discardTBCAtOrAbove(s, 0)
-						co.closeUpvals(s, 0)
-						co.clearDeadRefs(s)
-						return false, nil, uerr
 					}
 					co.status = ThreadDead
 					ev := s.runtimeErrorToValue(co, herr)
@@ -592,16 +530,8 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		needSlots := max(len(args), co.yieldNRes)
 		if err := s.ensureStackWithRoots(co, co.yieldDst+needSlots+4, NilValue(), args); err != nil {
 			if !s.handleError(co, 0, err) {
-				if errors.Is(s.abortErr, errCoroCloseSelf) {
+				if s.closeSelfPending {
 					return s.finishCoroCloseSelf(co)
-				}
-				if isUncatchableErr(s.abortErr) {
-					uerr := s.abortErr
-					co.status = ThreadDead
-					co.discardTBCAtOrAbove(s, 0)
-					co.closeUpvals(s, 0)
-					co.clearDeadRefs(s)
-					return false, nil, uerr
 				}
 				co.status = ThreadDead
 				ev := s.runtimeErrorToValue(co, err)
@@ -613,16 +543,8 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		}
 		if err := co.placeResults(s, co.yieldDst, args, co.yieldNRes); err != nil {
 			if !s.handleError(co, 0, err) {
-				if errors.Is(s.abortErr, errCoroCloseSelf) {
+				if s.closeSelfPending {
 					return s.finishCoroCloseSelf(co)
-				}
-				if isUncatchableErr(s.abortErr) {
-					uerr := s.abortErr
-					co.status = ThreadDead
-					co.discardTBCAtOrAbove(s, 0)
-					co.closeUpvals(s, 0)
-					co.clearDeadRefs(s)
-					return false, nil, uerr
 				}
 				co.status = ThreadDead
 				ev := s.runtimeErrorToValue(co, err)
@@ -643,24 +565,9 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 				if errors.Is(cerr, errCoroCloseSelf) {
 					return s.finishCoroCloseSelf(co)
 				}
-				if isUncatchableErr(cerr) {
-					co.status = ThreadDead
-					co.discardTBCAtOrAbove(s, 0)
-					co.closeUpvals(s, 0)
-					co.clearDeadRefs(s)
-					return false, nil, cerr
-				}
 				if !s.handleError(co, 0, cerr) {
-					if errors.Is(s.abortErr, errCoroCloseSelf) {
+					if s.closeSelfPending {
 						return s.finishCoroCloseSelf(co)
-					}
-					if isUncatchableErr(s.abortErr) {
-						uerr := s.abortErr
-						co.status = ThreadDead
-						co.discardTBCAtOrAbove(s, 0)
-						co.closeUpvals(s, 0)
-						co.clearDeadRefs(s)
-						return false, nil, uerr
 					}
 					co.status = ThreadDead
 					ev := s.runtimeErrorToValue(co, cerr)
@@ -699,17 +606,10 @@ runCoro:
 		co.status = ThreadSuspended
 		return true, s.takeYieldVals(co), nil
 	}
-	if errors.Is(err, errCoroCloseSelf) || errors.Is(s.abortErr, errCoroCloseSelf) {
+	if errors.Is(err, errCoroCloseSelf) || s.closeSelfPending {
 		return s.finishCoroCloseSelf(co)
 	}
 	if err != nil {
-		if isUncatchableErr(err) {
-			co.status = ThreadDead
-			co.discardTBCAtOrAbove(s, 0)
-			co.closeUpvals(s, 0)
-			co.clearDeadRefs(s)
-			return false, nil, err
-		}
 		ev := s.runtimeErrorToValue(co, err)
 		s.lastResumeErrIsMem = isMemError(err)
 		co.status = ThreadDead
@@ -731,9 +631,7 @@ runCoro:
 }
 
 func (s *State) finishCoroCloseSelf(co *Thread) (bool, []Value, error) {
-	if errors.Is(s.abortErr, errCoroCloseSelf) {
-		s.abortErr = nil
-	}
+	s.closeSelfPending = false
 	co.closing = true
 	co.hookYielded = false
 	co.nframe = 0
@@ -883,8 +781,8 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 					co.status = ThreadDead
 					co.clearDeadRefs(s)
 					co.errObj = NilValue()
-					if s.abortErr != nil {
-						return nil, s.abortErr
+					if s.closeSelfPending {
+						return nil, errCoroCloseSelf
 					}
 				}
 				if errIsMem {
@@ -942,8 +840,8 @@ func nativeCoroClose(s *State, args []Value) ([]Value, error) {
 		co.status = ThreadDead
 		co.clearDeadRefs(s)
 		co.errObj = NilValue()
-		if s.abortErr != nil {
-			return nil, s.abortErr
+		if s.closeSelfPending {
+			return nil, errCoroCloseSelf
 		}
 		if hasErr {
 			return []Value{FalseValue(), errVal}, nil

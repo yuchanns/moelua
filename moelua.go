@@ -1,7 +1,6 @@
 package moelua
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,11 +12,6 @@ import (
 	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/vm"
 )
-
-// ErrInstructionLimit is returned when Lua execution exceeds the configured
-// instruction step budget (WithInstructionLimit / SetInstructionLimit).
-// It cannot be caught by Lua pcall/xpcall or coroutine.resume.
-var ErrInstructionLimit = vm.ErrInstructionLimit
 
 // ErrStateClosed is returned when operations are attempted on a nil or closed State/Table.
 var ErrStateClosed = errors.New("moelua: state is closed")
@@ -122,8 +116,6 @@ type stateConfig struct {
 	out         io.Writer
 	errOut      io.Writer
 	memLimit    int64
-	ctx         context.Context
-	insnLimit   int64
 	fsList      []fs.FS
 	preloads    []preloadSpec
 	hasLibs     bool
@@ -149,21 +141,6 @@ func WithErrorOutput(w io.Writer) Option {
 // Lua "not enough memory" error. It is a soft VM-level resource guard rather than an OS RSS cgroup.
 func WithMemoryLimit(bytes int64) Option {
 	return func(c *stateConfig) { c.memLimit = bytes }
-}
-
-// WithContext attaches a context.Context for cooperative cancellation and deadlines.
-// Cancellation propagates out of Lua pcall/xpcall and coroutine.resume with the context's error
-// (context.Canceled or context.DeadlineExceeded). Leaving ctx nil imposes zero overhead on the
-// hot VM dispatch loop.
-func WithContext(ctx context.Context) Option {
-	return func(c *stateConfig) { c.ctx = ctx }
-}
-
-// WithInstructionLimit sets a deterministic VM instruction step budget (<= 0 disables the cap).
-// Exceeding the budget aborts execution with ErrInstructionLimit, which cannot be caught by Lua
-// pcall/xpcall or coroutine.resume. Leaving the limit unset imposes zero overhead on the hot VM loop.
-func WithInstructionLimit(limit int64) Option {
-	return func(c *stateConfig) { c.insnLimit = limit }
 }
 
 // WithFS registers an io/fs.FS (such as embed.FS or os.DirFS) as a Lua require() module searcher
@@ -244,12 +221,6 @@ func applyStateConfig(st *State, cfg *stateConfig) {
 	}
 	if cfg.memLimit > 0 {
 		raw.SetMemoryLimit(cfg.memLimit)
-	}
-	if cfg.ctx != nil {
-		raw.SetContext(cfg.ctx)
-	}
-	if cfg.insnLimit > 0 {
-		raw.SetInstructionLimit(cfg.insnLimit)
 	}
 	for _, fsys := range cfg.fsList {
 		raw.AddFS(fsys)
@@ -333,12 +304,6 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 		if cfg.memLimit > 0 {
 			raw.SetMemoryLimit(cfg.memLimit)
 		}
-		if cfg.ctx != nil {
-			raw.SetContext(cfg.ctx)
-		}
-		if cfg.insnLimit > 0 {
-			raw.SetInstructionLimit(cfg.insnLimit)
-		}
 		for _, fsys := range cfg.fsList {
 			raw.AddFS(fsys)
 		}
@@ -368,7 +333,7 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 }
 
 // NewState creates an isolated Lua 5.5.1 State cloned rapidly from t.
-// Per-State runtime options (WithJIT, WithContext, WithMemoryLimit, WithInstructionLimit,
+// Per-State runtime options (WithJIT, WithMemoryLimit,
 // WithOutput, WithErrorOutput, WithNoEnv, WithFS, WithPreload, and optional additional
 // WithLibs) are applied to the newly cloned State. Safe to call concurrently.
 func (t *Template) NewState(opts ...Option) *State {
@@ -446,36 +411,6 @@ func (s *State) MemoryUsage() int64 {
 		return 0
 	}
 	return s.vm.MemoryUsage()
-}
-
-// SetContext attaches or clears the cancellation context for subsequent execution.
-func (s *State) SetContext(ctx context.Context) {
-	if s.ready() {
-		s.vm.SetContext(ctx)
-	}
-}
-
-// SetInstructionLimit sets or clears the VM instruction budget (<= 0 disables) and resets
-// the executed instruction counter to 0.
-func (s *State) SetInstructionLimit(limit int64) {
-	if s.ready() {
-		s.vm.SetInstructionLimit(limit)
-	}
-}
-
-// ResetInstructionCount resets the executed instruction counter to 0.
-func (s *State) ResetInstructionCount() {
-	if s.ready() {
-		s.vm.ResetInstructionCount()
-	}
-}
-
-// InstructionsExecuted returns the number of VM instructions executed while an instruction limit is active.
-func (s *State) InstructionsExecuted() int64 {
-	if !s.ready() {
-		return 0
-	}
-	return s.vm.InstructionsExecuted()
 }
 
 // AddFS registers an io/fs.FS module searcher into package.searchers.
@@ -1052,7 +987,7 @@ func (s *State) GetGlobal(name string) (Value, error) {
 }
 
 // Compile compiles Lua 5.5.1 source text into a *Chunk while honoring this State's
-// memory limit, cancellation context, and instruction budget.
+// memory limit.
 func (s *State) Compile(name, src string) (*Chunk, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
@@ -1065,7 +1000,7 @@ func (s *State) Compile(name, src string) (*Chunk, error) {
 }
 
 // CompileReader streams Lua 5.5.1 source text from r into a *Chunk while honoring this State's
-// memory limit, cancellation context, and instruction budget.
+// memory limit.
 func (s *State) CompileReader(name string, r io.Reader) (*Chunk, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
@@ -1477,7 +1412,6 @@ func (th *Thread) StatusString() string {
 
 // Resume starts or resumes th with args. When err is nil, yielded is true if th suspended
 // via coroutine.yield(results...) and false if th returned normally with results.
-// Uncatchable cancellation (WithContext / WithInstructionLimit) propagates directly as err.
 func (th *Thread) Resume(args ...Value) (results []Value, yielded bool, err error) {
 	if !th.ready() {
 		return nil, false, ErrStateClosed

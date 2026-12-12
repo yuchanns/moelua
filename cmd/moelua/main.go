@@ -268,9 +268,9 @@ func newCLIState(noEnv, jit bool) (*cliState, error) {
 func (c *cliState) doCall(progName string, fn vm.Value, args ...vm.Value) ([]vm.Value, bool) {
 	disarm := armInterruptHandler(c.s)
 	defer disarm()
-	res, errVal, ok, abortErr := c.s.CallProtected(fn, c.msgh, args...)
-	if abortErr != nil {
-		lMessage(progName, c.s.FormatError(abortErr))
+	res, errVal, ok, callErr := c.s.CallProtected(fn, c.msgh, args...)
+	if callErr != nil {
+		lMessage(progName, c.s.FormatError(callErr))
 		return nil, false
 	}
 	if !ok {

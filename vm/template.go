@@ -157,11 +157,6 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			b.Close()
 			return nil, err
 		}
-		if b.abortErr != nil {
-			err := b.abortErr
-			b.Close()
-			return nil, err
-		}
 		if err := b.ConsumeMemErr(); err != nil {
 			b.Close()
 			return nil, err
@@ -179,10 +174,8 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			b.Close()
 			return nil, fmt.Errorf("moelua: template setup left active call frames or debug hooks")
 		}
-		// Clear transient setup controls and normalize GC to incremental mode before collecting
+		// Clear the setup memory limit and normalize GC to incremental mode before collecting
 		// temporary setup garbage so CollectorSnapshot starts cleanly in GCSPause.
-		b.SetContext(nil)
-		b.SetInstructionLimit(0)
 		b.SetMemoryLimit(0)
 		b.closeJIT()
 		b.collector.SetMode(arena.ModeIncremental)
@@ -462,7 +455,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 					return nil
 				}
 				return &gmatchState{
-					it:     x.it.CloneWithCancel(s.dynamicNativeCancelFunc()),
+					it:     x.it.Clone(),
 					srcLen: x.srcLen,
 				}
 			case *luaFile:

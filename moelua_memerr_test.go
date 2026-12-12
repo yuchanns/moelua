@@ -1,12 +1,10 @@
 package moelua_test
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"testing"
 	"testing/fstest"
-	"time"
 
 	"github.com/yuchanns/moelua"
 )
@@ -16,7 +14,7 @@ import (
 // values, verifying:
 //   - emergency GC recounts never lose Go-held arguments/receivers (memory limit is never bypassed)
 //   - post-GC MemoryUsage() stays <= memLimit whenever an operation succeeds
-//   - stale memExceeded / abortErr flags never poison subsequent host writes
+//   - a stale memExceeded flag never poisons subsequent host writes
 func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 	const limit = int64(2 * 1024 * 1024)
 
@@ -175,73 +173,6 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 				t.Fatalf("delta=%d: leaked mem error poisoned SetGlobal: %v", delta, err)
 			}
 			s.Close()
-		}
-	})
-}
-
-// TestStaleAbortErrDoesNotPoisonHostWrites verifies Track 1 A1 P1:
-// after an instruction-limit or context abort, host writes (Table.Set, SetGlobal,
-// Preload, NewMetatable, NewUserdataWithMeta) must NOT spuriously report the stale abort error.
-func TestStaleAbortErrDoesNotPoisonHostWrites(t *testing.T) {
-	t.Run("after_instruction_limit", func(t *testing.T) {
-		s := moelua.New(moelua.WithInstructionLimit(10000))
-		defer s.Close()
-		tbl, err := s.NewTable(4, 4)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.SetGlobal("tbl", tbl.Value()); err != nil {
-			t.Fatal(err)
-		}
-
-		_, err = s.DoString(`while true do end`)
-		if !errors.Is(err, moelua.ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit, got %v", err)
-		}
-
-		if err := tbl.Set(moelua.Int(1), moelua.Int(42)); err != nil {
-			t.Fatalf("Table.Set failed with stale abortErr: %v", err)
-		}
-		if got := tbl.GetInt(1).Int(); got != 42 {
-			t.Fatalf("expected tbl[1]==42, got %d", got)
-		}
-		if err := tbl.SetString("k", moelua.Int(7)); err != nil {
-			t.Fatalf("Table.SetString failed with stale abortErr: %v", err)
-		}
-		if err := s.SetGlobal("g", moelua.Int(99)); err != nil {
-			t.Fatalf("SetGlobal failed with stale abortErr: %v", err)
-		}
-		if err := s.Preload("m", func(*moelua.State, []moelua.Value) ([]moelua.Value, error) { return nil, nil }); err != nil {
-			t.Fatalf("Preload failed with stale abortErr: %v", err)
-		}
-		mt, created, err := s.NewMetatable("after_insn_mt")
-		if err != nil || !created || mt == nil {
-			t.Fatalf("NewMetatable failed with stale abortErr: mt=%v created=%v err=%v", mt, created, err)
-		}
-		if _, err := s.NewUserdataWithMeta("u", mt); err != nil {
-			t.Fatalf("NewUserdataWithMeta failed with stale abortErr: %v", err)
-		}
-	})
-
-	t.Run("after_context_cancel", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
-		s := moelua.New(moelua.WithContext(ctx))
-		defer s.Close()
-		tbl, err := s.NewTable(0, 4)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.SetGlobal("tbl", tbl.Value()); err != nil {
-			t.Fatal(err)
-		}
-
-		_, err = s.DoString(`while true do end`)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
-		}
-		if err := tbl.SetString("after_cancel", moelua.Int(1)); err != nil {
-			t.Fatalf("Table.SetString failed with stale ctx abortErr: %v", err)
 		}
 	})
 }

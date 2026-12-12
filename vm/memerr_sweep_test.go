@@ -14,7 +14,7 @@ import (
 // allocating VM operations. For each operation, it sweeps memLimit across tight deltas
 // above the post-GC baseline and verifies:
 //   - zero panics
-//   - zero leaked memExceeded / abortErr flags after the call
+//   - zero leaked deferred memory error flags after the call
 //   - subsequent no-alloc operations do not fail spuriously
 //   - if the operation succeeds, post-GC MemoryUsage() stays within the configured limit
 //   - operation-specific invariants (e.g. os.date("*t") never returns a truncated table)
@@ -174,10 +174,10 @@ func TestMemErrSweepVM(t *testing.T) {
 				runFn := s.GetGlobal("_run")
 				res, callErr := s.Call(runFn)
 
-				// 1. Never leak memExceeded / abortErr after a call.
+				// 1. Never leak deferred memory error after a call.
 				if leaked := s.ConsumeMemErr(); leaked != nil {
 					s.Close()
-					t.Fatalf("delta=%d: leaked VM mem/abort error: %v", delta, leaked)
+					t.Fatalf("delta=%d: leaked VM error: %v", delta, leaked)
 				}
 
 				// 2. Subsequent unrelated no-alloc global update must not fail spuriously.

@@ -83,7 +83,6 @@ func (fs *funcState) concat(l1 *int, l2 int) {
 	}
 	list := *l1
 	for {
-		fs.ls.tickCancel()
 		next := fs.getJump(list)
 		if next == noJump {
 			break
@@ -148,7 +147,6 @@ func (fs *funcState) patchTestReg(node, reg int) bool {
 
 func (fs *funcState) removeValues(list int) {
 	for list != noJump {
-		fs.ls.tickCancel()
 		fs.patchTestReg(list, noReg)
 		list = fs.getJump(list)
 	}
@@ -156,7 +154,6 @@ func (fs *funcState) removeValues(list int) {
 
 func (fs *funcState) patchListAux(list, vtarget, reg, dtarget int) {
 	for list != noJump {
-		fs.ls.tickCancel()
 		next := fs.getJump(list)
 		if fs.patchTestReg(list, reg) {
 			fs.fixJump(list, vtarget)

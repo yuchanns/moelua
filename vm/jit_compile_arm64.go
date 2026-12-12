@@ -978,14 +978,14 @@ func (c *a64Baseline) emitLen(ipc int, w bytecode.Instruction) {
 	c.emitResolveSmall(arm64.X0, arm64.X2, arm64.X3)
 	c.a.LDRW(arm64.X3, arm64.X2, jitTblMetaRef)
 	c.a.CBNZ(arm64.X3, c.cold(ipc))
-	c.a.LDRW(arm64.X3, arm64.X2, jitTblHashRef)
-	c.a.CBNZ(arm64.X3, c.cold(ipc))
+	c.a.LDRB(arm64.X3, arm64.X2, jitTblFlags)
+	c.branchBitSet(arm64.X3, jitTblFlagHashBit, c.cold(ipc))
 	c.a.LDRW(arm64.X0, arm64.X2, jitTblArrLen)
 	c.a.LDRB(arm64.X3, arm64.X2, jitTblArrKind)
 	lStoreLen := c.a.NewLabel()
 	c.a.CMPImm(arm64.X3, uint32(arrGeneric))
 	c.a.BCond(arm64.NE, lStoreLen)
-	// For arrGeneric with hashRef==0: #t == arrLen iff arrLen == 0 || !arr[arrLen-1].IsNil().
+	// For arrGeneric without a hash: #t == arrLen iff arrLen == 0 || !arr[arrLen-1].IsNil().
 	c.a.CBZ(arm64.X0, lStoreLen)
 	c.a.LDRW(arm64.X3, arm64.X2, jitTblArrRef)
 	c.a.CBZ(arm64.X3, c.cold(ipc))
@@ -1455,13 +1455,13 @@ func (c *a64Baseline) emitTableSetIdx(ipc int, allowAppend bool) {
 	if !allowAppend {
 		c.a.B(c.cold(ipc))
 	} else {
-		// Append check: idx == n && n < arrCap && hashRef == 0 && metaRef == 0
+		// Append check: idx == n && n < arrCap && !t.hasHash() && metaRef == 0
 		c.a.BCond(arm64.NE, c.cold(ipc))
 		c.a.LDRW(arm64.X5, tblReg, jitTblArrCap)
 		c.a.CMP(arm64.X4, arm64.X5)
 		c.a.BCond(arm64.HS, c.cold(ipc))
-		c.a.LDRW(arm64.X5, tblReg, jitTblHashRef)
-		c.a.CBNZ(arm64.X5, c.cold(ipc))
+		c.a.LDRB(arm64.X5, tblReg, jitTblFlags)
+		c.branchBitSet(arm64.X5, jitTblFlagHashBit, c.cold(ipc))
 		c.a.LDRW(arm64.X5, tblReg, jitTblMetaRef)
 		c.a.CBNZ(arm64.X5, c.cold(ipc))
 		// Validate val type matches arrKind BEFORE bumping arrLen!
@@ -1600,7 +1600,7 @@ func (c *a64Baseline) emitSetTable(ipc int, w bytecode.Instruction) {
 func (c *a64Baseline) emitTableSlotAddr(tblReg, slotReg, dstReg, tmpReg arm64.Reg) {
 	lExt := c.a.NewLabel()
 	lDone := c.a.NewLabel()
-	c.a.LDRW(dstReg, tblReg, jitTblSlotsRef)
+	c.a.LDRW(dstReg, tblReg, jitTblStorageRef)
 	c.a.CBNZ(dstReg, lExt)
 	c.a.ADDImm(dstReg, tblReg, uint32(jitTblInlineSlots))
 	c.a.ADDShift(dstReg, dstReg, slotReg, arm64.ShiftLSL, 4)
@@ -1835,13 +1835,15 @@ func (c *a64Baseline) emitGetTabUp(ipc int, w bytecode.Instruction) {
 	c.a.CMPImm(arm64.X5, uint32(icEnvSlot))
 	c.a.BCond(arm64.NE, lOwn)
 
-	// icEnvSlot: check holderRef == t.self, hashRef != 0, dictGen == ic.epoch
+	// icEnvSlot: check holderRef == t.self, t.hasHash(), dictGen == ic.epoch
 	c.a.LDRW(arm64.X6, arm64.X4, jitICHolderRef)
 	c.a.LDRW(arm64.X7, arm64.X2, jitTblSelf)
 	c.a.CMPW(arm64.X6, arm64.X7)
 	c.a.BCond(arm64.NE, c.cold(ipc))
-	c.a.LDRW(arm64.X6, arm64.X2, jitTblHashRef)
-	c.a.CBZ(arm64.X6, c.cold(ipc))
+	c.a.LDRB(arm64.X6, arm64.X2, jitTblFlags)
+	c.a.TSTImm(arm64.X6, 1<<jitTblFlagHashBit)
+	c.a.BCond(arm64.EQ, c.cold(ipc))
+	c.a.LDRW(arm64.X6, arm64.X2, jitTblStorageRef)
 	c.emitResolveSmall(arm64.X6, arm64.X6, arm64.X7) // *tableHash
 	c.a.LDR(arm64.X7, arm64.X6, jitThashDictGen)
 	c.a.LDR(arm64.X8, arm64.X4, jitICEpoch)
@@ -1903,8 +1905,10 @@ func (c *a64Baseline) emitSetTabUp(ipc int, w bytecode.Instruction) {
 	c.a.LDRW(arm64.X7, arm64.X2, jitTblSelf)
 	c.a.CMPW(arm64.X6, arm64.X7)
 	c.a.BCond(arm64.NE, c.cold(ipc))
-	c.a.LDRW(arm64.X6, arm64.X2, jitTblHashRef)
-	c.a.CBZ(arm64.X6, c.cold(ipc))
+	c.a.LDRB(arm64.X6, arm64.X2, jitTblFlags)
+	c.a.TSTImm(arm64.X6, 1<<jitTblFlagHashBit)
+	c.a.BCond(arm64.EQ, c.cold(ipc))
+	c.a.LDRW(arm64.X6, arm64.X2, jitTblStorageRef)
 	c.emitResolveSmall(arm64.X6, arm64.X6, arm64.X7)
 	c.a.LDR(arm64.X7, arm64.X6, jitThashDictGen)
 	c.a.LDR(arm64.X8, arm64.X4, jitICEpoch)

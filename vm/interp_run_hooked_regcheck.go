@@ -50,7 +50,7 @@ reloadFrame:
 	for {
 		regcheckVerifyWindow(th, ev.base, winGen, ev.bp.proto.MaxStackSize, pc, len(ev.bp.proto.Code))
 		regs = nonNilWindow(regs)
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if (th.hookMask != 0 && !th.inHook) || s.intrFlag != nil {
 			ev.frames[ev.ci].pc = pc
 			reload, err := s.checkInstructionHook(th, &ev, pc, entryDepth)
 			if err != nil {
@@ -884,7 +884,7 @@ reloadFrame:
 		case bytecode.OP_TFORCALL:
 			fn := regs[a]
 			c := int(uint8(w >> bytecode.PosC))
-			if OptimizeEnabled && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() && th.hookMask == 0 && s.insnLimit <= 0 {
+			if OptimizeEnabled && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() && th.hookMask == 0 {
 				t := s.asTable(regs[a+1])
 				if !t.hasMeta() && regs[a+3].IsInt() {
 					ni := regs[a+3].Int() + 1

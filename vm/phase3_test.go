@@ -2,7 +2,6 @@ package vm
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -721,30 +720,6 @@ func TestCodexReviewRound3VMRegressions(t *testing.T) {
 		}
 		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
-		}
-	})
-
-	// 2. table.move polls context cancellation periodically in huge loops.
-	t.Run("table_move_cancellation", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-		defer cancel()
-		s.SetContext(ctx)
-		cl, err := s.LoadChunk([]byte(`
-			table.move({}, 1, 100000000, 1)
-		`), "=table_move_cancel")
-		if err != nil {
-			t.Fatal(err)
-		}
-		start := time.Now()
-		_, err = s.Call(cl)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected context.DeadlineExceeded from table.move, got %v (elapsed=%v)", err, elapsed)
-		}
-		if elapsed > 2*time.Second {
-			t.Fatalf("table.move took too long to cancel: %v", elapsed)
 		}
 	})
 
@@ -1668,6 +1643,15 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 			assert(f:read(1 << 28) == "hello")
 			assert(f:read(1 << 28) == nil)
 			f:close()
+
+			-- Fixed-count tier boundaries: unaligned 4096 peek, 65536, and 65537 short read + EOF.
+			local f2 = assert(io.tmpfile())
+			local b100, b4096, b65536, b65537 = string.rep("a", 100), string.rep("b", 4096), string.rep("c", 65536), string.rep("d", 65537)
+			assert(f2:write(b100, b4096, b65536, b65537, "z"))
+			assert(f2:seek("set", 0) == 0)
+			assert(f2:read(100) == b100 and f2:read(4096) == b4096 and f2:read(65536) == b65536 and f2:read(65537) == b65537)
+			assert(f2:read(4096) == "z" and f2:read(4096) == nil and f2:read(0) == nil)
+			f2:close()
 			return "ok"
 		`), "=read_maxint_default")
 		if err != nil {
@@ -2775,35 +2759,6 @@ func TestCodexReviewRound12VMRegressions(t *testing.T) {
 		}
 	})
 
-	// 6. string.gmatch iterators observe instruction limits attached after iterator creation.
-	t.Run("gmatch_refreshes_cancellation_controls", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		mk, err := s.LoadChunk([]byte(`
-			_G.iter = string.gmatch(string.rep("a", 300), "a*a*a*b")
-		`), "=gmatch_mk")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.Call(mk); err != nil {
-			t.Fatalf("setup Call failed: %v", err)
-		}
-		s.SetInstructionLimit(100)
-		runIt, err := s.LoadChunk([]byte(`return _G.iter()`), "=gmatch_run")
-		if err != nil {
-			t.Fatal(err)
-		}
-		start := time.Now()
-		_, err = s.Call(runIt)
-		elapsed := time.Since(start)
-		if !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit advancing pre-created gmatch iterator, got %v (elapsed=%v)", err, elapsed)
-		}
-		if elapsed > 2*time.Second {
-			t.Fatalf("gmatch abort took too long: %v", elapsed)
-		}
-	})
-
 	// 7. Primitive tostring formatting ignores __name when __tostring is absent.
 	t.Run("primitive_tostring_ignores_metatable_name", func(t *testing.T) {
 		s := NewState()
@@ -3053,12 +3008,17 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 			local v, msg, code = f:read("n")
 			assert(v == nil and type(msg) == "string" and code == %d,
 				"expected nil, errmsg, EISDIR; got " .. tostring(v) .. ", " .. tostring(msg) .. ", " .. tostring(code))
+			for _, n in ipairs({1, 8192, 65537}) do
+				local rv, rmsg, rcode = f:read(n)
+				assert(rv == nil and type(rmsg) == "string" and rcode == %d,
+					"read(" .. tostring(n) .. ") got " .. tostring(rv) .. ", " .. tostring(rmsg) .. ", " .. tostring(rcode))
+			end
 			local it = f:lines("n")
 			local ok, lerr = pcall(it)
 			assert(not ok and type(lerr) == "string", "expected lines('n') to error on directory read, got " .. tostring(ok) .. ", " .. tostring(lerr))
 			f:close()
 			return "ok"
-		`, dir, int(syscall.EISDIR))), "=read_num_eisdir")
+		`, dir, int(syscall.EISDIR), int(syscall.EISDIR))), "=read_num_eisdir")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4109,12 +4069,9 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		}
 	})
 
-	// 4. table.sort numeric fast paths honor instruction limits and context cancellation.
-	t.Run("table_sort_numeric_fastpath_honors_execution_controls", func(t *testing.T) {
-		// Verify correctness of cancelable introsort on both integer and float arrays.
+	t.Run("table_sort_numeric_arrays", func(t *testing.T) {
 		sOK := NewState()
 		defer sOK.Close()
-		sOK.SetInstructionLimit(50_000_000)
 		clOK, err := sOK.LoadChunk([]byte(`
 			local ti, tf = {}, {}
 			for i = 1, 2000 do
@@ -4128,56 +4085,12 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 				assert(tf[i-1] <= tf[i], "float array unsorted at " .. i)
 			end
 			return "ok"
-		`), "=sort_cancelable_ok")
+		`), "=sort_numeric")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if res, err := sOK.Call(clOK); err != nil || len(res) != 1 || sOK.AsString(res[0]).Str() != "ok" {
-			t.Fatalf("cancelable sort correctness failed: res=%v err=%v", res, err)
-		}
-		if sOK.InstructionsExecuted() <= 0 {
-			t.Fatalf("expected non-zero instructions counted during bounded sort")
-		}
-
-		// Verify instruction limit aborts sorting a large integer array quickly.
-		for _, kind := range []string{"int", "float"} {
-			s := NewState()
-			defer s.Close()
-			tTbl, err := s.NewTable(100000, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i := int64(1); i <= 100000; i++ {
-				if kind == "int" {
-					tTbl.RawSetInt(s, i, IntValue(100001-i))
-				} else {
-					tTbl.RawSetInt(s, i, FloatValue(float64(100001-i)+0.25))
-				}
-			}
-			s.SetGlobal("arr", TableValue(tTbl))
-			clSort, err := s.LoadChunk([]byte(`table.sort(arr)`), "=sort_abort")
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetInstructionLimit(100)
-			_, err = s.Call(clSort)
-			if !errors.Is(err, ErrInstructionLimit) {
-				t.Fatalf("%s sort expected ErrInstructionLimit, got %v", kind, err)
-			}
-			if s.InstructionsExecuted() <= 100 {
-				t.Fatalf("%s sort expected InstructionsExecuted > 100, got %d", kind, s.InstructionsExecuted())
-			}
-
-			// Verify expired context cancels sort promptly.
-			s.SetInstructionLimit(0)
-			ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
-			defer cancel()
-			time.Sleep(time.Millisecond)
-			s.SetContext(ctx)
-			_, err = s.Call(clSort)
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("%s sort expected context.DeadlineExceeded, got %v", kind, err)
-			}
+			t.Fatalf("numeric sort failed: res=%v err=%v", res, err)
 		}
 	})
 
@@ -4675,48 +4588,6 @@ func TestCodexReviewRound20VMRegressions(t *testing.T) {
 		}
 	})
 
-	// 2. utf8.len and utf8.offset poll instruction limits and context cancellation during scans.
-	t.Run("utf8_len_and_offset_honor_execution_controls", func(t *testing.T) {
-		big := strings.Repeat("a", 2*1024*1024)
-		for _, tc := range []struct {
-			name string
-			src  string
-		}{
-			{"utf8_len", `return utf8.len(big)`},
-			{"utf8_offset", `return utf8.offset(big, 500000, 1)`},
-		} {
-			s := NewState()
-			defer s.Close()
-			str17, err := s.Intern(big)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetGlobal("big", StringValue(str17))
-			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetInstructionLimit(100)
-			_, err = s.Call(cl)
-			if !errors.Is(err, ErrInstructionLimit) {
-				t.Fatalf("%s expected ErrInstructionLimit, got %v", tc.name, err)
-			}
-			if s.InstructionsExecuted() <= 100 {
-				t.Fatalf("%s expected InstructionsExecuted > 100, got %d", tc.name, s.InstructionsExecuted())
-			}
-
-			s.SetInstructionLimit(0)
-			ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
-			defer cancel()
-			<-ctx.Done()
-			s.SetContext(ctx)
-			_, err = s.Call(cl)
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("%s expected context.DeadlineExceeded, got %v", tc.name, err)
-			}
-		}
-	})
-
 	// 3. coroutine.close() inside synchronous __close during native-callback unwind terminates the coroutine cleanly.
 	t.Run("sync_close_coro_close_self_terminates_cleanly", func(t *testing.T) {
 		s := NewState()
@@ -4795,81 +4666,9 @@ func TestCodexReviewRound20VMRegressions(t *testing.T) {
 }
 
 func TestCodexReviewRound21VMRegressions(t *testing.T) {
-	// 1. table.insert / table.remove fast paths honor instruction limits and context timeouts
-	// even when invoked directly through State.Call without executing Lua bytecode.
-	t.Run("table_insert_and_remove_fast_path_honor_execution_controls", func(t *testing.T) {
-		const n = 500_000
-		for _, op := range []string{"insert", "remove"} {
-			s := NewState()
-			defer s.Close()
-			tbl, err := s.NewTable(n, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i := int64(1); i <= n; i++ {
-				tbl.RawSetInt(s, i, IntValue(i))
-			}
-			tableLib := s.AsTable(s.GetGlobal("table"))
-			str18, err := s.Intern(op)
-			if err != nil {
-				t.Fatal(err)
-			}
-			fn := tableLib.RawGetStr(s, str18)
-			callArgs := []Value{TableValue(tbl), IntValue(1)}
-			if op == "insert" {
-				callArgs = append(callArgs, IntValue(0))
-			}
-
-			s.SetInstructionLimit(2000)
-			_, err = s.Call(fn, callArgs...)
-			if !errors.Is(err, ErrInstructionLimit) {
-				t.Fatalf("table.%s expected ErrInstructionLimit, got %v", op, err)
-			}
-			if s.InstructionsExecuted() <= 2000 {
-				t.Fatalf("table.%s expected InstructionsExecuted > 2000, got %d", op, s.InstructionsExecuted())
-			}
-
-			// An expired context must stop both the public entry and the native loop.
-			// Do not race the operation against timer scheduling on fast or single-P runners.
-			s.SetInstructionLimit(0)
-			s.ResetInstructionCount()
-			bigTbl, err := s.NewTable(2_000_000, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i := int64(1); i <= 2_000_000; i++ {
-				bigTbl.RawSetInt(s, i, IntValue(i))
-			}
-			bigArgs := []Value{TableValue(bigTbl), IntValue(1)}
-			if op == "insert" {
-				bigArgs = append(bigArgs, IntValue(0))
-			}
-			ctx, cancel := context.WithDeadline(context.Background(), time.Time{})
-			defer cancel()
-			s.SetContext(ctx)
-			_, err = s.Call(fn, bigArgs...)
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("table.%s expected context.DeadlineExceeded, got %v", op, err)
-			}
-
-			// Bypass State.Call's entry check to exercise the loop's own polling.
-			// Keep the argument rooted across any allocation in the native function.
-			s.SetGlobal("cancel_table", TableValue(bigTbl))
-			s.SetContext(ctx)
-			if op == "insert" {
-				_, err = nativeTableInsert(s, bigArgs)
-			} else {
-				_, err = nativeTableRemove(s, bigArgs)
-			}
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("native table.%s expected context.DeadlineExceeded, got %v", op, err)
-			}
-		}
-
-		// Small table.insert/remove must NOT falsely fail a modest instruction limit.
+	t.Run("table_insert_remove", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		s.SetInstructionLimit(500)
 		cl, err := s.LoadChunk([]byte(`
 			local t = {10, 20, 30}
 			table.insert(t, 1, 5)
@@ -4882,157 +4681,13 @@ func TestCodexReviewRound21VMRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
-			t.Fatalf("small table.insert/remove under insnLimit=500 failed: res=%v err=%v", res, err)
+			t.Fatalf("small table.insert/remove failed: res=%v err=%v", res, err)
 		}
 	})
 
-	// 2. Bulk string and os.date native loops also honor instruction limits and context cancellation.
-	t.Run("bulk_string_and_date_loops_honor_execution_controls", func(t *testing.T) {
-		bigStr := strings.Repeat("AbCdEfGh", 128*1024) // 1 MiB
-		bigFmt := strings.Repeat("%Y", 200_000)
-		cases := []struct {
-			name string
-			fn   func(s *State) (Value, []Value)
-		}{
-			{
-				name: "string.rep_plain",
-				fn: func(s *State) (Value, []Value) {
-					str19, err := s.Intern("rep")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str20, err := s.Intern("a")
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str19),
-						[]Value{StringValue(str20), IntValue(2_000_000)}
-				},
-			},
-			{
-				name: "string.rep_sep",
-				fn: func(s *State) (Value, []Value) {
-					str21, err := s.Intern("rep")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str22, err := s.Intern("a")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str23, err := s.Intern(",")
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str21),
-						[]Value{StringValue(str22), IntValue(2_000_000), StringValue(str23)}
-				},
-			},
-			{
-				name: "string.byte",
-				fn: func(s *State) (Value, []Value) {
-					str24, err := s.Intern("byte")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str25, err := s.Intern(bigStr)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str24),
-						[]Value{StringValue(str25), IntValue(1), IntValue(500_000)}
-				},
-			},
-			{
-				name: "string.reverse",
-				fn: func(s *State) (Value, []Value) {
-					str26, err := s.Intern("reverse")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str27, err := s.Intern(bigStr)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str26),
-						[]Value{StringValue(str27)}
-				},
-			},
-			{
-				name: "string.lower",
-				fn: func(s *State) (Value, []Value) {
-					str28, err := s.Intern("lower")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str29, err := s.Intern(bigStr)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str28),
-						[]Value{StringValue(str29)}
-				},
-			},
-			{
-				name: "string.upper",
-				fn: func(s *State) (Value, []Value) {
-					str30, err := s.Intern("upper")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str31, err := s.Intern(bigStr)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str30),
-						[]Value{StringValue(str31)}
-				},
-			},
-			{
-				name: "os.date",
-				fn: func(s *State) (Value, []Value) {
-					str32, err := s.Intern("date")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str33, err := s.Intern(bigFmt)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("os")).RawGetStr(s, str32),
-						[]Value{StringValue(str33), IntValue(1_700_000_000)}
-				},
-			},
-		}
-		for _, tc := range cases {
-			s := NewState()
-			defer s.Close()
-			fn, args := tc.fn(s)
-			s.SetInstructionLimit(100)
-			_, err := s.Call(fn, args...)
-			if !errors.Is(err, ErrInstructionLimit) {
-				t.Fatalf("%s expected ErrInstructionLimit, got %v", tc.name, err)
-			}
-			if s.InstructionsExecuted() <= 100 {
-				t.Fatalf("%s expected InstructionsExecuted > 100, got %d", tc.name, s.InstructionsExecuted())
-			}
-
-			s.SetInstructionLimit(0)
-			s.ResetInstructionCount()
-			ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
-			defer cancel()
-			time.Sleep(time.Millisecond)
-			s.SetContext(ctx)
-			_, err = s.Call(fn, args...)
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("%s expected context.DeadlineExceeded, got %v", tc.name, err)
-			}
-		}
-
-		// Verify normal outputs under active instruction limit (correctness of cancelable paths).
+	t.Run("string_operations", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		s.SetInstructionLimit(500_000)
 		cl, err := s.LoadChunk([]byte(`
 			assert(string.rep("ab", 3) == "ababab")
 			assert(string.rep("ab", 3, "-") == "ab-ab-ab")
@@ -5049,129 +4704,13 @@ func TestCodexReviewRound21VMRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
-			t.Fatalf("small string ops under insnLimit failed: res=%v err=%v", res, err)
+			t.Fatalf("small string ops failed: res=%v err=%v", res, err)
 		}
 	})
 }
 
 func TestCodexReviewRound22VMRegressions(t *testing.T) {
-	// 1. string.packsize / pack / unpack / format honor instruction limits and context timeouts
-	// even on formats with no-output options (spaces, endianness, %%, literals).
-	t.Run("packsize_pack_unpack_format_honor_execution_controls", func(t *testing.T) {
-		bigSpaces := strings.Repeat(" ", 1024*1024)
-		bigPct := strings.Repeat("%%", 512*1024)
-		bigLit := strings.Repeat("x", 1024*1024)
-		cases := []struct {
-			name string
-			fn   func(s *State) (Value, []Value)
-		}{
-			{
-				name: "string.packsize_spaces",
-				fn: func(s *State) (Value, []Value) {
-					str34, err := s.Intern("packsize")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str35, err := s.Intern(bigSpaces)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str34),
-						[]Value{StringValue(str35)}
-				},
-			},
-			{
-				name: "string.pack_spaces",
-				fn: func(s *State) (Value, []Value) {
-					str36, err := s.Intern("pack")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str37, err := s.Intern(bigSpaces)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str36),
-						[]Value{StringValue(str37)}
-				},
-			},
-			{
-				name: "string.unpack_spaces",
-				fn: func(s *State) (Value, []Value) {
-					str38, err := s.Intern("unpack")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str39, err := s.Intern(bigSpaces)
-					if err != nil {
-						t.Fatal(err)
-					}
-					str40, err := s.Intern("")
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str38),
-						[]Value{StringValue(str39), StringValue(str40)}
-				},
-			},
-			{
-				name: "string.format_percent",
-				fn: func(s *State) (Value, []Value) {
-					str41, err := s.Intern("format")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str42, err := s.Intern(bigPct)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str41),
-						[]Value{StringValue(str42)}
-				},
-			},
-			{
-				name: "string.format_literal",
-				fn: func(s *State) (Value, []Value) {
-					str43, err := s.Intern("format")
-					if err != nil {
-						t.Fatal(err)
-					}
-					str44, err := s.Intern(bigLit)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return s.AsTable(s.GetGlobal("string")).RawGetStr(s, str43),
-						[]Value{StringValue(str44)}
-				},
-			},
-		}
-		for _, tc := range cases {
-			s := NewState()
-			defer s.Close()
-			fn, args := tc.fn(s)
-			s.SetInstructionLimit(100)
-			_, err := s.Call(fn, args...)
-			if !errors.Is(err, ErrInstructionLimit) {
-				t.Fatalf("%s expected ErrInstructionLimit, got %v", tc.name, err)
-			}
-			if s.InstructionsExecuted() <= 100 {
-				t.Fatalf("%s expected InstructionsExecuted > 100, got %d", tc.name, s.InstructionsExecuted())
-			}
-
-			s.SetInstructionLimit(0)
-			s.ResetInstructionCount()
-			ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
-			defer cancel()
-			time.Sleep(time.Millisecond)
-			s.SetContext(ctx)
-			_, err = s.Call(fn, args...)
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("%s expected context.DeadlineExceeded, got %v", tc.name, err)
-			}
-		}
-	})
-
-	// 2 & 3. coroutine.close() inside load readers, Lua debug hooks (including inside pcall),
+	// coroutine.close() inside load readers, Lua debug hooks (including inside pcall),
 	// __gc finalizers, and coroutine.create(coroutine.close) terminates the coroutine cleanly.
 	t.Run("self_close_through_load_reader_debug_hook_gc_and_native_coro", func(t *testing.T) {
 		s := NewState()
@@ -5421,8 +4960,7 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 }
 
 func TestCodexReviewRound23VMRegressions(t *testing.T) {
-	// 1. package.searchpath and AddFS searcher enforce memLimit before expanding '?' templates
-	// and honor execution controls on large template lists.
+	// 1. package.searchpath and AddFS searcher enforce memLimit before expanding '?' templates.
 	t.Run("package_searchpath_and_searchfs_enforce_memory_budget", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
@@ -5449,29 +4987,6 @@ func TestCodexReviewRound23VMRegressions(t *testing.T) {
 		res, err := s.Call(cl)
 		if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
 			t.Fatalf("searchpath memory budget check failed: res=%v err=%v", res, err)
-		}
-
-		// Also verify execution controls on many ';' templates.
-		s2 := NewState()
-		defer s2.Close()
-		str47, err := s2.Intern("searchpath")
-		if err != nil {
-			t.Fatal(err)
-		}
-		searchPathFn := s2.AsTable(s2.GetGlobal("package")).RawGetStr(s2, str47)
-		str48, err := s2.Intern(strings.Repeat(";", 200_000))
-		if err != nil {
-			t.Fatal(err)
-		}
-		manySep := StringValue(str48)
-		s2.SetInstructionLimit(100)
-		str49, err := s2.Intern("m")
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = s2.Call(searchPathFn, StringValue(str49), manySep)
-		if !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("package.searchpath expected ErrInstructionLimit, got %v", err)
 		}
 	})
 
@@ -5651,37 +5166,6 @@ func TestCodexReviewRound24VMRegressions(t *testing.T) {
 		}
 		if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
 			t.Fatalf("load allocated %d bytes under a 128 KiB limit", got)
-		}
-	})
-
-	t.Run("load_polls_execution_controls_during_scan", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		loadFn := s.GetGlobal("load")
-		str50, err := s.Intern(strings.Repeat(" ", 32<<20))
-		if err != nil {
-			t.Fatal(err)
-		}
-		src := StringValue(str50)
-		s.SetInstructionLimit(100)
-		_, err = s.Call(loadFn, src)
-		if !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit, got %v", err)
-		}
-
-		s2 := NewState()
-		defer s2.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-		defer cancel()
-		time.Sleep(2 * time.Millisecond)
-		s2.SetContext(ctx)
-		str51, err := s2.Intern(strings.Repeat(" ", 32<<20))
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = s2.Call(s2.GetGlobal("load"), StringValue(str51))
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected DeadlineExceeded, got %v", err)
 		}
 	})
 }
@@ -5876,44 +5360,6 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		}
 		if s.arena.IsLive(coRef) {
 			t.Fatal("dead coroutine was still pinned by open upvalue after emergency GC")
-		}
-	})
-
-	t.Run("codex25_string_dump_cancellation", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		bigSrc := "return '" + strings.Repeat("a", 512*1024) + "'"
-		fn, err := s.LoadChunk([]byte(bigSrc), "=big_dump")
-		if err != nil {
-			t.Fatal(err)
-		}
-		str52, err := s.Intern("dump")
-		if err != nil {
-			t.Fatal(err)
-		}
-		dumpFn := s.AsTable(s.GetGlobal("string")).RawGetStr(s, str52)
-		s.SetInstructionLimit(100)
-		_, err = s.Call(dumpFn, fn)
-		if !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit from string.dump, got %v", err)
-		}
-
-		s2 := NewState()
-		defer s2.Close()
-		fn2, err := s2.LoadChunk([]byte(bigSrc), "=big_dump_ctx")
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		s2.SetContext(ctx)
-		str53, err := s2.Intern("dump")
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = s2.Call(s2.AsTable(s2.GetGlobal("string")).RawGetStr(s2, str53), fn2)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled from string.dump, got %v", err)
 		}
 	})
 
@@ -6543,71 +5989,10 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("tonumber_polls_ctx_and_instruction_limit", func(t *testing.T) {
+	t.Run("tonumber_long_literals", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
 
-		// 1. Huge base-2 numeral aborts promptly under instruction limit and deadline.
-		str57, err := s.Intern(strings.Repeat("10", 16*1024*1024))
-		if err != nil {
-			t.Fatal(err)
-		}
-		bigBin := StringValue(str57)
-		toNumFn := s.GetGlobal("tonumber")
-		s.SetInstructionLimit(100)
-		start := time.Now()
-		_, err = s.Call(toNumFn, bigBin, IntValue(2))
-		if !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit from tonumber(32MiB, 2), got %v", err)
-		}
-		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-			t.Fatalf("tonumber(32MiB, 2) took too long to cancel: %v", elapsed)
-		}
-		if s.InstructionsExecuted() <= 0 {
-			t.Fatalf("expected InstructionsExecuted > 0 after canceled tonumber")
-		}
-
-		s.SetInstructionLimit(0)
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		s.SetContext(ctx)
-		_, err = s.Call(toNumFn, bigBin, IntValue(2))
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled from tonumber(32MiB, 2), got %v", err)
-		}
-
-		// 2. No-base huge decimal and hex numerals also poll cancellation controls.
-		str58, err := s.Intern(strings.Repeat("0", 16*1024*1024) + "42")
-		if err != nil {
-			t.Fatal(err)
-		}
-		bigDec := StringValue(str58)
-		str59, err := s.Intern("0x" + strings.Repeat("0", 16*1024*1024) + "ff")
-		if err != nil {
-			t.Fatal(err)
-		}
-		bigHex := StringValue(str59)
-		s.SetContext(nil)
-		s.SetInstructionLimit(100)
-		if _, err := s.Call(toNumFn, bigDec); !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit from no-base decimal tonumber, got %v", err)
-		}
-		s.SetInstructionLimit(100)
-		if _, err := s.Call(toNumFn, bigHex); !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit from no-base hex tonumber, got %v", err)
-		}
-		s.SetInstructionLimit(100)
-		str60, err := s.Intern("tointeger")
-		if err != nil {
-			t.Fatal(err)
-		}
-		mathToInt := s.AsTable(s.GetGlobal("math")).RawGetStr(s, str60)
-		if _, err := s.Call(mathToInt, bigDec); !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit from math.tointeger, got %v", err)
-		}
-
-		// 3. Valid long numerals (> 4096 bytes) under a generous budget match exact Lua 5.5.1 values.
-		s.SetInstructionLimit(1_000_000)
 		cl, err := s.LoadChunk([]byte(`
 			local z = string.rep("0", 5000)
 			local sp = string.rep(" ", 5000)
@@ -6825,55 +6210,6 @@ func TestCodexReviewRound28VMRegressions(t *testing.T) {
 }
 
 func TestCodexReviewRound29VMRegressions(t *testing.T) {
-	t.Run("long_string_key_hash_polls_execution_controls", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		tbl := s.NewDictTable(4)
-		for _, k := range []string{"a", "b", "c"} {
-			str61, err := s.intern.Intern(k)
-			if err != nil {
-				t.Fatal(err)
-			}
-			tbl.RawSetStr(s, str61, TrueValue())
-		}
-		str62, err := s.intern.Intern(strings.Repeat("k", 32<<20))
-		if err != nil {
-			t.Fatal(err)
-		}
-		key := StringValue(str62)
-		s.SetInstructionLimit(100)
-		_, err = s.Call(s.GetGlobal("rawget"), TableValue(tbl), key)
-		if !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("rawget with fresh 32MiB key ignored instruction limit: err=%v", err)
-		}
-	})
-
-	t.Run("gc_table_traversal_polls_execution_controls", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		cl, err := s.LoadChunk([]byte(`
-			local shared = {}
-			local big = table.create(2000000)
-			for i = 1, 2000000 do big[i] = shared end
-			KEEP = big
-		`), "=gc_big")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.Call(cl); err != nil {
-			t.Fatal(err)
-		}
-		s.SetInstructionLimit(100)
-		str63, err := s.intern.Intern("collect")
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = s.Call(s.GetGlobal("collectgarbage"), StringValue(str63))
-		if !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("collectgarbage over 2M-ref table ignored instruction limit: err=%v", err)
-		}
-	})
-
 	t.Run("hook_error_respects_native_call_boundary", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
@@ -6957,104 +6293,6 @@ func TestCodexReviewRound30VMRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].Int() != 100 {
-			t.Fatalf("res=%v err=%v", res, err)
-		}
-	})
-
-	t.Run("read_number_whitespace_polls_execution_controls", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "spaces.txt")
-		if err := os.WriteFile(path, bytes.Repeat([]byte{' '}, 32<<20), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		s := NewState()
-		defer s.Close()
-		cl, err := s.LoadChunk([]byte(`local f = assert(io.open(...)); return f, f.read`), "=read_n")
-		if err != nil {
-			t.Fatal(err)
-		}
-		str66, err := s.intern.Intern(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		res, err := s.Call(cl, StringValue(str66))
-		if err != nil || len(res) != 2 {
-			t.Fatalf("res=%v err=%v", res, err)
-		}
-		s.SetInstructionLimit(100)
-		str67, err := s.intern.Intern("n")
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = s.Call(res[1], res[0], StringValue(str67))
-		if !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("read('n') over 32MiB whitespace ignored instruction limit: err=%v", err)
-		}
-		s.SetInstructionLimit(0)
-		str68, err := s.intern.Intern("close")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.Call(s.AsTable(s.GetGlobal("io")).RawGetStr(s, str68), res[0]); err != nil {
-			t.Fatalf("close: %v", err)
-		}
-	})
-}
-
-func TestCodexReviewRound31VMRegressions(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "big.txt")
-	if err := os.WriteFile(path, bytes.Repeat([]byte{'x'}, 32<<20), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for _, format := range []string{"a", "l", "L", "n33554432"} {
-		t.Run("bulk_read_"+format+"_polls_execution_controls", func(t *testing.T) {
-			s := NewState()
-			defer s.Close()
-			cl, err := s.LoadChunk([]byte(`local f = assert(io.open(...)); return f, f.read`), "=bulk_read")
-			if err != nil {
-				t.Fatal(err)
-			}
-			str69, err := s.intern.Intern(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			res, err := s.Call(cl, StringValue(str69))
-			if err != nil || len(res) != 2 {
-				t.Fatalf("res=%v err=%v", res, err)
-			}
-			var arg Value
-			if format[0] == 'n' {
-				arg = IntValue(32 << 20)
-			} else {
-				str70, err := s.intern.Intern(format)
-				if err != nil {
-					t.Fatal(err)
-				}
-				arg = StringValue(str70)
-			}
-			s.SetInstructionLimit(100)
-			_, err = s.Call(res[1], res[0], arg)
-			if !errors.Is(err, ErrInstructionLimit) {
-				t.Fatalf("file:read(%s) over 32MiB ignored instruction limit: err=%v", format, err)
-			}
-		})
-	}
-	t.Run("short_line_reads_not_charged", func(t *testing.T) {
-		p := filepath.Join(t.TempDir(), "lines.txt")
-		if err := os.WriteFile(p, bytes.Repeat([]byte("abc\n"), 2000), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		s := NewState()
-		defer s.Close()
-		s.SetInstructionLimit(1 << 20)
-		cl, err := s.LoadChunk([]byte(`local n = 0; for l in io.lines(...) do n = n + 1 end; return n`), "=short_lines")
-		if err != nil {
-			t.Fatal(err)
-		}
-		str71, err := s.intern.Intern(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if res, err := s.Call(cl, StringValue(str71)); err != nil || len(res) != 1 || res[0].Int() != 2000 {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})

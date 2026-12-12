@@ -444,9 +444,9 @@ gettabup_have_tv:
 	MOVL	IC_HOLDERREF(DI), CX
 	CMPL	CX, TBL_SELF(SI)
 	JNE	exit_cold
-	MOVL	TBL_HASHREF(SI), CX
-	TESTL	CX, CX
+	TESTB	$(1<<TBL_FLAG_HASH_BIT), TBL_FLAGS(SI)
 	JE	exit_cold
+	MOVL	TBL_STORAGEREF(SI), CX
 	RESOLVE_SMALL(CX, CX, DX)           // CX = *tableHash
 	MOVQ	IC_EPOCH(DI), AX
 	CMPQ	AX, THASH_DICTGEN(CX)
@@ -480,7 +480,7 @@ gettabup_check_own:
 	JNE	exit_cold
 	MOVLQSX	IC_SLOT(DI), CX
 	SHLQ	$4, CX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	gettabup_own_ext
 	LEAQ	TBL_INLINESLOTS(SI), BX
@@ -553,9 +553,9 @@ settabup_have_val:
 	MOVL	IC_HOLDERREF(DI), BX
 	CMPL	BX, TBL_SELF(SI)
 	JNE	exit_cold
-	MOVL	TBL_HASHREF(SI), BX
-	TESTL	BX, BX
+	TESTB	$(1<<TBL_FLAG_HASH_BIT), TBL_FLAGS(SI)
 	JE	exit_cold
+	MOVL	TBL_STORAGEREF(SI), BX
 	RESOLVE_SMALL(BX, BX, DX)           // BX = *tableHash
 	MOVQ	IC_EPOCH(DI), DX
 	CMPQ	DX, THASH_DICTGEN(BX)
@@ -607,7 +607,7 @@ op_GETFIELD:
 	JNE	getfield_proto
 	MOVLQSX	IC_SLOT(DI), CX
 	SHLQ	$4, CX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	getfield_own_ext
 	LEAQ	TBL_INLINESLOTS(SI), BX
@@ -671,7 +671,7 @@ getfield_poly_match:
 	JNE	getfield_poly_proto
 	MOVLQSX	POLY_SLOT(DI), CX
 	SHLQ	$4, CX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	getfield_poly_ext
 	LEAQ	TBL_INLINESLOTS(SI), BX
@@ -753,7 +753,7 @@ self_own:
 	JNE	self_poly
 	MOVLQSX	IC_SLOT(DI), CX
 	SHLQ	$4, CX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	self_own_ext
 	LEAQ	TBL_INLINESLOTS(SI), BX
@@ -811,7 +811,7 @@ self_poly_own:
 	JNE	exit_cold
 	MOVLQSX	POLY_SLOT(DI), CX
 	SHLQ	$4, CX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	self_poly_ext
 	LEAQ	TBL_INLINESLOTS(SI), BX
@@ -873,7 +873,7 @@ setfield_have_val:
 	JNE	setfield_addslot
 	MOVLQSX	IC_SLOT(DI), DX
 	SHLQ	$4, DX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	setfield_own_ext
 	LEAQ	TBL_INLINESLOTS(SI)(DX*1), BX
@@ -928,7 +928,7 @@ setfield_add_epoch_ok:
 	MOVQ	DX, X1
 	MOVQ	BX, DI
 	SHLQ	$4, BX
-	MOVL	TBL_SLOTSREF(SI), DX
+	MOVL	TBL_STORAGEREF(SI), DX
 	TESTL	DX, DX
 	JNE	setfield_add_ext
 	LEAQ	TBL_INLINESLOTS(SI)(BX*1), DX
@@ -970,7 +970,7 @@ setfield_poly_match:
 	JNE	setfield_poly_add
 	MOVLQSX	POLY_SLOT(DI), DX
 	SHLQ	$4, DX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	setfield_poly_own_ext
 	LEAQ	TBL_INLINESLOTS(SI)(DX*1), BX
@@ -1014,7 +1014,7 @@ setfield_poly_add_epoch_ok:
 	MOVQ	DX, X1
 	MOVQ	BX, DI
 	SHLQ	$4, BX
-	MOVL	TBL_SLOTSREF(SI), DX
+	MOVL	TBL_STORAGEREF(SI), DX
 	TESTL	DX, DX
 	JNE	setfield_add_ext
 	LEAQ	TBL_INLINESLOTS(SI)(BX*1), DX
@@ -1295,7 +1295,7 @@ settab_maybe_append:
 	JNE	exit_cold                   // idx != n
 	CMPL	DX, TBL_ARRCAP(SI)
 	JAE	exit_cold                   // n >= arrCap
-	CMPL	TBL_HASHREF(SI), $0
+	TESTB	$(1<<TBL_FLAG_HASH_BIT), TBL_FLAGS(SI)
 	JNE	exit_cold
 	CMPL	TBL_METAREF(SI), $0
 	JNE	exit_cold
@@ -2189,7 +2189,7 @@ op_LEN:
 	RESOLVE_SMALL(SI, SI, DX)
 	CMPL	TBL_METAREF(SI), $0
 	JNE	exit_cold
-	CMPL	TBL_HASHREF(SI), $0
+	TESTB	$(1<<TBL_FLAG_HASH_BIT), TBL_FLAGS(SI)
 	JNE	exit_cold
 	MOVBLZX	TBL_ARRKIND(SI), AX
 	SUBL	$ARR_INT, AX
