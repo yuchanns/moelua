@@ -318,7 +318,7 @@ func (c *a64Baseline) emitResolveFast(ref, dst, tmp arm64.Reg) {
 	c.a.B(lDone)
 	c.a.Bind(lLarge)
 	c.a.ANDImm(tmp, ref, 0x7FFFFFFF)
-	c.a.ADDShift(tmp, tmp, tmp, arm64.ShiftLSL, 1) // idx * 3 (24B slice header = 3*8B)
+	c.a.ADDShift(tmp, tmp, tmp, arm64.ShiftLSL, 1) // idx * 3 (24B span descriptor = 3*8B)
 	c.a.LDR(dst, a64Ctx, jitCtxLargeSpans)
 	c.a.LDRReg(dst, dst, tmp, true)
 	c.a.Bind(lDone)

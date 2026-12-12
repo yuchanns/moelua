@@ -604,7 +604,6 @@ func newBootstrapStateWithLibs(mask LibMask) *State {
 		arena:            a,
 		goRefs:           arena.NewGoRefs(),
 		intern:           newBootstrapStringInterner(),
-		protos:           []*boundProto{nil},
 		nextRefID:        1,
 		out:              os.Stdout,
 		errOut:           os.Stderr,
@@ -1263,11 +1262,17 @@ func (s *State) allocProtoSlot(bp *boundProto) uint32 {
 		return idx
 	}
 	if len(s.protos) == 0 {
-		s.protos = []*boundProto{nil}
+		s.protos = []*boundProto{nil, bp}
+	} else {
+		s.protos = append(s.protos, bp)
 	}
-	idx := uint32(len(s.protos))
-	s.protos = append(s.protos, bp)
-	return idx
+	// Keep the pointer stride used by assembly and JIT. The free stack is
+	// empty whenever this table grows, so no IDs need copying.
+	idx := len(s.protos) - 1
+	if idx > cap(s.freeProtoIDs) {
+		s.freeProtoIDs = make([]uint32, 0, cap(s.protos)-1)
+	}
+	return uint32(idx)
 }
 
 func (s *State) bindProto(p *bytecode.Proto) (*ArenaProto, *boundProto, error) {

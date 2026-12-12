@@ -1043,3 +1043,47 @@ func TestArenaAllocBoundsNoArtificial1GiBCap(t *testing.T) {
 		t.Fatalf("Alloc(>limit) = %v, want ErrOutOfMemory", err)
 	}
 }
+
+func TestFreeAtLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		keep bool
+	}{
+		{"same-page", 64, true},
+		{"last-slot", 64, false},
+		{"large", arena.MaxSmallSize + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := arena.New()
+			alloc := func(a *arena.Arena) arena.ObjRef {
+				r, err := a.Alloc(tc.size)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return r
+			}
+			r := alloc(a)
+			var live arena.ObjRef
+			if tc.keep {
+				live = alloc(a)
+			}
+			a.SetLimit(a.AllocBytes())
+			// AllocsPerRun warms up once. Use a separate snapshot for that call.
+			current := a.CloneSnapshot()
+			if n := testing.AllocsPerRun(1, func() {
+				current.Free(r)
+				current = a
+			}); n != 0 {
+				t.Fatalf("first Free allocated %v times", n)
+			}
+			if a.IsLive(r) || a.IsLive(live) != tc.keep || a.AllocBytes() != int64(a.SlotSize(live)) {
+				t.Fatal("incorrect liveness or accounting after Free")
+			}
+			clone := a.CloneSnapshot()
+			if alloc(clone) != r || a.IsLive(r) || alloc(a) != r {
+				t.Fatal("snapshot and source must reuse the same ID independently")
+			}
+		})
+	}
+}

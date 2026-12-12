@@ -354,8 +354,11 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 	a := tmpl.arena.CloneSnapshot()
 
 	var protos []*boundProto
+	var freeProtoIDs []uint32
 	if len(tmpl.protos) > 1 {
 		protos = make([]*boundProto, len(tmpl.protos))
+		freeProtoIDs = make([]uint32, len(tmpl.freeProtoIDs), len(protos)-1)
+		copy(freeProtoIDs, tmpl.freeProtoIDs)
 		for i := 1; i < len(tmpl.protos); i++ {
 			tp := tmpl.protos[i]
 			if tp == nil {
@@ -390,8 +393,6 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 				isVararg:  tp.proto.IsVararg(),
 			}
 		}
-	} else {
-		protos = []*boundProto{nil}
 	}
 
 	natives := tmpl.natives.clone()
@@ -414,7 +415,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		fsSearchers:      tmpl.fsSearchers,
 		protoEpoch:       tmpl.protoEpoch,
 		protos:           protos,
-		freeProtoIDs:     slices.Clone(tmpl.freeProtoIDs),
+		freeProtoIDs:     freeProtoIDs,
 		extraMemBytes:    tmpl.extraMemBytes,
 		intern: stringInterner{
 			seed:          globalStrSeed,
