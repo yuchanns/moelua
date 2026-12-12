@@ -295,7 +295,7 @@ func (c *x64Baseline) emitResolveFast(ref, dst, tmp amd64.Reg) {
 	c.a.Bind(lLarge)
 	c.a.MOVL(tmp, ref)
 	c.a.ANDLImm(tmp, 0x7FFFFFFF)
-	c.a.LEAQ(tmp, amd64.Indexed(tmp, tmp, 2, 0)) // idx * 3 (24B slice header = 3*8B)
+	c.a.LEAQ(tmp, amd64.Indexed(tmp, tmp, 2, 0)) // idx * 3 (24B span descriptor = 3*8B)
 	c.a.MOVQLoad(dst, amd64.BaseDisp(x64Ctx, jitCtxLargeSpans))
 	c.a.MOVQLoad(dst, amd64.Indexed(dst, tmp, 8, 0))
 	c.a.Bind(lDone)

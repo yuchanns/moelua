@@ -1200,16 +1200,17 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		if ap.subRef != arena.NullRef {
 			a.Free(ap.subRef)
 		}
-		if int(ap.protoIdx) > 0 && int(ap.protoIdx) < len(s.protos) {
-			if bp := s.protos[ap.protoIdx]; bp != nil {
-				s.subExtraMem(bp.goBytes)
-				s.protos[ap.protoIdx] = nil
-				if s.jit != nil {
-					s.jit.invalidateProto(ap.protoIdx)
-					s.jit.invalidateCallersOf(ap.protoIdx)
-				}
-				s.freeProtoIDs = append(s.freeProtoIDs, ap.protoIdx)
+		// A failed bind may leave an ArenaProto without a slot.
+		if idx := ap.protoIdx; idx != 0 {
+			s.subExtraMem(s.protos[idx].goBytes)
+			s.protos[idx] = nil
+			if s.jit != nil {
+				s.jit.invalidateProto(idx)
+				s.jit.invalidateCallersOf(idx)
 			}
+			n := len(s.freeProtoIDs)
+			s.freeProtoIDs = s.freeProtoIDs[:n+1]
+			s.freeProtoIDs[n] = idx
 		}
 		a.Free(ref)
 	default:

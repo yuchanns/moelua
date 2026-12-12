@@ -26,7 +26,7 @@ type asmExecCtx struct {
 	insns      uintptr // +8:   &bp.insns[0]
 	consts     uintptr // +16:  &bp.consts[0]
 	pagePtrs   uintptr // +24:  &s.arena.pagePtrs[0]
-	largeSpans uintptr // +32:  &s.arena.largeSpans[0] (24B slice headers)
+	largeSpans uintptr // +32:  &s.arena.largeSpans[0] (24B span descriptors)
 	stack      uintptr // +40:  &th.stack[0]
 	frames     uintptr // +48:  &th.frames[0]
 	protos     uintptr // +56:  &s.protos[0]
