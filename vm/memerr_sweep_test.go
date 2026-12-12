@@ -203,14 +203,20 @@ func TestMemErrSweepVM(t *testing.T) {
 					if len(res) > 0 {
 						val = res[0]
 					}
-					// Root result via Ref before verifying post-GC live bytes stay <= limit.
-					refID := s.Ref(val)
+					// Root result via Ref (inline slot, zero extra MetaBytes) during CollectFull,
+					// and verify both MemoryUsage and BudgetUsage while still pinned.
+					refID, rerr := s.Ref(val)
+					if rerr != nil {
+						s.Close()
+						t.Fatalf("delta=%d: inline Ref failed unexpectedly: %v", delta, rerr)
+					}
 					s.CollectFull()
 					after := s.MemoryUsage()
+					afterBudget := s.BudgetUsage()
 					s.Unref(refID)
-					if after > limit {
+					if after > limit || afterBudget > limit {
 						s.Close()
-						t.Fatalf("delta=%d: succeeded with post-GC MemoryUsage=%d > limit=%d", delta, after, limit)
+						t.Fatalf("delta=%d: succeeded with post-GC MemoryUsage=%d BudgetUsage=%d > limit=%d", delta, after, afterBudget, limit)
 					}
 					if tc.check != "" {
 						s.SetMemoryLimit(0)
@@ -462,7 +468,10 @@ func TestPackAndVarargHashAccounting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clRef := s.Ref(cl)
+	clRef, err := s.Ref(cl)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Unref(clRef)
 	s.SetMemoryLimit(64 * 1024 * 1024)
 	s.CollectFull()

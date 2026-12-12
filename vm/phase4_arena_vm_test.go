@@ -503,7 +503,7 @@ func TestPhase4LoadChunkICMemoryPreflightAccountsArenaRounding(t *testing.T) {
 		t.Fatalf("expected Arena rounding gap for ICCount=%d: unrounded=%d rounded=%d",
 			p.ICCount, unroundedICBytes, roundedICBytes)
 	}
-	preflight := loadPreflightBytes(p, true)
+	preflight := s.loadPreflightBytes(p, true)
 	unroundedLimit := base + preflight - (roundedICBytes - unroundedICBytes)
 	s.SetMemoryLimit(unroundedLimit)
 	if _, err := s.Load(p); err == nil {

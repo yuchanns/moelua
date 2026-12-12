@@ -65,23 +65,36 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 		}
 		// Keep tb and mt temporarily rooted while creating filler, then unpin them to simulate
 		// a caller holding Go-only Value handles right before SetMetatable.
-		hTB := s.Pin(tb.Value())
-		hMT := s.Pin(mt.Value())
+		hTB, err := s.Pin(tb.Value())
+		if err != nil {
+			t.Fatal(err)
+		}
+		hMT, err := s.Pin(mt.Value())
+		if err != nil {
+			t.Fatal(err)
+		}
 		fillToMargin(t, s, 64)
 		hTB.Release()
 		hMT.Release()
 
 		err = s.SetMetatable(tb.Value(), mt)
 		if err == nil {
-			// If it succeeded, live bytes including tb and mt must still fit within limit!
-			h1 := s.Pin(tb.Value())
-			h2 := s.Pin(mt.Value())
+			// If it succeeded, live bytes including tb and mt must still fit within limit while pinned!
+			h1, err := s.Pin(tb.Value())
+			if err != nil {
+				t.Fatal(err)
+			}
+			h2, err := s.Pin(mt.Value())
+			if err != nil {
+				t.Fatal(err)
+			}
 			s.CollectGarbage()
 			usage := s.MemoryUsage()
+			budget := s.BudgetUsage()
 			h1.Release()
 			h2.Release()
-			if usage > limit {
-				t.Fatalf("SetMetatable bypassed memory limit: usage=%d > limit=%d", usage, limit)
+			if usage > limit || budget > limit {
+				t.Fatalf("SetMetatable bypassed memory limit: usage=%d budget=%d > limit=%d", usage, budget, limit)
 			}
 		} else if !strings.Contains(err.Error(), "not enough memory") {
 			t.Fatalf("unexpected error: %v", err)
@@ -96,9 +109,15 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			t.Fatal(err)
 		}
 		callee := res[0]
-		hFn := s.Pin(callee)
+		hFn, err := s.Pin(callee)
+		if err != nil {
+			t.Fatal(err)
+		}
 		tb := buildHeavyTable(t, s)
-		hTB := s.Pin(tb.Value())
+		hTB, err := s.Pin(tb.Value())
+		if err != nil {
+			t.Fatal(err)
+		}
 		fillToMargin(t, s, 256)
 		hFn.Release()
 		hTB.Release()
@@ -109,14 +128,21 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			args[i] = moelua.Nil()
 		}
 		if _, err := s.Call(callee, args...); err == nil {
-			h1 := s.Pin(callee)
-			h2 := s.Pin(tb.Value())
+			h1, err := s.Pin(callee)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h2, err := s.Pin(tb.Value())
+			if err != nil {
+				t.Fatal(err)
+			}
 			s.CollectGarbage()
 			usage := s.MemoryUsage()
+			budget := s.BudgetUsage()
 			h1.Release()
 			h2.Release()
-			if usage > limit {
-				t.Fatalf("Call bypassed memory limit across stack growth: usage=%d > limit=%d", usage, limit)
+			if usage > limit || budget > limit {
+				t.Fatalf("Call bypassed memory limit across stack growth: usage=%d budget=%d > limit=%d", usage, budget, limit)
 			}
 		} else if !strings.Contains(err.Error(), "not enough memory") {
 			t.Fatalf("unexpected Call error: %v", err)
@@ -124,7 +150,10 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 
 		// Also test Thread.Resume with unpinned heavy arg across stack growth.
 		// Pin tb across NewThread (which only sees callee) and release right before Resume.
-		hTB2 := s.Pin(tb.Value())
+		hTB2, err := s.Pin(tb.Value())
+		if err != nil {
+			t.Fatal(err)
+		}
 		co, err := s.NewThread(callee)
 		hTB2.Release()
 		if err != nil {
@@ -134,12 +163,16 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			return
 		}
 		if _, _, err := co.Resume(args...); err == nil {
-			h1 := s.Pin(tb.Value())
+			h1, err := s.Pin(tb.Value())
+			if err != nil {
+				t.Fatal(err)
+			}
 			s.CollectGarbage()
 			usage := s.MemoryUsage()
+			budget := s.BudgetUsage()
 			h1.Release()
-			if usage > limit {
-				t.Fatalf("Thread.Resume bypassed memory limit across stack growth: usage=%d > limit=%d", usage, limit)
+			if usage > limit || budget > limit {
+				t.Fatalf("Thread.Resume bypassed memory limit across stack growth: usage=%d budget=%d > limit=%d", usage, budget, limit)
 			}
 		} else if !strings.Contains(err.Error(), "not enough memory") {
 			t.Fatalf("unexpected Resume error: %v", err)
@@ -295,5 +328,208 @@ func TestRegisterFuncReportsFailures(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func BenchmarkPinRelease(b *testing.B) {
+	s := moelua.New()
+	defer s.Close()
+	tb, err := s.NewTable(0, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	v := tb.Value()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		h, err := s.Pin(v)
+		if err != nil {
+			b.Fatal(err)
+		}
+		h.Release()
+	}
+}
+
+func TestPinOverflowEnforcesMemoryLimit(t *testing.T) {
+	s := moelua.New()
+	defer s.Close()
+
+	var handles [8]*moelua.Handle
+	for i := range handles {
+		h, err := s.Pin(moelua.Int(int64(i + 1)))
+		if err != nil {
+			t.Fatalf("inline Pin #%d failed: %v", i, err)
+		}
+		handles[i] = h
+	}
+	defer func() {
+		for _, h := range handles {
+			if h != nil {
+				h.Release()
+			}
+		}
+	}()
+
+	s.CollectGarbage()
+	limit := s.BudgetUsage()
+	s.SetMemoryLimit(limit)
+
+	// 9th Pin would grow overflow storage past limit and must be rejected.
+	if h9, err := s.Pin(moelua.Int(9)); err == nil || h9 != nil {
+		t.Fatalf("9th Pin under exact budget = (%v, %v), want (nil, memory error)", h9, err)
+	}
+	if got := s.BudgetUsage(); got > limit {
+		t.Fatalf("BudgetUsage=%d exceeded limit=%d after rejected 9th Pin", got, limit)
+	}
+	// Existing 8 handles remain intact.
+	for i, h := range handles {
+		if got := h.Value().Int(); got != int64(i+1) {
+			t.Fatalf("handle[%d] corrupted after rejected Pin: got %d, want %d", i, got, i+1)
+		}
+	}
+	// Releasing one inline handle allows reusing the free slot within limit.
+	handles[3].Release()
+	handles[3] = nil
+	reused, err := s.Pin(moelua.Int(42))
+	if err != nil {
+		t.Fatalf("Pin after releasing inline slot failed: %v", err)
+	}
+	handles[3] = reused
+	if got := s.BudgetUsage(); got > limit {
+		t.Fatalf("BudgetUsage=%d exceeded limit=%d after free-slot reuse", got, limit)
+	}
+}
+
+func TestPinClosedStateLifecycle(t *testing.T) {
+	s := moelua.New()
+	tb, err := s.NewTable(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := tb.Value()
+
+	// Pin held before Close.
+	h, err := s.Pin(v)
+	if err != nil || h == nil {
+		t.Fatalf("Pin before Close = (%v, %v), want valid handle", h, err)
+	}
+
+	s.Close()
+
+	// Handle held across Close reports Nil and Release/double-Release are safe no-ops.
+	if !h.Value().IsNil() {
+		t.Fatalf("Handle.Value after Close = %v, want Nil", h.Value())
+	}
+	h.Release()
+	h.Release()
+
+	// Pin after Close must fail with ErrStateClosed and return nil Handle.
+	if h2, err := s.Pin(v); h2 != nil || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("Pin after Close = (%v, %v), want (nil, ErrStateClosed)", h2, err)
+	}
+}
+
+func TestPR02PublicDebugUpvalueIDBudget(t *testing.T) {
+	var oomCount, okCount int
+	for headroom := int64(0); headroom <= 4096; headroom += 16 {
+		s := moelua.New()
+		if _, err := s.DoString(`
+			iter = string.gmatch("ab", ".")
+			local uid = debug.upvalueid
+			function probe()
+				return uid(iter, 1)
+			end
+		`); err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+		probeFn, err := s.GetGlobal("probe")
+		if err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+		s.CollectGarbage()
+		s.CollectGarbage()
+		limit := s.BudgetUsage() + headroom
+		s.SetMemoryLimit(limit)
+
+		res, callErr := s.Call(probeFn)
+		if callErr != nil {
+			if !strings.Contains(callErr.Error(), "not enough memory") {
+				s.Close()
+				t.Fatalf("headroom=%d: unexpected error: %v", headroom, callErr)
+			}
+			if got := s.BudgetUsage(); got > limit {
+				s.Close()
+				t.Fatalf("headroom=%d: rejected debug.upvalueid overshot limit: budget=%d > limit=%d", headroom, got, limit)
+			}
+			oomCount++
+			s.Close()
+			continue
+		}
+		if got := s.BudgetUsage(); got > limit {
+			s.Close()
+			t.Fatalf("headroom=%d: debug.upvalueid succeeded but overshot limit: budget=%d > limit=%d", headroom, got, limit)
+		}
+		if len(res) != 1 || res[0].IsNil() {
+			s.Close()
+			t.Fatalf("headroom=%d: debug.upvalueid returned %v, want non-nil token", headroom, res)
+		}
+		okCount++
+		s.Close()
+	}
+	if oomCount == 0 || okCount == 0 {
+		t.Fatalf("expected both OOM and success across sweep: oom=%d ok=%d", oomCount, okCount)
+	}
+}
+
+func TestHostHookMemoryLimitAndPreservation(t *testing.T) {
+	s := moelua.New()
+	defer s.Close()
+
+	// Fill GoRefs to trigger growth on next SetHostHook by creating pinned userdata.
+	for i := 0; i < 64; i++ {
+		ud, err := s.NewUserdata(struct{ id int }{i})
+		if err != nil {
+			t.Fatalf("NewUserdata failed: %v", err)
+		}
+		if _, err := s.Pin(ud); err != nil {
+			t.Fatalf("Pin failed: %v", err)
+		}
+	}
+
+	hookAFires := 0
+	hookA := func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
+		hookAFires++
+		return nil
+	}
+	if err := s.SetHostHook(hookA, moelua.HookMaskCount, 1); err != nil {
+		t.Fatalf("initial SetHostHook failed: %v", err)
+	}
+
+	// Replace hookA with hookB under 0 headroom: in-place slot reuse must succeed.
+	s.CollectGarbage()
+	limit := s.BudgetUsage()
+	s.SetMemoryLimit(limit)
+
+	hookBFires := 0
+	hookB := func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
+		hookBFires++
+		return nil
+	}
+	if err := s.SetHostHook(hookB, moelua.HookMaskCount, 1); err != nil {
+		t.Fatalf("in-place SetHostHook replacement at 0 headroom failed: %v", err)
+	}
+	if got := s.BudgetUsage(); got > limit {
+		t.Fatalf("in-place SetHostHook overshot limit: budget=%d > limit=%d", got, limit)
+	}
+
+	// Clear limit briefly to run a tiny loop and confirm hookB is active, not hookA.
+	s.SetMemoryLimit(0)
+	if _, err := s.DoString(`local x = 0; for i = 1, 5 do x = x + i end`); err != nil {
+		t.Fatalf("DoString failed: %v", err)
+	}
+	if hookAFires != 0 || hookBFires == 0 {
+		t.Fatalf("expected hookB to fire (got hookA=%d hookB=%d)", hookAFires, hookBFires)
 	}
 }

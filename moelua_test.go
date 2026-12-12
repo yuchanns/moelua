@@ -91,7 +91,10 @@ func TestPublicAPIPinHandleGCAnchoring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("setup failed: %v", err)
 	}
-	h := s.Pin(res[0])
+	h, err := s.Pin(res[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Object is unreachable from Lua globals, ONLY anchored by Go Handle h!
 	s.CollectGarbage()
@@ -515,8 +518,11 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	if v, err := nilState.GetGlobal("x"); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("GetGlobal on nil state: %v, %v", v, err)
 	}
-	if nilState.TableOf(moelua.Nil()) != nil || nilState.Pin(moelua.Nil()) != nil {
-		t.Fatalf("expected nil handle/table from nil State")
+	if nilState.TableOf(moelua.Nil()) != nil {
+		t.Fatalf("expected nil table from nil State")
+	}
+	if h, err := nilState.Pin(moelua.Nil()); h != nil || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected (nil, ErrStateClosed) from nil State.Pin, got (%v, %v)", h, err)
 	}
 	if v, err := nilState.NewString("x"); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("String on nil state: %v, %v", v, err)
@@ -564,7 +570,10 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = tbl.SetString("k", moelua.Int(7))
-	h := s.Pin(tbl.Value())
+	h, err := s.Pin(tbl.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.Close()
 	s.Close() // idempotent
 
@@ -1293,7 +1302,12 @@ func TestCallbackFactoryMemoryLimitAccounting(t *testing.T) {
 			hitErr = err
 			break
 		}
-		pinned = append(pinned, s.Pin(fn))
+		h, perr := s.Pin(fn)
+		if perr != nil {
+			hitErr = perr
+			break
+		}
+		pinned = append(pinned, h)
 	}
 	if hitErr == nil || !strings.Contains(hitErr.Error(), "not enough memory") {
 		t.Fatalf("expected NewFunc/NewFunc1 to enforce 64KiB memory limit, pinned=%d err=%v", len(pinned), hitErr)
@@ -1325,7 +1339,12 @@ func TestUserdataMemoryLimitAccounting(t *testing.T) {
 			hitErr = err
 			break
 		}
-		pinned = append(pinned, s.Pin(u))
+		h, perr := s.Pin(u)
+		if perr != nil {
+			hitErr = perr
+			break
+		}
+		pinned = append(pinned, h)
 	}
 	if hitErr == nil || !strings.Contains(hitErr.Error(), "not enough memory") {
 		t.Fatalf("expected NewUserdata to enforce 64KiB memory limit, pinned=%d err=%v", len(pinned), hitErr)
@@ -1333,6 +1352,8 @@ func TestUserdataMemoryLimitAccounting(t *testing.T) {
 	if usage := s.MemoryUsage(); usage < int64(len(pinned))*64 {
 		t.Fatalf("expected MemoryUsage (%d) to account for %d pinned userdata (>= %d)", usage, len(pinned), int64(len(pinned))*64)
 	}
+	s.CollectGarbage()
+	s.SetMemoryLimit(s.BudgetUsage())
 	if u, err := s.NewUserdataWithMeta("over", nil); !u.IsNil() || err == nil || !strings.Contains(err.Error(), "not enough memory") {
 		t.Fatalf("expected NewUserdataWithMeta to fail with memory error, got u=%v err=%v", u, err)
 	}
@@ -1575,7 +1596,10 @@ func TestRootOperandsAcrossAllocationPreservesMemoryLimit(t *testing.T) {
 		if err != nil {
 			return
 		}
-		h := s.Pin(th.Value())
+		h, err := s.Pin(th.Value())
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer h.Release()
 		s.CollectGarbage()
 		if usage := s.MemoryUsage(); usage > l {
@@ -1592,7 +1616,10 @@ func TestRootOperandsAcrossAllocationPreservesMemoryLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		mt := s.TableOf(rets[0])
-		pin := s.Pin(rets[0])
+		pin, err := s.Pin(rets[0])
+		if err != nil {
+			t.Fatal(err)
+		}
 		s.CollectGarbage()
 		pin.Release()
 		// Less headroom than the 64-byte userdata, so its allocation runs an emergency GC; that
@@ -1603,7 +1630,10 @@ func TestRootOperandsAcrossAllocationPreservesMemoryLimit(t *testing.T) {
 		if err != nil {
 			return
 		}
-		h := s.Pin(u)
+		h, err := s.Pin(u)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer h.Release()
 		s.CollectGarbage()
 		if usage := s.MemoryUsage(); usage > l {
@@ -1799,7 +1829,8 @@ func TestRetainedInlineCachesAccountedInMemoryLimit(t *testing.T) {
 	s := moelua.New()
 	defer s.Close()
 	s.CollectGarbage()
-	base := s.MemoryUsage()
+	baseStats := s.MemoryStats()
+	base := baseStats.ActualBytes()
 
 	var pins []*moelua.Handle
 	for range 20 {
@@ -1807,7 +1838,11 @@ func TestRetainedInlineCachesAccountedInMemoryLimit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		pins = append(pins, s.Pin(fn))
+		h, perr := s.Pin(fn)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		pins = append(pins, h)
 	}
 	s.CollectGarbage()
 	withPins := s.MemoryUsage()
@@ -1830,7 +1865,11 @@ func TestRetainedInlineCachesAccountedInMemoryLimit(t *testing.T) {
 			}
 			t.Fatalf("unexpected Load error: %v", err)
 		}
-		limPins = append(limPins, sLim.Pin(fn))
+		h, perr := sLim.Pin(fn)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		limPins = append(limPins, h)
 	}
 	if !oom {
 		t.Fatalf("expected OOM loading IC-heavy chunks under limit=%d (usage=%d)", limit, sLim.MemoryUsage())
@@ -1846,9 +1885,14 @@ func TestRetainedInlineCachesAccountedInMemoryLimit(t *testing.T) {
 		h.Release()
 	}
 	s.CollectGarbage()
-	afterFree := s.MemoryUsage()
-	if afterFree > base+256 {
-		t.Fatalf("expected IC memory reclaimed after unpinning: base=%d afterFree=%d", base, afterFree)
+	afterStats := s.MemoryStats()
+	afterFree := afterStats.ActualBytes()
+	if afterFree >= withPins {
+		t.Fatalf("expected IC memory reclaimed after unpinning: withPins=%d afterFree=%d", withPins, afterFree)
+	}
+	if afterStats.ArenaBytes+afterStats.ExtraBytes > baseStats.ArenaBytes+baseStats.ExtraBytes+256 {
+		t.Fatalf("expected Arena+Extra IC memory reclaimed after unpinning: base=%d after=%d",
+			baseStats.ArenaBytes+baseStats.ExtraBytes, afterStats.ArenaBytes+afterStats.ExtraBytes)
 	}
 }
 
@@ -2003,4 +2047,41 @@ func BenchmarkTableSet(b *testing.B) {
 			_ = tbl.SetString("field", moelua.Int(42))
 		}
 	})
+}
+
+func TestMemoryStatsPublicAPI(t *testing.T) {
+	s := moelua.New()
+	defer s.Close()
+
+	st := s.MemoryStats()
+	if st.ActualBytes() != s.MemoryUsage() {
+		t.Fatalf("ActualBytes=%d != MemoryUsage=%d", st.ActualBytes(), s.MemoryUsage())
+	}
+	if st.ReservedBytes != s.ReservedMemory() {
+		t.Fatalf("ReservedBytes=%d != ReservedMemory=%d", st.ReservedBytes, s.ReservedMemory())
+	}
+	if st.BudgetBytes() != s.BudgetUsage() {
+		t.Fatalf("BudgetBytes=%d != BudgetUsage=%d", st.BudgetBytes(), s.BudgetUsage())
+	}
+	if st.BudgetBytes() != st.ActualBytes()+st.ReservedBytes {
+		t.Fatalf("BudgetBytes=%d != ActualBytes(%d)+ReservedBytes(%d)", st.BudgetBytes(), st.ActualBytes(), st.ReservedBytes)
+	}
+	if st.ArenaBytes <= 0 || st.MetaBytes <= 0 {
+		t.Fatalf("expected positive ArenaBytes and MetaBytes, got %+v", st)
+	}
+
+	tbl, err := s.NewTable(4096, 0)
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	pin, err := s.Pin(tbl.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Release()
+
+	after := s.MemoryStats()
+	if after.BudgetBytes() < st.BudgetBytes()+4096*8 {
+		t.Fatalf("expected BudgetBytes to increase by >= %d, before=%d after=%d", 4096*8, st.BudgetBytes(), after.BudgetBytes())
+	}
 }

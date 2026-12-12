@@ -18,7 +18,7 @@ func (s *State) registerFunc(tbl *Table, name string, intr uint8, fn func(*State
 		return nil
 	}
 	val := s.allocStaticNative(&NativeFunc{Name: name, Fn: fn, Intrinsic: intr})
-	str1, err := s.intern.Intern(name)
+	str1, err := s.Intern(name)
 	if err != nil {
 		s.memExceeded = true
 		return nil
@@ -145,7 +145,11 @@ func (s *State) toStringValue(v Value) (string, error) {
 		return s.FormatValue(v), nil
 	}
 	if mt := s.getMetatableOf(v); mt != nil {
-		str2, err := s.intern.Intern("__name")
+		mark := s.PinTempMark()
+		s.PinTemp(v)
+		s.PinTemp(TableValue(mt))
+		str2, err := s.Intern("__name")
+		s.UnpinTemp(mark)
 		if err != nil {
 			return "", err
 		}
@@ -165,7 +169,7 @@ func nativeAssert(s *State, args []Value) ([]Value, error) {
 	}
 	if args[0].IsFalsy() {
 		if len(args) == 1 {
-			str3, err := s.intern.Intern("assertion failed!")
+			str3, err := s.Intern("assertion failed!")
 			if err != nil {
 				return nil, err
 			}
@@ -283,7 +287,7 @@ func nativeType(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'type' (value expected)")
 	}
-	str4, err := s.intern.Intern(args[0].TypeName())
+	str4, err := s.Intern(args[0].TypeName())
 	if err != nil {
 		return nil, err
 	}
@@ -466,7 +470,7 @@ func nativeSetMetatable(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #2 to 'setmetatable' (nil or table expected, got %s)", got)
 	}
 	t := s.asTable(args[0])
-	str5, err := s.intern.Intern("__metatable")
+	str5, err := s.Intern("__metatable")
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +499,7 @@ func nativeGetMetatable(s *State, args []Value) ([]Value, error) {
 	if mt == nil {
 		return []Value{NilValue()}, nil
 	}
-	str6, err := s.intern.Intern("__metatable")
+	str6, err := s.Intern("__metatable")
 	if err != nil {
 		return nil, err
 	}
@@ -952,14 +956,14 @@ func nativeMathType(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #1 to 'math.type'")
 	}
 	if args[0].IsInt() {
-		str7, err := s.intern.Intern("integer")
+		str7, err := s.Intern("integer")
 		if err != nil {
 			return nil, err
 		}
 		return []Value{StringValue(str7)}, nil
 	}
 	if args[0].IsFloat() {
-		str8, err := s.intern.Intern("float")
+		str8, err := s.Intern("float")
 		if err != nil {
 			return nil, err
 		}
@@ -1152,10 +1156,6 @@ func nativeTableCreate(s *State, args []Value) ([]Value, error) {
 	if nrec > maxHashSize || nseq > maxArrSize {
 		return nil, fmt.Errorf("table overflow")
 	}
-	checkBytes := s.tableCreateCheckBytes(nseq, nrec)
-	if err := s.checkMem(checkBytes); err != nil {
-		return nil, err
-	}
 	t, err := s.NewTable(int(nseq), int(nrec))
 	if err != nil {
 		return nil, err
@@ -1163,7 +1163,6 @@ func nativeTableCreate(s *State, args []Value) ([]Value, error) {
 	if t == nil {
 		return nil, s.memError()
 	}
-	s.accountTableCreateDebt(checkBytes)
 	return []Value{TableValue(t)}, nil
 }
 
@@ -1741,14 +1740,14 @@ func nativeTableMove(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeTablePack(s *State, args []Value) ([]Value, error) {
-	if err := s.checkPreallocMem(tablePreallocBytes(int64(len(args)), 1)); err != nil {
-		return nil, err
-	}
 	cancelFn := s.nativeCancelFunc()
 	t, err := s.NewTable(len(args), 1)
 	if err != nil {
 		return nil, err
 	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(TableValue(t))
 	for i, a := range args {
 		if cancelFn != nil && ((i+1)&1023) == 0 {
 			if err := cancelFn(); err != nil {
@@ -1760,7 +1759,7 @@ func nativeTablePack(s *State, args []Value) ([]Value, error) {
 			return nil, err
 		}
 	}
-	str9, err := s.intern.Intern("n")
+	str9, err := s.Intern("n")
 	if err != nil {
 		return nil, err
 	}
@@ -2609,7 +2608,7 @@ func nativeStringSub(s *State, args []Value) ([]Value, error) {
 		j = n
 	}
 	if i > j {
-		str10, err := s.intern.Intern("")
+		str10, err := s.Intern("")
 		if err != nil {
 			return nil, err
 		}
@@ -2678,7 +2677,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	if n <= 0 {
-		str11, err := s.intern.Intern("")
+		str11, err := s.Intern("")
 		if err != nil {
 			return nil, err
 		}
@@ -2688,7 +2687,7 @@ func nativeStringRep(s *State, args []Value) ([]Value, error) {
 	l := int64(len(str))
 	ls := int64(len(sep))
 	if l == 0 && ls == 0 {
-		str12, err := s.intern.Intern("")
+		str12, err := s.Intern("")
 		if err != nil {
 			return nil, err
 		}

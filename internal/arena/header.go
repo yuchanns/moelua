@@ -82,6 +82,11 @@ const (
 	AgeShift uint8 = 4
 	AgeMask  uint8 = 0x7 << AgeShift
 
+	// MarkGrayAgain marks an object whose grayAgain worklist entry overflowed under a
+	// tight memory limit so atomic() / generational passes can scan for it without
+	// allocating Go-side worklist memory (bit 7 of GCHeader.Mark).
+	MarkGrayAgain uint8 = 1 << 7
+
 	AgeNew      uint8 = 0 // created in current cycle (G_NEW)
 	AgeSurvival uint8 = 1 // created in previous cycle (G_SURVIVAL)
 	AgeOld0     uint8 = 2 // marked old by forward barrier in this cycle (G_OLD0)
@@ -96,7 +101,7 @@ const (
 type GCHeader struct {
 	Next  ObjRef // intrusive allgc / finobj / tobefnz list link
 	Kind  uint8  // caller-defined object kind tag
-	Mark  uint8  // color bits (bits 0..3) + generational age (bits 4..6)
+	Mark  uint8  // color bits (bits 0..3) + generational age (bits 4..6) + grayAgain overflow (bit 7)
 	Class uint8  // size class index (0..NumClasses-1) or LargeClass
 	Flags uint8  // per-kind flags
 }
@@ -128,16 +133,25 @@ func (h *GCHeader) SetFinalized() { h.Mark |= MarkFinalized }
 // ClearFinalized clears FINALIZEDBIT on this object.
 func (h *GCHeader) ClearFinalized() { h.Mark &^= MarkFinalized }
 
-// SetGray transitions the object to gray while preserving FINALIZEDBIT and age.
+// IsGrayAgain reports whether the object is queued via the grayAgain overflow bit.
+func (h *GCHeader) IsGrayAgain() bool { return h.Mark&MarkGrayAgain != 0 }
+
+// SetGrayAgain sets the grayAgain overflow bit on this object.
+func (h *GCHeader) SetGrayAgain() { h.Mark |= MarkGrayAgain }
+
+// ClearGrayAgain clears the grayAgain overflow bit on this object.
+func (h *GCHeader) ClearGrayAgain() { h.Mark &^= MarkGrayAgain }
+
+// SetGray transitions the object to gray while preserving FINALIZEDBIT, age, and grayAgain bit.
 func (h *GCHeader) SetGray() { h.Mark &^= MarkColorMask }
 
-// SetBlack transitions the object to black while preserving FINALIZEDBIT and age.
+// SetBlack transitions the object to black while preserving FINALIZEDBIT, age, and grayAgain bit.
 func (h *GCHeader) SetBlack() { h.Mark = (h.Mark &^ MarkColorMask) | MarkBlack }
 
 // SetWhite transitions the object to the specified white bit (MarkWhite0 or MarkWhite1)
-// while preserving FINALIZEDBIT and age.
+// while preserving FINALIZEDBIT and age and clearing any stale grayAgain overflow bit.
 func (h *GCHeader) SetWhite(white uint8) {
-	h.Mark = (h.Mark &^ MarkColorMask) | (white & MarkWhiteBits)
+	h.Mark = (h.Mark &^ (MarkColorMask | MarkGrayAgain)) | (white & MarkWhiteBits)
 }
 
 // Age returns the generational age (AgeNew..AgeTouched2).

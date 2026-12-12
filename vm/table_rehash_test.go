@@ -508,7 +508,10 @@ func BenchmarkTableDenseAppendInt(b *testing.B) {
 		b.Fatal(err)
 	}
 	clVal := vm.ClosureValue(cl)
-	ref := s.Ref(clVal)
+	ref, err := s.Ref(clVal)
+	if err != nil {
+		b.Fatal(err)
+	}
 	defer s.Unref(ref)
 	b.ResetTimer()
 	for b.Loop() {
@@ -535,7 +538,10 @@ func BenchmarkTableDenseAppendGeneric(b *testing.B) {
 		b.Fatal(err)
 	}
 	clVal := vm.ClosureValue(cl)
-	ref := s.Ref(clVal)
+	ref, err := s.Ref(clVal)
+	if err != nil {
+		b.Fatal(err)
+	}
 	defer s.Unref(ref)
 	b.ResetTimer()
 	for b.Loop() {
@@ -563,7 +569,10 @@ func BenchmarkTableSlidingWindow(b *testing.B) {
 		b.Fatal(err)
 	}
 	clVal := vm.ClosureValue(cl)
-	ref := s.Ref(clVal)
+	ref, err := s.Ref(clVal)
+	if err != nil {
+		b.Fatal(err)
+	}
 	defer s.Unref(ref)
 	b.ResetTimer()
 	for b.Loop() {

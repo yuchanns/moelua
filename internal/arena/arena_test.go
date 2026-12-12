@@ -1043,3 +1043,222 @@ func TestArenaAllocBoundsNoArtificial1GiBCap(t *testing.T) {
 		t.Fatalf("Alloc(>limit) = %v, want ErrOutOfMemory", err)
 	}
 }
+
+func TestArenaMetaBytesAndNextAllocMetaDelta(t *testing.T) {
+	a := arena.New()
+	defer a.Close()
+
+	// Empty arena starts with non-negative metadata bytes.
+	if got := a.MetaBytes(); got < 0 {
+		t.Fatalf("initial MetaBytes = %d, want >= 0", got)
+	}
+
+	// Single small allocation: MetaBytes delta must match NextAllocMetaDelta exactly.
+	before := a.MetaBytes()
+	wantDelta := a.NextAllocMetaDelta(64)
+	ref, err := a.Alloc(64)
+	if err != nil {
+		t.Fatalf("Alloc(64): %v", err)
+	}
+	after := a.MetaBytes()
+	if gotDelta := after - before; gotDelta != wantDelta {
+		t.Fatalf("small Alloc(64) MetaBytes delta = %d, want NextAllocMetaDelta = %d (before=%d after=%d)",
+			gotDelta, wantDelta, before, after)
+	}
+
+	// Second allocation in the same slab page should have zero metadata delta.
+	before2 := a.MetaBytes()
+	wantDelta2 := a.NextAllocMetaDelta(64)
+	ref2, err := a.Alloc(64)
+	if err != nil {
+		t.Fatalf("second Alloc(64): %v", err)
+	}
+	if gotDelta2 := a.MetaBytes() - before2; gotDelta2 != wantDelta2 {
+		t.Fatalf("second Alloc(64) MetaBytes delta = %d, want %d", gotDelta2, wantDelta2)
+	}
+
+	// Large allocation: MetaBytes delta must match NextAllocMetaDelta exactly.
+	beforeLarge := a.MetaBytes()
+	wantLargeDelta := a.NextAllocMetaDelta(arena.MaxSmallSize + 128)
+	lref, err := a.Alloc(arena.MaxSmallSize + 128)
+	if err != nil {
+		t.Fatalf("large Alloc: %v", err)
+	}
+	if gotLargeDelta := a.MetaBytes() - beforeLarge; gotLargeDelta != wantLargeDelta {
+		t.Fatalf("large Alloc MetaBytes delta = %d, want %d", gotLargeDelta, wantLargeDelta)
+	}
+
+	// Batch delta across mixed small + large sizes.
+	beforeBatch := a.MetaBytes()
+	sizes := []int{32, 256, arena.MaxSmallSize + 64}
+	wantBatchDelta := a.NextBatchMetaDelta(sizes...)
+	refs := make([]arena.ObjRef, 0, len(sizes))
+	for _, sz := range sizes {
+		r, err := a.Alloc(sz)
+		if err != nil {
+			t.Fatalf("batch Alloc(%d): %v", sz, err)
+		}
+		refs = append(refs, r)
+	}
+	if gotBatchDelta := a.MetaBytes() - beforeBatch; gotBatchDelta != wantBatchDelta {
+		t.Fatalf("batch MetaBytes delta = %d, want %d", gotBatchDelta, wantBatchDelta)
+	}
+
+	// Freeing everything + Close must bring MetaBytes to 0.
+	a.Free(ref)
+	a.Free(ref2)
+	a.Free(lref)
+	for _, r := range refs {
+		a.Free(r)
+	}
+	a.Close()
+	if got := a.MetaBytes(); got != 0 {
+		t.Fatalf("MetaBytes after Close = %d, want 0", got)
+	}
+}
+
+func TestArenaNextBatchMetaDeltaFragmentedPages(t *testing.T) {
+	a := arena.New()
+	defer a.Close()
+
+	// Fill 3 pages of 64-byte slots: 32 + 64 + 128 = 224 slots.
+	refs := make([]arena.ObjRef, 224)
+	for i := range refs {
+		r, err := a.Alloc(64)
+		if err != nil {
+			t.Fatalf("Alloc #%d: %v", i, err)
+		}
+		refs[i] = r
+	}
+	// Free 1 slot on page 0 and 1 slot on page 1 so the classAvail chain has 2 pages
+	// with 1 free slot each (total 2 free slots across 2 fragmented pages).
+	a.Free(refs[0])
+	a.Free(refs[40])
+
+	// Allocating 2 slots of 64B must reuse the 2 fragmented slots across the chain
+	// without allocating a new page, so NextBatchMetaDelta(64, 64) must be 0.
+	before := a.MetaBytes()
+	wantDelta := a.NextBatchMetaDelta(64, 64)
+	if wantDelta != 0 {
+		t.Fatalf("NextBatchMetaDelta(64, 64) with 2 fragmented free slots = %d, want 0", wantDelta)
+	}
+	r1, err := a.Alloc(64)
+	if err != nil {
+		t.Fatalf("Alloc r1: %v", err)
+	}
+	r2, err := a.Alloc(64)
+	if err != nil {
+		t.Fatalf("Alloc r2: %v", err)
+	}
+	if gotDelta := a.MetaBytes() - before; gotDelta != wantDelta {
+		t.Fatalf("actual MetaBytes delta = %d, want %d", gotDelta, wantDelta)
+	}
+	a.Free(r1)
+	a.Free(r2)
+
+	// Re-verify after TrimIdle on an empty arena: small-only batch must NOT charge largeSpans init.
+	for i := range refs {
+		if i == 0 || i == 40 {
+			continue
+		}
+		a.Free(refs[i])
+	}
+	a.TrimIdle()
+	beforeSmall := a.MetaBytes()
+	wantSmallDelta := a.NextBatchMetaDelta(64, 64)
+	s1, err := a.Alloc(64)
+	if err != nil {
+		t.Fatalf("post-TrimIdle Alloc(64) #1: %v", err)
+	}
+	s2, err := a.Alloc(64)
+	if err != nil {
+		t.Fatalf("post-TrimIdle Alloc(64) #2: %v", err)
+	}
+	if gotSmallDelta := a.MetaBytes() - beforeSmall; gotSmallDelta != wantSmallDelta {
+		t.Fatalf("post-TrimIdle small batch MetaBytes delta = %d, want %d", gotSmallDelta, wantSmallDelta)
+	}
+	a.Free(s1)
+	a.Free(s2)
+
+	// Large-only batch on a fresh arena must NOT charge pages init.
+	fresh := arena.New()
+	defer fresh.Close()
+	beforeFreshLarge := fresh.MetaBytes()
+	wantFreshLargeDelta := fresh.NextBatchMetaDelta(arena.MaxSmallSize + 64)
+	lr, err := fresh.Alloc(arena.MaxSmallSize + 64)
+	if err != nil {
+		t.Fatalf("fresh large Alloc: %v", err)
+	}
+	if gotFreshLargeDelta := fresh.MetaBytes() - beforeFreshLarge; gotFreshLargeDelta != wantFreshLargeDelta {
+		t.Fatalf("fresh large MetaBytes delta = %d, want %d", gotFreshLargeDelta, wantFreshLargeDelta)
+	}
+	fresh.Free(lr)
+}
+
+func TestGoRefsNextAllocMetaDeltaAndClose(t *testing.T) {
+	g := arena.NewGoRefs()
+
+	handles := make([]arena.GoHandle, 0, 80)
+	for i := range 80 {
+		before := g.MetaBytes()
+		want := g.NextAllocMetaDelta()
+		h := g.Alloc(i)
+		after := g.MetaBytes()
+		if got := after - before; got != want {
+			t.Fatalf("GoRefs.Alloc #%d MetaBytes delta = %d, want NextAllocMetaDelta = %d (before=%d after=%d)",
+				i, got, want, before, after)
+		}
+		handles = append(handles, h)
+	}
+
+	// Free one handle and re-alloc: must reuse free slot with 0 delta.
+	g.Free(handles[10])
+	if want := g.NextAllocMetaDelta(); want != 0 {
+		t.Fatalf("GoRefs.NextAllocMetaDelta with free slot = %d, want 0", want)
+	}
+	beforeReuse := g.MetaBytes()
+	_ = g.Alloc("reuse")
+	if got := g.MetaBytes() - beforeReuse; got != 0 {
+		t.Fatalf("GoRefs.Alloc reuse delta = %d, want 0", got)
+	}
+
+	// Close must drop all backing slices and zero MetaBytes and LiveCount.
+	g.Close()
+	if g.MetaBytes() != 0 || g.LiveCount() != 0 {
+		t.Fatalf("after GoRefs.Close: MetaBytes=%d LiveCount=%d, want 0/0", g.MetaBytes(), g.LiveCount())
+	}
+}
+
+func BenchmarkArenaNextAllocMetaDeltaFragmented(b *testing.B) {
+	a := arena.New()
+	defer a.Close()
+
+	// Create 1,000 partially occupied 4 KiB pages (unrelated size class).
+	// Each 64 KiB page holds 16 x 4 KiB slots; allocate 16,000 slots and free 1 per page.
+	refs := make([]arena.ObjRef, 16000)
+	for i := range refs {
+		r, err := a.Alloc(4096)
+		if err != nil {
+			b.Fatal(err)
+		}
+		refs[i] = r
+	}
+	for i := 0; i < len(refs); i += 16 {
+		a.Free(refs[i])
+	}
+	// Seed one 128-byte page so the 128-byte class has an available slot.
+	r128, err := a.Alloc(128)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer a.Free(r128)
+
+	b.ResetTimer()
+	var sink int64
+	for b.Loop() {
+		sink += a.NextAllocMetaDelta(128)
+	}
+	if sink != 0 {
+		b.Fatalf("expected 0 delta with free 128B slot, got %d", sink)
+	}
+}

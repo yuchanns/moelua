@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"unsafe"
 )
 
 // GCState identifies the current phase of the incremental Lua 5.5.1 GC state machine
@@ -35,10 +36,10 @@ const (
 type WeakKind uint8
 
 const (
-	WeakNone WeakKind = iota
-	WeakKeys          // ephemeron ('k')
-	WeakValues        // weak values ('v')
-	WeakAll           // weak keys and values ('kv')
+	WeakNone   WeakKind = iota
+	WeakKeys            // ephemeron ('k')
+	WeakValues          // weak values ('v')
+	WeakAll             // weak keys and values ('kv')
 )
 
 // Lua 5.5.1 GC parameter indices (matching LUA_GCP*).
@@ -177,6 +178,12 @@ type Callbacks struct {
 
 	// CancelCheck optionally polls cooperative execution controls during long GC work.
 	CancelCheck func() error
+
+	// CanGrowMeta optionally reports whether growing GC worklist backing slices by
+	// delta bytes is permitted under the VM's memory limit. When it returns false,
+	// the collector falls back to zero-allocation mark-bit overflow scanning instead
+	// of growing worklist slices.
+	CanGrowMeta func(delta int64) bool
 }
 
 // Collector implements PUC-Rio Lua 5.5.1's per-State incremental tri-color mark-sweep
@@ -222,6 +229,14 @@ type Collector struct {
 	ephemeron      []ObjRef
 	ephemeronClear []ObjRef
 
+	// Zero-allocation overflow fallback when growing gray / grayAgain would exceed
+	// the VM's memory limit during incremental GC steps.
+	grayOverflow      bool
+	grayOverflowDirty bool
+	grayOverflowList  uint8
+	grayOverflowCur   ObjRef
+	grayAgainOverflow bool
+
 	// Pacing and generational promotion accounting (exact lgc.c semantics).
 	gcMarked     int64
 	gcMajorMinor int64
@@ -253,6 +268,36 @@ func NewCollector(a *Arena, cb Callbacks) *Collector {
 			CodeGCParam(200),  // stepmul
 			CodeGCParam(9600), // stepsize
 		},
+	}
+}
+
+// MetaBytes returns the Go-side backing slice memory held by GC worklists.
+func (c *Collector) MetaBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	n := cap(c.gray) + cap(c.grayAgain) + cap(c.weak) + cap(c.allWeak) + cap(c.ephemeron) + cap(c.ephemeronClear)
+	return int64(n) * int64(unsafe.Sizeof(ObjRef(0)))
+}
+
+func (c *Collector) trimIdleWorklists() {
+	if len(c.gray) == 0 {
+		c.gray = nil
+	}
+	if len(c.grayAgain) == 0 {
+		c.grayAgain = nil
+	}
+	if len(c.weak) == 0 {
+		c.weak = nil
+	}
+	if len(c.allWeak) == 0 {
+		c.allWeak = nil
+	}
+	if len(c.ephemeron) == 0 {
+		c.ephemeron = nil
+	}
+	if len(c.ephemeronClear) == 0 {
+		c.ephemeronClear = nil
 	}
 }
 
@@ -330,6 +375,7 @@ func (c *Collector) RestoreSnapshot(snap CollectorSnapshot) {
 	c.sweepList = sweepListNone
 	c.sweepPrev = NullRef
 	c.clearGrayLists()
+	c.trimIdleWorklists()
 	c.gcMarked = c.arena.AllocBytes()
 	c.gcMajorMinor = c.gcMarked
 	c.setPause()
@@ -470,7 +516,54 @@ func (c *Collector) reallyMarkObject(ref ObjRef) {
 		return
 	}
 	hdr.SetGray()
-	c.gray = append(c.gray, ref)
+	c.pushGray(ref)
+}
+
+func (c *Collector) canGrowWorklist(curCap int) (int, bool) {
+	newCap := max(curCap*2, 8)
+	if c.cb.CanGrowMeta != nil {
+		delta := int64(newCap-curCap) * int64(unsafe.Sizeof(ObjRef(0)))
+		if !c.cb.CanGrowMeta(delta) {
+			return 0, false
+		}
+	}
+	return newCap, true
+}
+
+func (c *Collector) pushGray(ref ObjRef) {
+	if len(c.gray) < cap(c.gray) {
+		c.gray = append(c.gray, ref)
+		return
+	}
+	if newCap, ok := c.canGrowWorklist(cap(c.gray)); ok {
+		grown := make([]ObjRef, len(c.gray)+1, newCap)
+		copy(grown, c.gray)
+		grown[len(c.gray)] = ref
+		c.gray = grown
+		return
+	}
+	if !c.grayOverflow {
+		c.grayOverflow = true
+		c.grayOverflowList = 0
+		c.grayOverflowCur = c.allgc
+	}
+	c.grayOverflowDirty = true
+}
+
+func (c *Collector) pushGrayAgain(ref ObjRef) {
+	if len(c.grayAgain) < cap(c.grayAgain) {
+		c.grayAgain = append(c.grayAgain, ref)
+		return
+	}
+	if newCap, ok := c.canGrowWorklist(cap(c.grayAgain)); ok {
+		grown := make([]ObjRef, len(c.grayAgain)+1, newCap)
+		copy(grown, c.grayAgain)
+		grown[len(c.grayAgain)] = ref
+		c.grayAgain = grown
+		return
+	}
+	c.arena.Header(ref).SetGrayAgain()
+	c.grayAgainOverflow = true
 }
 
 // GenLink maintains generational grayAgain linkage for touched old objects
@@ -486,7 +579,7 @@ func (c *Collector) GenLink(ref ObjRef) {
 	switch hdr.Age() {
 	case AgeTouched1:
 		hdr.SetGray()
-		c.grayAgain = append(c.grayAgain, ref)
+		c.pushGrayAgain(ref)
 	case AgeTouched2:
 		hdr.SetAge(AgeOld)
 	}
@@ -503,7 +596,7 @@ func (c *Collector) MarkGrayAgain(ref ObjRef) {
 		return
 	}
 	hdr.SetGray()
-	c.grayAgain = append(c.grayAgain, ref)
+	c.pushGrayAgain(ref)
 }
 
 // MarkWeakValues links a weak-value table to the appropriate list after traversing its keys
@@ -590,7 +683,7 @@ func (c *Collector) BarrierBack(tbl ObjRef) {
 		hdr.SetGray()
 	} else {
 		hdr.SetGray()
-		c.grayAgain = append(c.grayAgain, tbl)
+		c.pushGrayAgain(tbl)
 	}
 	if hdr.IsOld() {
 		hdr.SetAge(AgeTouched1)
@@ -632,6 +725,10 @@ func (c *Collector) RegisterFinalizer(ref ObjRef) {
 		// Advance sweep past ref before unlinking it so incremental sweep stays anchored.
 		c.sweepPrev = prev
 	}
+	if c.grayOverflow && c.grayOverflowCur == ref {
+		c.grayOverflowCur = hdr.Next
+		c.grayOverflowDirty = true
+	}
 	if prev == NullRef {
 		c.allgc = hdr.Next
 	} else {
@@ -672,6 +769,25 @@ func (c *Collector) clearGrayLists() {
 	c.allWeak = c.allWeak[:0]
 	c.ephemeron = c.ephemeron[:0]
 	c.ephemeronClear = c.ephemeronClear[:0]
+	c.grayOverflow = false
+	c.grayOverflowDirty = false
+	c.grayOverflowList = 0
+	c.grayOverflowCur = NullRef
+	c.grayAgainOverflow = false
+}
+
+func (c *Collector) clearAtomicWorklists() {
+	c.gray = nil
+	c.grayAgain = nil
+	c.weak = nil
+	c.allWeak = nil
+	c.ephemeron = nil
+	c.ephemeronClear = nil
+	c.grayOverflow = false
+	c.grayOverflowDirty = false
+	c.grayOverflowList = 0
+	c.grayOverflowCur = NullRef
+	c.grayAgainOverflow = false
 }
 
 func (c *Collector) restartCollection() {
@@ -683,13 +799,7 @@ func (c *Collector) restartCollection() {
 	c.markBeingFnz()
 }
 
-func (c *Collector) propagateOne() int64 {
-	n := len(c.gray)
-	if n == 0 {
-		return 0
-	}
-	ref := c.gray[n-1]
-	c.gray = c.gray[:n-1]
+func (c *Collector) traverseGrayObj(ref ObjRef) int64 {
 	hdr := c.arena.Header(ref)
 	hdr.SetBlack()
 	var work int64 = 1
@@ -702,7 +812,7 @@ func (c *Collector) propagateOne() int64 {
 		// Traverse was interrupted before visiting all outgoing references;
 		// requeue ref as gray so resuming GC completes its traversal.
 		hdr.SetGray()
-		c.gray = append(c.gray, ref)
+		c.pushGray(ref)
 		return work
 	}
 	if hdr.IsBlack() {
@@ -711,8 +821,67 @@ func (c *Collector) propagateOne() int64 {
 	return work
 }
 
+func (c *Collector) overflowListHead(idx uint8) ObjRef {
+	switch idx {
+	case 0:
+		return c.allgc
+	case 1:
+		return c.finobj
+	case 2:
+		return c.tobefnz
+	case 3:
+		return c.fixedgc
+	default:
+		return NullRef
+	}
+}
+
+func (c *Collector) propagateOverflowOne() int64 {
+	const maxScanPerStep = 64
+	var scanned int64
+	for scanned < maxScanPerStep {
+		for c.grayOverflowCur == NullRef {
+			c.grayOverflowList++
+			if c.grayOverflowList > 3 {
+				if c.grayOverflowDirty {
+					c.grayOverflowDirty = false
+					c.grayOverflowList = 0
+					c.grayOverflowCur = c.allgc
+					if scanned > 0 {
+						return scanned
+					}
+					return 1
+				}
+				c.grayOverflow = false
+				return max(scanned, 1)
+			}
+			c.grayOverflowCur = c.overflowListHead(c.grayOverflowList)
+		}
+		cur := c.grayOverflowCur
+		hdr := c.arena.Header(cur)
+		c.grayOverflowCur = hdr.Next
+		scanned++
+		if hdr.IsGray() && !hdr.IsGrayAgain() && (c.cb.IsOpenUpval == nil || !c.cb.IsOpenUpval(cur)) {
+			return scanned + c.traverseGrayObj(cur)
+		}
+	}
+	return scanned
+}
+
+func (c *Collector) propagateOne() int64 {
+	if n := len(c.gray); n > 0 {
+		ref := c.gray[n-1]
+		c.gray = c.gray[:n-1]
+		return c.traverseGrayObj(ref)
+	}
+	if c.grayOverflow {
+		return c.propagateOverflowOne()
+	}
+	return 0
+}
+
 func (c *Collector) propagateAll() {
-	for len(c.gray) > 0 && c.cancelErr == nil {
+	for (len(c.gray) > 0 || c.grayOverflow) && c.cancelErr == nil {
 		c.propagateOne()
 	}
 }
@@ -819,7 +988,7 @@ func (c *Collector) abortAtomic(savedGrayAgain []ObjRef) {
 		for _, ref := range list {
 			c.arena.Header(ref).SetGray()
 			if !slices.Contains(c.grayAgain, ref) {
-				c.grayAgain = append(c.grayAgain, ref)
+				c.pushGrayAgain(ref)
 			}
 		}
 	}
@@ -828,10 +997,10 @@ func (c *Collector) abortAtomic(savedGrayAgain []ObjRef) {
 	requeue(c.ephemeron)
 	requeue(c.ephemeronClear)
 	requeue(c.allWeak)
-	c.weak = c.weak[:0]
-	c.ephemeron = c.ephemeron[:0]
-	c.ephemeronClear = c.ephemeronClear[:0]
-	c.allWeak = c.allWeak[:0]
+	c.weak = nil
+	c.ephemeron = nil
+	c.ephemeronClear = nil
+	c.allWeak = nil
 	c.state = GCSPropagate
 }
 
@@ -854,8 +1023,43 @@ func (c *Collector) atomic() {
 	}
 
 	// Re-traverse grayAgain objects (tables hit by BarrierBack, active threads, etc.).
-	c.gray = append(c.gray, savedGrayAgain...)
+	for _, ref := range savedGrayAgain {
+		c.traverseGrayObj(ref)
+		if c.cancelErr != nil {
+			c.abortAtomic(savedGrayAgain)
+			return
+		}
+	}
 	c.propagateAll()
+	if c.cancelErr != nil {
+		c.abortAtomic(savedGrayAgain)
+		return
+	}
+	if c.grayAgainOverflow {
+		c.grayAgainOverflow = false
+		for listIdx := uint8(0); listIdx <= 3; listIdx++ {
+			for cur := c.overflowListHead(listIdx); cur != NullRef; cur = c.arena.Header(cur).Next {
+				hdr := c.arena.Header(cur)
+				if !hdr.IsGrayAgain() {
+					continue
+				}
+				hdr.ClearGrayAgain()
+				c.traverseGrayObj(cur)
+				if c.cancelErr != nil {
+					hdr.SetGrayAgain()
+					c.grayAgainOverflow = true
+					c.abortAtomic(savedGrayAgain)
+					return
+				}
+				c.propagateAll()
+				if c.cancelErr != nil {
+					c.grayAgainOverflow = true
+					c.abortAtomic(savedGrayAgain)
+					return
+				}
+			}
+		}
+	}
 
 	if c.cancelErr != nil {
 		c.abortAtomic(savedGrayAgain)
@@ -1161,7 +1365,7 @@ func (c *Collector) sweep2Old(head *ObjRef) {
 		hdr.SetAge(AgeOld)
 		if c.cb.IsThread != nil && c.cb.IsThread(cur) {
 			hdr.SetGray()
-			c.grayAgain = append(c.grayAgain, cur)
+			c.pushGrayAgain(cur)
 		} else if c.cb.IsOpenUpval != nil && c.cb.IsOpenUpval(cur) {
 			hdr.SetGray()
 		} else {
@@ -1226,43 +1430,70 @@ func (c *Collector) nextOf(head ObjRef, prev ObjRef) ObjRef {
 	return c.arena.Header(prev).Next
 }
 
-func (c *Collector) correctGrayList(src []ObjRef, dst []ObjRef) []ObjRef {
-	for _, ref := range src {
-		hdr := c.arena.Header(ref)
-		if hdr.IsWhite() {
-			continue
-		}
-		switch {
-		case hdr.Age() == AgeTouched1:
-			hdr.SetBlack()
-			hdr.SetAge(AgeTouched2)
-			dst = append(dst, ref)
-		case c.cb.IsThread != nil && c.cb.IsThread(ref):
-			hdr.SetGray()
-			dst = append(dst, ref)
-		default:
-			if hdr.Age() == AgeTouched2 {
-				hdr.SetAge(AgeOld)
-			}
-			hdr.SetBlack()
-		}
+func (c *Collector) correctGrayOne(ref ObjRef) bool {
+	hdr := c.arena.Header(ref)
+	if hdr.IsWhite() {
+		return false
 	}
-	return dst
+	switch {
+	case hdr.Age() == AgeTouched1:
+		hdr.SetBlack()
+		hdr.SetAge(AgeTouched2)
+		return true
+	case c.cb.IsThread != nil && c.cb.IsThread(ref):
+		hdr.SetGray()
+		return true
+	default:
+		if hdr.Age() == AgeTouched2 {
+			hdr.SetAge(AgeOld)
+		}
+		hdr.SetBlack()
+		return false
+	}
 }
 
 func (c *Collector) correctGrayLists() {
-	// Compact grayAgain, weak, allWeak, ephemeron, and ephemeronClear into grayAgain.
-	dst := make([]ObjRef, 0, len(c.grayAgain))
-	dst = c.correctGrayList(c.grayAgain, dst)
-	dst = c.correctGrayList(c.weak, dst)
-	dst = c.correctGrayList(c.allWeak, dst)
-	dst = c.correctGrayList(c.ephemeron, dst)
-	dst = c.correctGrayList(c.ephemeronClear, dst)
-	c.grayAgain = dst
-	c.weak = c.weak[:0]
-	c.allWeak = c.allWeak[:0]
-	c.ephemeron = c.ephemeron[:0]
-	c.ephemeronClear = c.ephemeronClear[:0]
+	// Compact grayAgain, weak, allWeak, ephemeron, and ephemeronClear into grayAgain
+	// without growing beyond memory budget.
+	prevGrayAgain := c.grayAgain
+	prevWeak := c.weak
+	prevAllWeak := c.allWeak
+	prevEph := c.ephemeron
+	prevEphClr := c.ephemeronClear
+	c.weak = nil
+	c.allWeak = nil
+	c.ephemeron = nil
+	c.ephemeronClear = nil
+	c.grayAgain = c.grayAgain[:0]
+	process := func(src []ObjRef) {
+		for _, ref := range src {
+			if c.correctGrayOne(ref) {
+				c.pushGrayAgain(ref)
+			}
+		}
+	}
+	process(prevGrayAgain)
+	process(prevWeak)
+	process(prevAllWeak)
+	process(prevEph)
+	process(prevEphClr)
+	if c.grayAgainOverflow {
+		anyLeft := false
+		for listIdx := uint8(0); listIdx <= 3; listIdx++ {
+			for cur := c.overflowListHead(listIdx); cur != NullRef; cur = c.arena.Header(cur).Next {
+				hdr := c.arena.Header(cur)
+				if !hdr.IsGrayAgain() {
+					continue
+				}
+				if !c.correctGrayOne(cur) {
+					hdr.ClearGrayAgain()
+				} else {
+					anyLeft = true
+				}
+			}
+		}
+		c.grayAgainOverflow = anyLeft
+	}
 }
 
 func (c *Collector) markOld(from, to ObjRef) {
@@ -1415,7 +1646,7 @@ func (c *Collector) singleStep(fast bool) int64 {
 		c.state = GCSPropagate
 		res = 1
 	case GCSPropagate:
-		if fast || len(c.gray) == 0 {
+		if fast || (len(c.gray) == 0 && !c.grayOverflow) {
 			c.state = GCSEnterAtomic
 			res = 1
 		} else {
@@ -1429,6 +1660,7 @@ func (c *Collector) singleStep(fast bool) int64 {
 		if c.checkMajorMinor() {
 			res = stepRes2Minor
 		} else {
+			c.clearAtomicWorklists()
 			c.enterSweep()
 			res = stepResAtomic
 		}
@@ -1462,6 +1694,7 @@ func (c *Collector) singleStep(fast bool) int64 {
 			res = cwuFin
 		} else {
 			c.state = GCSPause
+			c.trimIdleWorklists()
 			res = stepRes2Pause
 		}
 	}

@@ -257,7 +257,10 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewNative: %v", err)
 		}
-		pin := s.Ref(fn)
+		pin, err := s.Ref(fn)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Unref(pin)
 
 		// Tight limit: allocating 1024 * 8 = 8192 bytes for upvalIDsRef must fail with OOM.
@@ -282,7 +285,10 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewUserdata: %v", err)
 		}
-		pin := s.Ref(udVal)
+		pin, err := s.Ref(udVal)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Unref(pin)
 		ud := s.asUserdata(udVal)
 

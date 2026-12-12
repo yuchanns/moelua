@@ -1,6 +1,9 @@
 package arena
 
-import "slices"
+import (
+	"slices"
+	"unsafe"
+)
 
 // GoHandle is a generation-tagged 64-bit handle stored inside noscan Arena objects
 // to reference Go heap values (userdata payloads, Go native callbacks, open file handles)
@@ -74,6 +77,12 @@ func (g *GoRefs) Alloc(v any) GoHandle {
 		slot.live = true
 		g.liveCount++
 		return makeGoHandle(idx, slot.gen)
+	}
+	if len(g.slots) == cap(g.slots) {
+		newCap := max(cap(g.slots)*2, 16)
+		grown := make([]goRefSlot, len(g.slots), newCap)
+		copy(grown, g.slots)
+		g.slots = grown
 	}
 	idx = uint32(len(g.slots))
 	g.slots = append(g.slots, goRefSlot{
@@ -158,6 +167,30 @@ func (g *GoRefs) Free(h GoHandle) bool {
 	return true
 }
 
+// MetaBytes returns the Go-side backing slice memory owned by this GoRefs table.
+func (g *GoRefs) MetaBytes() int64 {
+	if g == nil {
+		return 0
+	}
+	return int64(cap(g.slots)) * int64(unsafe.Sizeof(goRefSlot{}))
+}
+
+// NextAllocMetaDelta returns the exact MetaBytes increase that would result from
+// one Alloc call right now (without mutating GoRefs state).
+func (g *GoRefs) NextAllocMetaDelta() int64 {
+	if g == nil {
+		return 0
+	}
+	if len(g.slots) == 0 {
+		return 16 * int64(unsafe.Sizeof(goRefSlot{}))
+	}
+	if g.freeHead != 0 || len(g.slots) < cap(g.slots) {
+		return 0
+	}
+	newCap := max(cap(g.slots)*2, 16)
+	return int64(newCap-cap(g.slots)) * int64(unsafe.Sizeof(goRefSlot{}))
+}
+
 // LiveCount returns the number of currently pinned Go handles.
 func (g *GoRefs) LiveCount() int {
 	if g == nil {
@@ -195,9 +228,9 @@ func (g *GoRefs) CloneWith(cloneVal func(any) any) *GoRefs {
 	}
 }
 
-// ClearAll releases every pinned Go value immediately (used on State.Close),
-// advancing generations on all previously allocated slots so old handles remain invalid
-// if the GoRefs instance is ever queried again.
+// ClearAll releases every pinned Go value immediately while retaining the backing slot
+// slice, advancing generations on all previously allocated slots so old handles remain
+// invalid if the GoRefs instance is ever queried again.
 func (g *GoRefs) ClearAll() {
 	if g == nil || len(g.slots) <= 1 {
 		return
@@ -214,5 +247,17 @@ func (g *GoRefs) ClearAll() {
 		slot.nextFree = g.freeHead
 		g.freeHead = uint32(i)
 	}
+	g.liveCount = 0
+}
+
+// Close releases all pinned Go values and drops the backing slot slice immediately
+// so MetaBytes returns 0 after State.Close().
+func (g *GoRefs) Close() {
+	if g == nil {
+		return
+	}
+	clear(g.slots)
+	g.slots = nil
+	g.freeHead = 0
 	g.liveCount = 0
 }

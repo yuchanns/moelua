@@ -34,6 +34,9 @@ func (s *State) initCollector() {
 		RunFinalizer:      s.gcRunFinalizer,
 		CheckSizes:        s.gcCheckSizes,
 		CancelCheck:       s.gcCancelCheck,
+		CanGrowMeta: func(delta int64) bool {
+			return s.memLimit <= 0 || !s.wouldExceedMem(delta)
+		},
 	})
 	s.intern.arena = s.arena
 	s.intern.collector = s.collector
@@ -78,8 +81,6 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		var total int64
 		if t.arrRef != arena.NullRef {
 			total += int64(a.SlotSize(t.arrRef))
-		} else if t.arrHint > 0 {
-			total += int64(t.arrHint) * 8
 		}
 		if t.slotsRef != arena.NullRef {
 			total += int64(a.SlotSize(t.slotsRef))
@@ -212,8 +213,15 @@ func (s *State) gcMarkRoots(c *arena.Collector) {
 	if s.curRef != arena.NullRef && s.curRef != s.mainThreadRef {
 		c.MarkObject(s.curRef)
 	}
-	for _, v := range s.pinnedRefs {
-		s.markValue(c, v)
+	for i := int32(0); i < s.pinnedUsedInline; i++ {
+		if s.pinnedInline[i].active {
+			s.markValue(c, s.pinnedInline[i].val)
+		}
+	}
+	for i := range s.pinnedOverflow {
+		if s.pinnedOverflow[i].active {
+			s.markValue(c, s.pinnedOverflow[i].val)
+		}
 	}
 	for _, ref := range s.tempRoots {
 		if ref != arena.NullRef {
@@ -751,68 +759,64 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 				th.syncCloseCap = 0
 			}
 		} else if !c.IsEmergency() && !th.inErrHandler {
-				if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 && th.yieldValsCap > 16 {
-					a.Free(th.yieldValsRef)
-					th.yieldValsRef = arena.NullRef
-					th.yieldValsCap = 0
+			if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 && th.yieldValsCap > 16 {
+				a.Free(th.yieldValsRef)
+				th.yieldValsRef = arena.NullRef
+				th.yieldValsCap = 0
+			}
+			keepEnd := max(lim, maxFrameEnd, th.top)
+			if th.self == s.curRef && s.gcSavedTop > keepEnd {
+				keepEnd = s.gcSavedTop
+			}
+			if maxOpenUpvalIdx+1 > keepEnd {
+				keepEnd = maxOpenUpvalIdx + 1
+			}
+			if tbc := th.tbcSlice(a); len(tbc) > 0 && int(tbc[len(tbc)-1])+1 > keepEnd {
+				keepEnd = int(tbc[len(tbc)-1]) + 1
+			}
+			needed := max(keepEnd+stackSlack, 128)
+			if th.nativeArgsDepth == 0 && th.stackLen > needed*3 && th.stackLen > 512 {
+				newLen := max(keepEnd*2+stackSlack, 128)
+				if newLen < needed {
+					newLen = needed
 				}
-				keepEnd := max(lim, maxFrameEnd, th.top)
-				if th.self == s.curRef && s.gcSavedTop > keepEnd {
-					keepEnd = s.gcSavedTop
-				}
-				if maxOpenUpvalIdx+1 > keepEnd {
-					keepEnd = maxOpenUpvalIdx + 1
-				}
-				if tbc := th.tbcSlice(a); len(tbc) > 0 && int(tbc[len(tbc)-1])+1 > keepEnd {
-					keepEnd = int(tbc[len(tbc)-1]) + 1
-				}
-				needed := max(keepEnd+stackSlack, 128)
-				if th.stackLen > needed*3 && th.stackLen > 512 {
-					newLen := max(keepEnd*2+stackSlack, 128)
-					if newLen < needed {
-						newLen = needed
-					}
-					if newLen < th.stackLen {
-						if sref, err := a.Alloc(newLen * int(unsafe.Sizeof(Value{}))); err == nil {
-							shrunk := arena.SliceFast[Value](a, sref, 0, newLen)
-							copyLen := min(keepEnd, len(stack))
-							copy(shrunk, stack[:copyLen])
-							fillNil(shrunk[copyLen:])
-							oldRef, oldLen := th.stackRef, th.stackLen
-							th.stackRef = sref
-							th.stackLen = newLen
-							if th.highStack > newLen {
-								th.highStack = newLen
-							}
-							th.stackGen++
-							if th.nativeArgsDepth == 0 {
-								a.Free(oldRef)
-							} else {
-								s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
-							}
+				if newLen < th.stackLen {
+					if sref, err := a.Alloc(newLen * int(unsafe.Sizeof(Value{}))); err == nil {
+						shrunk := arena.SliceFast[Value](a, sref, 0, newLen)
+						copyLen := min(keepEnd, len(stack))
+						copy(shrunk, stack[:copyLen])
+						fillNil(shrunk[copyLen:])
+						oldRef := th.stackRef
+						th.stackRef = sref
+						th.stackLen = newLen
+						if th.highStack > newLen {
+							th.highStack = newLen
 						}
+						th.stackGen++
+						a.Free(oldRef)
 					}
 				}
-				minFrames := max(defaultFrameCap, 16)
-				inuseFrames := max(th.nframe, 1)
-				if th.framesRef != arena.NullRef && th.framesCap > max(inuseFrames*3, minFrames*2) {
-					newCap := max(inuseFrames*2, minFrames)
-					if newCap < th.framesCap {
-						if fref, err := a.AllocZeroed(newCap * int(unsafe.Sizeof(callFrame{}))); err == nil {
-							shrunk := arena.SliceFast[callFrame](a, fref, 0, newCap)
-							copy(shrunk, frames[:th.nframe])
-							oldFRef := th.framesRef
-							th.framesRef = fref
-							th.framesCap = newCap
-							if th.highFrames > newCap {
-								th.highFrames = newCap
-							}
-							a.Free(oldFRef)
+			}
+			minFrames := max(defaultFrameCap, 16)
+			inuseFrames := max(th.nframe, 1)
+			if th.framesRef != arena.NullRef && th.framesCap > max(inuseFrames*3, minFrames*2) {
+				newCap := max(inuseFrames*2, minFrames)
+				if newCap < th.framesCap {
+					if fref, err := a.AllocZeroed(newCap * int(unsafe.Sizeof(callFrame{}))); err == nil {
+						shrunk := arena.SliceFast[callFrame](a, fref, 0, newCap)
+						copy(shrunk, frames[:th.nframe])
+						oldFRef := th.framesRef
+						th.framesRef = fref
+						th.framesCap = newCap
+						if th.highFrames > newCap {
+							th.highFrames = newCap
 						}
+						a.Free(oldFRef)
 					}
 				}
 			}
 		}
+	}
 	return int64(1 + th.nframe + lim)
 }
 
@@ -1135,10 +1139,10 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 			if lf, ok := s.goRefs.GetAs[*luaFile](u.dataRef); ok && lf != nil && !lf.closed {
 				if !lf.isStd {
 					if freed := lf.memBytes(); freed > 0 {
-						s.subExtraMem(freed)
+						s.releaseExtra(freed)
 					}
 				} else if lf.w != nil {
-					s.subExtraMem(int64(lf.w.Size()))
+					s.releaseExtra(int64(lf.w.Size()))
 				}
 			}
 			s.goRefs.Free(u.dataRef)
@@ -1202,7 +1206,7 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		}
 		if int(ap.protoIdx) > 0 && int(ap.protoIdx) < len(s.protos) {
 			if bp := s.protos[ap.protoIdx]; bp != nil {
-				s.subExtraMem(bp.goBytes)
+				s.releaseExtra(bp.goBytes)
 				s.protos[ap.protoIdx] = nil
 				if s.jit != nil {
 					s.jit.invalidateProto(ap.protoIdx)
@@ -1286,17 +1290,6 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 	}
 }
 
-func (s *State) subExtraMem(delta int64) {
-	if delta <= 0 {
-		return
-	}
-	if s.extraMemBytes > delta {
-		s.extraMemBytes -= delta
-	} else {
-		s.extraMemBytes = 0
-	}
-}
-
 // gcNeedsCheck reports whether an automatic GC step is due at the next safepoint.
 func (s *State) gcNeedsCheck() bool {
 	return s.collector != nil && s.collector.NeedsStep()
@@ -1351,22 +1344,69 @@ func (s *State) registerWeakCandidate(t, mt *Table) {
 }
 
 // Ref pins a Lua Value so Lua's Arena GC keeps it reachable from the Go host (like luaL_ref).
-func (s *State) Ref(v Value) int {
-	if s.pinnedRefs == nil {
-		s.pinnedRefs = make(map[int]Value)
+// Returns an error without modifying existing handles, the free-list, or overflow capacity
+// if growing overflow pin storage would exceed the State's memory limit.
+func (s *State) Ref(v Value) (int, error) {
+	if id := s.pinnedFreeHead; id > 0 {
+		var slot *pinnedSlot
+		if int(id) <= len(s.pinnedInline) {
+			slot = &s.pinnedInline[id-1]
+		} else {
+			slot = &s.pinnedOverflow[int(id)-1-len(s.pinnedInline)]
+		}
+		s.pinnedFreeHead = slot.nextFree
+		slot.val = v
+		slot.nextFree = 0
+		slot.active = true
+		s.pinnedActive++
+		return int(id), nil
 	}
-	if s.nextRefID <= 0 {
-		s.nextRefID = 1
+	if idx := s.pinnedUsedInline; idx < int32(len(s.pinnedInline)) {
+		s.pinnedUsedInline = idx + 1
+		slot := &s.pinnedInline[idx]
+		slot.val = v
+		slot.nextFree = 0
+		slot.active = true
+		s.pinnedActive++
+		return int(idx + 1), nil
 	}
-	id := s.nextRefID
-	s.nextRefID++
-	s.pinnedRefs[id] = v
-	return id
+	return s.refOverflow(v)
+}
+
+//go:noinline
+func (s *State) refOverflow(v Value) (int, error) {
+	if s.memLimit > 0 && len(s.pinnedOverflow) == cap(s.pinnedOverflow) {
+		delta := nextSliceMetaDelta(len(s.pinnedOverflow), cap(s.pinnedOverflow), unsafe.Sizeof(pinnedSlot{}))
+		if err := s.checkMemWithRoots(delta, v, NilValue(), NilValue()); err != nil {
+			return 0, err
+		}
+	}
+	s.pinnedOverflow = appendExact(s.pinnedOverflow, pinnedSlot{val: v, active: true})
+	s.pinnedActive++
+	return len(s.pinnedInline) + len(s.pinnedOverflow), nil
 }
 
 // Unref releases a host-pinned reference.
 func (s *State) Unref(id int) {
-	delete(s.pinnedRefs, id)
+	if id <= 0 {
+		return
+	}
+	var slot *pinnedSlot
+	if id <= int(s.pinnedUsedInline) {
+		slot = &s.pinnedInline[id-1]
+	} else if ovIdx := id - 1 - len(s.pinnedInline); ovIdx >= 0 && ovIdx < len(s.pinnedOverflow) {
+		slot = &s.pinnedOverflow[ovIdx]
+	} else {
+		return
+	}
+	if !slot.active {
+		return
+	}
+	slot.active = false
+	slot.val = NilValue()
+	slot.nextFree = s.pinnedFreeHead
+	s.pinnedFreeHead = int32(id)
+	s.pinnedActive--
 }
 
 // PinTempMark returns the current depth of the transient GC root stack.
@@ -1389,17 +1429,31 @@ func (s *State) PinTemp(v Value) {
 	if s.tempRoots == nil {
 		s.tempRoots = s.tempRootsBuf[:0]
 	}
-	s.tempRoots = append(s.tempRoots, ref)
+	s.tempRoots = appendExact(s.tempRoots, ref)
 }
 
 // UnpinTemp restores the transient GC root stack to mark.
+// When the slice has spilled onto the heap, restore the inline tempRootsBuf if mark
+// fits within it, or shrink back to the exact power-of-2 capacity for mark so nested
+// inner spills do not retain excess capacity in MetaBytes after unwinding.
 func (s *State) UnpinTemp(mark int) {
 	if mark < 0 || mark >= len(s.tempRoots) {
 		return
 	}
-	if mark == 0 && cap(s.tempRoots) > 64 {
-		s.tempRoots = s.tempRootsBuf[:0]
-		return
+	if cap(s.tempRoots) > len(s.tempRootsBuf) {
+		if mark <= len(s.tempRootsBuf) {
+			if mark > 0 {
+				copy(s.tempRootsBuf[:mark], s.tempRoots[:mark])
+			}
+			s.tempRoots = s.tempRootsBuf[:mark]
+			return
+		}
+		if needCap := nextSliceCap(len(s.tempRootsBuf), mark); cap(s.tempRoots) > needCap {
+			shrunk := make([]arena.ObjRef, mark, needCap)
+			copy(shrunk, s.tempRoots[:mark])
+			s.tempRoots = shrunk
+			return
+		}
 	}
 	s.tempRoots = s.tempRoots[:mark]
 }
@@ -1433,6 +1487,11 @@ func (s *State) collectEmergency() {
 	if err := s.collector.CancelErr(); err != nil && s.abortErr == nil {
 		s.abortErr = err
 	}
+	if s.abortErr == nil && s.ctx != nil {
+		if cerr := s.ctx.Err(); cerr != nil {
+			s.abortErr = cerr
+		}
+	}
 }
 
 // Close closes the State: closes remaining mainThread <close> variables, runs ALL remaining
@@ -1457,20 +1516,33 @@ func (s *State) Close() {
 	if !wasInFin {
 		s.closeJIT()
 		s.natives = nativeRegistry{}
-		s.pinnedRefs = nil
+		s.pinnedInline = [8]pinnedSlot{}
+		s.pinnedOverflow = nil
+		s.pinnedFreeHead = 0
+		s.pinnedUsedInline = 0
+		s.pinnedActive = 0
 		s.tempRoots = nil
 		s.hashedTables = nil
 		s.twups = nil
 		s.deferredStackFrees = nil
 		s.protos = nil
 		s.freeProtoIDs = nil
+		s.openFiles = nil
+		s.immUpvalTokens = nil
+		s.immUpvalTokensPeak = 0
+		s.immUpvalTokenSliceBytes = 0
+		s.shapes = shapeRegistry{}
 		if s.goRefs != nil {
-			s.goRefs.ClearAll()
+			s.goRefs.Close()
+			s.goRefs = nil
 		}
 		s.intern.Close()
 		if s.arena != nil {
 			s.arena.Close()
 		}
+		s.extraMemBytes = 0
+		s.tempBytes = 0
+		s.reservedMemBytes = 0
 		s.collector = nil
 	}
 }
@@ -1519,7 +1591,8 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		if inFin {
 			return []Value{NilValue()}, nil
 		}
-		kb := float64(s.MemoryUsage()) / 1024.0
+		st := s.MemoryStats()
+		kb := float64(st.ArenaBytes+st.ExtraBytes+st.TempBytes+st.ReservedBytes) / 1024.0
 		return []Value{FloatValue(kb)}, nil
 	case "step":
 		var stepBytes int64
@@ -1564,7 +1637,7 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			prev = "generational"
 		}
 		s.collector.SetMode(arena.ModeIncremental)
-		str1, err := s.intern.Intern(prev)
+		str1, err := s.Intern(prev)
 		if err != nil {
 			return nil, err
 		}
@@ -1578,7 +1651,7 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			prev = "generational"
 		}
 		s.collector.SetMode(arena.ModeGenMinor)
-		str2, err := s.intern.Intern(prev)
+		str2, err := s.Intern(prev)
 		if err != nil {
 			return nil, err
 		}

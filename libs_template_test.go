@@ -630,7 +630,9 @@ func TestNewTemplateErrorPaths(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			_ = s.Pin(pinnedTable.Value())
+			if _, err := s.Pin(pinnedTable.Value()); err != nil {
+				return err
+			}
 			return nil
 		}, WithLibs(LibSafe))
 		if err == nil || !strings.Contains(err.Error(), "pinned") {
@@ -1114,13 +1116,24 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 
 		s := tmpl.NewState()
 		defer s.Close()
-		if usage := s.MemoryUsage(); usage < bigSeq*8 {
-			t.Fatalf("cloned State MemoryUsage = %d, want >= %d (preserved arrHint reservation)", usage, bigSeq*8)
+		st := s.MemoryStats()
+		if st.ReservedBytes > 0 {
+			if st.ActualBytes() >= bigSeq*8 {
+				t.Fatalf("cloned State ActualBytes = %d, want < %d when arrHint is deferred", st.ActualBytes(), bigSeq*8)
+			}
+			if st.ReservedBytes < bigSeq*8 {
+				t.Fatalf("cloned State ReservedBytes = %d, want >= %d (preserved arrHint reservation)", st.ReservedBytes, bigSeq*8)
+			}
+			if st.BudgetBytes() < bigSeq*8 {
+				t.Fatalf("cloned State BudgetBytes = %d, want >= %d (preserved arrHint reservation)", st.BudgetBytes(), bigSeq*8)
+			}
+		} else if st.ActualBytes() < bigSeq*16 {
+			t.Fatalf("cloned State ActualBytes = %d, want >= %d in faithful eager mode", st.ActualBytes(), bigSeq*16)
 		}
 		// Setting a limit below the reserved 8 MiB must reject materializing big[1] = 1.
 		s.SetMemoryLimit(64 << 10)
 		if _, err := s.DoString(`big[1] = 1`); err == nil {
-			t.Fatalf("expected memory limit error when materializing big[1] above cap, got nil (usage=%d)", s.MemoryUsage())
+			t.Fatalf("expected memory limit error when materializing big[1] above cap, got nil (usage=%d budget=%d)", s.MemoryUsage(), s.BudgetUsage())
 		}
 	})
 }

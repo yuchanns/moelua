@@ -663,7 +663,10 @@ func TestNumericConcatRespectsMemLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clRef := s.Ref(cl)
+	clRef, err := s.Ref(cl)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Unref(clRef)
 	s.SetMemoryLimit(1 << 30)
 	s.CollectFull()

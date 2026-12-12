@@ -100,11 +100,8 @@ func (sh *Shape) buildIndexLazy(s *State) {
 		sz <<= 1
 	}
 	byteLen := sz * int(unsafe.Sizeof(shapeIndexEntry{}))
-	if s.memLimit > 0 {
-		_, slotBytes := arena.SizeClassFor(byteLen)
-		if s.MemoryUsage()+int64(slotBytes) > s.memLimit {
-			return
-		}
+	if s.memLimit > 0 && s.wouldExceedMem(s.arenaAllocCost(byteLen)) {
+		return
 	}
 	idxRef, err := s.arena.Alloc(byteLen)
 	if err != nil {
@@ -246,12 +243,14 @@ type metaTransKey struct {
 }
 
 type shapeRegistry struct {
-	nextID      uint64
-	rootRef     arena.ObjRef
-	metaRoots   map[metaRootKey]arena.ObjRef
-	metaTrans   map[metaTransKey]arena.ObjRef
-	transShapes []arena.ObjRef // shapes with >= 1 transition; pruned in GC PreSweep
-	proxyShapes []arena.ObjRef // canonical __index-proxy shapes; cleared on poison or GC PreSweep
+	nextID        uint64
+	rootRef       arena.ObjRef
+	metaRoots     map[metaRootKey]arena.ObjRef
+	metaRootsPeak int
+	metaTrans     map[metaTransKey]arena.ObjRef
+	metaTransPeak int
+	transShapes   []arena.ObjRef // shapes with >= 1 transition; pruned in GC PreSweep
+	proxyShapes   []arena.ObjRef // canonical __index-proxy shapes; cleared on poison or GC PreSweep
 }
 
 func (sr *shapeRegistry) init(s *State) {
@@ -271,7 +270,7 @@ func (sr *shapeRegistry) init(s *State) {
 func (sr *shapeRegistry) trackTrans(sh *Shape) {
 	if !sh.isTracked() {
 		sh.markTracked()
-		sr.transShapes = append(sr.transShapes, sh.self)
+		sr.transShapes = appendExact(sr.transShapes, sh.self)
 	}
 }
 
@@ -283,10 +282,18 @@ func (sr *shapeRegistry) pruneDead(a *arena.Arena, c *arena.Collector) {
 			delete(sr.metaRoots, k)
 		}
 	}
+	if len(sr.metaRoots) == 0 {
+		sr.metaRoots = nil
+		sr.metaRootsPeak = 0
+	}
 	for k, shRef := range sr.metaTrans {
 		if c.IsWhite(k.shapeRef) || (k.metaRef != arena.NullRef && c.IsWhite(k.metaRef)) || c.IsWhite(shRef) {
 			delete(sr.metaTrans, k)
 		}
+	}
+	if len(sr.metaTrans) == 0 {
+		sr.metaTrans = nil
+		sr.metaTransPeak = 0
 	}
 	kept := 0
 	for _, shRef := range sr.transShapes {
@@ -356,10 +363,18 @@ func (sr *shapeRegistry) pruneDead(a *arena.Arena, c *arena.Collector) {
 // when any wrapper metatable proxying protoRef is mutated in place.
 func (sr *shapeRegistry) poisonProxyProto(a *arena.Arena, protoRef arena.ObjRef) {
 	delete(sr.metaRoots, metaRootKey{metaRef: protoRef, metaProxy: true})
+	if len(sr.metaRoots) == 0 {
+		sr.metaRoots = nil
+		sr.metaRootsPeak = 0
+	}
 	for k := range sr.metaTrans {
 		if k.metaProxy && k.metaRef == protoRef {
 			delete(sr.metaTrans, k)
 		}
+	}
+	if len(sr.metaTrans) == 0 {
+		sr.metaTrans = nil
+		sr.metaTransPeak = 0
 	}
 	kept := 0
 	for _, shRef := range sr.proxyShapes {
@@ -391,7 +406,7 @@ func (sr *shapeRegistry) allocShape(s *State, parentRef, metaRef arena.ObjRef, p
 	sh.slot = slot
 	sh.length = length
 	if proxyFlags&shapeFlagMetaProxy != 0 && proxyFlags&shapeFlagMetaProxyPoisoned == 0 && metaRef != arena.NullRef {
-		sr.proxyShapes = append(sr.proxyShapes, ref)
+		sr.proxyShapes = appendExact(sr.proxyShapes, ref)
 	}
 	return sh, nil
 }
@@ -401,13 +416,18 @@ func (sr *shapeRegistry) Root(s *State, metaRef arena.ObjRef, metaProxy bool, ro
 		return arena.AsSmall[Shape](s.arena, sr.rootRef)
 	}
 	rk := metaRootKey{metaRef: metaRef, metaProxy: metaProxy}
-	if sr.metaRoots == nil {
-		sr.metaRoots = make(map[metaRootKey]arena.ObjRef, 16)
-	} else if shRef, ok := sr.metaRoots[rk]; ok {
-		return arena.AsSmall[Shape](s.arena, shRef)
+	if sr.metaRoots != nil {
+		if shRef, ok := sr.metaRoots[rk]; ok {
+			return arena.AsSmall[Shape](s.arena, shRef)
+		}
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMemWithRoots(128, rootObj, metaRoot, NilValue()); err != nil {
+		est := s.arenaAllocCost(int(unsafe.Sizeof(Shape{}))) +
+			nextMapMetaDelta(len(sr.metaRoots), sr.metaRootsPeak, unsafe.Sizeof(metaRootKey{}), unsafe.Sizeof(arena.ObjRef(0)))
+		if metaProxy {
+			est += nextSliceMetaDelta(len(sr.proxyShapes), cap(sr.proxyShapes), unsafe.Sizeof(arena.ObjRef(0)))
+		}
+		if err := s.checkMemWithRoots(est, rootObj, metaRoot, NilValue()); err != nil {
 			s.memExceeded = true
 			return nil
 		}
@@ -421,7 +441,13 @@ func (sr *shapeRegistry) Root(s *State, metaRef arena.ObjRef, metaProxy bool, ro
 		s.memExceeded = true
 		return nil
 	}
+	if sr.metaRoots == nil {
+		sr.metaRoots = make(map[metaRootKey]arena.ObjRef)
+	}
 	sr.metaRoots[rk] = sh.self
+	if len(sr.metaRoots) > sr.metaRootsPeak {
+		sr.metaRootsPeak = len(sr.metaRoots)
+	}
 	return sh
 }
 
@@ -453,17 +479,23 @@ func (sr *shapeRegistry) Transition(s *State, shRef arena.ObjRef, k *LuaString, 
 		}
 	}
 	if s.memLimit > 0 {
-		est := arenaAllocSize(int64(unsafe.Sizeof(Shape{})))
+		est := s.arenaAllocCost(int(unsafe.Sizeof(Shape{})))
 		if n >= 4 && int(sh.transLen) >= int(sh.transCap) && int(sh.transCap) < maxShapeTransCap {
 			newCap := min(max(int(sh.transCap)*2, 8), maxShapeTransCap)
-			_, newSlot := arena.SizeClassFor(newCap * int(unsafe.Sizeof(shapeTrans{})))
-			var oldSlot int
+			newCost := s.arenaAllocCost(newCap * int(unsafe.Sizeof(shapeTrans{})))
+			var oldSlot int64
 			if sh.transRef != arena.NullRef {
-				oldSlot = s.arena.SlotSize(sh.transRef)
+				oldSlot = int64(s.arena.SlotSize(sh.transRef))
 			}
-			if newSlot > oldSlot {
-				est += int64(newSlot - oldSlot)
+			if newCost > oldSlot {
+				est += newCost - oldSlot
 			}
+		}
+		if !sh.isTracked() {
+			est += nextSliceMetaDelta(len(sr.transShapes), cap(sr.transShapes), unsafe.Sizeof(arena.ObjRef(0)))
+		}
+		if sh.isMetaProxy() && !sh.isMetaProxyPoisoned() && sh.metaRef != arena.NullRef {
+			est += nextSliceMetaDelta(len(sr.proxyShapes), cap(sr.proxyShapes), unsafe.Sizeof(arena.ObjRef(0)))
 		}
 		if err := s.checkMemWithRoots(est, r1, StringValue(k), r2); err != nil {
 			return nil, err
@@ -487,12 +519,12 @@ func (sr *shapeRegistry) Transition(s *State, shRef arena.ObjRef, k *LuaString, 
 			newCap := min(max(int(sh.transCap)*2, 8), maxShapeTransCap)
 			byteLen := newCap * int(unsafe.Sizeof(shapeTrans{}))
 			if s.memLimit > 0 {
-				_, newSlot := arena.SizeClassFor(byteLen)
-				var oldSlot int
+				newCost := s.arenaAllocCost(byteLen)
+				var oldSlot int64
 				if sh.transRef != arena.NullRef {
-					oldSlot = s.arena.SlotSize(sh.transRef)
+					oldSlot = int64(s.arena.SlotSize(sh.transRef))
 				}
-				if newSlot > oldSlot && s.MemoryUsage()+int64(newSlot-oldSlot) > s.memLimit {
+				if newCost > oldSlot && s.wouldExceedMem(newCost-oldSlot) {
 					return child, nil // child shape is still valid even without caching transition
 				}
 			}
@@ -546,8 +578,6 @@ func (sr *shapeRegistry) WithMeta(s *State, shRef, metaRef arena.ObjRef, metaPro
 		if cached, ok := sr.metaTrans[key]; ok {
 			return cached, true
 		}
-	} else {
-		sr.metaTrans = make(map[metaTransKey]arena.ObjRef, 16)
 	}
 	cur := sr.Root(s, metaRef, metaProxy, rootObj, metaRoot)
 	if cur == nil {
@@ -568,7 +598,18 @@ func (sr *shapeRegistry) WithMeta(s *State, shRef, metaRef arena.ObjRef, metaPro
 		}
 		curRef = next.self
 	}
+	if s.memLimit > 0 {
+		if delta := nextMapMetaDelta(len(sr.metaTrans), sr.metaTransPeak, unsafe.Sizeof(metaTransKey{}), unsafe.Sizeof(arena.ObjRef(0))); delta > 0 && s.wouldExceedMem(delta) {
+			return curRef, true
+		}
+	}
+	if sr.metaTrans == nil {
+		sr.metaTrans = make(map[metaTransKey]arena.ObjRef)
+	}
 	sr.metaTrans[key] = curRef
+	if len(sr.metaTrans) > sr.metaTransPeak {
+		sr.metaTransPeak = len(sr.metaTrans)
+	}
 	return curRef, true
 }
 
@@ -576,11 +617,11 @@ func (sr *shapeRegistry) WithMeta(s *State, shRef, metaRef arena.ObjRef, metaPro
 type icKind uint8
 
 const (
-	icEmpty icKind = iota
-	icOwnSlot      // receiver.shape.id == shapeID => receiver.slots[slot]
-	icProtoVal     // receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => ic.val
-	icAddSlot      // SETFIELD transition: receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => targetShapeRef
-	icEnvSlot      // GETTABUP on dict table: holderRef == t.self && holder.hash.dictGen == epoch => holder.nodes[slot].val
+	icEmpty    icKind = iota
+	icOwnSlot         // receiver.shape.id == shapeID => receiver.slots[slot]
+	icProtoVal        // receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => ic.val
+	icAddSlot         // SETFIELD transition: receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => targetShapeRef
+	icEnvSlot         // GETTABUP on dict table: holderRef == t.self && holder.hash.dictGen == epoch => holder.nodes[slot].val
 )
 
 // polyEntry is a 40-byte noscan slot in a lazily-allocated 4-way polymorphic IC in State.arena.
@@ -835,11 +876,8 @@ func (ic *ICEntry) polySavePrimary(s *State) {
 	a := s.arena
 	if ic.polyRef == arena.NullRef {
 		byteLen := 4 * int(unsafe.Sizeof(polyEntry{}))
-		if s.memLimit > 0 {
-			_, slotBytes := arena.SizeClassFor(byteLen)
-			if s.MemoryUsage()+int64(slotBytes) > s.memLimit {
-				return
-			}
+		if s.memLimit > 0 && s.wouldExceedMem(s.arenaAllocCost(byteLen)) {
+			return
 		}
 		ref, err := a.AllocZeroed(byteLen)
 		if err != nil {

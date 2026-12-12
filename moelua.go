@@ -440,12 +440,39 @@ func (s *State) SetMemoryLimit(bytes int64) {
 	}
 }
 
-// MemoryUsage returns the current VM-accounted memory usage in bytes.
+// MemoryStats is a structured snapshot of VM-accounted memory usage and reservations.
+type MemoryStats = vm.MemoryStats
+
+// MemoryUsage returns the current VM-accounted actual memory usage in bytes.
 func (s *State) MemoryUsage() int64 {
 	if !s.ready() {
 		return 0
 	}
 	return s.vm.MemoryUsage()
+}
+
+// MemoryStats returns a structured breakdown of the VM's actual and reserved memory in bytes.
+func (s *State) MemoryStats() MemoryStats {
+	if !s.ready() {
+		return MemoryStats{}
+	}
+	return s.vm.MemoryStats()
+}
+
+// ReservedMemory returns unmaterialized capacity reservations (such as deferred table hints) in bytes.
+func (s *State) ReservedMemory() int64 {
+	if !s.ready() {
+		return 0
+	}
+	return s.vm.ReservedMemory()
+}
+
+// BudgetUsage returns the total memory charged against SetMemoryLimit (actual + reserved) in bytes.
+func (s *State) BudgetUsage() int64 {
+	if !s.ready() {
+		return 0
+	}
+	return s.vm.BudgetUsage()
 }
 
 // SetContext attaches or clears the cancellation context for subsequent execution.
@@ -929,15 +956,29 @@ type Handle struct {
 }
 
 // Pin anchors v as a live GC root in s until Release is called.
-func (s *State) Pin(v Value) *Handle {
+// Returns ErrStateClosed if s is closed, or a memory error if growing overflow
+// pin storage would exceed the State's memory limit.
+func (s *State) Pin(v Value) (h *Handle, err error) {
+	var local Handle
+	if err = pinInto(s, &local, v); err == nil {
+		h = &local
+	}
+	return
+}
+
+//go:noinline
+func pinInto(s *State, h *Handle, v Value) error {
 	if !s.ready() {
-		return nil
+		return ErrStateClosed
 	}
-	return &Handle{
-		state: s,
-		id:    s.vm.Ref(v),
-		val:   v,
+	id, err := s.vm.Ref(v)
+	if err != nil {
+		return err
 	}
+	h.state = s
+	h.id = id
+	h.val = v
+	return nil
 }
 
 // Value returns the anchored Lua Value (or Nil if already released or state closed).
@@ -951,9 +992,13 @@ func (h *Handle) Value() Value {
 // Release unpins the reference so the Lua value may be collected when otherwise unreachable.
 // Calling Release multiple times is safe and idempotent.
 func (h *Handle) Release() {
-	if h == nil || h.id == 0 {
-		return
+	if h != nil && h.id != 0 {
+		releaseHandle(h)
 	}
+}
+
+//go:noinline
+func releaseHandle(h *Handle) {
 	if h.state.ready() {
 		h.state.vm.Unref(h.id)
 	}
@@ -1496,10 +1541,11 @@ func (th *Thread) Close() error {
 
 // SetHostHook installs or clears a Go-level debug hook on the currently executing thread
 // (analogous to PUC-Rio lua_sethook). Passing fn == nil or mask == 0 (with count <= 0)
-// disables hooks on that thread.
-func (s *State) SetHostHook(fn HostHookFunc, mask HookMask, count int) {
+// disables hooks on that thread. Returns ErrStateClosed if s is closed, or a memory error
+// if installing the hook would exceed the State's memory limit.
+func (s *State) SetHostHook(fn HostHookFunc, mask HookMask, count int) error {
 	if !s.ready() {
-		return
+		return ErrStateClosed
 	}
 	var rawFn vm.HostHookFunc
 	if fn != nil {
@@ -1507,14 +1553,16 @@ func (s *State) SetHostHook(fn HostHookFunc, mask HookMask, count int) {
 			return fn(wrapVMState(raw), event, line)
 		}
 	}
-	_ = s.vm.SetHostHook(nil, rawFn, mask, count)
+	return s.vm.SetHostHook(nil, rawFn, mask, count)
 }
 
 // SetHostHook installs or clears a Go-level debug hook on th (analogous to PUC-Rio lua_sethook).
-// Passing fn == nil or mask == 0 (with count <= 0) disables hooks on th.
-func (th *Thread) SetHostHook(fn HostHookFunc, mask HookMask, count int) {
+// Passing fn == nil or mask == 0 (with count <= 0) disables hooks on th. Returns ErrStateClosed
+// if th or its State is closed, or a memory error if installing the hook would exceed the
+// State's memory limit.
+func (th *Thread) SetHostHook(fn HostHookFunc, mask HookMask, count int) error {
 	if !th.ready() {
-		return
+		return ErrStateClosed
 	}
 	var rawFn vm.HostHookFunc
 	if fn != nil {
@@ -1522,7 +1570,7 @@ func (th *Thread) SetHostHook(fn HostHookFunc, mask HookMask, count int) {
 			return fn(wrapVMState(raw), event, line)
 		}
 	}
-	_ = th.state.vm.SetHostHook(th.raw, rawFn, mask, count)
+	return th.state.vm.SetHostHook(th.raw, rawFn, mask, count)
 }
 
 // FormatValue formats any Lua Value owned by s as a Go string (matching tostring without metamethods).

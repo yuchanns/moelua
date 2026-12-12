@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/internal/arena"
@@ -57,22 +58,23 @@ type Template struct {
 	gcSnap           arena.CollectorSnapshot
 
 	// Snapshot metadata copied into each cloned State (all ObjRefs remain identical!).
-	mainThreadRef arena.ObjRef
-	registryRef   arena.ObjRef
-	stringMetaRef arena.ObjRef
-	fileMetaRef   arena.ObjRef
-	pkgRef        arena.ObjRef
-	stdinRef      arena.ObjRef
-	stdoutRef     arena.ObjRef
-	stderrRef     arena.ObjRef
-	defaultInput  Value
-	defaultOutput Value
-	typeMetaRefs  [9]arena.ObjRef
-	openedLibs    LibMask
-	pkgAllowOS    bool
-	fsSearchers   int
-	protoEpoch    uint64
-	extraMemBytes int64
+	mainThreadRef    arena.ObjRef
+	registryRef      arena.ObjRef
+	stringMetaRef    arena.ObjRef
+	fileMetaRef      arena.ObjRef
+	pkgRef           arena.ObjRef
+	stdinRef         arena.ObjRef
+	stdoutRef        arena.ObjRef
+	stderrRef        arena.ObjRef
+	defaultInput     Value
+	defaultOutput    Value
+	typeMetaRefs     [9]arena.ObjRef
+	openedLibs       LibMask
+	pkgAllowOS       bool
+	fsSearchers      int
+	protoEpoch       uint64
+	extraMemBytes    int64
+	reservedMemBytes int64
 
 	protos       []*tmplProtoDesc
 	freeProtoIDs []uint32
@@ -167,13 +169,13 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			return nil, err
 		}
 		b.compactOpenFiles()
-		if len(b.openFiles) > 0 {
+		if n := len(b.openFiles); n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s); close files before finalizing template", len(b.openFiles))
+			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s); close files before finalizing template", n)
 		}
-		if len(b.pinnedRefs) > 0 || len(b.tempRoots) > 0 {
+		if n := b.pinnedActive + len(b.tempRoots); n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s); release pins before finalizing template", len(b.pinnedRefs)+len(b.tempRoots))
+			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s); release pins before finalizing template", n)
 		}
 		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle) {
 			b.Close()
@@ -188,13 +190,13 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		b.collector.SetMode(arena.ModeIncremental)
 		b.CollectFull()
 		b.compactOpenFiles()
-		if len(b.openFiles) > 0 {
+		if n := len(b.openFiles); n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s) after GC", len(b.openFiles))
+			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s) after GC", n)
 		}
-		if len(b.pinnedRefs) > 0 || len(b.tempRoots) > 0 {
+		if n := b.pinnedActive + len(b.tempRoots); n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s) after GC", len(b.pinnedRefs)+len(b.tempRoots))
+			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s) after GC", n)
 		}
 		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle) {
 			b.Close()
@@ -218,7 +220,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		}
 		if lf.w != nil {
 			_ = lf.flushWriter()
-			b.subExtraMem(int64(lf.w.Size()))
+			b.releaseExtra(int64(lf.w.Size()))
 		}
 		b.goRefs.Free(u.dataRef)
 		u.dataRef = arena.NullGoHandle
@@ -251,7 +253,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			if x != nil && x.isStd {
 				if x.w != nil {
 					_ = x.flushWriter()
-					b.subExtraMem(int64(x.w.Size()))
+					b.releaseExtra(int64(x.w.Size()))
 				}
 				return &luaFile{f: x.f, isStd: true}
 			}
@@ -324,6 +326,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		fsSearchers:           b.fsSearchers,
 		protoEpoch:            b.protoEpoch,
 		extraMemBytes:         b.extraMemBytes,
+		reservedMemBytes:      b.reservedMemBytes,
 		protos:                protos,
 		freeProtoIDs:          slices.Clone(b.freeProtoIDs),
 		nextShapeID:           b.shapes.nextID,
@@ -416,6 +419,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		protos:           protos,
 		freeProtoIDs:     slices.Clone(tmpl.freeProtoIDs),
 		extraMemBytes:    tmpl.extraMemBytes,
+		reservedMemBytes: tmpl.reservedMemBytes,
 		intern: stringInterner{
 			seed:          globalStrSeed,
 			nextID:        tmpl.nextStrID,
@@ -425,32 +429,35 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 			tms:           tmpl.tms,
 		},
 		shapes: shapeRegistry{
-			nextID:      tmpl.nextShapeID,
-			rootRef:     tmpl.shapesRootRef,
-			metaRoots:   maps.Clone(tmpl.metaRoots),
-			metaTrans:   maps.Clone(tmpl.metaTrans),
-			transShapes: slices.Clone(tmpl.transShapes),
-			proxyShapes: slices.Clone(tmpl.proxyShapes),
+			nextID:        tmpl.nextShapeID,
+			rootRef:       tmpl.shapesRootRef,
+			metaRoots:     maps.Clone(tmpl.metaRoots),
+			metaRootsPeak: len(tmpl.metaRoots),
+			metaTrans:     maps.Clone(tmpl.metaTrans),
+			metaTransPeak: len(tmpl.metaTrans),
+			transShapes:   slices.Clone(tmpl.transShapes),
+			proxyShapes:   slices.Clone(tmpl.proxyShapes),
 		},
-		hashedTables:          slices.Clone(tmpl.hashedTables),
-		twups:                 slices.Clone(tmpl.twups),
-		hasDeadHashKeys:       tmpl.hasDeadHashKeys,
-		warnOn:                tmpl.warnOn,
-		immUpvalTokens:        cloneUpvalTokens(tmpl.immUpvalTokens),
-		nextRefID:             1,
-		out:                   os.Stdout,
-		errOut:                os.Stderr,
-		startTime:             time.Now(),
-		compilerFn:            defaultCompileFunc,
-		compilerReaderFn:      defaultCompileReaderFunc,
-		builtinNext:           natives.descriptor(tmpl.builtinNext),
-		builtinIPairsIter:     natives.descriptor(tmpl.builtinIPairsIter),
-		builtinDebugGetInfo:   natives.descriptor(tmpl.builtinDebugGetInfo),
-		builtinDebugTraceback: natives.descriptor(tmpl.builtinDebugTraceback),
-		builtinDebugGetLocal:  natives.descriptor(tmpl.builtinDebugGetLocal),
-		builtinDebugSetLocal:  natives.descriptor(tmpl.builtinDebugSetLocal),
-		builtinDebugSetHook:   natives.descriptor(tmpl.builtinDebugSetHook),
-		builtinCoroYield:      natives.descriptor(tmpl.builtinCoroYield),
+		hashedTables:            slices.Clone(tmpl.hashedTables),
+		twups:                   slices.Clone(tmpl.twups),
+		hasDeadHashKeys:         tmpl.hasDeadHashKeys,
+		warnOn:                  tmpl.warnOn,
+		immUpvalTokens:          cloneUpvalTokens(tmpl.immUpvalTokens),
+		immUpvalTokensPeak:      len(tmpl.immUpvalTokens),
+		immUpvalTokenSliceBytes: upvalTokensSliceBytes(tmpl.immUpvalTokens),
+		out:                     os.Stdout,
+		errOut:                  os.Stderr,
+		startTime:               time.Now(),
+		compilerFn:              defaultCompileFunc,
+		compilerReaderFn:        defaultCompileReaderFunc,
+		builtinNext:             natives.descriptor(tmpl.builtinNext),
+		builtinIPairsIter:       natives.descriptor(tmpl.builtinIPairsIter),
+		builtinDebugGetInfo:     natives.descriptor(tmpl.builtinDebugGetInfo),
+		builtinDebugTraceback:   natives.descriptor(tmpl.builtinDebugTraceback),
+		builtinDebugGetLocal:    natives.descriptor(tmpl.builtinDebugGetLocal),
+		builtinDebugSetLocal:    natives.descriptor(tmpl.builtinDebugSetLocal),
+		builtinDebugSetHook:     natives.descriptor(tmpl.builtinDebugSetHook),
+		builtinCoroYield:        natives.descriptor(tmpl.builtinCoroYield),
 	}
 	var goRefs *arena.GoRefs
 	if tmpl.hasMutableGoRefs {
@@ -515,7 +522,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 // SetNoEnv marks this State to ignore LUA_PATH/LUA_CPATH environment variables (LUA_NOENV).
 func (s *State) SetNoEnv() {
 	if reg := s.registry(); reg != nil {
-		str2, err := s.intern.Intern("LUA_NOENV")
+		str2, err := s.Intern("LUA_NOENV")
 		if err != nil {
 			s.memExceeded = true
 			return
@@ -545,6 +552,14 @@ func cloneUpvalTokens(src map[uint32][]uint64) map[uint32][]uint64 {
 	return dst
 }
 
+func upvalTokensSliceBytes(m map[uint32][]uint64) int64 {
+	var total int64
+	for _, v := range m {
+		total += int64(cap(v)) * int64(unsafe.Sizeof(uint64(0)))
+	}
+	return total
+}
+
 func cloneFromStdTemplate(mask LibMask, noEnv bool) *State {
 	return getStdTemplate(mask).Clone(noEnv)
 }
@@ -565,55 +580,41 @@ func (s *State) applyPackageEnv() {
 	if pkg == nil {
 		return
 	}
+	setPkgStr := func(keyName, valStr string) bool {
+		mark := s.PinTempMark()
+		defer s.UnpinTemp(mark)
+		k, err := s.Intern(keyName)
+		if err != nil {
+			s.memExceeded = true
+			return false
+		}
+		s.PinTemp(StringValue(k))
+		v, err := s.Intern(valStr)
+		if err != nil {
+			s.memExceeded = true
+			return false
+		}
+		s.PinTemp(StringValue(v))
+		pkg.RawSetStr(s, k, StringValue(v))
+		return !s.memExceeded
+	}
 	if v, ok := os.LookupEnv("LUA_PATH_5_5"); ok {
-		str3, err := s.intern.Intern("path")
-		if err != nil {
-			s.memExceeded = true
+		if !setPkgStr("path", expandDefaultPath(v, defaultLuaPath)) {
 			return
 		}
-		str4, err := s.intern.Intern(expandDefaultPath(v, defaultLuaPath))
-		if err != nil {
-			s.memExceeded = true
-			return
-		}
-		pkg.RawSetStr(s, str3, StringValue(str4))
 	} else if v, ok := os.LookupEnv("LUA_PATH"); ok {
-		str5, err := s.intern.Intern("path")
-		if err != nil {
-			s.memExceeded = true
+		if !setPkgStr("path", expandDefaultPath(v, defaultLuaPath)) {
 			return
 		}
-		str6, err := s.intern.Intern(expandDefaultPath(v, defaultLuaPath))
-		if err != nil {
-			s.memExceeded = true
-			return
-		}
-		pkg.RawSetStr(s, str5, StringValue(str6))
 	}
 	if v, ok := os.LookupEnv("LUA_CPATH_5_5"); ok {
-		str7, err := s.intern.Intern("cpath")
-		if err != nil {
-			s.memExceeded = true
+		if !setPkgStr("cpath", expandDefaultPath(v, defaultLuaCPath)) {
 			return
 		}
-		str8, err := s.intern.Intern(expandDefaultPath(v, defaultLuaCPath))
-		if err != nil {
-			s.memExceeded = true
-			return
-		}
-		pkg.RawSetStr(s, str7, StringValue(str8))
 	} else if v, ok := os.LookupEnv("LUA_CPATH"); ok {
-		str9, err := s.intern.Intern("cpath")
-		if err != nil {
-			s.memExceeded = true
+		if !setPkgStr("cpath", expandDefaultPath(v, defaultLuaCPath)) {
 			return
 		}
-		str10, err := s.intern.Intern(expandDefaultPath(v, defaultLuaCPath))
-		if err != nil {
-			s.memExceeded = true
-			return
-		}
-		pkg.RawSetStr(s, str9, StringValue(str10))
 	}
 }
 

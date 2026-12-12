@@ -196,12 +196,8 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		initPos = int(iv)
 	}
 	var strVal Value
-	var pinIDs []int
-	defer func() {
-		for _, id := range pinIDs {
-			s.Unref(id)
-		}
-	}()
+	tempMark := s.PinTempMark()
+	defer s.UnpinTemp(tempMark)
 	if args[0].IsString() {
 		strVal = args[0]
 	} else {
@@ -212,7 +208,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		strVal = StringValue(ls)
 		str = ls.Str()
 		if s.memLimit > 0 {
-			pinIDs = append(pinIDs, s.Ref(strVal))
+			s.PinTemp(strVal)
 		}
 	}
 	var patVal Value
@@ -226,7 +222,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		patVal = StringValue(ls)
 		pat = ls.Str()
 		if s.memLimit > 0 {
-			pinIDs = append(pinIDs, s.Ref(patVal))
+			s.PinTemp(patVal)
 		}
 	}
 	if err := s.checkPreallocMem(s.gmatchPreallocBytes()); err != nil {
@@ -241,7 +237,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		return nil, uerr
 	}
 	if err := s.SetUserdataGCRefs(s.asUserdata(stateUD), []Value{strVal, patVal}); err != nil {
-		return nil, s.memError()
+		return nil, err
 	}
 	var selfVal Value
 	fn := &NativeFunc{
@@ -269,7 +265,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 	}
 	val, nerr := s.NewNative(fn)
 	if nerr != nil {
-		return nil, s.memError()
+		return nil, nerr
 	}
 	selfVal = val
 	return []Value{val}, nil

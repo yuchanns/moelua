@@ -39,7 +39,6 @@ func (s *State) setStringMeta(mt *Table) {
 
 func (s *State) gcNeedsStep() bool { return s.collector.NeedsStep() }
 
-func (s *State) recordNewTableAlloc(_ int64, _ int)           {}
 func (s *State) noteShapeMetaKeyWrite(_ *Table, _ *LuaString) {}
 
 func (s *State) checkPreallocMem(delta int64) error {
@@ -49,32 +48,14 @@ func (s *State) checkPreallocMem(delta int64) error {
 	return nil
 }
 
-func (s *State) checkPreallocMemWithRoots(delta int64, r1, r2, r3 Value) error {
-	if s.memLimit > 0 {
-		return s.checkMemWithRoots(delta, r1, r2, r3)
-	}
-	return nil
-}
-
-func (s *State) tableCreateCheckBytes(nseq, nrec int64) int64 {
-	checkBytes := tablePreallocBytes(nseq, nrec)
-	if OptimizeEnabled && nseq > 0 {
-		// Enforce requested sequence capacity (16B/elem worst case) up front (matching lua_createtable).
-		checkBytes += nseq * 8
-	}
-	return checkBytes
-}
-
-func (s *State) accountTableCreateDebt(_ int64) {}
-
 func (s *State) gmatchPreallocBytes() int64 {
 	return int64(unsafe.Sizeof(ArenaNative{})) + 3*16 + int64(unsafe.Sizeof(Userdata{})) + 2*16
 }
 
 func (s *State) coroWrapPreallocBytes() int64 {
-	return threadInitMemBytes(128, defaultFrameCap) +
-		arenaRoundedBytes(int(unsafe.Sizeof(ArenaNative{}))) +
-		arenaRoundedBytes(int(unsafe.Sizeof(Value{})))
+	return s.threadInitMemBytes(128, defaultFrameCap) +
+		s.arenaAllocCost(int(unsafe.Sizeof(ArenaNative{}))) +
+		s.arenaAllocCost(int(unsafe.Sizeof(Value{})))
 }
 
 // --- Arena GC write barriers ---
@@ -221,20 +202,43 @@ func (s *State) setClosedUpvalVal(uv *Upvalue, val Value) {
 	}
 }
 
-func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, bx int) (*Closure, int64, error) {
+func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, bx int) (*Closure, error) {
 	subRef := bp.sub[bx]
 	subAP := s.asProto(subRef)
 	sbp := s.protos[subAP.protoIdx]
 	sub := sbp.proto
+	nUpvals := len(sub.Upvalues)
 	if s.memLimit > 0 {
-		estBytes := int64(32 + len(sub.Upvalues)*56)
-		if err := s.checkMem(estBytes); err != nil {
-			return nil, 0, err
+		clSz := int(unsafe.Sizeof(Closure{}))
+		upvalsSz := nUpvals * int(unsafe.Sizeof(arena.ObjRef(0)))
+		calcDelta := func() int64 {
+			delta := arenaAllocSize(int64(clSz))
+			if nUpvals > 0 {
+				delta += arenaAllocSize(int64(upvalsSz))
+				if s.arena != nil {
+					delta += s.arena.NextBatchMetaDelta(clSz, upvalsSz)
+				}
+			} else if s.arena != nil {
+				delta += s.arena.NextAllocMetaDelta(clSz)
+			}
+			return delta
+		}
+		delta := calcDelta()
+		if s.wouldExceedMem(delta) {
+			if delta > s.memLimit {
+				return nil, s.memError()
+			}
+			if err := s.collectEmergencyWithRoots(ThreadValue(th), ClosureValue(curCl), NilValue(), nil); err != nil {
+				return nil, err
+			}
+			if s.wouldExceedMem(calcDelta()) {
+				return nil, s.memError()
+			}
 		}
 	}
-	cl, err := s.allocClosure(subAP, sbp, len(sub.Upvalues))
+	cl, err := s.allocClosure(subAP, sbp, nUpvals)
 	if err != nil {
-		return nil, 0, s.memError()
+		return nil, s.memError()
 	}
 	upvals := cl.upvalsSlice(s.arena)
 	curUpvals := curCl.upvalsSlice(s.arena)
@@ -242,14 +246,14 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 		if ud.InStack != 0 {
 			uv := th.findOrCreateUpvalPinned(s, base+int(ud.Idx), ClosureValue(cl))
 			if uv == nil {
-				return nil, 0, s.memError()
+				return nil, s.ConsumeMemErr()
 			}
 			upvals[i] = uv.self
 		} else {
 			upvals[i] = curUpvals[ud.Idx]
 		}
 	}
-	return cl, 0, nil
+	return cl, nil
 }
 
 // --- Dynamic NativeFunc & Userdata helpers ---
@@ -302,15 +306,40 @@ func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
 	}
 	n := s.nativeUpvalCount(fn)
 	sidx := fn.staticNativeIdx()
+	ids, exists := s.immUpvalTokens[sidx]
+	if s.memLimit > 0 && (!exists || len(ids) < n) {
+		var delta int64
+		if !exists {
+			delta += nextMapMetaDelta(len(s.immUpvalTokens), s.immUpvalTokensPeak, unsafe.Sizeof(uint32(0)), unsafe.Sizeof([]uint64(nil)))
+		}
+		if addCap := n - cap(ids); addCap > 0 {
+			delta += int64(addCap) * int64(unsafe.Sizeof(uint64(0)))
+		}
+		if delta > 0 {
+			if err := s.checkMemWithRoots(delta, fn, NilValue(), NilValue()); err != nil {
+				return 0, err
+			}
+		}
+		ids, exists = s.immUpvalTokens[sidx]
+	}
 	if s.immUpvalTokens == nil {
 		s.immUpvalTokens = make(map[uint32][]uint64)
 	}
-	ids := s.immUpvalTokens[sidx]
 	if len(ids) < n {
+		oldCap := cap(ids)
 		grown := make([]uint64, n)
 		copy(grown, ids)
 		ids = grown
 		s.immUpvalTokens[sidx] = ids
+		s.immUpvalTokenSliceBytes += int64(cap(grown)-oldCap) * int64(unsafe.Sizeof(uint64(0)))
+		if len(s.immUpvalTokens) > s.immUpvalTokensPeak {
+			s.immUpvalTokensPeak = len(s.immUpvalTokens)
+		}
+	} else if !exists {
+		s.immUpvalTokens[sidx] = ids
+		if len(s.immUpvalTokens) > s.immUpvalTokensPeak {
+			s.immUpvalTokensPeak = len(s.immUpvalTokens)
+		}
 	}
 	if ids[idx] == 0 {
 		ids[idx] = s.newUpvalTokenID()

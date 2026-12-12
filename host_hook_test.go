@@ -96,7 +96,10 @@ func TestHostHookYieldMultretAndPerturbedStack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	perturbPin := s.Pin(perturbFn[0])
+	perturbPin, err := s.Pin(perturbFn[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer perturbPin.Release()
 
 	if err := s.RegisterFunc("set_step1_hook", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -293,7 +296,11 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 					st.SetHostHook(nil, 0, 0)
 					return nil, nil
 				}
-				cbHandle = st.Pin(args[0])
+				var perr error
+				cbHandle, perr = st.Pin(args[0])
+				if perr != nil {
+					return nil, perr
+				}
 				st.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
 					eventValue, err := hs.NewString(ev.String())
 					if err != nil {
@@ -338,7 +345,10 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			coPin := s.Pin(co.Value())
+			coPin, err := s.Pin(co.Value())
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer coPin.Release()
 
 			var seenLines []int
@@ -362,7 +372,10 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cbPin := s.Pin(cb[0])
+			cbPin, err := s.Pin(cb[0])
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer cbPin.Release()
 
 			co.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
@@ -815,7 +828,10 @@ func TestHostHookZeroAllocPerInvocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fnPin := s.Pin(fn[0])
+	fnPin, err := s.Pin(fn[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer fnPin.Release()
 
 	var hits int

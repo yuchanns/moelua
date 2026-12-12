@@ -645,17 +645,30 @@ func (si *stringInterner) checkSizesEmergency() {
 }
 
 func (si *stringInterner) bucketBytes() int64 {
-	return int64(len(si.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0)))
+	return int64(cap(si.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0)))
 }
 
 func (si *stringInterner) nextBucketGrowDelta() int64 {
-	if len(si.buckets) == 0 {
-		return int64(minStrBuckets) * int64(unsafe.Sizeof(arena.ObjRef(0)))
+	return si.nextBucketGrowDeltaFor(1)
+}
+
+func (si *stringInterner) nextBucketGrowDeltaFor(newShorts int) int64 {
+	if newShorts <= 0 {
+		return 0
 	}
-	if int(si.nuse) >= len(si.buckets) {
-		return int64(len(si.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0)))
+	curCap := cap(si.buckets)
+	finalCap := len(si.buckets)
+	if finalCap == 0 {
+		finalCap = minStrBuckets
 	}
-	return 0
+	lastPreNuse := int(si.nuse) + newShorts - 1
+	for lastPreNuse >= finalCap {
+		finalCap *= 2
+	}
+	if finalCap <= curCap {
+		return 0
+	}
+	return int64(finalCap-curCap) * int64(unsafe.Sizeof(arena.ObjRef(0)))
 }
 
 func (si *stringInterner) lookupFrozenShort(s string) (*LuaString, bool) {

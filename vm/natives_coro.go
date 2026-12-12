@@ -33,8 +33,10 @@ func (s *State) NewThread(fn Value) (*Thread, error) {
 	if !fn.IsFunction() {
 		return nil, fmt.Errorf("bad argument #1 to 'NewThread' (function expected)")
 	}
-	if err := s.checkPreallocMemWithRoots(threadInitMemBytes(128, defaultFrameCap), fn, NilValue(), NilValue()); err != nil {
-		return nil, err
+	if s.memLimit > 0 {
+		if err := s.checkMemDynamicWithRoots(func() int64 { return s.threadInitMemBytes(128, defaultFrameCap) }, fn, NilValue(), NilValue()); err != nil {
+			return nil, err
+		}
 	}
 	co, err := s.newThread(128, defaultFrameCap)
 	if err != nil {
@@ -134,8 +136,10 @@ func nativeCoroCreate(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'create' (function expected, got %s)", got)
 	}
-	if err := s.checkPreallocMemWithRoots(threadInitMemBytes(128, defaultFrameCap), args[0], NilValue(), NilValue()); err != nil {
-		return nil, err
+	if s.memLimit > 0 {
+		if err := s.checkMemDynamicWithRoots(func() int64 { return s.threadInitMemBytes(128, defaultFrameCap) }, args[0], NilValue(), NilValue()); err != nil {
+			return nil, err
+		}
 	}
 	co, err := s.newThread(128, defaultFrameCap)
 	if err != nil {
@@ -161,21 +165,21 @@ func (s *State) takeYieldVals(co *Thread) []Value {
 func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 	s.lastResumeErrIsMem = false
 	if co == s.cur() || co.closing {
-		str1, err := s.intern.Intern("cannot resume non-suspended coroutine")
+		str1, err := s.Intern("cannot resume non-suspended coroutine")
 		if err != nil {
 			return false, nil, err
 		}
 		return false, []Value{StringValue(str1)}, nil
 	}
 	if co.status == ThreadDead {
-		str2, err := s.intern.Intern("cannot resume dead coroutine")
+		str2, err := s.Intern("cannot resume dead coroutine")
 		if err != nil {
 			return false, nil, err
 		}
 		return false, []Value{StringValue(str2)}, nil
 	}
 	if co.status == ThreadNormal || (co.status == ThreadOK && co.nframe > 0) {
-		str3, err := s.intern.Intern("cannot resume non-suspended coroutine")
+		str3, err := s.Intern("cannot resume non-suspended coroutine")
 		if err != nil {
 			return false, nil, err
 		}
@@ -213,7 +217,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		if fn.IsNil() {
 			co.status = ThreadDead
 			co.clearDeadRefs(s)
-			str4, err := s.intern.Intern("cannot resume dead coroutine")
+			str4, err := s.Intern("cannot resume dead coroutine")
 			if err != nil {
 				return false, nil, err
 			}
@@ -290,7 +294,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 					} else if len(loaded) > 1 {
 						ev = loaded[1]
 					} else {
-						str5, err := s.intern.Intern("dofile failed")
+						str5, err := s.Intern("dofile failed")
 						if err != nil {
 							return false, nil, err
 						}
@@ -437,7 +441,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		if !fn.IsClosure() {
 			co.status = ThreadDead
 			co.clearDeadRefs(s)
-			str6, err := s.intern.Intern("cannot resume non-function coroutine")
+			str6, err := s.Intern("cannot resume non-function coroutine")
 			if err != nil {
 				return false, nil, err
 			}
@@ -774,13 +778,13 @@ func nativeCoroYield(s *State, args []Value) ([]Value, error) {
 	th := s.cur()
 	if !th.IsYieldable() {
 		if s.isMainThread(th) {
-			str7, err := s.intern.Intern("attempt to yield from outside a coroutine")
+			str7, err := s.Intern("attempt to yield from outside a coroutine")
 			if err != nil {
 				return nil, err
 			}
 			return nil, &LuaError{Val: StringValue(str7)}
 		}
-		str8, err := s.intern.Intern("attempt to yield across a C-call boundary")
+		str8, err := s.Intern("attempt to yield across a C-call boundary")
 		if err != nil {
 			return nil, err
 		}
@@ -800,7 +804,7 @@ func nativeCoroStatus(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'status' (thread expected, got %s)", got)
 	}
-	str9, err := s.intern.Intern(s.asThread(args[0]).StatusString(s))
+	str9, err := s.Intern(s.asThread(args[0]).StatusString(s))
 	if err != nil {
 		return nil, err
 	}
@@ -832,8 +836,10 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'wrap' (function expected, got %s)", got)
 	}
-	if err := s.checkPreallocMemWithRoots(s.coroWrapPreallocBytes(), args[0], NilValue(), NilValue()); err != nil {
-		return nil, err
+	if s.memLimit > 0 {
+		if err := s.checkMemDynamicWithRoots(func() int64 { return s.coroWrapPreallocBytes() }, args[0], NilValue(), NilValue()); err != nil {
+			return nil, err
+		}
 	}
 	co, err := s.newThread(128, defaultFrameCap)
 	if err != nil {
@@ -868,7 +874,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				if len(res) > 0 {
 					errVal = res[0]
 				} else {
-					str10, err := s.intern.Intern("error in wrapped coroutine")
+					str10, err := s.Intern("error in wrapped coroutine")
 					if err != nil {
 						return nil, err
 					}

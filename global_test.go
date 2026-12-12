@@ -58,7 +58,10 @@ end`,
 			if err != nil {
 				t.Fatal(err)
 			}
-			verify := s.Pin(result[0])
+			verify, err := s.Pin(result[0])
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer verify.Release()
 			if got, err := s.GetGlobal("existing"); err != nil || got.Int() != 11 {
 				t.Fatalf("existing = %v, %v", got, err)
@@ -137,7 +140,10 @@ func TestGlobalRegistryReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verify := s.Pin(results[0])
+	verify, err := s.Pin(results[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer verify.Release()
 	if got, err := s.GetGlobal("direct"); err != nil || got.Int() != 17 {
 		t.Fatalf("%v, %v", got, err)
@@ -211,7 +217,10 @@ func TestGlobalMetamethodRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verify := s.Pin(results[0])
+	verify, err := s.Pin(results[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer verify.Release()
 	value, err := s.NewTable(0, 1)
 	if err != nil {

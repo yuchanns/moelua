@@ -2661,10 +2661,6 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			nseq += ev.insns.at(pc).Ax() * (bytecode.MaxArgvC + 1)
 		}
 		pc++
-		estBytes := tablePreallocBytes(int64(nseq), int64(nrec))
-		if err := s.checkMem(estBytes); err != nil {
-			return coldContinue, pc, err
-		}
 		t, err := s.NewTable(nseq, nrec)
 		if err != nil {
 			return coldContinue, pc, err
@@ -2673,7 +2669,6 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, err
 		}
 		regs[a] = TableValue(t)
-		s.recordNewTableAlloc(estBytes, ev.base+int(a)+1)
 		if s.abortErr != nil {
 			return coldContinue, pc, s.abortErr
 		}
@@ -3814,12 +3809,11 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_CLOSURE:
 		bx := w.Bx()
-		cl, estBytes, err := s.newSubClosure(th, ev.bp, ev.cl, ev.base, bx)
+		cl, err := s.newSubClosure(th, ev.bp, ev.cl, ev.base, bx)
 		if err != nil {
 			return coldContinue, pc, err
 		}
 		regs[a] = ClosureValue(cl)
-		s.recordNewTableAlloc(estBytes, ev.base+int(a)+1)
 		if s.abortErr != nil {
 			return coldContinue, pc, s.abortErr
 		}
@@ -3845,9 +3839,6 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		nextra := nactual - nparams
 		if p.Flag&bytecode.PFVarargTable != 0 {
-			if err := s.checkPreallocMem(tablePreallocBytes(int64(nextra), 1)); err != nil {
-				return coldContinue, pc, err
-			}
 			vt, err := s.NewTable(nextra, 1)
 			if err != nil {
 				return coldContinue, pc, err
@@ -3855,6 +3846,9 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			if err := s.ConsumeMemErr(); err != nil {
 				return coldContinue, pc, err
 			}
+			mark := s.PinTempMark()
+			defer s.UnpinTemp(mark)
+			s.PinTemp(TableValue(vt))
 			cancelFn := s.nativeCancelFunc()
 			for i := 0; i < nextra; i++ {
 				if cancelFn != nil && (i&1023) == 1023 {
@@ -3867,7 +3861,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 					return coldContinue, pc, err
 				}
 			}
-			str1, err := s.intern.Intern("n")
+			str1, err := s.Intern("n")
 			if err != nil {
 				return coldContinue, pc, err
 			}
@@ -3977,7 +3971,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				return coldContinue, pc, fmt.Errorf("vararg table expected")
 			}
 			vt := s.asTable(vtv)
-			str2, err := s.intern.Intern("n")
+			str2, err := s.Intern("n")
 			if err != nil {
 				return coldContinue, pc, err
 			}
@@ -4237,7 +4231,7 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 	}
 	if allSimple {
 		need := int64(totalLen) + int64(luaStringHeaderSize)
-		if s.memLimit > 0 && (need > s.memLimit || s.MemoryUsage() > s.memLimit-need) {
+		if s.memLimit > 0 && s.wouldExceedMem(need) {
 			if err := s.checkMem(need); err != nil {
 				return false, err
 			}

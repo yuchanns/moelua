@@ -261,7 +261,10 @@ func newCLIState(noEnv, jit bool) (*cliState, error) {
 		s.Close()
 		return nil, err
 	}
-	s.Ref(msgh)
+	if _, err := s.Ref(msgh); err != nil {
+		s.Close()
+		return nil, err
+	}
 	return &cliState{s: s, msgh: msgh}, nil
 }
 
@@ -554,15 +557,20 @@ repl:
 		}
 		if len(res) > 0 {
 			func() {
-				refs := make([]int, len(res))
-				for i, v := range res {
-					refs[i] = s.Ref(v)
-				}
+				refs := make([]int, 0, len(res))
 				defer func() {
 					for _, id := range refs {
 						s.Unref(id)
 					}
 				}()
+				for _, v := range res {
+					id, rerr := s.Ref(v)
+					if rerr != nil {
+						lMessage("", fmt.Sprintf("error calling 'print' (%s)", luaToStringErr(s, rerr)))
+						return
+					}
+					refs = append(refs, id)
+				}
 				printFn, gerr := s.GetGlobalMM("print")
 				if gerr != nil {
 					lMessage("", fmt.Sprintf("error calling 'print' (%s)", luaToStringErr(s, gerr)))
