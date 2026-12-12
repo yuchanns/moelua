@@ -85,7 +85,7 @@ func SizeClassFor(size int) (uint8, int) {
 	return uint8(NumClasses - 1), MaxSmallSize
 }
 
-// pageMeta tracks per-page allocation state.
+// pageMeta tracks per-page allocation state. Inactive pages link through nextAvail.
 type pageMeta struct {
 	liveBits   []uint64 // 1 bit per slot (noscan []uint64); prevents double-free & free-list cycles
 	freeHead   ObjRef   // head of per-page intrusive free list (NullRef if empty)
@@ -142,6 +142,24 @@ func nextPageBytes(cls uint8, opened uint8) int {
 	return PageSize
 }
 
+// largeSpan uses the same three words as a slice. Assembly and JIT load the
+// first word directly. Free spans link through the otherwise unused third word.
+type largeSpan struct {
+	base     *byte
+	size     int
+	nextFree uint32
+}
+
+const (
+	_ = uint(3*unsafe.Sizeof(uintptr(0)) - unsafe.Sizeof(largeSpan{}))
+	_ = uint(unsafe.Sizeof(largeSpan{}) - 3*unsafe.Sizeof(uintptr(0)))
+	_ = uint(0 - unsafe.Offsetof(largeSpan{}.base))
+)
+
+func (span largeSpan) bytes() []byte {
+	return unsafe.Slice(span.base, span.size)
+}
+
 // Arena is a per-State noscan []byte memory allocator designed to keep Lua VM heaps
 // invisible to Go's GC pointer scanner while returning empty pages and large spans to Go.
 //
@@ -154,14 +172,14 @@ type Arena struct {
 	pages       [][]byte
 	pagePtrs    []unsafe.Pointer
 	pageMeta    []pageMeta
-	freePageIDs []uint32
+	freePage    uint32
 	classAvail  [NumClasses]uint32 // head pid of pages with >= 1 free slot per class
 	classOpened [NumClasses]uint8  // saturating page-open count per class for progressive sizing
 	sparePage   []byte             // 1-page hysteresis cache (always PageSize) to avoid thrashing
 
-	// 1-based dedicated large-object spans (> MaxSmallSize); every element is a noscan []byte.
-	largeSpans   [][]byte
-	freeLargeIDs []uint32
+	// 1-based directory of dedicated noscan spans (> MaxSmallSize).
+	largeSpans []largeSpan
+	freeLarge  uint32
 
 	allocBytes       int64 // exact live bytes currently allocated across slabs and large spans
 	backingSlabBytes int64 // exact bytes currently backed by standalone active slab pages
@@ -179,7 +197,7 @@ func New() *Arena {
 		pages:      make([][]byte, 1, 8),
 		pagePtrs:   make([]unsafe.Pointer, 1, 8),
 		pageMeta:   make([]pageMeta, 1, 8),
-		largeSpans: make([][]byte, 1, 4),
+		largeSpans: make([]largeSpan, 1, 4),
 	}
 }
 
@@ -214,7 +232,7 @@ func (a *Arena) BackingBytes() int64 {
 		total += int64(len(a.sparePage))
 	}
 	for i := 1; i < len(a.largeSpans); i++ {
-		total += int64(len(a.largeSpans[i]))
+		total += int64(a.largeSpans[i].size)
 	}
 	return total
 }
@@ -242,7 +260,7 @@ func (a *Arena) ensureInit() {
 		a.pageMeta = make([]pageMeta, 1, 8)
 	}
 	if len(a.largeSpans) == 0 {
-		a.largeSpans = make([][]byte, 1, 4)
+		a.largeSpans = make([]largeSpan, 1, 4)
 	}
 }
 
@@ -300,22 +318,21 @@ func (a *Arena) AllocGC(size int, kind uint8, currentWhite uint8) (ObjRef, error
 }
 
 func (a *Arena) allocLarge(alignedSize int) (ObjRef, error) {
-	var idx uint32
-	if n := len(a.freeLargeIDs); n > 0 {
-		idx = a.freeLargeIDs[n-1]
-		a.freeLargeIDs = a.freeLargeIDs[:n-1]
+	idx := a.freeLarge
+	if idx != 0 {
+		a.freeLarge = a.largeSpans[idx].nextFree
 	} else {
 		if uint64(len(a.largeSpans)) > uint64(largeMask) {
 			return NullRef, ErrOutOfMemory
 		}
 		idx = uint32(len(a.largeSpans))
-		a.largeSpans = append(a.largeSpans, nil)
+		a.largeSpans = append(a.largeSpans, largeSpan{})
 	}
 	buf := make([]byte, alignedSize)
 	if uintptr(unsafe.Pointer(unsafe.SliceData(buf)))%Align != 0 {
 		panic("arena: large span not 8-byte aligned")
 	}
-	a.largeSpans[idx] = buf
+	a.largeSpans[idx] = largeSpan{base: unsafe.SliceData(buf), size: alignedSize}
 	a.allocBytes += int64(alignedSize)
 	a.liveObjects++
 	a.activeLarge++
@@ -359,17 +376,9 @@ func (a *Arena) allocSmall(cls uint8, need int) (ObjRef, error) {
 }
 
 func (a *Arena) allocPage(cls uint8) (uint32, error) {
-	var pid uint32
-	reused := false
-	if n := len(a.freePageIDs); n > 0 {
-		pid = a.freePageIDs[n-1]
-		a.freePageIDs = a.freePageIDs[:n-1]
-		reused = true
-	} else {
-		if len(a.pages) > maxPageID {
-			return 0, ErrOutOfMemory
-		}
-		pid = uint32(len(a.pages))
+	pid := a.freePage
+	if pid == 0 && len(a.pages) > maxPageID {
+		return 0, ErrOutOfMemory
 	}
 	pageBytes := nextPageBytes(cls, a.classOpened[cls])
 	var buf []byte
@@ -394,11 +403,13 @@ func (a *Arena) allocPage(cls uint8) (uint32, error) {
 		class:    cls,
 		active:   true,
 	}
-	if reused {
+	if pid != 0 {
+		a.freePage = a.pageMeta[pid].nextAvail
 		a.pages[pid] = buf
 		a.pagePtrs[pid] = basePtr
 		a.pageMeta[pid] = pm
 	} else {
+		pid = uint32(len(a.pages))
 		a.pages = append(a.pages, buf)
 		a.pagePtrs = append(a.pagePtrs, basePtr)
 		a.pageMeta = append(a.pageMeta, pm)
@@ -457,13 +468,13 @@ func (a *Arena) Free(ref ObjRef) {
 		if idx == 0 || int(idx) >= len(a.largeSpans) {
 			return
 		}
-		buf := a.largeSpans[idx]
-		if buf == nil {
+		span := &a.largeSpans[idx]
+		if span.base == nil {
 			return
 		}
-		a.largeSpans[idx] = nil
-		a.freeLargeIDs = append(a.freeLargeIDs, idx)
-		a.allocBytes -= int64(len(buf))
+		a.allocBytes -= int64(span.size)
+		*span = largeSpan{nextFree: a.freeLarge}
+		a.freeLarge = idx
 		a.liveObjects--
 		a.activeLarge--
 		return
@@ -496,8 +507,8 @@ func (a *Arena) Free(ref ObjRef) {
 		shared := meta.sharedSlab
 		a.pages[pid] = nil
 		a.pagePtrs[pid] = nil
-		*meta = pageMeta{}
-		a.freePageIDs = append(a.freePageIDs, pid)
+		*meta = pageMeta{nextAvail: a.freePage}
+		a.freePage = pid
 		a.activePages--
 		if shared {
 			a.sharedSlabPages--
@@ -529,7 +540,7 @@ func (a *Arena) IsLive(ref ObjRef) bool {
 	}
 	if ref.IsLarge() {
 		idx := largeRefIndex(ref)
-		return idx != 0 && int(idx) < len(a.largeSpans) && a.largeSpans[idx] != nil
+		return idx != 0 && int(idx) < len(a.largeSpans) && a.largeSpans[idx].base != nil
 	}
 	pid, wordOff := splitPageRef(ref)
 	if pid == 0 || int(pid) >= len(a.pages) {
@@ -550,10 +561,10 @@ func (a *Arena) SlotSize(ref ObjRef) int {
 	}
 	if ref.IsLarge() {
 		idx := largeRefIndex(ref)
-		if idx == 0 || int(idx) >= len(a.largeSpans) || a.largeSpans[idx] == nil {
+		if idx == 0 || int(idx) >= len(a.largeSpans) || a.largeSpans[idx].base == nil {
 			return 0
 		}
-		return len(a.largeSpans[idx])
+		return a.largeSpans[idx].size
 	}
 	pid, _ := splitPageRef(ref)
 	if pid == 0 || int(pid) >= len(a.pages) || !a.pageMeta[pid].active {
@@ -564,7 +575,7 @@ func (a *Arena) SlotSize(ref ObjRef) int {
 
 func (a *Arena) slotBytes(ref ObjRef) []byte {
 	if ref.IsLarge() {
-		return a.largeSpans[largeRefIndex(ref)]
+		return a.largeSpans[largeRefIndex(ref)].bytes()
 	}
 	pid, wordOff := splitPageRef(ref)
 	byteOff := int(wordOff) << AlignShift
@@ -580,10 +591,10 @@ func (a *Arena) Bytes(ref ObjRef, n int) []byte {
 	}
 	if ref.IsLarge() {
 		idx := largeRefIndex(ref)
-		if idx == 0 || int(idx) >= len(a.largeSpans) || a.largeSpans[idx] == nil {
+		if idx == 0 || int(idx) >= len(a.largeSpans) || a.largeSpans[idx].base == nil {
 			panic("arena: invalid large Bytes ref")
 		}
-		buf := a.largeSpans[idx]
+		buf := a.largeSpans[idx].bytes()
 		if n > len(buf) {
 			panic("arena: Bytes length exceeds large span size")
 		}
@@ -609,10 +620,10 @@ func (a *Arena) Ptr(ref ObjRef) unsafe.Pointer {
 	}
 	if ref.IsLarge() {
 		idx := largeRefIndex(ref)
-		if idx == 0 || int(idx) >= len(a.largeSpans) || a.largeSpans[idx] == nil {
+		if idx == 0 || int(idx) >= len(a.largeSpans) || a.largeSpans[idx].base == nil {
 			panic("arena: invalid large Ptr ref")
 		}
-		return unsafe.Pointer(unsafe.SliceData(a.largeSpans[idx]))
+		return unsafe.Pointer(a.largeSpans[idx].base)
 	}
 	pid, wordOff := splitPageRef(ref)
 	if pid == 0 || int(pid) >= len(a.pages) || !a.pageMeta[pid].active {
@@ -632,7 +643,7 @@ func (a *Arena) PagePtrs() []unsafe.Pointer {
 // LargeSpans returns the backing large-span table for hot-loop dereferencing.
 // Callers caching the returned slice header must reload it after any allocation that may
 // append a new large span or after Close.
-func (a *Arena) LargeSpans() [][]byte {
+func (a *Arena) LargeSpans() []largeSpan {
 	return a.largeSpans
 }
 
@@ -661,7 +672,7 @@ func (a *Arena) PtrFast(ref ObjRef) unsafe.Pointer {
 	if !ref.IsLarge() {
 		return unsafe.Add(a.pagePtrs[ref>>WordBits], uintptr(ref&WordMask)<<AlignShift)
 	}
-	return unsafe.Pointer(unsafe.SliceData(a.largeSpans[largeRefIndex(ref)]))
+	return unsafe.Pointer(a.largeSpans[largeRefIndex(ref)].base)
 }
 
 // Header returns the 8-byte GCHeader located at offset 0 of ref.
@@ -754,12 +765,12 @@ func (a *Arena) Close() {
 	a.pages = nil
 	a.pagePtrs = nil
 	a.pageMeta = nil
-	a.freePageIDs = nil
+	a.freePage = 0
 	a.classAvail = [NumClasses]uint32{}
 	a.classOpened = [NumClasses]uint8{}
 	a.sparePage = nil
 	a.largeSpans = nil
-	a.freeLargeIDs = nil
+	a.freeLarge = 0
 	a.allocBytes = 0
 	a.backingSlabBytes = 0
 	a.sharedSlabBytes = 0
@@ -870,7 +881,9 @@ func (a *Arena) CloneSnapshot() *Arena {
 		pageMeta:    make([]pageMeta, max(len(a.pageMeta), 1)),
 		classAvail:  a.classAvail,
 		classOpened: a.classOpened,
-		largeSpans:  make([][]byte, max(len(a.largeSpans), 1)),
+		freePage:    a.freePage,
+		largeSpans:  make([]largeSpan, max(len(a.largeSpans), 1)),
+		freeLarge:   a.freeLarge,
 		allocBytes:  a.allocBytes,
 		limit:       a.limit,
 		liveObjects: a.liveObjects,
@@ -878,14 +891,6 @@ func (a *Arena) CloneSnapshot() *Arena {
 		activeLarge: a.activeLarge,
 	}
 	copy(cp.pageMeta, a.pageMeta)
-	if len(a.freePageIDs) > 0 {
-		cp.freePageIDs = make([]uint32, len(a.freePageIDs))
-		copy(cp.freePageIDs, a.freePageIDs)
-	}
-	if len(a.freeLargeIDs) > 0 {
-		cp.freeLargeIDs = make([]uint32, len(a.freeLargeIDs))
-		copy(cp.freeLargeIDs, a.freeLargeIDs)
-	}
 
 	var totalSlabBytes int
 	var totalBitWords int
@@ -939,11 +944,13 @@ func (a *Arena) CloneSnapshot() *Arena {
 	}
 
 	for idx := 1; idx < len(a.largeSpans); idx++ {
-		if src := a.largeSpans[idx]; src != nil {
-			dst := make([]byte, len(src))
-			copy(dst, src)
-			cp.largeSpans[idx] = dst
+		span := a.largeSpans[idx]
+		if span.base != nil {
+			dst := make([]byte, span.size)
+			copy(dst, span.bytes())
+			span.base = unsafe.SliceData(dst)
 		}
+		cp.largeSpans[idx] = span
 	}
 	return cp
 }

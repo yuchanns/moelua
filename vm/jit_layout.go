@@ -30,7 +30,7 @@ type jitExecCtx struct {
 	regs        uintptr    // &stack[base] (frame R[0])
 	consts      uintptr    // &bp.consts[0]
 	pagePtrs    uintptr    // &s.arena.pagePtrs[0]
-	largeSpans  uintptr    // &s.arena.largeSpans[0] (24B Go slice headers)
+	largeSpans  uintptr    // &s.arena.largeSpans[0] (24B span descriptors)
 	stack       uintptr    // &th.stack[0]
 	frames      uintptr    // &th.frames[0]
 	protos      uintptr    // &s.protos[0]
