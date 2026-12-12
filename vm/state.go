@@ -213,8 +213,7 @@ func (an *ArenaNative) upvalID(s *State, idx int) (uint64, error) {
 	}
 	if an.upvalIDsRef == arena.NullRef {
 		if s.memLimit > 0 {
-			delta := arenaAllocSize(int64(total) * 8)
-			if err := s.checkMemWithRoots(delta, Value{bits: uint64(an.self), tag: tagNative}, NilValue(), NilValue()); err != nil {
+			if err := s.checkResize(arena.NullRef, total*8, Value{bits: uint64(an.self), tag: tagNative}); err != nil {
 				return 0, err
 			}
 		}
@@ -362,6 +361,9 @@ type State struct {
 
 	// Optional native JIT state (nil unless opted in via SetJITEnabled / WithJIT).
 	jit *jitState
+
+	reservedBytes int64
+	tokenBytes    int64
 }
 
 func defaultCompileFunc(name, src string) (*bytecode.Proto, error) {
@@ -483,7 +485,7 @@ func (s *State) trackHashedTable(ref arena.ObjRef) {
 	t := arena.AsSmall[Table](s.arena, ref)
 	if t.hdr.Flags&tblFlagTrackedHash == 0 {
 		t.hdr.Flags |= tblFlagTrackedHash
-		s.hashedTables = append(s.hashedTables, ref)
+		s.hashedTables = arena.Append(s.hashedTables, ref)
 	}
 }
 
@@ -650,22 +652,6 @@ func (s *State) SetMemoryLimit(limit int64) {
 	s.memExceeded = false
 }
 
-// MemoryUsage returns the current VM-accounted memory usage in bytes.
-func (s *State) MemoryUsage() int64 {
-	var arenaBytes int64
-	if s.arena != nil {
-		arenaBytes = s.arena.AllocBytes()
-	}
-	if s.intern.bootstrapping && s.intern.bootArena != nil {
-		arenaBytes += s.intern.bootArena.AllocBytes()
-	}
-	n := arenaBytes + s.extraMemBytes + s.tempBytes + s.intern.bucketBytes()
-	if n < 0 {
-		return 0
-	}
-	return n
-}
-
 func (s *State) memError() *LuaError {
 	return &LuaError{
 		Val:      StringValue(s.intern.fixedErrorString("not enough memory")),
@@ -701,67 +687,6 @@ func (s *State) ConsumeMemErr() error {
 	return nil
 }
 
-// checkMem verifies that allocating delta bytes stays within hard safety bounds and s.memLimit.
-// On limit pressure it runs an emergency GC cycle (without invoking __gc finalizers,
-// matching PUC-Rio Lua's emergency collector).
-func (s *State) checkMem(delta int64) error {
-	if delta < 0 {
-		return s.memError()
-	}
-	if s.memLimit > 0 && (delta > s.memLimit || s.MemoryUsage() > s.memLimit-delta) {
-		if delta > s.memLimit {
-			return s.memError()
-		}
-		s.collectEmergency()
-		if s.abortErr != nil {
-			return s.abortErr
-		}
-		if s.MemoryUsage() > s.memLimit-delta {
-			return s.memError()
-		}
-	}
-	return nil
-}
-
-// checkMemWithRoots behaves like checkMem, temporarily rooting up to three live Values
-// across emergency GC when allocation pressure triggers a collection.
-func (s *State) checkMemWithRoots(delta int64, r1, r2, r3 Value) error {
-	if delta < 0 {
-		return s.memError()
-	}
-	if s.memLimit > 0 && (delta > s.memLimit || s.MemoryUsage() > s.memLimit-delta) {
-		if delta > s.memLimit {
-			return s.memError()
-		}
-		var id1, id2, id3 int
-		if isGCRootable(r1) {
-			id1 = s.Ref(r1)
-		}
-		if isGCRootable(r2) {
-			id2 = s.Ref(r2)
-		}
-		if isGCRootable(r3) {
-			id3 = s.Ref(r3)
-		}
-		err := s.checkMem(delta)
-		if id1 != 0 {
-			s.Unref(id1)
-		}
-		if id2 != 0 {
-			s.Unref(id2)
-		}
-		if id3 != 0 {
-			s.Unref(id3)
-		}
-		return err
-	}
-	return s.checkMem(delta)
-}
-
-func isGCRootable(v Value) bool {
-	return v.IsGCObject()
-}
-
 // ensureStackWithRoots grows th.stack to hold need slots while rooting extra and args
 // across any emergency GC triggered when s.memLimit > 0. Zero overhead when stack fits.
 func (s *State) ensureStackWithRoots(th *Thread, need int, extra Value, args []Value) error {
@@ -769,19 +694,13 @@ func (s *State) ensureStackWithRoots(th *Thread, need int, extra Value, args []V
 		return nil
 	}
 	if s.memLimit > 0 {
-		var ids []int
-		if isGCRootable(extra) {
-			ids = append(ids, s.Ref(extra))
-		}
+		mark := s.PinTempMark()
+		s.PinTemp(extra)
 		for _, a := range args {
-			if isGCRootable(a) {
-				ids = append(ids, s.Ref(a))
-			}
+			s.PinTemp(a)
 		}
 		err := th.ensureStack(s, need)
-		for _, id := range ids {
-			s.Unref(id)
-		}
+		s.UnpinTemp(mark)
 		return err
 	}
 	return th.ensureStack(s, need)
@@ -794,19 +713,13 @@ func (s *State) ensureFrameCapWithRoots(th *Thread, need, limit int, extra Value
 		return nil
 	}
 	if s.memLimit > 0 {
-		var ids []int
-		if isGCRootable(extra) {
-			ids = append(ids, s.Ref(extra))
-		}
+		mark := s.PinTempMark()
+		s.PinTemp(extra)
 		for _, a := range args {
-			if isGCRootable(a) {
-				ids = append(ids, s.Ref(a))
-			}
+			s.PinTemp(a)
 		}
 		err := th.ensureFrameCap(s, need, limit)
-		for _, id := range ids {
-			s.Unref(id)
-		}
+		s.UnpinTemp(mark)
 		return err
 	}
 	return th.ensureFrameCap(s, need, limit)
@@ -921,15 +834,13 @@ func (s *State) checkAsyncInterrupt(th *Thread, ev *frameEnv, pc int, syncPC boo
 	if s.abortErr != nil {
 		return false, s.abortErr
 	}
-	if s.intrFlag != nil && s.intrFlag.Load() {
-		s.intrFlag.Store(false)
+	if lerr := s.checkInterrupt(); lerr != nil {
 		if syncPC {
 			frames := th.framesSlice(s.arena)
 			if ev.ci >= 0 && ev.ci < len(frames) {
 				frames[ev.ci].pc = pc
 			}
 		}
-		lerr := &LuaError{Val: StringValue(s.intern.fixedErrorString("interrupted!"))}
 		if s.handleError(th, entryDepth, lerr) {
 			return true, nil
 		}
@@ -942,6 +853,14 @@ func (s *State) checkAsyncInterrupt(th *Thread, ev *frameEnv, pc int, syncPC boo
 		}
 	}
 	return false, nil
+}
+
+func (s *State) checkInterrupt() error {
+	if s.intrFlag != nil && s.intrFlag.Load() {
+		s.intrFlag.Store(false)
+		return &LuaError{Val: StringValue(s.intern.fixedErrorString("interrupted!"))}
+	}
+	return nil
 }
 
 func (s *State) checkNativeCancelStep() error {
@@ -1045,37 +964,14 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 		return nil
 	}
 	if s.memLimit > 0 {
-		newBytes := arenaAllocSize(int64(len(refs)) * int64(unsafe.Sizeof(Value{})))
-		var oldBytes int64
-		if u.gcRefsRef != arena.NullRef {
-			oldBytes = int64(s.arena.SlotSize(u.gcRefsRef))
-		}
-		if delta := newBytes - oldBytes; delta > 0 {
-			if len(refs) <= 2 {
-				var r2, r3 Value
-				r2 = refs[0]
-				if len(refs) == 2 {
-					r3 = refs[1]
-				}
-				if err := s.checkMemWithRoots(delta, UserdataValue(u), r2, r3); err != nil {
-					return err
-				}
-			} else {
-				pins := make([]int, 0, len(refs)+1)
-				pins = append(pins, s.Ref(UserdataValue(u)))
-				for _, rv := range refs {
-					if rv.IsGCObject() {
-						pins = append(pins, s.Ref(rv))
-					}
-				}
-				err := s.checkMem(delta)
-				for _, id := range pins {
-					s.Unref(id)
-				}
-				if err != nil {
-					return err
-				}
-			}
+		mark := s.PinTempMark()
+		s.PinTemp(UserdataValue(u))
+		err := s.checkGrowth(func() int64 {
+			return max(0, s.arena.Cost(len(refs)*int(unsafe.Sizeof(Value{})))-int64(s.arena.SlotSize(u.gcRefsRef)))
+		}, refs...)
+		s.UnpinTemp(mark)
+		if err != nil {
+			return err
 		}
 	}
 	ref, err := s.arena.Alloc(len(refs) * int(unsafe.Sizeof(Value{})))
@@ -1097,11 +993,6 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 		}
 	}
 	return nil
-}
-
-// allocStaticNative registers a State-owned stdlib descriptor and returns its Value.
-func (s *State) allocStaticNative(nf *NativeFunc) Value {
-	return staticNativeValue(s.natives.register(nf))
 }
 
 func (s *State) allocArenaNative(nf *NativeFunc) (Value, error) {
@@ -1199,7 +1090,7 @@ func (s *State) PreloadTable() *Table {
 	if reg == nil {
 		return nil
 	}
-	key, err := s.intern.Intern("_PRELOAD")
+	key, err := s.Intern("_PRELOAD")
 	if err != nil {
 		s.memExceeded = true
 		return nil
@@ -1207,13 +1098,14 @@ func (s *State) PreloadTable() *Table {
 	if v := reg.RawGetStr(s, key); v.IsTable() {
 		return s.asTable(v)
 	}
+	defer s.UnpinTemp(s.PinTempMark())
+	s.PinTemp(StringValue(key))
 	t, err := s.NewTable(0, 4)
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
-	pin := s.pinRuntime(TableValue(t))
-	defer s.unpinRuntime(pin)
+	s.PinTemp(TableValue(t))
 	reg.RawSetStr(s, key, TableValue(t))
 	if s.memExceeded {
 		return nil
@@ -1232,7 +1124,9 @@ func (s *State) LookupString(str string) (*LuaString, bool) {
 // SetGlobal installs a global variable in the current global environment table.
 func (s *State) SetGlobal(name string, v Value) {
 	if env := s.GlobalEnv(); env != nil {
-		str1, err := s.intern.Intern(name)
+		defer s.UnpinTemp(s.PinTempMark())
+		s.PinTemp(v)
+		str1, err := s.Intern(name)
 		if err != nil {
 			s.memExceeded = true
 			return
@@ -1266,15 +1160,37 @@ func (s *State) allocProtoSlot(bp *boundProto) uint32 {
 		s.protos = []*boundProto{nil}
 	}
 	idx := uint32(len(s.protos))
-	s.protos = append(s.protos, bp)
+	s.protos = arena.Append(s.protos, bp)
 	return idx
 }
 
 func (s *State) bindProto(p *bytecode.Proto) (*ArenaProto, *boundProto, error) {
-	return s.bindProtoWithCache(p, nil)
+	work := loadWork{s: s}
+	return work.bind(p, make(map[string]*LuaString))
 }
 
-func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaString) (*ArenaProto, *boundProto, error) {
+// Count work across nested prototypes, including trees of small functions.
+type loadWork struct {
+	s     *State
+	steps int
+}
+
+func (w *loadWork) step() error {
+	w.steps++
+	if w.steps&1023 != 0 {
+		return nil
+	}
+	if err := w.s.checkInterrupt(); err != nil {
+		return err
+	}
+	return w.s.checkNativeCancelStep()
+}
+
+func (w *loadWork) bind(p *bytecode.Proto, longStrs map[string]*LuaString) (*ArenaProto, *boundProto, error) {
+	s := w.s
+	if err := w.step(); err != nil {
+		return nil, nil, err
+	}
 	ref, err := s.collector.Alloc(int(unsafe.Sizeof(ArenaProto{})), gcKindProto)
 	if err != nil {
 		return nil, nil, err
@@ -1293,6 +1209,9 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaSt
 		ap.nConsts = uint32(len(p.Consts))
 		consts = arena.SliceFast[Value](s.arena, cref, 0, len(p.Consts))
 		for i, c := range p.Consts {
+			if err := w.step(); err != nil {
+				return nil, nil, err
+			}
 			switch c.Kind {
 			case bytecode.ConstNil:
 				consts[i] = NilValue()
@@ -1306,7 +1225,7 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaSt
 				consts[i] = FloatValue(c.Float)
 			case bytecode.ConstString:
 				var ls *LuaString
-				if len(c.Str) > maxShortStringLen && longStrs != nil {
+				if len(c.Str) > maxShortStringLen {
 					if cached, ok := longStrs[c.Str]; ok {
 						ls = cached
 					} else {
@@ -1352,7 +1271,7 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaSt
 		ap.nSub = uint32(len(p.Protos))
 		subs = arena.SliceFast[arena.ObjRef](s.arena, sref, 0, len(p.Protos))
 		for i, sub := range p.Protos {
-			subAP, _, berr := s.bindProtoWithCache(sub, longStrs)
+			subAP, _, berr := w.bind(sub, longStrs)
 			if berr != nil {
 				return nil, nil, berr
 			}
@@ -1360,7 +1279,10 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaSt
 		}
 	}
 
-	goBytes := protoGoBytes(p)
+	goBytes, err := w.protoGoBytes(p)
+	if err != nil {
+		return nil, nil, err
+	}
 	bp := &boundProto{
 		proto:     p,
 		insns:     codeOf(p.Code),
@@ -1377,87 +1299,95 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaSt
 	idx := s.allocProtoSlot(bp)
 	bp.protoIdx = idx
 	ap.protoIdx = idx
-	s.extraMemBytes += goBytes
-	s.collector.AddDebt(goBytes)
+	s.retain(goBytes)
 	return ap, bp, nil
 }
 
 // protoGoBytes returns the Go-side retained storage for one immutable *bytecode.Proto
 // (excluding Arena-allocated consts/IC/sub buffers already counted in Arena.AllocBytes).
-func protoGoBytes(p *bytecode.Proto) int64 {
-	if p == nil {
-		return 0
-	}
-	n := int64(192) // Proto + boundProto headers
-	n += int64(len(p.Source))
-	n += int64(len(p.Code)) * 4
-	n += int64(len(p.Consts)) * 24
-	n += int64(len(p.Upvalues)) * 24
+func (w *loadWork) protoGoBytes(p *bytecode.Proto) (int64, error) {
+	n := int64(unsafe.Sizeof(*p)+unsafe.Sizeof(boundProto{})) + int64(len(p.Source))
+	n += arena.SliceBytes(p.Code) + arena.SliceBytes(p.Consts) + arena.SliceBytes(p.Upvalues) +
+		arena.SliceBytes(p.Protos) + arena.SliceBytes(p.LineInfo) + arena.SliceBytes(p.AbsLineInfo) +
+		arena.SliceBytes(p.LocVars) + arena.SliceBytes(p.ICSlot)
 	for _, uv := range p.Upvalues {
+		if err := w.step(); err != nil {
+			return 0, err
+		}
 		n += int64(len(uv.Name))
 	}
-	n += int64(len(p.Protos)) * 8
-	n += int64(len(p.LineInfo))
-	n += int64(len(p.AbsLineInfo)) * 8
-	n += int64(len(p.LocVars)) * 24
 	for _, lv := range p.LocVars {
+		if err := w.step(); err != nil {
+			return 0, err
+		}
 		n += int64(len(lv.Name))
 	}
-	n += int64(len(p.ICSlot)) * 4
-	return n
+	return n, nil
 }
 
-func protoOwnBytes(p *bytecode.Proto, withIC bool) int64 {
-	if p == nil {
-		return 0
+// Price the same constants and free descriptor slots used by bind.
+func (s *State) loadCost(p *bytecode.Proto) (int64, error) {
+	w := loadWork{s: s}
+	var batch arena.Batch
+	batch.Add(int(unsafe.Sizeof(Closure{})))
+	batch.Add(len(p.Upvalues) * int(unsafe.Sizeof(arena.ObjRef(0))))
+	for range p.Upvalues {
+		batch.Add(int(unsafe.Sizeof(Upvalue{})))
 	}
-	n := protoGoBytes(p) +
-		arenaAllocSize(int64(unsafe.Sizeof(ArenaProto{}))) +
-		arenaAllocSize(int64(len(p.Consts))*int64(unsafe.Sizeof(Value{}))) +
-		arenaAllocSize(int64(len(p.Protos))*int64(unsafe.Sizeof(arena.ObjRef(0))))
-	if withIC && p.ICCount > 0 {
-		n += arenaAllocSize(int64(p.ICCount) * int64(unsafe.Sizeof(ICEntry{})))
-	}
-	return n
-}
-
-// protoTreeBytes estimates the total retained storage for a Proto tree,
-// deduplicating string constant payloads within the tree.
-func protoTreeBytes(p *bytecode.Proto, withIC bool) int64 {
-	if p == nil {
-		return 0
-	}
-	var seen map[string]struct{}
-	var walk func(cur *bytecode.Proto) int64
-	walk = func(cur *bytecode.Proto) int64 {
-		total := protoOwnBytes(cur, withIC)
+	seen := make(map[string]struct{})
+	var retained int64
+	var protos, short int
+	var visit func(*bytecode.Proto) error
+	visit = func(cur *bytecode.Proto) error {
+		if err := w.step(); err != nil {
+			return err
+		}
+		protos++
+		n, err := w.protoGoBytes(cur)
+		if err != nil {
+			return err
+		}
+		retained += n
+		batch.Add(int(unsafe.Sizeof(ArenaProto{})))
+		batch.Add(len(cur.Consts) * int(unsafe.Sizeof(Value{})))
+		batch.Add(len(cur.Protos) * int(unsafe.Sizeof(arena.ObjRef(0))))
+		if OptimizeEnabled {
+			batch.Add(int(cur.ICCount) * int(unsafe.Sizeof(ICEntry{})))
+		}
 		for _, c := range cur.Consts {
-			if c.Kind == bytecode.ConstString {
-				if seen == nil {
-					seen = make(map[string]struct{}, 16)
-				}
-				if _, ok := seen[c.Str]; !ok {
-					seen[c.Str] = struct{}{}
-					total += arenaAllocSize(int64(luaStringHeaderSize) + int64(len(c.Str)))
-				}
+			if err := w.step(); err != nil {
+				return err
 			}
+			if c.Kind != bytecode.ConstString {
+				continue
+			}
+			if _, ok := seen[c.Str]; ok {
+				continue
+			}
+			seen[c.Str] = struct{}{}
+			if len(c.Str) <= maxShortStringLen {
+				if _, ok := s.intern.lookupExistingShort(c.Str); ok {
+					continue
+				}
+				short++
+			}
+			batch.Add(luaStringHeaderSize + len(c.Str))
 		}
 		for _, sub := range cur.Protos {
-			total += walk(sub)
+			if err := visit(sub); err != nil {
+				return err
+			}
 		}
-		return total
+		return nil
 	}
-	return walk(p)
-}
-
-func loadPreflightBytes(p *bytecode.Proto, withIC bool) int64 {
-	if p == nil {
-		return 0
+	if err := visit(p); err != nil {
+		return 0, err
 	}
-	return arenaAllocSize(int64(unsafe.Sizeof(Closure{}))) +
-		arenaAllocSize(int64(len(p.Upvalues))*int64(unsafe.Sizeof(arena.ObjRef(0)))) +
-		int64(len(p.Upvalues))*arenaAllocSize(int64(unsafe.Sizeof(Upvalue{}))) +
-		protoTreeBytes(p, withIC)
+	if len(s.protos) == 0 {
+		protos++ // Slot zero is reserved.
+	}
+	return batch.Cost(s.arena) + retained + s.intern.bucketGrowth(short) +
+		arena.GrowthBytes(s.protos, protos-len(s.freeProtoIDs)), nil
 }
 
 func (s *State) allocClosedUpval(val Value) (*Upvalue, error) {
@@ -1494,13 +1424,24 @@ func (s *State) allocClosure(ap *ArenaProto, bp *boundProto, nUpvals int) (*Clos
 
 // Load instantiates an immutable verified *bytecode.Proto as a top-level Closure with _ENV as upvalue 0.
 func (s *State) Load(p *bytecode.Proto) (*Closure, error) {
+	if err := s.checkPreCancel(); err != nil {
+		return nil, err
+	}
+	if err := s.checkInterrupt(); err != nil {
+		return nil, err
+	}
 	if s.memLimit > 0 {
-		chunkBytes := loadPreflightBytes(p, OptimizeEnabled)
-		if err := s.checkMem(chunkBytes); err != nil {
+		cost, err := s.loadCost(p)
+		if err != nil {
 			return nil, err
 		}
+		if !s.fits(cost) {
+			if err := s.retryGrowth(func() (int64, error) { return s.loadCost(p) }, nil); err != nil {
+				return nil, err
+			}
+		}
 	}
-	ap, bp, err := s.bindProtoWithCache(p, make(map[string]*LuaString))
+	ap, bp, err := s.bindProto(p)
 	if err != nil {
 		return nil, err
 	}
@@ -1908,16 +1849,12 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 					th.top = base + len(res)
 					s.gcCheckStep(th.top)
 				} else if s.abortErr == nil {
-					var refs []int
+					mark := s.PinTempMark()
 					for _, v := range res {
-						if isGCRootable(v) {
-							refs = append(refs, s.Ref(v))
-						}
+						s.PinTemp(v)
 					}
 					s.gcCheckStep(th.top)
-					for _, id := range refs {
-						s.Unref(id)
-					}
+					s.UnpinTemp(mark)
 				}
 			} else {
 				s.gcCheckStep(th.top)
@@ -2500,29 +2437,33 @@ func (s *State) GetGlobalMM(name string) (Value, error) {
 // Intern interns or wraps str as a *LuaString after checking newly allocated string
 // storage (and any short-string bucket growth) against the State's memory limit.
 func (s *State) Intern(str string) (*LuaString, error) {
-	if ls, ok := s.intern.lookupExistingShort(str); ok {
-		return ls, nil
-	}
-	if len(str) > maxLuaStringLen {
-		return nil, s.memError()
-	}
-	need := arenaAllocSize(int64(len(str)) + int64(luaStringHeaderSize))
+	var hash uint32
 	if len(str) <= maxShortStringLen {
-		need += s.intern.nextBucketGrowDelta()
+		hash = hashString(str, s.intern.seed)
+		if ls, ok := s.intern.lookupShort(str, hash); ok {
+			return ls, nil
+		}
 	}
 	if s.memLimit > 0 {
-		if need > s.memLimit {
+		if int64(len(str)) > s.memLimit {
 			return nil, s.memError()
 		}
-		if len(str) > 0 && s.MemoryUsage() > s.memLimit-need {
-			// Guard against str aliasing an unrooted Arena slot that emergency GC might sweep.
-			str = strings.Clone(str)
+		cost := func() int64 {
+			need := s.arena.Cost(luaStringHeaderSize + len(str))
+			if len(str) <= maxShortStringLen {
+				need += s.intern.bucketGrowth(1)
+			}
+			return need
 		}
-		if err := s.checkMem(need); err != nil {
-			return nil, err
+		if !s.fits(cost()) {
+			// The caller's string may alias an arena slot swept by emergency GC.
+			str = strings.Clone(str)
+			if err := s.retryGrowth(func() (int64, error) { return cost(), nil }, nil); err != nil {
+				return nil, err
+			}
 		}
 	}
-	ls, err := s.intern.Intern(str)
+	ls, err := s.intern.newString(str, hash)
 	if err != nil {
 		return nil, s.memError()
 	}
@@ -2540,7 +2481,10 @@ func (s *State) NewNative(nf *NativeFunc) (Value, error) {
 		return staticNativeValue(idx), nil
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMem(int64(unsafe.Sizeof(ArenaNative{})) + int64(len(nf.upvals))*16); err != nil {
+		err := s.checkGrowth(func() int64 {
+			return s.arena.Cost(int(unsafe.Sizeof(ArenaNative{})), len(nf.upvals)*int(unsafe.Sizeof(Value{}))) + s.goRefs.GrowthBytes()
+		}, nf.upvals...)
+		if err != nil {
 			return NilValue(), err
 		}
 	}
@@ -2557,7 +2501,14 @@ func (s *State) NewUserdata(data any, nUValues int) (Value, error) {
 		return NilValue(), s.memError()
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMem(int64(unsafe.Sizeof(Userdata{})) + int64(nUValues)*16); err != nil {
+		err := s.checkGrowth(func() int64 {
+			cost := s.arena.Cost(int(unsafe.Sizeof(Userdata{})), nUValues*int(unsafe.Sizeof(Value{})))
+			if data != nil {
+				cost += s.goRefs.GrowthBytes()
+			}
+			return cost
+		})
+		if err != nil {
 			return NilValue(), err
 		}
 	}

@@ -1,8 +1,10 @@
 package vm
 
 import (
-	"maps"
 	"slices"
+	"unsafe"
+
+	"github.com/yuchanns/moelua/internal/arena"
 )
 
 // nativeRegistry owns the descriptors referenced by State-local noscan Values.
@@ -14,20 +16,46 @@ type nativeRegistry struct {
 	absIdx  uint32
 }
 
-func (r *nativeRegistry) register(nf *NativeFunc) uint32 {
-	if idx, ok := r.byFunc[nf]; ok {
-		return idx
+// allocStaticNative preserves the original address of a shared builtin as
+// an alias while each State owns its copy.
+func (s *State) allocStaticNative(nf *NativeFunc) Value {
+	if idx, ok := s.natives.byFunc[nf]; ok {
+		return staticNativeValue(idx)
+	}
+	descriptor := *nf
+	descriptor.upvals = slices.Clone(nf.upvals)
+	return s.registerNative(&descriptor, nf)
+}
+
+func (s *State) registerNative(nf, alias *NativeFunc) Value {
+	r := &s.natives
+	if s.memExceeded {
+		return NilValue()
+	}
+	if s.memLimit > 0 {
+		count := 1
+		if len(r.entries) == 0 {
+			count++ // Index zero is reserved.
+		}
+		growth := arena.GrowthBytes(r.entries, count) + int64(count)*int64(unsafe.Sizeof(*nf)) + mapEntryBytes(r.byFunc)
+		if alias != nil {
+			growth += mapEntryBytes(r.byFunc)
+		}
+		if s.checkMem(growth, nf.upvals...) != nil {
+			s.memExceeded = true
+			return NilValue()
+		}
 	}
 	if len(r.entries) == 0 {
 		r.entries = []*NativeFunc{nil}
 		r.byFunc = make(map[*NativeFunc]uint32)
 	}
-	descriptor := *nf
-	descriptor.upvals = slices.Clone(nf.upvals)
 	idx := uint32(len(r.entries))
-	r.entries = append(r.entries, &descriptor)
+	r.entries = arena.Append(r.entries, nf)
 	r.byFunc[nf] = idx
-	r.byFunc[&descriptor] = idx
+	if alias != nil {
+		r.byFunc[alias] = idx
+	}
 	switch nf.Intrinsic {
 	case intrMathSqrt:
 		if r.sqrtIdx == 0 {
@@ -38,22 +66,28 @@ func (r *nativeRegistry) register(nf *NativeFunc) uint32 {
 			r.absIdx = idx
 		}
 	}
-	return idx
+	return staticNativeValue(idx)
 }
 
-func (r *nativeRegistry) descriptor(nf *NativeFunc) *NativeFunc {
+func (r *nativeRegistry) descriptor(src *nativeRegistry, nf *NativeFunc) *NativeFunc {
 	if nf == nil {
 		return nil
 	}
-	return r.entries[r.byFunc[nf]]
+	return r.entries[src.byFunc[nf]]
 }
 
 func (r *nativeRegistry) clone() nativeRegistry {
 	cloned := nativeRegistry{
 		entries: make([]*NativeFunc, len(r.entries)),
-		byFunc:  maps.Clone(r.byFunc),
+		byFunc:  make(map[*NativeFunc]uint32, len(r.byFunc)),
 		sqrtIdx: r.sqrtIdx,
 		absIdx:  r.absIdx,
+	}
+	// Keep the original registrations, replacing the source State's descriptors.
+	for nf, idx := range r.byFunc {
+		if nf != r.entries[idx] {
+			cloned.byFunc[nf] = idx
+		}
 	}
 	// One allocation gives the snapshot descriptors stable addresses.
 	descriptors := make([]NativeFunc, len(r.entries))

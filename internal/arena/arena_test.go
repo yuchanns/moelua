@@ -731,9 +731,14 @@ func TestRandomizedAllocFreeFuzzProperty(t *testing.T) {
 			default:
 				sz = 16 + rng.IntN(1024)
 			}
+			before := a.AllocBytes() + a.MetadataBytes()
+			cost := a.Cost(sz)
 			ref, err := a.Alloc(sz)
 			if err != nil {
 				t.Fatalf("step %d Alloc(%d) failed: %v", step, sz, err)
+			}
+			if got := a.AllocBytes() + a.MetadataBytes() - before; got != cost {
+				t.Fatalf("step %d Alloc(%d) charged %d, expected %d", step, sz, got, cost)
 			}
 			tag := uint64(step) + 1
 			buf := a.Bytes(ref, sz)
@@ -749,7 +754,11 @@ func TestRandomizedAllocFreeFuzzProperty(t *testing.T) {
 				t.Fatalf("step %d memory corruption in ref=%v size=%d", step, e.ref, e.size)
 			}
 			expectedBytes -= int64(a.SlotSize(e.ref))
+			meta := a.MetadataBytes()
 			a.Free(e.ref)
+			if got := a.MetadataBytes(); got > meta {
+				t.Fatalf("step %d: Free(%v) grew metadata from %d to %d", step, e.ref, meta, got)
+			}
 			live[idx] = live[len(live)-1]
 			live = live[:len(live)-1]
 		}

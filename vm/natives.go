@@ -17,14 +17,20 @@ func (s *State) registerFunc(tbl *Table, name string, intr uint8, fn func(*State
 	if s.memExceeded {
 		return nil
 	}
-	val := s.allocStaticNative(&NativeFunc{Name: name, Fn: fn, Intrinsic: intr})
-	str1, err := s.intern.Intern(name)
+	key, err := s.Intern(name)
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
-	tbl.RawSetStr(s, str1, val)
-	return s.asNative(val)
+	defer s.UnpinTemp(s.PinTempMark())
+	s.PinTemp(StringValue(key))
+	nf := &NativeFunc{Name: name, Fn: fn, Intrinsic: intr}
+	val := s.registerNative(nf, nil)
+	if s.memExceeded {
+		return nil
+	}
+	tbl.RawSetStr(s, key, val)
+	return nf
 }
 
 func (s *State) initStdlib() {
@@ -1149,21 +1155,10 @@ func nativeTableCreate(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("bad argument #2 to 'create' (out of range)")
 		}
 	}
-	if nrec > maxHashSize || nseq > maxArrSize {
-		return nil, fmt.Errorf("table overflow")
-	}
-	checkBytes := s.tableCreateCheckBytes(nseq, nrec)
-	if err := s.checkMem(checkBytes); err != nil {
-		return nil, err
-	}
 	t, err := s.NewTable(int(nseq), int(nrec))
 	if err != nil {
 		return nil, err
 	}
-	if t == nil {
-		return nil, s.memError()
-	}
-	s.accountTableCreateDebt(checkBytes)
 	return []Value{TableValue(t)}, nil
 }
 
@@ -1741,9 +1736,14 @@ func nativeTableMove(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeTablePack(s *State, args []Value) ([]Value, error) {
-	if err := s.checkPreallocMem(tablePreallocBytes(int64(len(args)), 1)); err != nil {
+	t, err := s.packTable(args)
+	if err != nil {
 		return nil, err
 	}
+	return []Value{TableValue(t)}, nil
+}
+
+func (s *State) packTable(args []Value) (*Table, error) {
 	cancelFn := s.nativeCancelFunc()
 	t, err := s.NewTable(len(args), 1)
 	if err != nil {
@@ -1760,15 +1760,18 @@ func nativeTablePack(s *State, args []Value) ([]Value, error) {
 			return nil, err
 		}
 	}
-	str9, err := s.intern.Intern("n")
+	mark := s.PinTempMark()
+	s.PinTemp(TableValue(t))
+	key, err := s.Intern("n")
+	s.UnpinTemp(mark)
 	if err != nil {
 		return nil, err
 	}
-	t.RawSetStr(s, str9, IntValue(int64(len(args))))
+	t.RawSetStr(s, key, IntValue(int64(len(args))))
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
 	}
-	return []Value{TableValue(t)}, nil
+	return t, nil
 }
 
 func nativeTableUnpack(s *State, args []Value) ([]Value, error) {

@@ -3,6 +3,7 @@ package vm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -292,7 +293,7 @@ func TestAsmCancellationAndHooks(t *testing.T) {
 	s := NewState()
 	defer s.Close()
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	defer cancel()
 	s.SetContext(ctx)
 	p, err := defaultCompileFunc("=cancel", `local x = 0; for i = 1, 1000000 do x = x + i end; return x`)
 	if err != nil {
@@ -302,8 +303,9 @@ func TestAsmCancellationAndHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Call(ClosureValue(cl)); err == nil {
-		t.Fatalf("expected context cancellation error, got nil")
+	cancel()
+	if _, err := s.Call(ClosureValue(cl)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation error, got %v", err)
 	}
 
 	// 2. Enabling debug.sethook dynamically from inside an asm-executed Lua function.

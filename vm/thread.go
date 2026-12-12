@@ -220,24 +220,9 @@ const (
 	maxStackSlots   = 2_000_000
 )
 
-func arenaRoundedBytes(n int) int64 {
-	if n <= 0 {
-		return 0
-	}
-	_, sz := arena.SizeClassFor(n)
-	return int64(sz)
-}
-
-func threadInitMemBytes(stackCap, frameCap int) int64 {
-	if stackCap < 128 {
-		stackCap = 128
-	}
-	if frameCap < 16 {
-		frameCap = defaultFrameCap
-	}
-	return arenaRoundedBytes(int(unsafe.Sizeof(Thread{}))) +
-		arenaRoundedBytes(stackCap*int(unsafe.Sizeof(Value{}))) +
-		arenaRoundedBytes(frameCap*int(unsafe.Sizeof(callFrame{})))
+func (s *State) threadCost() int64 {
+	return s.arena.Cost(int(unsafe.Sizeof(Thread{})),
+		128*int(unsafe.Sizeof(Value{})), defaultFrameCap*int(unsafe.Sizeof(callFrame{})))
 }
 
 func (s *State) newThread(stackCap, frameCap int) (*Thread, error) {
@@ -328,15 +313,7 @@ func (th *Thread) setYieldVals(s *State, vals []Value) error {
 	if len(vals) > int(th.yieldValsCap) {
 		newCap := max(int(th.yieldValsCap)*2, len(vals), 4)
 		if s.memLimit > 0 {
-			var oldBytes int64
-			if th.yieldValsRef != arena.NullRef {
-				oldBytes = int64(s.arena.SlotSize(th.yieldValsRef))
-			}
-			delta := arenaRoundedBytes(newCap*int(unsafe.Sizeof(Value{}))) - oldBytes
-			if delta < 0 {
-				delta = 0
-			}
-			if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
+			if err := s.checkResize(th.yieldValsRef, newCap*int(unsafe.Sizeof(Value{})), ThreadValue(th)); err != nil {
 				return err
 			}
 		}
@@ -362,16 +339,9 @@ func (th *Thread) pushSyncCloseErr(s *State, v Value) int {
 	if idx >= int(th.syncCloseCap) {
 		newCap := max(int(th.syncCloseCap)*2, 4)
 		if s.memLimit > 0 {
-			newBytes := arenaRoundedBytes(newCap * int(unsafe.Sizeof(Value{})))
-			var oldBytes int64
-			if th.syncCloseRef != arena.NullRef {
-				oldBytes = int64(s.arena.SlotSize(th.syncCloseRef))
-			}
-			if delta := newBytes - oldBytes; delta > 0 {
-				if err := s.checkMemWithRoots(delta, threadRefValue(th.self), v, NilValue()); err != nil {
-					s.memExceeded = true
-					return -1
-				}
+			if err := s.checkResize(th.syncCloseRef, newCap*int(unsafe.Sizeof(Value{})), threadRefValue(th.self), v); err != nil {
+				s.memExceeded = true
+				return -1
 			}
 		}
 		ref, err := s.arena.Alloc(newCap * int(unsafe.Sizeof(Value{})))
@@ -467,15 +437,7 @@ func (th *Thread) ensureFrameCap(s *State, need, limit int) error {
 		newCap = limit
 	}
 	if s.memLimit > 0 {
-		var oldBytes int64
-		if th.framesRef != arena.NullRef {
-			oldBytes = int64(s.arena.SlotSize(th.framesRef))
-		}
-		delta := arenaRoundedBytes(newCap*int(unsafe.Sizeof(callFrame{}))) - oldBytes
-		if delta < 0 {
-			delta = 0
-		}
-		if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
+		if err := s.checkResize(th.framesRef, newCap*int(unsafe.Sizeof(callFrame{})), ThreadValue(th)); err != nil {
 			return err
 		}
 		if need <= th.framesCap {
@@ -521,14 +483,14 @@ func (th *Thread) ensureStack(s *State, need int) error {
 		newSize = limit
 	}
 	if s.memLimit > 0 {
-		delta := arenaRoundedBytes(newSize * int(unsafe.Sizeof(Value{})))
-		if th.nativeArgsDepth == 0 && th.stackRef != arena.NullRef {
-			delta -= int64(s.arena.SlotSize(th.stackRef))
-			if delta < 0 {
-				delta = 0
+		err := s.checkGrowth(func() int64 {
+			cost := s.arena.Cost(newSize * int(unsafe.Sizeof(Value{})))
+			if th.nativeArgsDepth == 0 {
+				return max(0, cost-int64(s.arena.SlotSize(th.stackRef)))
 			}
-		}
-		if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
+			return cost + arena.GrowthBytes(s.deferredStackFrees, 1)
+		}, ThreadValue(th))
+		if err != nil {
 			return err
 		}
 		if need+stackSlack <= th.stackLen {
@@ -555,7 +517,7 @@ func (th *Thread) ensureStack(s *State, need int) error {
 		if th.nativeArgsDepth == 0 {
 			s.arena.Free(oldRef)
 		} else {
-			s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
+			s.deferredStackFrees = arena.Append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
 		}
 	}
 	return nil
@@ -628,19 +590,21 @@ func (th *Thread) findOrCreateUpvalPinned(s *State, stackIdx int, pin Value) *Up
 		return arena.AsSmall[Upvalue](a, ups[i-1])
 	}
 	if s.memLimit > 0 {
-		delta := arenaRoundedBytes(int(unsafe.Sizeof(Upvalue{})))
-		if n >= int(th.openUpvalsCap) {
-			newCap := max(int(th.openUpvalsCap)*2, 4)
-			newBytes := arenaRoundedBytes(newCap * int(unsafe.Sizeof(arena.ObjRef(0))))
-			var oldBytes int64
-			if th.openUpvalsRef != arena.NullRef {
-				oldBytes = int64(a.SlotSize(th.openUpvalsRef))
+		err := s.checkGrowth(func() int64 {
+			size := int(unsafe.Sizeof(Upvalue{}))
+			var cost int64
+			if th.openUpvalsLen >= th.openUpvalsCap {
+				newCap := max(int(th.openUpvalsCap)*2, 4)
+				cost = a.Cost(size, newCap*int(unsafe.Sizeof(arena.ObjRef(0)))) - int64(a.SlotSize(th.openUpvalsRef))
+			} else {
+				cost = a.Cost(size)
 			}
-			if d := newBytes - oldBytes; d > 0 {
-				delta += d
+			if th.hdr.Flags&thFlagInTwups == 0 {
+				cost += arena.GrowthBytes(s.twups, 1)
 			}
-		}
-		if err := s.checkMemWithRoots(delta, threadRefValue(th.self), pin, NilValue()); err != nil {
+			return cost
+		}, threadRefValue(th.self), pin)
+		if err != nil {
 			s.memExceeded = true
 			return nil
 		}
@@ -691,7 +655,7 @@ func (th *Thread) findOrCreateUpvalPinned(s *State, stackIdx int, pin Value) *Up
 	th.openUpvalsLen = int32(n + 1)
 	if th.hdr.Flags&thFlagInTwups == 0 {
 		th.hdr.Flags |= thFlagInTwups
-		s.twups = append(s.twups, th.self)
+		s.twups = arena.Append(s.twups, th.self)
 	}
 	return uv
 }
@@ -761,15 +725,8 @@ func (th *Thread) markTBC(s *State, idx int) error {
 	if n >= int(th.tbcCap) {
 		newCap := max(int(th.tbcCap)*2, 4)
 		if s.memLimit > 0 {
-			newBytes := arenaRoundedBytes(newCap * 4)
-			var oldBytes int64
-			if th.tbcRef != arena.NullRef {
-				oldBytes = int64(s.arena.SlotSize(th.tbcRef))
-			}
-			if delta := newBytes - oldBytes; delta > 0 {
-				if err := s.checkMemWithRoots(delta, threadRefValue(th.self), v, NilValue()); err != nil {
-					return err
-				}
+			if err := s.checkResize(th.tbcRef, newCap*4, threadRefValue(th.self), v); err != nil {
+				return err
 			}
 		}
 		ref, err := s.arena.Alloc(newCap * 4)
@@ -831,29 +788,24 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 	raised := false
 	prevCurRef := s.curRef
 	var prevStatus ThreadStatus
-	var prevCurPin int
+	mark := s.PinTempMark()
 	if prevCurRef != arena.NullRef && prevCurRef != th.self {
 		prevCur := arena.AsSmall[Thread](s.arena, prevCurRef)
 		prevStatus = prevCur.status
 		prevCur.status = ThreadNormal
-		prevCurPin = s.Ref(threadRefValue(prevCurRef))
+		s.PinTemp(threadRefValue(prevCurRef))
 	}
 	s.curRef = th.self
 	savedTop := th.top
 	errSlot := th.pushSyncCloseErr(s, errVal)
-	var fallbackErrPin int
+	errMark := s.PinTempMark()
 	setErrPin := func(v Value) {
 		if errSlot >= 0 {
 			th.setSyncCloseErr(s, errSlot, v)
 			return
 		}
-		if fallbackErrPin != 0 {
-			s.Unref(fallbackErrPin)
-			fallbackErrPin = 0
-		}
-		if v.IsGCObject() {
-			fallbackErrPin = s.Ref(v)
-		}
+		s.UnpinTemp(errMark)
+		s.PinTemp(v)
 	}
 	if errSlot < 0 && s.memExceeded {
 		s.memExceeded = false
@@ -866,9 +818,7 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 		setErrPin(errVal)
 	}
 	defer func() {
-		if fallbackErrPin != 0 {
-			s.Unref(fallbackErrPin)
-		}
+		s.UnpinTemp(mark)
 		th.popSyncCloseErr(s, errSlot)
 		if th.top > savedTop {
 			th.top = savedTop
@@ -876,7 +826,6 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 		s.curRef = prevCurRef
 		if prevCurRef != arena.NullRef && prevCurRef != th.self {
 			arena.AsSmall[Thread](s.arena, prevCurRef).status = prevStatus
-			s.Unref(prevCurPin)
 		}
 	}()
 	for th.tbcLen > 0 {

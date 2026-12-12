@@ -177,23 +177,6 @@ func (t *Table) slotPtr(a *arena.Arena, idx int) *Value {
 	return (*Value)(unsafe.Add(a.PtrSmall(t.slotsRef), uintptr(idx)*unsafe.Sizeof(Value{})))
 }
 
-func safeAddInt64(a, b int64) int64 {
-	if a < 0 || b < 0 || a > math.MaxInt64-b {
-		return math.MaxInt64
-	}
-	return a + b
-}
-
-func safeMulInt64(a, b int64) int64 {
-	if a <= 0 || b <= 0 {
-		return 0
-	}
-	if a > math.MaxInt64/b {
-		return math.MaxInt64
-	}
-	return a * b
-}
-
 func (s *State) allocArrBuf(elemSize, capElems int) (arena.ObjRef, error) {
 	if elemSize <= 0 || capElems <= 0 || capElems > arena.MaxAllocSize/elemSize {
 		return arena.NullRef, arena.ErrOutOfMemory
@@ -224,72 +207,38 @@ func hashCapFor(nrec int64) int64 {
 	return sz
 }
 
-func arenaAllocSize(n int64) int64 {
-	if n <= 0 {
-		return 0
-	}
-	if uint64(n) > uint64(arena.MaxAllocSize) {
-		return math.MaxInt64
-	}
-	_, sz := arena.SizeClassFor(int(n))
-	return int64(sz)
-}
+func (t *Table) reservedBytes() int64 { return int64(max(t.arrHint, 0)) * 8 }
 
 func (t *Table) consumeArrHint(s *State) {
 	if t.arrHint > 0 {
-		s.subExtraMem(int64(t.arrHint) * 8)
+		s.reserve(-t.reservedBytes())
 	}
 	t.arrHint = 0
 }
 
-// tablePreallocBytes returns the exact backing-store bytes allocated by NewTable(nseq, nrec).
-func tablePreallocBytes(nseq, nrec int64) int64 {
-	structBytes := arenaAllocSize(int64(unsafe.Sizeof(Table{})))
-	hashHdrBytes := arenaAllocSize(int64(unsafe.Sizeof(tableHash{})))
-	var arrBytes, recBytes int64
-	if OptimizeEnabled {
-		if nseq > 0 {
-			arrBytes = safeMulInt64(nseq, 8)
-		}
-		if nrec > int64(len(Table{}.inlineSlots)) && nrec <= maxShapeProps {
-			recBytes = arenaAllocSize(safeMulInt64(nrec, 16))
-		} else if nrec > maxShapeProps {
-			recBytes = safeAddInt64(hashHdrBytes, arenaAllocSize(safeMulInt64(hashCapFor(nrec), int64(unsafe.Sizeof(hashNode{})))))
+func (s *State) tableCost(nseq, nrec int) int64 {
+	const header = int(unsafe.Sizeof(Table{}))
+	var extra int64
+	var batch arena.Batch
+	if OptimizeEnabled && nseq <= math.MaxInt32 {
+		extra = int64(nseq) * 8
+		if nrec <= len(Table{}.inlineSlots) {
+			return s.arena.Cost(header) + extra
 		}
 	} else {
-		if nseq > 0 {
-			arrBytes = arenaAllocSize(safeMulInt64(nseq, 16))
+		batch.Add(nseq * int(unsafe.Sizeof(Value{})))
+	}
+	batch.Add(header)
+	if OptimizeEnabled && nrec <= maxShapeProps {
+		if nrec > len(Table{}.inlineSlots) {
+			batch.Add(nrec * int(unsafe.Sizeof(Value{})))
 		}
-		if nrec > 0 {
-			recBytes = safeAddInt64(hashHdrBytes, arenaAllocSize(safeMulInt64(hashCapFor(nrec), int64(unsafe.Sizeof(hashNode{})))))
-		}
+	} else if nrec > 0 {
+		batch.Add(int(unsafe.Sizeof(tableHash{})))
+		batch.Add(int(hashCapFor(int64(nrec))) * int(unsafe.Sizeof(hashNode{})))
+		extra += arena.GrowthBytes(s.hashedTables, 1)
 	}
-	return safeAddInt64(structBytes, safeAddInt64(arrBytes, recBytes))
-}
-
-func (t *Table) arrGrowthDelta(s *State, nc int, elemSize int64) int64 {
-	newBytes := arenaAllocSize(int64(nc) * elemSize)
-	var oldBytes int64
-	if t.arrRef != arena.NullRef {
-		oldBytes = int64(s.arena.SlotSize(t.arrRef))
-	}
-	if newBytes <= oldBytes {
-		return 0
-	}
-	return newBytes - oldBytes
-}
-
-func (t *Table) slotsGrowthDelta(s *State) int64 {
-	newCap := min(max(int(t.slotsCap)*2, 4), maxShapeProps)
-	newBytes := arenaAllocSize(int64(newCap) * 16)
-	var oldBytes int64
-	if t.slotsRef != arena.NullRef {
-		oldBytes = int64(s.arena.SlotSize(t.slotsRef))
-	}
-	if newBytes <= oldBytes {
-		return 0
-	}
-	return newBytes - oldBytes
+	return batch.Cost(s.arena) + extra
 }
 
 // NewTable allocates a Lua table after checking its capacity and State memory budget.
@@ -303,13 +252,10 @@ func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 	if int64(nrec) > maxHashSize || int64(nseq) > maxArrSize {
 		return nil, fmt.Errorf("table overflow")
 	}
-	actualBytes := tablePreallocBytes(int64(nseq), int64(nrec))
-	checkBytes := actualBytes
-	if OptimizeEnabled && nseq > 0 {
-		checkBytes = safeAddInt64(checkBytes, safeMulInt64(int64(nseq), 8))
-	}
-	if err := s.checkMem(checkBytes); err != nil {
-		return nil, err
+	if s.memLimit > 0 {
+		if err := s.checkGrowth(func() int64 { return s.tableCost(nseq, nrec) }); err != nil {
+			return nil, err
+		}
 	}
 	ref, err := s.collector.Alloc(int(unsafe.Sizeof(Table{})), gcKindTable)
 	if err != nil {
@@ -323,9 +269,7 @@ func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 		t.shapeRef = s.shapes.rootRef
 		if nseq > 0 && nseq <= math.MaxInt32 {
 			t.arrHint = int32(nseq)
-			hintBytes := int64(nseq) * 8
-			s.extraMemBytes += hintBytes
-			s.collector.AddDebt(hintBytes)
+			s.reserve(t.reservedBytes())
 		} else if nseq > math.MaxInt32 {
 			aref, aerr := s.allocArrBuf(16, nseq)
 			if aerr != nil {
@@ -883,39 +827,33 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 	}
 
 	if s.memLimit > 0 {
-		var newBytes, oldBytes int64
-		switch arrAction {
-		case arrActionAlloc:
-			newBytes += arenaAllocSize(int64(newArrCap) * arrElemSize)
-			if oldArrRef != arena.NullRef {
-				oldBytes += int64(s.arena.SlotSize(oldArrRef))
-			} else if t.arrHint > 0 {
-				oldBytes += int64(t.arrHint) * 8
-			}
-		case arrActionFree:
-			if oldArrRef != arena.NullRef {
-				oldBytes += int64(s.arena.SlotSize(oldArrRef))
-			} else if t.arrHint > 0 {
-				oldBytes += int64(t.arrHint) * 8
-			}
+		var batch arena.Batch
+		if arrAction == arrActionAlloc {
+			batch.Add(int(newArrCap) * int(arrElemSize))
 		}
 		if newHashCap > 0 {
 			if oldHashRef == arena.NullRef {
-				newBytes += arenaAllocSize(int64(unsafe.Sizeof(tableHash{})))
+				batch.Add(int(unsafe.Sizeof(tableHash{})))
 			}
-			newBytes += arenaAllocSize(int64(newHashCap) * int64(unsafe.Sizeof(hashNode{})))
+			batch.Add(int(newHashCap) * int(unsafe.Sizeof(hashNode{})))
 		}
-		if oldNodesRef != arena.NullRef {
-			oldBytes += int64(s.arena.SlotSize(oldNodesRef))
+		released := int64(s.arena.SlotSize(oldNodesRef))
+		if arrAction == arrActionAlloc || arrAction == arrActionFree {
+			released += int64(s.arena.SlotSize(oldArrRef)) + t.reservedBytes()
 		}
-		if demoteShape && t.slotsRef != arena.NullRef {
-			oldBytes += int64(s.arena.SlotSize(t.slotsRef))
+		if demoteShape {
+			released += int64(s.arena.SlotSize(t.slotsRef))
 		}
-		if delta := newBytes - oldBytes; delta > 0 {
-			if err := s.checkMemWithRoots(delta, TableValue(t), key, val); err != nil {
-				s.memExceeded = true
-				return false
+		err := s.checkGrowth(func() int64 {
+			cost := batch.Cost(s.arena)
+			if newHashCap > 0 && t.hdr.Flags&tblFlagTrackedHash == 0 {
+				cost += arena.GrowthBytes(s.hashedTables, 1)
 			}
+			return max(0, cost-released)
+		}, TableValue(t), key, val)
+		if err != nil {
+			s.memExceeded = true
+			return false
 		}
 	}
 
@@ -1312,18 +1250,13 @@ func (t *Table) demoteToDict(s *State, key, val Value) bool {
 	}
 	sz := hashCapForLive(live+1, false)
 	if s.memLimit > 0 {
-		hashBytes := arenaAllocSize(int64(unsafe.Sizeof(tableHash{}))) +
-			arenaAllocSize(int64(sz)*int64(unsafe.Sizeof(hashNode{})))
-		var oldSlotBytes int64
-		if t.slotsRef != arena.NullRef {
-			oldSlotBytes = int64(s.arena.SlotSize(t.slotsRef))
-		}
-		delta := hashBytes - oldSlotBytes
-		if delta > 0 {
-			if err := s.checkMemWithRoots(delta, TableValue(t), key, val); err != nil {
-				s.memExceeded = true
-				return false
-			}
+		err := s.checkGrowth(func() int64 {
+			cost := s.arena.Cost(int(unsafe.Sizeof(tableHash{})), sz*int(unsafe.Sizeof(hashNode{})))
+			return max(0, cost+arena.GrowthBytes(s.hashedTables, 1)-int64(s.arena.SlotSize(t.slotsRef)))
+		}, TableValue(t), key, val)
+		if err != nil {
+			s.memExceeded = true
+			return false
 		}
 	}
 	if !t.initHashCap(s, sz) {
@@ -1347,6 +1280,8 @@ func (t *Table) demoteToDict(s *State, key, val Value) bool {
 	return true
 }
 
+func (t *Table) nextSlotsCap() int { return min(max(int(t.slotsCap)*2, 4), maxShapeProps) }
+
 func (t *Table) appendSlot(s *State, val Value) bool {
 	idx := int(t.slotsLen)
 	if idx < int(t.slotsCap) {
@@ -1354,13 +1289,7 @@ func (t *Table) appendSlot(s *State, val Value) bool {
 		*t.slotPtr(s.arena, idx) = val
 		return true
 	}
-	newCap := int(t.slotsCap) * 2
-	if newCap < 4 {
-		newCap = 4
-	}
-	if newCap > maxShapeProps {
-		newCap = maxShapeProps
-	}
+	newCap := t.nextSlotsCap()
 	newRef, err := s.allocArrBuf(16, newCap)
 	if err != nil {
 		s.memExceeded = true
@@ -1433,17 +1362,9 @@ func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
 				return
 			}
 			if next != nil {
-				if s.memLimit > 0 && t.slotsLen == t.slotsCap {
-					if delta := t.slotsGrowthDelta(s); delta > 0 {
-						prevPinned := s.pinnedShapeRef
-						s.pinnedShapeRef = next.self
-						err := s.checkMemWithRoots(delta, TableValue(t), StringValue(k), val)
-						s.pinnedShapeRef = prevPinned
-						if err != nil {
-							s.memExceeded = true
-							return
-						}
-					}
+				if err := s.checkShapeSlotMem(t, next, k, val); err != nil {
+					s.memExceeded = true
+					return
 				}
 				if !t.appendSlot(s, val) {
 					return
@@ -1512,11 +1433,9 @@ func (t *Table) RawGetInt(s *State, i int64) Value {
 func (t *Table) promoteArrToGeneric(s *State, val Value) bool {
 	if s.memLimit > 0 && t.arrKind != arrEmpty {
 		capN := max(int(t.arrCap), int(t.arrLen))
-		if delta := t.arrGrowthDelta(s, capN, 16); delta > 0 {
-			if err := s.checkMemWithRoots(delta, TableValue(t), val, NilValue()); err != nil {
-				s.memExceeded = true
-				return false
-			}
+		if err := s.checkResize(t.arrRef, capN*16, TableValue(t), val); err != nil {
+			s.memExceeded = true
+			return false
 		}
 	}
 	if t.arrKind == arrEmpty {
@@ -1656,124 +1575,55 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				if val.IsNil() {
 					return
 				}
-				if idx == 0 {
-					c := max(int(t.arrHint), 8)
-					hintCredit := int64(t.arrHint) * 8
-					if val.IsInt() {
-						if s.memLimit > 0 {
-							if need := arenaAllocSize(int64(c)*8) - hintCredit; need > 0 {
-								if err := s.checkMemWithRoots(need, TableValue(t), val, NilValue()); err != nil {
-									s.memExceeded = true
-									return
-								}
-							}
-						}
-						aref, err := s.allocArrBuf(8, c)
-						if err != nil {
-							s.memExceeded = true
-							return
-						}
-						t.consumeArrHint(s)
-						arena.SliceFast[int64](s.arena, aref, 0, c)[0] = val.Int()
-						t.arrRef = aref
-						t.arrLen = 1
-						t.arrCap = uint32(c)
-						t.arrKind = arrInt
-						return
-					}
-					if val.IsFloat() {
-						if s.memLimit > 0 {
-							if need := arenaAllocSize(int64(c)*8) - hintCredit; need > 0 {
-								if err := s.checkMemWithRoots(need, TableValue(t), val, NilValue()); err != nil {
-									s.memExceeded = true
-									return
-								}
-							}
-						}
-						aref, err := s.allocArrBuf(8, c)
-						if err != nil {
-							s.memExceeded = true
-							return
-						}
-						t.consumeArrHint(s)
-						arena.SliceFast[float64](s.arena, aref, 0, c)[0] = val.Float()
-						t.arrRef = aref
-						t.arrLen = 1
-						t.arrCap = uint32(c)
-						t.arrKind = arrFloat
-						return
-					}
-					if val.IsBool() {
-						if s.memLimit > 0 {
-							if need := arenaAllocSize(int64(c)) - hintCredit; need > 0 {
-								if err := s.checkMemWithRoots(need, TableValue(t), val, NilValue()); err != nil {
-									s.memExceeded = true
-									return
-								}
-							}
-						}
-						aref, err := s.allocArrBuf(1, c)
-						if err != nil {
-							s.memExceeded = true
-							return
-						}
-						t.consumeArrHint(s)
-						arena.SliceFast[bool](s.arena, aref, 0, c)[0] = val.IsTrue()
-						t.arrRef = aref
-						t.arrLen = 1
-						t.arrCap = uint32(c)
-						t.arrKind = arrBool
-						return
-					}
-					if s.memLimit > 0 {
-						if need := arenaAllocSize(int64(c)*16) - hintCredit; need > 0 {
-							if err := s.checkMemWithRoots(need, TableValue(t), val, NilValue()); err != nil {
-								s.memExceeded = true
-								return
-							}
-						}
-					}
-					aref, err := s.allocArrBuf(16, c)
-					if err != nil {
-						s.memExceeded = true
-						return
-					}
-					t.consumeArrHint(s)
-					arr := arena.SliceFast[Value](s.arena, aref, 0, c)
-					arr[0] = val
-					t.arrRef = aref
-					t.arrLen = 1
-					t.arrCap = uint32(c)
-					t.arrKind = arrGeneric
-					s.tableBarrier(t, val)
-					return
-				}
-				if t.arrHint > 0 && idx < int64(t.arrHint) {
+				if idx == 0 || idx < int64(t.arrHint) {
 					c := int(t.arrHint)
-					hintCredit := int64(t.arrHint) * 8
-					if s.memLimit > 0 {
-						if need := arenaAllocSize(int64(c)*16) - hintCredit; need > 0 {
-							if err := s.checkMemWithRoots(need, TableValue(t), val, NilValue()); err != nil {
-								s.memExceeded = true
-								return
-							}
+					kind, size := arrGeneric, 16
+					if idx == 0 {
+						c = max(c, 8)
+						switch {
+						case val.IsInt():
+							kind, size = arrInt, 8
+						case val.IsFloat():
+							kind, size = arrFloat, 8
+						case val.IsBool():
+							kind, size = arrBool, 1
 						}
 					}
-					aref, err := s.allocArrBuf(16, c)
+					if s.memLimit > 0 {
+						err := s.checkGrowth(func() int64 {
+							return max(0, s.arena.Cost(c*size)-t.reservedBytes())
+						}, TableValue(t), val)
+						if err != nil {
+							s.memExceeded = true
+							return
+						}
+					}
+					aref, err := s.allocArrBuf(size, c)
 					if err != nil {
 						s.memExceeded = true
 						return
 					}
 					t.consumeArrHint(s)
-					arr := arena.SliceFast[Value](s.arena, aref, 0, int(idx)+1)
-					fillNil(arr)
 					t.arrRef = aref
 					t.arrLen = uint32(idx + 1)
 					t.arrCap = uint32(c)
-					t.arrKind = arrGeneric
-					t.migrateHashIntRange(s, 0, int(idx)+1, idx)
-					arr[idx] = val
-					s.tableBarrier(t, val)
+					t.arrKind = kind
+					switch kind {
+					case arrInt:
+						arena.SliceFast[int64](s.arena, aref, 0, c)[0] = val.Int()
+					case arrFloat:
+						arena.SliceFast[float64](s.arena, aref, 0, c)[0] = val.Float()
+					case arrBool:
+						arena.SliceFast[bool](s.arena, aref, 0, c)[0] = val.IsTrue()
+					default:
+						arr := t.arrValSlice(s.arena)
+						if idx > 0 {
+							fillNil(arr[:idx])
+							t.migrateHashIntRange(s, 0, int(idx)+1, idx)
+						}
+						arr[idx] = val
+						s.tableBarrier(t, val)
+					}
 					return
 				}
 			case arrInt:
@@ -1809,11 +1659,9 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					if t.hashRef == arena.NullRef {
 						nc := nextCap(int(t.arrCap), int(n)+1)
 						if s.memLimit > 0 {
-							if delta := t.arrGrowthDelta(s, nc, 8); delta > 0 {
-								if err := s.checkMemWithRoots(delta, TableValue(t), val, NilValue()); err != nil {
-									s.memExceeded = true
-									return
-								}
+							if err := s.checkResize(t.arrRef, nc*8, TableValue(t), val); err != nil {
+								s.memExceeded = true
+								return
 							}
 						}
 						newRef, err := s.allocArrBuf(8, nc)
@@ -1872,11 +1720,9 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					if t.hashRef == arena.NullRef {
 						nc := nextCap(int(t.arrCap), int(n)+1)
 						if s.memLimit > 0 {
-							if delta := t.arrGrowthDelta(s, nc, 8); delta > 0 {
-								if err := s.checkMemWithRoots(delta, TableValue(t), val, NilValue()); err != nil {
-									s.memExceeded = true
-									return
-								}
+							if err := s.checkResize(t.arrRef, nc*8, TableValue(t), val); err != nil {
+								s.memExceeded = true
+								return
 							}
 						}
 						newRef, err := s.allocArrBuf(8, nc)
@@ -1935,11 +1781,9 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					if t.hashRef == arena.NullRef {
 						nc := nextCap(int(t.arrCap), int(n)+1)
 						if s.memLimit > 0 {
-							if delta := t.arrGrowthDelta(s, nc, 1); delta > 0 {
-								if err := s.checkMemWithRoots(delta, TableValue(t), val, NilValue()); err != nil {
-									s.memExceeded = true
-									return
-								}
+							if err := s.checkResize(t.arrRef, nc*1, TableValue(t), val); err != nil {
+								s.memExceeded = true
+								return
 							}
 						}
 						newRef, err := s.allocArrBuf(1, nc)

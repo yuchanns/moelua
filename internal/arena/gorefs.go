@@ -76,7 +76,7 @@ func (g *GoRefs) Alloc(v any) GoHandle {
 		return makeGoHandle(idx, slot.gen)
 	}
 	idx = uint32(len(g.slots))
-	g.slots = append(g.slots, goRefSlot{
+	g.slots = Append(g.slots, goRefSlot{
 		val:  v,
 		gen:  1,
 		live: true,

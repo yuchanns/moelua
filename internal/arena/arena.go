@@ -171,16 +171,16 @@ type Arena struct {
 	liveObjects      int64 // exact count of live allocations
 	activePages      int   // number of non-nil slab pages
 	activeLarge      int   // number of non-nil large spans
+
+	bitmapBytes       int64 // Live bitmaps on standalone pages.
+	sharedBitmapBytes int64 // Compacted bitmap until its last page is released.
 }
 
 // New creates an empty noscan Arena with no memory limit (limit <= 0).
 func New() *Arena {
-	return &Arena{
-		pages:      make([][]byte, 1, 8),
-		pagePtrs:   make([]unsafe.Pointer, 1, 8),
-		pageMeta:   make([]pageMeta, 1, 8),
-		largeSpans: make([][]byte, 1, 4),
-	}
+	a := new(Arena)
+	a.ensureInit()
+	return a
 }
 
 // SetLimit configures a hard byte cap for subsequent allocations (<= 0 disables the cap).
@@ -240,9 +240,11 @@ func (a *Arena) ensureInit() {
 		a.pages = make([][]byte, 1, 8)
 		a.pagePtrs = make([]unsafe.Pointer, 1, 8)
 		a.pageMeta = make([]pageMeta, 1, 8)
+		a.freePageIDs = make([]uint32, 0, cap(a.pages))
 	}
 	if len(a.largeSpans) == 0 {
 		a.largeSpans = make([][]byte, 1, 4)
+		a.freeLargeIDs = make([]uint32, 0, cap(a.largeSpans))
 	}
 }
 
@@ -309,7 +311,7 @@ func (a *Arena) allocLarge(alignedSize int) (ObjRef, error) {
 			return NullRef, ErrOutOfMemory
 		}
 		idx = uint32(len(a.largeSpans))
-		a.largeSpans = append(a.largeSpans, nil)
+		a.largeSpans, a.freeLargeIDs = appendDirectory(a.largeSpans, nil, a.freeLargeIDs)
 	}
 	buf := make([]byte, alignedSize)
 	if uintptr(unsafe.Pointer(unsafe.SliceData(buf)))%Align != 0 {
@@ -387,7 +389,8 @@ func (a *Arena) allocPage(cls uint8) (uint32, error) {
 	}
 	basePtr := unsafe.Pointer(unsafe.SliceData(buf))
 	slots := len(buf) / int(classSizes[cls])
-	bitWords := (slots + 63) >> 6
+	bitWords := bitmapWords(slots)
+	a.bitmapBytes += bitWords * 8
 	pm := pageMeta{
 		liveBits: make([]uint64, bitWords),
 		capWords: uint16(len(buf) >> AlignShift),
@@ -399,9 +402,9 @@ func (a *Arena) allocPage(cls uint8) (uint32, error) {
 		a.pagePtrs[pid] = basePtr
 		a.pageMeta[pid] = pm
 	} else {
-		a.pages = append(a.pages, buf)
-		a.pagePtrs = append(a.pagePtrs, basePtr)
-		a.pageMeta = append(a.pageMeta, pm)
+		a.pages, a.freePageIDs = appendDirectory(a.pages, buf, a.freePageIDs)
+		a.pagePtrs = Append(a.pagePtrs, basePtr)
+		a.pageMeta = Append(a.pageMeta, pm)
 	}
 	a.activePages++
 	a.backingSlabBytes += int64(len(buf))
@@ -494,6 +497,9 @@ func (a *Arena) Free(ref ObjRef) {
 		a.unlinkAvail(pid)
 		buf := a.pages[pid]
 		shared := meta.sharedSlab
+		if !shared {
+			a.bitmapBytes -= SliceBytes(meta.liveBits)
+		}
 		a.pages[pid] = nil
 		a.pagePtrs[pid] = nil
 		*meta = pageMeta{}
@@ -502,6 +508,7 @@ func (a *Arena) Free(ref ObjRef) {
 		if shared {
 			a.sharedSlabPages--
 			if a.sharedSlabPages == 0 {
+				a.sharedBitmapBytes = 0
 				a.sharedSlabBytes = 0
 			}
 		} else {
@@ -767,6 +774,7 @@ func (a *Arena) Close() {
 	a.liveObjects = 0
 	a.activePages = 0
 	a.activeLarge = 0
+	a.bitmapBytes, a.sharedBitmapBytes = 0, 0
 }
 
 // CompactSnapshot shrinks every active slab page to its exact bumped prefix (meta.bumpOff
@@ -779,6 +787,7 @@ func (a *Arena) Close() {
 // per-State memory footprint and CloneSnapshot allocation count/latency.
 func (a *Arena) CompactSnapshot() {
 	a.ReleaseSpare()
+	a.bitmapBytes, a.sharedBitmapBytes = 0, 0
 	a.classOpened = [NumClasses]uint8{}
 	if len(a.pages) <= 1 {
 		return
@@ -845,9 +854,11 @@ func (a *Arena) CompactSnapshot() {
 	if shared {
 		a.backingSlabBytes = 0
 		a.sharedSlabBytes = int64(totalBytes)
+		a.sharedBitmapBytes = SliceBytes(flatBits)
 		a.sharedSlabPages = packedPages
 	} else {
 		a.backingSlabBytes = int64(totalBytes)
+		a.bitmapBytes = SliceBytes(flatBits)
 		a.sharedSlabBytes = 0
 		a.sharedSlabPages = 0
 	}
@@ -878,14 +889,11 @@ func (a *Arena) CloneSnapshot() *Arena {
 		activeLarge: a.activeLarge,
 	}
 	copy(cp.pageMeta, a.pageMeta)
-	if len(a.freePageIDs) > 0 {
-		cp.freePageIDs = make([]uint32, len(a.freePageIDs))
-		copy(cp.freePageIDs, a.freePageIDs)
-	}
-	if len(a.freeLargeIDs) > 0 {
-		cp.freeLargeIDs = make([]uint32, len(a.freeLargeIDs))
-		copy(cp.freeLargeIDs, a.freeLargeIDs)
-	}
+	ids := make([]uint32, pageLen+len(cp.largeSpans))
+	cp.freePageIDs = ids[:len(a.freePageIDs):pageLen]
+	cp.freeLargeIDs = ids[pageLen : pageLen+len(a.freeLargeIDs)]
+	copy(cp.freePageIDs, a.freePageIDs)
+	copy(cp.freeLargeIDs, a.freeLargeIDs)
 
 	var totalSlabBytes int
 	var totalBitWords int
@@ -933,9 +941,11 @@ func (a *Arena) CloneSnapshot() *Arena {
 	}
 	if shared {
 		cp.sharedSlabBytes = int64(totalSlabBytes)
+		cp.sharedBitmapBytes = SliceBytes(flatBits)
 		cp.sharedSlabPages = packedPages
 	} else {
 		cp.backingSlabBytes = int64(totalSlabBytes)
+		cp.bitmapBytes = SliceBytes(flatBits)
 	}
 
 	for idx := 1; idx < len(a.largeSpans); idx++ {

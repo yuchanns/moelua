@@ -195,7 +195,7 @@ func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
 	s.CollectFull()
 
 	base := s.MemoryUsage()
-	est := threadInitMemBytes(128, defaultFrameCap)
+	est := s.threadCost()
 
 	// Setting the limit 1 byte below the rounded Arena cost must reject NewThread without overshooting.
 	s.SetMemoryLimit(base + est - 1)
@@ -217,14 +217,16 @@ func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
 		t.Fatalf("NewThread succeeded while exceeding memory limit: usage=%d > limit=%d (base=%d est=%d)",
 			usage, base+est, base, est)
 	}
-	coPin := s.Ref(ThreadValue(co))
-	defer s.Unref(coPin)
+	// The thread has consumed the exact allocation budget. Keep it
+	// on the temporary root stack while testing frame growth.
+	defer s.UnpinTemp(s.PinTempMark())
+	s.PinTemp(ThreadValue(co))
 
 	// Frame growth check must also use rounded Arena slot deltas.
 	beforeGrow := s.MemoryUsage()
 	growNeed := defaultFrameCap + 1
 	oldFrameBytes := int64(s.arena.SlotSize(co.framesRef))
-	newFrameBytes := arenaRoundedBytes(defaultFrameCap * 2 * int(unsafe.Sizeof(callFrame{})))
+	newFrameBytes := s.arena.Cost(defaultFrameCap * 2 * int(unsafe.Sizeof(callFrame{})))
 	growDelta := newFrameBytes - oldFrameBytes
 	s.SetMemoryLimit(beforeGrow + growDelta - 1)
 	if err := co.ensureFrameCap(s, growNeed, maxFrames); err == nil {

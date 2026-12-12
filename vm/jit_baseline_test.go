@@ -371,7 +371,7 @@ func TestJITLimitsHooksAndProtoGCChurn(t *testing.T) {
 	// 2. Context cancellation must remain uncatchable when JIT is enabled.
 	t.Run("context_cancel", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
+		defer cancel()
 		s := vm.NewState()
 		defer s.Close()
 		s.SetJITEnabled(true)
@@ -384,6 +384,7 @@ func TestJITLimitsHooksAndProtoGCChurn(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		cancel()
 		_, err = s.Call(vm.ClosureValue(cl))
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)

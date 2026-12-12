@@ -144,7 +144,7 @@ func WithErrorOutput(w io.Writer) Option {
 }
 
 // WithMemoryLimit sets a per-State VM-accounted memory cap in bytes (<= 0 disables the cap).
-// It tracks Lua tables, strings, closures, threads, and stack growth, triggering an emergency
+// It charges MemoryStats().Budget(), including lazy table reservations, triggering an emergency
 // GC recount (without running __gc finalizers mid-allocation) before raising a recoverable
 // Lua "not enough memory" error. It is a soft VM-level resource guard rather than an OS RSS cgroup.
 func WithMemoryLimit(bytes int64) Option {
@@ -440,7 +440,18 @@ func (s *State) SetMemoryLimit(bytes int64) {
 	}
 }
 
-// MemoryUsage returns the current VM-accounted memory usage in bytes.
+// MemoryStats separates live storage from unmaterialized table reservations.
+type MemoryStats = vm.MemoryStats
+
+// MemoryStats returns the per-State charges used by WithMemoryLimit.
+func (s *State) MemoryStats() MemoryStats {
+	if !s.ready() {
+		return MemoryStats{}
+	}
+	return s.vm.MemoryStats()
+}
+
+// MemoryUsage returns the VM-accounted bytes in use, excluding reservations.
 func (s *State) MemoryUsage() int64 {
 	if !s.ready() {
 		return 0
@@ -929,15 +940,16 @@ type Handle struct {
 }
 
 // Pin anchors v as a live GC root in s until Release is called.
+// It returns nil if the State is closed or the pin does not fit the budget.
 func (s *State) Pin(v Value) *Handle {
 	if !s.ready() {
 		return nil
 	}
-	return &Handle{
-		state: s,
-		id:    s.vm.Ref(v),
-		val:   v,
+	id := s.vm.Ref(v)
+	if id == 0 {
+		return nil
 	}
+	return &Handle{state: s, id: id, val: v}
 }
 
 // Value returns the anchored Lua Value (or Nil if already released or state closed).

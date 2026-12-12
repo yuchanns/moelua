@@ -35,10 +35,10 @@ const (
 type WeakKind uint8
 
 const (
-	WeakNone WeakKind = iota
-	WeakKeys          // ephemeron ('k')
-	WeakValues        // weak values ('v')
-	WeakAll           // weak keys and values ('kv')
+	WeakNone   WeakKind = iota
+	WeakKeys            // ephemeron ('k')
+	WeakValues          // weak values ('v')
+	WeakAll             // weak keys and values ('kv')
 )
 
 // Lua 5.5.1 GC parameter indices (matching LUA_GCP*).
@@ -215,6 +215,7 @@ type Collector struct {
 	sweepPrev ObjRef
 
 	// Noscan []ObjRef gray and weak worklists (ptrdata == 0 -> invisible to Go GC).
+	grayBuf        [16]ObjRef
 	gray           []ObjRef
 	grayAgain      []ObjRef
 	weak           []ObjRef
@@ -237,7 +238,7 @@ type Collector struct {
 
 // NewCollector creates a Lua 5.5.1 Collector managing GC objects inside a.
 func NewCollector(a *Arena, cb Callbacks) *Collector {
-	return &Collector{
+	c := &Collector{
 		arena:        a,
 		cb:           cb,
 		state:        GCSPause,
@@ -254,6 +255,8 @@ func NewCollector(a *Arena, cb Callbacks) *Collector {
 			CodeGCParam(9600), // stepsize
 		},
 	}
+	c.gray = c.grayBuf[:0]
+	return c
 }
 
 // Arena returns the underlying noscan Arena managed by this Collector.
@@ -381,12 +384,8 @@ func (c *Collector) SetParam(idx int, val uint64, update bool) uint64 {
 	return prev
 }
 
-// AddDebt records bytes of allocation/growth debt toward the next automatic GC step.
-func (c *Collector) AddDebt(bytes int64) {
-	if bytes > 0 {
-		c.debt += bytes
-	}
-}
+// AddDebt records the net allocation change, including credits for released reservations.
+func (c *Collector) AddDebt(bytes int64) { c.debt += bytes }
 
 // NeedsStep reports whether automatic GC pacing is due at the next safepoint.
 func (c *Collector) NeedsStep() bool {
@@ -672,6 +671,25 @@ func (c *Collector) clearGrayLists() {
 	c.allWeak = c.allWeak[:0]
 	c.ephemeron = c.ephemeron[:0]
 	c.ephemeronClear = c.ephemeronClear[:0]
+}
+
+// TrimWorklists releases completed work only under memory pressure.
+// Generational barriers still need the remembered set for the next cycle.
+func (c *Collector) TrimWorklists(excess int64) {
+	// Full collections return the mark stack first, before deciding
+	// whether the remaining queues still exceed the State budget.
+	excess -= SliceBytes(c.gray) - SliceBytes(c.grayBuf[:])
+	c.gray = c.grayBuf[:0]
+	if excess <= 0 {
+		return
+	}
+	if c.mode != ModeGenMinor {
+		c.grayAgain = nil
+	}
+	c.weak = nil
+	c.allWeak = nil
+	c.ephemeron = nil
+	c.ephemeronClear = nil
 }
 
 func (c *Collector) restartCollection() {
@@ -1279,7 +1297,7 @@ func (c *Collector) markOld(from, to ObjRef) {
 
 func (c *Collector) finishGenCycle() {
 	c.correctGrayLists()
-	if !c.emergency && c.cb.CheckSizes != nil {
+	if c.cb.CheckSizes != nil {
 		c.cb.CheckSizes(c)
 	}
 	c.state = GCSPropagate
@@ -1442,7 +1460,7 @@ func (c *Collector) singleStep(fast bool) int64 {
 		c.sweepStep(GCSSwpEnd, sweepListNone, fast)
 		res = gcSweepMax
 	case GCSSwpEnd:
-		if !c.emergency && c.cb.CheckSizes != nil {
+		if c.cb.CheckSizes != nil {
 			c.cb.CheckSizes(c)
 		}
 		c.state = GCSCallFin
@@ -1692,6 +1710,9 @@ func (c *Collector) fullInc() {
 	if c.cancelErr != nil {
 		return
 	}
+	// The mark stack can grow with the entire heap. Keep only its
+	// inline storage after an explicit full collection.
+	c.gray = c.grayBuf[:0]
 	c.setPause()
 }
 

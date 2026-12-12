@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+
+	"github.com/yuchanns/moelua/vm"
 )
 
 func mustStr(t testing.TB, s *State, v Value) string {
@@ -1098,8 +1100,7 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 	})
 
 	t.Run("TemplateDeferredArrHintMemoryAccounting", func(t *testing.T) {
-		// Exact Codex Round 2 repro: table created with large unused sequence capacity in setup
-		// must preserve its extraMemBytes reservation in clones so materializing cannot bypass memLimit.
+		// Clones inherit the setup table's capacity, including unbacked slots.
 		const bigSeq = 1 << 20 // 8 MiB array reservation
 		tmpl, err := NewTemplate(func(s *State) error {
 			tbl, err := s.NewTable(bigSeq, 0)
@@ -1114,8 +1115,13 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 
 		s := tmpl.NewState()
 		defer s.Close()
-		if usage := s.MemoryUsage(); usage < bigSeq*8 {
-			t.Fatalf("cloned State MemoryUsage = %d, want >= %d (preserved arrHint reservation)", usage, bigSeq*8)
+		before := s.MemoryStats()
+		if vm.OptimizeEnabled {
+			if before.ReservedBytes != bigSeq*8 || s.MemoryUsage() >= bigSeq*8 {
+				t.Fatalf("clone must reserve the unbacked array exactly once: %+v", before)
+			}
+		} else if before.ReservedBytes != 0 || before.ArenaBytes < bigSeq*16 {
+			t.Fatalf("faithful clone must own the array: %+v", before)
 		}
 		// Setting a limit below the reserved 8 MiB must reject materializing big[1] = 1.
 		s.SetMemoryLimit(64 << 10)

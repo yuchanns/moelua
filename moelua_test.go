@@ -255,11 +255,19 @@ func TestPublicAPIDoFileBOMAndShebang(t *testing.T) {
 }
 
 func TestPublicAPIContextCancellationAndDeadline(t *testing.T) {
-	// 1. Pre-canceled context aborts before executing any instruction.
+	// 1. Pre-canceled context aborts before binding or executing a chunk.
+	chunk, err := moelua.Compile("=cancel", "return 42")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cctx, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
 	s0 := moelua.New(moelua.WithContext(cctx))
 	defer s0.Close()
+	before := s0.MemoryStats()
+	if _, err := s0.Load(chunk); !errors.Is(err, context.Canceled) || s0.MemoryStats() != before {
+		t.Fatalf("cancelled Load: err=%v stats=%+v", err, s0.MemoryStats())
+	}
 	if _, err := s0.DoString(`return 1 + 1`); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
@@ -1001,6 +1009,72 @@ func TestNewTableMemoryLimitEnforcement(t *testing.T) {
 	if after := s.MemoryUsage(); after <= before {
 		t.Fatalf("expected MemoryUsage to increase after NewTable(0, 200): before=%d after=%d", before, after)
 	}
+}
+
+func TestTableReservationBudget(t *testing.T) {
+	const n = 4096
+	s := moelua.New()
+	defer s.Close()
+	s.CollectGarbage()
+	base := s.MemoryStats()
+	control := moelua.New()
+	defer control.Close()
+	control.CollectGarbage()
+	ref, err := control.NewTable(n, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := control.MemoryStats()
+	if want.Budget()-base.Budget() < n*8 {
+		t.Fatalf("missing capacity charge: before=%+v after=%+v", base, want)
+	}
+	s.SetMemoryLimit(want.Budget() - 1)
+	if _, err := s.NewTable(n, 0); err == nil || s.MemoryStats().ReservedBytes != base.ReservedBytes {
+		t.Fatalf("short budget: err=%v stats=%+v", err, s.MemoryStats())
+	}
+	s.SetMemoryLimit(want.Budget())
+	tbl, err := s.NewTable(n, 0)
+	if err != nil || s.MemoryStats() != want {
+		t.Fatalf("exact budget: err=%v got=%+v want=%+v", err, s.MemoryStats(), want)
+	}
+	// The first write may need a page bitmap in addition to the reservation.
+	if err := ref.SetInt(1, moelua.Int(42)); err != nil {
+		t.Fatal(err)
+	}
+	limit := control.MemoryStats().Budget()
+	s.SetMemoryLimit(limit)
+	if err := tbl.SetInt(1, moelua.Int(42)); err != nil {
+		t.Fatal(err)
+	}
+	after := s.MemoryStats()
+	if after.Budget() > limit || after.ReservedBytes != base.ReservedBytes || after.ArenaBytes < base.ArenaBytes+n*8 || s.MemoryUsage() != after.Used() {
+		t.Fatalf("materialization: before=%+v after=%+v", want, after)
+	}
+}
+
+func TestFullBudgetRejectsNewRootsAndLibraries(t *testing.T) {
+	s := moelua.New(moelua.WithLibs(0))
+	defer s.Close()
+	h := s.Pin(moelua.Int(1))
+	if h == nil {
+		t.Fatal("initial pin failed")
+	}
+	defer h.Release()
+	s.CollectGarbage()
+	limit := s.MemoryStats().Budget()
+	s.SetMemoryLimit(limit)
+	if s.Pin(moelua.Int(2)) != nil || h.Value() != moelua.Int(1) {
+		t.Fatal("pin changed the set of roots at the limit")
+	}
+	if err := s.OpenLibs(moelua.LibBaseFile); err == nil || s.MemoryStats().Budget() > limit {
+		t.Fatalf("OpenLibs at limit: err=%v stats=%+v", err, s.MemoryStats())
+	}
+	h.Release()
+	next := s.Pin(moelua.Int(2))
+	if next == nil {
+		t.Fatal("released pin did not return its budget")
+	}
+	next.Release()
 }
 
 func TestNewStringMemoryLimitEnforcement(t *testing.T) {
@@ -1799,7 +1873,8 @@ func TestRetainedInlineCachesAccountedInMemoryLimit(t *testing.T) {
 	s := moelua.New()
 	defer s.Close()
 	s.CollectGarbage()
-	base := s.MemoryUsage()
+	before := s.MemoryStats()
+	base := before.Used()
 
 	var pins []*moelua.Handle
 	for range 20 {
@@ -1846,9 +1921,10 @@ func TestRetainedInlineCachesAccountedInMemoryLimit(t *testing.T) {
 		h.Release()
 	}
 	s.CollectGarbage()
-	afterFree := s.MemoryUsage()
-	if afterFree > base+256 {
-		t.Fatalf("expected IC memory reclaimed after unpinning: base=%d afterFree=%d", base, afterFree)
+	// Directory capacity survives collection. All IC slots and bindings must be gone.
+	after := s.MemoryStats()
+	if after.ArenaBytes != before.ArenaBytes || after.RetainedBytes != before.RetainedBytes {
+		t.Fatalf("IC storage still live after unpinning: before=%+v after=%+v", before, after)
 	}
 }
 

@@ -167,7 +167,7 @@ func TestMemErrSweepVM(t *testing.T) {
 				// reachable strings consistently with active memLimit accounting.
 				s.SetMemoryLimit(1 << 30)
 				s.CollectFull()
-				base := s.MemoryUsage()
+				base := s.MemoryStats().Budget()
 				limit := base + delta
 				s.SetMemoryLimit(limit)
 
@@ -203,14 +203,15 @@ func TestMemErrSweepVM(t *testing.T) {
 					if len(res) > 0 {
 						val = res[0]
 					}
-					// Root result via Ref before verifying post-GC live bytes stay <= limit.
-					refID := s.Ref(val)
+					// Keep the result live without allocating a host handle after the call.
+					mark := s.PinTempMark()
+					s.PinTemp(val)
 					s.CollectFull()
-					after := s.MemoryUsage()
-					s.Unref(refID)
+					after := s.MemoryStats().Budget()
+					s.UnpinTemp(mark)
 					if after > limit {
 						s.Close()
-						t.Fatalf("delta=%d: succeeded with post-GC MemoryUsage=%d > limit=%d", delta, after, limit)
+						t.Fatalf("delta=%d: succeeded with post-GC budget=%d > limit=%d", delta, after, limit)
 					}
 					if tc.check != "" {
 						s.SetMemoryLimit(0)

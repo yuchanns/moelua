@@ -95,8 +95,8 @@ func (s *State) initDebugLib() *Table {
 		s.memExceeded = true
 		return nil
 	}
-	pinDbg := s.pinRuntime(TableValue(dbg))
-	defer s.unpinRuntime(pinDbg)
+	defer s.UnpinTemp(s.PinTempMark())
+	s.PinTemp(TableValue(dbg))
 
 	getInfo := s.registerFunc(dbg, "getinfo", intrNone, nativeDebugGetInfo)
 	traceback := s.registerFunc(dbg, "traceback", intrNone, nativeDebugTraceback)
@@ -129,22 +129,21 @@ func (s *State) initDebugLib() *Table {
 // as its own metatable (matching PUC-Rio ldblib.c:checkstack/makemask/db_sethook).
 func (s *State) getOrCreateHookTable() (*Table, error) {
 	reg := s.registry()
-	key, err := s.intern.Intern("_HOOKKEY")
+	key, err := s.Intern("_HOOKKEY")
 	if err != nil {
 		return nil, err
 	}
 	if v := reg.RawGetStr(s, key); v.IsTable() {
 		return s.asTable(v), nil
 	}
-	if s.memLimit > 0 {
-		if err := s.checkMem(256); err != nil {
-			return nil, err
-		}
+	defer s.UnpinTemp(s.PinTempMark())
+	s.PinTemp(StringValue(key))
+	ht, err := s.NewTable(0, 0)
+	if err != nil {
+		return nil, err
 	}
-	ht := s.NewDictTable(4)
-	pinHT := s.pinRuntime(TableValue(ht))
-	defer s.unpinRuntime(pinHT)
-	str1, err := s.intern.Intern("k")
+	s.PinTemp(TableValue(ht))
+	str1, err := s.Intern("k")
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +152,9 @@ func (s *State) getOrCreateHookTable() (*Table, error) {
 		return nil, err
 	}
 	s.SetMetatable(ht, ht)
+	if err := s.ConsumeMemErr(); err != nil {
+		return nil, err
+	}
 	reg.RawSetStr(s, key, TableValue(ht))
 	if err := s.ConsumeMemErr(); err != nil {
 		return nil, err
@@ -470,8 +472,8 @@ func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, 
 		return nil, err
 	}
 	if s.memLimit > 0 {
-		ref := s.Ref(TableValue(info))
-		defer s.Unref(ref)
+		defer s.UnpinTemp(s.PinTempMark())
+		s.PinTemp(TableValue(info))
 	}
 	nups := int64(s.nativeUpvalueCountVal(cfunc))
 	if flags&infoFlagS != 0 {
@@ -719,8 +721,8 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	if s.memLimit > 0 {
-		infoRef := s.Ref(TableValue(info))
-		defer s.Unref(infoRef)
+		defer s.UnpinTemp(s.PinTempMark())
+		s.PinTemp(TableValue(info))
 	}
 	if fn.IsClosure() {
 		p := s.boundProtoOf(s.asClosure(fn)).proto
@@ -1798,6 +1800,11 @@ func (s *State) SetHostHook(th *Thread, fn HostHookFunc, mask HookMask, count in
 	} else {
 		mask &^= HookMaskCount
 		count = 0
+	}
+	if fn != nil && mask != 0 && th.hostHookRef == arena.NullGoHandle && s.memLimit > 0 {
+		if err := s.checkGrowth(s.goRefs.GrowthBytes, ThreadValue(th)); err != nil {
+			return err
+		}
 	}
 	th.hook = NilValue()
 	s.clearHostHook(th)

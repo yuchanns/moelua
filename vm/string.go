@@ -648,14 +648,12 @@ func (si *stringInterner) bucketBytes() int64 {
 	return int64(len(si.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0)))
 }
 
-func (si *stringInterner) nextBucketGrowDelta() int64 {
-	if len(si.buckets) == 0 {
-		return int64(minStrBuckets) * int64(unsafe.Sizeof(arena.ObjRef(0)))
+func (si *stringInterner) bucketGrowth(extra int) int64 {
+	size := len(si.buckets)
+	for size < int(si.nuse)+extra {
+		size = max(minStrBuckets, size*2)
 	}
-	if int(si.nuse) >= len(si.buckets) {
-		return int64(len(si.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0)))
-	}
-	return 0
+	return int64(size-len(si.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0)))
 }
 
 func (si *stringInterner) lookupFrozenShort(s string) (*LuaString, bool) {
@@ -784,7 +782,10 @@ func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 	if len(s) > maxShortStringLen {
 		return nil, false
 	}
-	h := hashString(s, si.seed)
+	return si.lookupShort(s, hashString(s, si.seed))
+}
+
+func (si *stringInterner) lookupShort(s string, h uint32) (*LuaString, bool) {
 	if len(si.frozenBuckets) > 0 {
 		for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
 			ls := arena.AsSmall[LuaString](si.frozenArena, ref)
@@ -817,33 +818,19 @@ func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 // string inside the per-State noscan Arena, returning an error instead of panicking or falling
 // back to a NullRef transient string when Arena allocation fails.
 func (si *stringInterner) Intern(s string) (*LuaString, error) {
+	var h uint32
 	if len(s) <= maxShortStringLen {
-		h := hashString(s, si.seed)
-		if len(si.frozenBuckets) > 0 {
-			for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
-				ls := arena.AsSmall[LuaString](si.frozenArena, ref)
-				if ls.Hash == h && ls.Len == uint64(len(s)) && ls.Str() == s {
-					return ls, nil
-				}
-				ref = ls.HNext
-			}
+		h = hashString(s, si.seed)
+		if ls, ok := si.lookupShort(s, h); ok {
+			return ls, nil
 		}
+	}
+	return si.newString(s, h)
+}
+
+func (si *stringInterner) newString(s string, h uint32) (*LuaString, error) {
+	if len(s) <= maxShortStringLen {
 		a := si.activeArena()
-		if len(si.buckets) > 0 && a != nil {
-			mask := uint32(len(si.buckets) - 1)
-			for ref := si.buckets[h&mask]; ref != arena.NullRef; {
-				ls := arena.AsSmall[LuaString](a, ref)
-				if ls.Hash == h && ls.Len == uint64(len(s)) && ls.Str() == s {
-					if !si.bootstrapping && si.collector != nil && ls.hdr.IsDead(si.collector.OtherWhite()) {
-						// Resurrect dead-but-unswept short string during incremental sweep (lstring.c:internshrstr).
-						ls.hdr.SetWhite(si.collector.CurrentWhite())
-						ls.hdr.SetAge(arena.AgeNew)
-					}
-					return ls, nil
-				}
-				ref = ls.HNext
-			}
-		}
 		total := luaStringHeaderSize + len(s)
 		var (
 			ref arena.ObjRef

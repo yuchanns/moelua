@@ -11,8 +11,8 @@ func (s *State) initCoroLib() *Table {
 		s.memExceeded = true
 		return nil
 	}
-	pin := s.pinRuntime(TableValue(coro))
-	defer s.unpinRuntime(pin)
+	defer s.UnpinTemp(s.PinTempMark())
+	s.PinTemp(TableValue(coro))
 	s.registerFunc(coro, "create", intrNone, nativeCoroCreate)
 	s.registerFunc(coro, "resume", intrNone, nativeCoroResume)
 	yieldFn := s.registerFunc(coro, "yield", intrNone, nativeCoroYield)
@@ -33,7 +33,11 @@ func (s *State) NewThread(fn Value) (*Thread, error) {
 	if !fn.IsFunction() {
 		return nil, fmt.Errorf("bad argument #1 to 'NewThread' (function expected)")
 	}
-	if err := s.checkPreallocMemWithRoots(threadInitMemBytes(128, defaultFrameCap), fn, NilValue(), NilValue()); err != nil {
+	return s.createThread(fn)
+}
+
+func (s *State) createThread(fn Value) (*Thread, error) {
+	if err := s.checkGrowth(s.threadCost, fn); err != nil {
 		return nil, err
 	}
 	co, err := s.newThread(128, defaultFrameCap)
@@ -134,15 +138,10 @@ func nativeCoroCreate(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'create' (function expected, got %s)", got)
 	}
-	if err := s.checkPreallocMemWithRoots(threadInitMemBytes(128, defaultFrameCap), args[0], NilValue(), NilValue()); err != nil {
+	co, err := s.createThread(args[0])
+	if err != nil {
 		return nil, err
 	}
-	co, err := s.newThread(128, defaultFrameCap)
-	if err != nil {
-		return nil, s.memError()
-	}
-	co.stackSlice(s.arena)[0] = args[0]
-	co.top = 1
 	return []Value{ThreadValue(co)}, nil
 }
 
@@ -832,15 +831,10 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'wrap' (function expected, got %s)", got)
 	}
-	if err := s.checkPreallocMemWithRoots(s.coroWrapPreallocBytes(), args[0], NilValue(), NilValue()); err != nil {
+	co, err := s.createThread(args[0])
+	if err != nil {
 		return nil, err
 	}
-	co, err := s.newThread(128, defaultFrameCap)
-	if err != nil {
-		return nil, s.memError()
-	}
-	co.stackSlice(s.arena)[0] = args[0]
-	co.top = 1
 	var selfVal Value
 	wrapper := &NativeFunc{
 		Name:        "coroutine.wrap",

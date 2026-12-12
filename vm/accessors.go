@@ -39,44 +39,6 @@ func (s *State) setStringMeta(mt *Table) {
 
 func (s *State) gcNeedsStep() bool { return s.collector.NeedsStep() }
 
-func (s *State) recordNewTableAlloc(_ int64, _ int)           {}
-func (s *State) noteShapeMetaKeyWrite(_ *Table, _ *LuaString) {}
-
-func (s *State) checkPreallocMem(delta int64) error {
-	if s.memLimit > 0 {
-		return s.checkMem(delta)
-	}
-	return nil
-}
-
-func (s *State) checkPreallocMemWithRoots(delta int64, r1, r2, r3 Value) error {
-	if s.memLimit > 0 {
-		return s.checkMemWithRoots(delta, r1, r2, r3)
-	}
-	return nil
-}
-
-func (s *State) tableCreateCheckBytes(nseq, nrec int64) int64 {
-	checkBytes := tablePreallocBytes(nseq, nrec)
-	if OptimizeEnabled && nseq > 0 {
-		// Enforce requested sequence capacity (16B/elem worst case) up front (matching lua_createtable).
-		checkBytes += nseq * 8
-	}
-	return checkBytes
-}
-
-func (s *State) accountTableCreateDebt(_ int64) {}
-
-func (s *State) gmatchPreallocBytes() int64 {
-	return int64(unsafe.Sizeof(ArenaNative{})) + 3*16 + int64(unsafe.Sizeof(Userdata{})) + 2*16
-}
-
-func (s *State) coroWrapPreallocBytes() int64 {
-	return threadInitMemBytes(128, defaultFrameCap) +
-		arenaRoundedBytes(int(unsafe.Sizeof(ArenaNative{}))) +
-		arenaRoundedBytes(int(unsafe.Sizeof(Value{})))
-}
-
 // --- Arena GC write barriers ---
 
 func (s *State) barrierTableVal(t *Table, val Value) {
@@ -221,20 +183,21 @@ func (s *State) setClosedUpvalVal(uv *Upvalue, val Value) {
 	}
 }
 
-func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, bx int) (*Closure, int64, error) {
+func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, bx int) (*Closure, error) {
 	subRef := bp.sub[bx]
 	subAP := s.asProto(subRef)
 	sbp := s.protos[subAP.protoIdx]
 	sub := sbp.proto
 	if s.memLimit > 0 {
-		estBytes := int64(32 + len(sub.Upvalues)*56)
-		if err := s.checkMem(estBytes); err != nil {
-			return nil, 0, err
+		if err := s.checkGrowth(func() int64 {
+			return s.arena.Cost(int(unsafe.Sizeof(Closure{})), len(sub.Upvalues)*int(unsafe.Sizeof(arena.ObjRef(0))))
+		}); err != nil {
+			return nil, err
 		}
 	}
 	cl, err := s.allocClosure(subAP, sbp, len(sub.Upvalues))
 	if err != nil {
-		return nil, 0, s.memError()
+		return nil, s.memError()
 	}
 	upvals := cl.upvalsSlice(s.arena)
 	curUpvals := curCl.upvalsSlice(s.arena)
@@ -242,14 +205,14 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 		if ud.InStack != 0 {
 			uv := th.findOrCreateUpvalPinned(s, base+int(ud.Idx), ClosureValue(cl))
 			if uv == nil {
-				return nil, 0, s.memError()
+				return nil, s.ConsumeMemErr()
 			}
 			upvals[i] = uv.self
 		} else {
 			upvals[i] = curUpvals[ud.Idx]
 		}
 	}
-	return cl, 0, nil
+	return cl, nil
 }
 
 // --- Dynamic NativeFunc & Userdata helpers ---
@@ -307,6 +270,11 @@ func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
 	}
 	ids := s.immUpvalTokens[sidx]
 	if len(ids) < n {
+		delta := int64(n-len(ids)) * 8
+		if err := s.checkMem(delta + int64(unsafe.Sizeof(sidx)+unsafe.Sizeof(ids))); err != nil {
+			return 0, err
+		}
+		s.tokenBytes += delta
 		grown := make([]uint64, n)
 		copy(grown, ids)
 		ids = grown
@@ -351,8 +319,6 @@ func (t *Table) setShape(_ *State, sh *Shape) {
 	}
 	t.shapeRef = sh.self
 }
-
-func (t *Table) appendSlotFor(s *State, val Value) bool { return t.appendSlot(s, val) }
 
 func (sh *Shape) lookupKey(s *State, k *LuaString) int32 { return sh.Lookup(s, k) }
 func (sh *Shape) hasMeta() bool                          { return sh.metaRef != arena.NullRef || sh.isMetaProxy() }
@@ -428,19 +394,13 @@ func (ic *ICEntry) tryPolySetField(s *State, t *Table, val Value) bool {
 	return false
 }
 
-func (s *State) transitionShapeFor(oldSh *Shape, key *LuaString, tblVal, val Value) (*Shape, error) {
-	return s.shapes.Transition(s, oldSh.self, key, tblVal, val)
-}
-
 func (s *State) checkShapeSlotMem(t *Table, next *Shape, key *LuaString, val Value) error {
 	if s.memLimit > 0 && t.slotsLen == t.slotsCap {
-		if delta := t.slotsGrowthDelta(s); delta > 0 {
-			prevPinned := s.pinnedShapeRef
-			s.pinnedShapeRef = next.self
-			err := s.checkMemWithRoots(delta, TableValue(t), StringValue(key), val)
-			s.pinnedShapeRef = prevPinned
-			return err
-		}
+		prev := s.pinnedShapeRef
+		s.pinnedShapeRef = next.self
+		err := s.checkResize(t.slotsRef, t.nextSlotsCap()*16, TableValue(t), StringValue(key), val)
+		s.pinnedShapeRef = prev
+		return err
 	}
 	return nil
 }

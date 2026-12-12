@@ -32,9 +32,8 @@ func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error
 	if s.intrFlag != nil || s.ctx != nil {
 		s.intrTicks++
 		if s.intrTicks&0x3ff == 0 || s.intrTicks == 1 {
-			if s.intrFlag != nil && s.intrFlag.Load() {
-				s.intrFlag.Store(false)
-				return &LuaError{Val: StringValue(s.intern.fixedErrorString("interrupted!"))}
+			if err := s.checkInterrupt(); err != nil {
+				return err
 			}
 			if s.ctx != nil {
 				if err := s.ctx.Err(); err != nil {

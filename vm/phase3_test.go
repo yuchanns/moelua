@@ -530,7 +530,8 @@ func TestCodexReviewVMRegressions(t *testing.T) {
 func TestCodexReviewRound2VMRegressions(t *testing.T) {
 	// 1. Thread stack growth & table.unpack honor State memory limit.
 	t.Run("stack_growth_memlimit", func(t *testing.T) {
-		s := NewState()
+		// Include only the libraries exercised by the script so the fixed limit covers its workload.
+		s := NewStateWithLibs(LibBase|LibString|LibTable, false)
 		defer s.Close()
 		s.SetMemoryLimit(65536)
 		cl, err := s.LoadChunk([]byte(`
@@ -558,7 +559,7 @@ func TestCodexReviewRound2VMRegressions(t *testing.T) {
 
 	// 2. string.gsub bounds output growth and accounts completed strings under memory limit.
 	t.Run("string_gsub_memlimit", func(t *testing.T) {
-		s := NewState()
+		s := NewStateWithLibs(LibBase|LibString, false)
 		defer s.Close()
 		s.SetMemoryLimit(65536)
 		cl, err := s.LoadChunk([]byte(`
@@ -1310,7 +1311,7 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 func TestCodexReviewRound5VMRegressions(t *testing.T) {
 	// 1. load(reader) bounds cumulative input buffers against State memory limits.
 	t.Run("load_reader_memory_limit", func(t *testing.T) {
-		s := NewState()
+		s := NewStateWithLibs(LibBase|LibString, false)
 		defer s.Close()
 		s.SetMemoryLimit(65536)
 		var peakMem int64
@@ -1677,7 +1678,7 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 
-		s2 := NewState()
+		s2 := NewStateWithLibs(LibBase|LibString|LibIO|LibMath, false)
 		defer s2.Close()
 		s2.SetMemoryLimit(65536)
 		cl2, err := s2.LoadChunk([]byte(`
@@ -1983,7 +1984,7 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 
 	// 2. GC recounts retained array backing capacity (arrCap) rather than logical length.
 	t.Run("gc_recounts_array_backing_capacity", func(t *testing.T) {
-		s := NewState()
+		s := NewStateWithLibs(LibBase|LibString|LibTable, false)
 		defer s.Close()
 		s.SetMemoryLimit(65536)
 		cl, err := s.LoadChunk([]byte(`
@@ -2167,7 +2168,7 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 func TestCodexReviewRound10VMRegressions(t *testing.T) {
 	// 1. Compiled chunk/Proto storage is checked on Load and retained in GC recounting.
 	t.Run("compiled_chunk_storage_memlimit", func(t *testing.T) {
-		s := NewState()
+		s := NewStateWithLibs(LibBase|LibString, false)
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local src = string.rep("x=x+1\n", 1000)
@@ -2205,7 +2206,7 @@ func TestCodexReviewRound10VMRegressions(t *testing.T) {
 
 	// 2. Live file setvbuf buffers are included in GC memory recounting.
 	t.Run("file_setvbuf_recounted_by_gc", func(t *testing.T) {
-		s := NewState()
+		s := NewStateWithLibs(LibBase|LibString|LibIO, false)
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local kept = {}
@@ -3164,7 +3165,7 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 func TestCodexReviewRound14VMRegressions(t *testing.T) {
 	// 1. string.unpack clones long extracted substrings instead of pinning large input buffers.
 	t.Run("string_unpack_clones_backing_storage", func(t *testing.T) {
-		s := NewState()
+		s := NewStateWithLibs(LibBase|LibString, false)
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local kept = {}
@@ -4053,7 +4054,7 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 
 	// 2. string.unpack checks memLimit before allocating unpacked result slices.
 	t.Run("string_unpack_bounds_alloc_before_decoding", func(t *testing.T) {
-		s := NewState()
+		s := NewStateWithLibs(LibBase|LibString, false)
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local x, y, nxt = string.unpack("<I2c3", string.pack("<I2c3", 42, "xyz"))
@@ -4288,7 +4289,7 @@ func TestCodexReviewRound18VMRegressions(t *testing.T) {
 
 	// 2. Converted captures are rooted across subsequent captureToValue allocations in match/find/gmatch/gsub.
 	t.Run("string_captures_rooted_across_allocation_checks", func(t *testing.T) {
-		s := NewState()
+		s := NewStateWithLibs(LibBase|LibString, false)
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local subj = string.rep("x", 32768) .. ";"
@@ -4403,7 +4404,7 @@ func TestCodexReviewRound18VMRegressions(t *testing.T) {
 		}
 
 		// Verify dead collectable keys/values in all-weak tables are still cleared and do NOT pin strings.
-		s2 := NewState()
+		s2 := NewStateWithLibs(LibBase|LibString, false)
 		defer s2.Close()
 		s2.SetMemoryLimit(131072)
 		cl2, err := s2.LoadChunk([]byte(`
@@ -4510,7 +4511,7 @@ func TestCodexReviewRound19VMRegressions(t *testing.T) {
 	// 3. Emergency GC clears unreachable weak-table objects even when collectgarbage("stop") is active,
 	//    and keeps pending-finalizer objects accounted so weak tables cannot bypass memLimit.
 	t.Run("emergency_gc_handles_weak_tables_when_stopped", func(t *testing.T) {
-		s := NewState()
+		s := NewStateWithLibs(LibBase|LibString, false)
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 		cl, err := s.LoadChunk([]byte(`
@@ -6675,7 +6676,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 	})
 
 	t.Run("upvalueid_does_not_root_captured_objects", func(t *testing.T) {
-		s := NewState()
+		s := NewStateWithLibs(LibBase|LibString|LibDebug, false)
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 
@@ -6933,7 +6934,7 @@ func TestCodexReviewRound29VMRegressions(t *testing.T) {
 
 func TestCodexReviewRound30VMRegressions(t *testing.T) {
 	t.Run("gmatch_state_comes_from_live_upvalue", func(t *testing.T) {
-		s := NewState()
+		s := NewStateWithLibs(LibBase|LibString|LibDebug, false)
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 		cl, err := s.LoadChunk([]byte(`

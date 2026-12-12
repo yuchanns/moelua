@@ -79,7 +79,7 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		if t.arrRef != arena.NullRef {
 			total += int64(a.SlotSize(t.arrRef))
 		} else if t.arrHint > 0 {
-			total += int64(t.arrHint) * 8
+			total += t.reservedBytes()
 		}
 		if t.slotsRef != arena.NullRef {
 			total += int64(a.SlotSize(t.slotsRef))
@@ -788,7 +788,7 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 							if th.nativeArgsDepth == 0 {
 								a.Free(oldRef)
 							} else {
-								s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
+								s.deferredStackFrees = arena.Append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
 							}
 						}
 					}
@@ -1135,10 +1135,10 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 			if lf, ok := s.goRefs.GetAs[*luaFile](u.dataRef); ok && lf != nil && !lf.closed {
 				if !lf.isStd {
 					if freed := lf.memBytes(); freed > 0 {
-						s.subExtraMem(freed)
+						s.retain(-freed)
 					}
 				} else if lf.w != nil {
-					s.subExtraMem(int64(lf.w.Size()))
+					s.retain(-int64(lf.w.Size()))
 				}
 			}
 			s.goRefs.Free(u.dataRef)
@@ -1202,7 +1202,7 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		}
 		if int(ap.protoIdx) > 0 && int(ap.protoIdx) < len(s.protos) {
 			if bp := s.protos[ap.protoIdx]; bp != nil {
-				s.subExtraMem(bp.goBytes)
+				s.retain(-bp.goBytes)
 				s.protos[ap.protoIdx] = nil
 				if s.jit != nil {
 					s.jit.invalidateProto(ap.protoIdx)
@@ -1217,9 +1217,16 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 	}
 }
 
-func (s *State) gcCheckSizes(_ *arena.Collector) {
-	s.intern.checkSizes()
-	s.compactOpenFiles()
+func (s *State) gcCheckSizes(c *arena.Collector) {
+	if !c.IsEmergency() {
+		s.intern.checkSizes()
+		s.compactOpenFiles()
+	}
+	if s.memLimit > 0 {
+		if excess := s.MemoryStats().Budget() - s.memLimit; excess > 0 {
+			c.TrimWorklists(excess)
+		}
+	}
 }
 
 func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
@@ -1286,17 +1293,6 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 	}
 }
 
-func (s *State) subExtraMem(delta int64) {
-	if delta <= 0 {
-		return
-	}
-	if s.extraMemBytes > delta {
-		s.extraMemBytes -= delta
-	} else {
-		s.extraMemBytes = 0
-	}
-}
-
 // gcNeedsCheck reports whether an automatic GC step is due at the next safepoint.
 func (s *State) gcNeedsCheck() bool {
 	return s.collector != nil && s.collector.NeedsStep()
@@ -1351,7 +1347,11 @@ func (s *State) registerWeakCandidate(t, mt *Table) {
 }
 
 // Ref pins a Lua Value so Lua's Arena GC keeps it reachable from the Go host (like luaL_ref).
+// Zero indicates that the reference could not be allocated.
 func (s *State) Ref(v Value) int {
+	if s.collector == nil || s.checkMem(mapEntryBytes(s.pinnedRefs), v) != nil {
+		return 0
+	}
 	if s.pinnedRefs == nil {
 		s.pinnedRefs = make(map[int]Value)
 	}
@@ -1397,8 +1397,9 @@ func (s *State) UnpinTemp(mark int) {
 	if mark < 0 || mark >= len(s.tempRoots) {
 		return
 	}
-	if mark == 0 && cap(s.tempRoots) > 64 {
-		s.tempRoots = s.tempRootsBuf[:0]
+	if mark <= len(s.tempRootsBuf) && cap(s.tempRoots) > len(s.tempRootsBuf) {
+		copy(s.tempRootsBuf[:mark], s.tempRoots[:mark])
+		s.tempRoots = s.tempRootsBuf[:mark]
 		return
 	}
 	s.tempRoots = s.tempRoots[:mark]
@@ -1457,6 +1458,9 @@ func (s *State) Close() {
 	if !wasInFin {
 		s.closeJIT()
 		s.natives = nativeRegistry{}
+		s.shapes = shapeRegistry{}
+		s.immUpvalTokens = nil
+		s.openFiles = nil
 		s.pinnedRefs = nil
 		s.tempRoots = nil
 		s.hashedTables = nil
@@ -1466,6 +1470,7 @@ func (s *State) Close() {
 		s.freeProtoIDs = nil
 		if s.goRefs != nil {
 			s.goRefs.ClearAll()
+			s.goRefs = nil
 		}
 		s.intern.Close()
 		if s.arena != nil {
@@ -1519,7 +1524,7 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		if inFin {
 			return []Value{NilValue()}, nil
 		}
-		kb := float64(s.MemoryUsage()) / 1024.0
+		kb := float64(s.luaHeapBytes()) / 1024.0
 		return []Value{FloatValue(kb)}, nil
 	case "step":
 		var stepBytes int64

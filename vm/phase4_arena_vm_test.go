@@ -498,12 +498,19 @@ func TestPhase4LoadChunkICMemoryPreflightAccountsArenaRounding(t *testing.T) {
 	// Unrounded logical IC size (4,512B for 94 entries) is strictly smaller than its 6,144B Arena slot;
 	// loading under a limit equal to the unrounded estimate must fail rather than overshooting the limit.
 	unroundedICBytes := int64(p.ICCount) * int64(unsafe.Sizeof(ICEntry{}))
-	roundedICBytes := arenaAllocSize(unroundedICBytes)
+	_, rounded := arena.SizeClassFor(int(unroundedICBytes))
+	roundedICBytes := int64(rounded)
 	if roundedICBytes <= unroundedICBytes {
 		t.Fatalf("expected Arena rounding gap for ICCount=%d: unrounded=%d rounded=%d",
 			p.ICCount, unroundedICBytes, roundedICBytes)
 	}
-	preflight := loadPreflightBytes(p, true)
+	control := NewState()
+	defer control.Close()
+	control.CollectFull()
+	if _, err := control.Load(p); err != nil {
+		t.Fatal(err)
+	}
+	preflight := control.MemoryStats().Budget() - base
 	unroundedLimit := base + preflight - (roundedICBytes - unroundedICBytes)
 	s.SetMemoryLimit(unroundedLimit)
 	if _, err := s.Load(p); err == nil {

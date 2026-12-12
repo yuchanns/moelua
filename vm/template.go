@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/internal/arena"
@@ -36,7 +37,6 @@ type tmplProtoDesc struct {
 	proto    *bytecode.Proto
 	arenaRef arena.ObjRef
 	protoIdx uint32
-	goBytes  int64
 }
 
 // Template is an immutable, compacted Arena snapshot of a configured Lua 5.5.1 environment.
@@ -73,6 +73,8 @@ type Template struct {
 	fsSearchers   int
 	protoEpoch    uint64
 	extraMemBytes int64
+	reservedBytes int64
+	tokenBytes    int64
 
 	protos       []*tmplProtoDesc
 	freeProtoIDs []uint32
@@ -218,7 +220,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		}
 		if lf.w != nil {
 			_ = lf.flushWriter()
-			b.subExtraMem(int64(lf.w.Size()))
+			b.retain(-int64(lf.w.Size()))
 		}
 		b.goRefs.Free(u.dataRef)
 		u.dataRef = arena.NullGoHandle
@@ -251,7 +253,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			if x != nil && x.isStd {
 				if x.w != nil {
 					_ = x.flushWriter()
-					b.subExtraMem(int64(x.w.Size()))
+					b.retain(-int64(x.w.Size()))
 				}
 				return &luaFile{f: x.f, isStd: true}
 			}
@@ -266,16 +268,18 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 	}
 
 	// Capture surviving boundProto descriptors (non-empty when setup defined Lua closures).
+	extra := b.extraMemBytes
 	var protos []*tmplProtoDesc
 	if len(b.protos) > 1 {
 		protos = make([]*tmplProtoDesc, len(b.protos))
 		for i := 1; i < len(b.protos); i++ {
 			if bp := b.protos[i]; bp != nil {
+				// Clones share the immutable Proto and own only the binding.
+				extra -= bp.goBytes - int64(unsafe.Sizeof(*bp))
 				protos[i] = &tmplProtoDesc{
 					proto:    bp.proto,
 					arenaRef: bp.arenaRef,
 					protoIdx: bp.protoIdx,
-					goBytes:  bp.goBytes,
 				}
 			}
 		}
@@ -323,7 +327,9 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		pkgAllowOS:            b.pkgAllowOS,
 		fsSearchers:           b.fsSearchers,
 		protoEpoch:            b.protoEpoch,
-		extraMemBytes:         b.extraMemBytes,
+		extraMemBytes:         extra,
+		reservedBytes:         b.reservedBytes,
+		tokenBytes:            b.tokenBytes,
 		protos:                protos,
 		freeProtoIDs:          slices.Clone(b.freeProtoIDs),
 		nextShapeID:           b.shapes.nextID,
@@ -337,14 +343,14 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		hasDeadHashKeys:       b.hasDeadHashKeys,
 		warnOn:                b.warnOn,
 		immUpvalTokens:        cloneUpvalTokens(b.immUpvalTokens),
-		builtinNext:           natives.descriptor(b.builtinNext),
-		builtinIPairsIter:     natives.descriptor(b.builtinIPairsIter),
-		builtinDebugGetInfo:   natives.descriptor(b.builtinDebugGetInfo),
-		builtinDebugTraceback: natives.descriptor(b.builtinDebugTraceback),
-		builtinDebugGetLocal:  natives.descriptor(b.builtinDebugGetLocal),
-		builtinDebugSetLocal:  natives.descriptor(b.builtinDebugSetLocal),
-		builtinDebugSetHook:   natives.descriptor(b.builtinDebugSetHook),
-		builtinCoroYield:      natives.descriptor(b.builtinCoroYield),
+		builtinNext:           natives.descriptor(&b.natives, b.builtinNext),
+		builtinIPairsIter:     natives.descriptor(&b.natives, b.builtinIPairsIter),
+		builtinDebugGetInfo:   natives.descriptor(&b.natives, b.builtinDebugGetInfo),
+		builtinDebugTraceback: natives.descriptor(&b.natives, b.builtinDebugTraceback),
+		builtinDebugGetLocal:  natives.descriptor(&b.natives, b.builtinDebugGetLocal),
+		builtinDebugSetLocal:  natives.descriptor(&b.natives, b.builtinDebugSetLocal),
+		builtinDebugSetHook:   natives.descriptor(&b.natives, b.builtinDebugSetHook),
+		builtinCoroYield:      natives.descriptor(&b.natives, b.builtinCoroYield),
 	}, nil
 }
 
@@ -384,7 +390,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 				sub:       sub,
 				arenaRef:  tp.arenaRef,
 				protoIdx:  tp.protoIdx,
-				goBytes:   tp.goBytes,
+				goBytes:   int64(unsafe.Sizeof(boundProto{})),
 				numParams: tp.proto.NumParams,
 				maxStack:  tp.proto.MaxStackSize,
 				isVararg:  tp.proto.IsVararg(),
@@ -416,6 +422,8 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		protos:           protos,
 		freeProtoIDs:     slices.Clone(tmpl.freeProtoIDs),
 		extraMemBytes:    tmpl.extraMemBytes,
+		reservedBytes:    tmpl.reservedBytes,
+		tokenBytes:       tmpl.tokenBytes,
 		intern: stringInterner{
 			seed:          globalStrSeed,
 			nextID:        tmpl.nextStrID,
@@ -443,14 +451,14 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		startTime:             time.Now(),
 		compilerFn:            defaultCompileFunc,
 		compilerReaderFn:      defaultCompileReaderFunc,
-		builtinNext:           natives.descriptor(tmpl.builtinNext),
-		builtinIPairsIter:     natives.descriptor(tmpl.builtinIPairsIter),
-		builtinDebugGetInfo:   natives.descriptor(tmpl.builtinDebugGetInfo),
-		builtinDebugTraceback: natives.descriptor(tmpl.builtinDebugTraceback),
-		builtinDebugGetLocal:  natives.descriptor(tmpl.builtinDebugGetLocal),
-		builtinDebugSetLocal:  natives.descriptor(tmpl.builtinDebugSetLocal),
-		builtinDebugSetHook:   natives.descriptor(tmpl.builtinDebugSetHook),
-		builtinCoroYield:      natives.descriptor(tmpl.builtinCoroYield),
+		builtinNext:           natives.descriptor(&tmpl.natives, tmpl.builtinNext),
+		builtinIPairsIter:     natives.descriptor(&tmpl.natives, tmpl.builtinIPairsIter),
+		builtinDebugGetInfo:   natives.descriptor(&tmpl.natives, tmpl.builtinDebugGetInfo),
+		builtinDebugTraceback: natives.descriptor(&tmpl.natives, tmpl.builtinDebugTraceback),
+		builtinDebugGetLocal:  natives.descriptor(&tmpl.natives, tmpl.builtinDebugGetLocal),
+		builtinDebugSetLocal:  natives.descriptor(&tmpl.natives, tmpl.builtinDebugSetLocal),
+		builtinDebugSetHook:   natives.descriptor(&tmpl.natives, tmpl.builtinDebugSetHook),
+		builtinCoroYield:      natives.descriptor(&tmpl.natives, tmpl.builtinCoroYield),
 	}
 	var goRefs *arena.GoRefs
 	if tmpl.hasMutableGoRefs {

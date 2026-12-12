@@ -196,12 +196,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		initPos = int(iv)
 	}
 	var strVal Value
-	var pinIDs []int
-	defer func() {
-		for _, id := range pinIDs {
-			s.Unref(id)
-		}
-	}()
+	defer s.UnpinTemp(s.PinTempMark())
 	if args[0].IsString() {
 		strVal = args[0]
 	} else {
@@ -212,7 +207,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		strVal = StringValue(ls)
 		str = ls.Str()
 		if s.memLimit > 0 {
-			pinIDs = append(pinIDs, s.Ref(strVal))
+			s.PinTemp(strVal)
 		}
 	}
 	var patVal Value
@@ -226,11 +221,8 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		patVal = StringValue(ls)
 		pat = ls.Str()
 		if s.memLimit > 0 {
-			pinIDs = append(pinIDs, s.Ref(patVal))
+			s.PinTemp(patVal)
 		}
-	}
-	if err := s.checkPreallocMem(s.gmatchPreallocBytes()); err != nil {
-		return nil, err
 	}
 	it := luastdlib.GMatchWithCancel(str, pat, initPos, s.dynamicNativeCancelFunc())
 	// Trace subject and pattern through immutable internal gcRefs so extracting upvalue #3
