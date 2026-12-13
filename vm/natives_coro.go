@@ -11,8 +11,9 @@ func (s *State) initCoroLib() *Table {
 		s.memExceeded = true
 		return nil
 	}
-	pin := s.pinRuntime(TableValue(coro))
-	defer s.unpinRuntime(pin)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(TableValue(coro))
 	s.registerFunc(coro, "create", intrNone, nativeCoroCreate)
 	s.registerFunc(coro, "resume", intrNone, nativeCoroResume)
 	yieldFn := s.registerFunc(coro, "yield", intrNone, nativeCoroYield)

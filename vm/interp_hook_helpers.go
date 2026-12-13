@@ -228,7 +228,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 			}
 		}
 		funcIdx := base
-		if err := s.ensureStackWithRoots(th, funcIdx+3+int(bp.maxStack), hookFn, []Value{lineVal}); err != nil {
+		if err := s.ensureStackWithRoots(th, funcIdx+3+int(bp.maxStack), hookFn, nil); err != nil {
 			th.top = savedTop
 			return err
 		}

@@ -95,8 +95,9 @@ func (s *State) initDebugLib() *Table {
 		s.memExceeded = true
 		return nil
 	}
-	pinDbg := s.pinRuntime(TableValue(dbg))
-	defer s.unpinRuntime(pinDbg)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(TableValue(dbg))
 
 	getInfo := s.registerFunc(dbg, "getinfo", intrNone, nativeDebugGetInfo)
 	traceback := s.registerFunc(dbg, "traceback", intrNone, nativeDebugTraceback)
@@ -137,13 +138,15 @@ func (s *State) getOrCreateHookTable() (*Table, error) {
 		return s.asTable(v), nil
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMem(256); err != nil {
+		if err := s.checkMemWithRoots(256, StringValue(key), NilValue(), NilValue()); err != nil {
 			return nil, err
 		}
 	}
 	ht := s.NewDictTable(4)
-	pinHT := s.pinRuntime(TableValue(ht))
-	defer s.unpinRuntime(pinHT)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(TableValue(ht))
+	s.PinTemp(StringValue(key))
 	str1, err := s.intern.Intern("k")
 	if err != nil {
 		return nil, err
@@ -164,6 +167,10 @@ func (s *State) syncHookKey(th *Thread, hookVal Value) error {
 	if th == nil {
 		return nil
 	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(ThreadValue(th))
+	s.PinTemp(hookVal)
 	ht, err := s.getOrCreateHookTable()
 	if err != nil {
 		return err
@@ -450,10 +457,9 @@ func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, 
 	if err != nil {
 		return nil, err
 	}
-	if s.memLimit > 0 {
-		ref := s.Ref(TableValue(info))
-		defer s.Unref(ref)
-	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(TableValue(info))
 	nups := int64(s.nativeUpvalueCountVal(cfunc))
 	if flags&infoFlagS != 0 {
 		str2, err := s.intern.Intern("what")
@@ -696,10 +702,9 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.memLimit > 0 {
-		infoRef := s.Ref(TableValue(info))
-		defer s.Unref(infoRef)
-	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(TableValue(info))
 	if fn.IsClosure() {
 		p := s.boundProtoOf(s.asClosure(fn)).proto
 		if flags&infoFlagS != 0 {
@@ -711,20 +716,26 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			if serr != nil {
 				return nil, serr
 			}
-			shortLS, serr := s.Intern(shortSrc(src))
-			if serr != nil {
-				return nil, serr
-			}
 			str23, err := s.intern.Intern("source")
 			if err != nil {
 				return nil, err
 			}
 			info.RawSetStr(s, str23, StringValue(srcLS))
+			if err := s.ConsumeMemErr(); err != nil {
+				return nil, err
+			}
+			shortLS, serr := s.Intern(shortSrc(src))
+			if serr != nil {
+				return nil, serr
+			}
 			str24, err := s.intern.Intern("short_src")
 			if err != nil {
 				return nil, err
 			}
 			info.RawSetStr(s, str24, StringValue(shortLS))
+			if err := s.ConsumeMemErr(); err != nil {
+				return nil, err
+			}
 			str25, err := s.intern.Intern("linedefined")
 			if err != nil {
 				return nil, err

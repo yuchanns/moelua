@@ -554,15 +554,11 @@ repl:
 		}
 		if len(res) > 0 {
 			func() {
-				refs := make([]int, len(res))
-				for i, v := range res {
-					refs[i] = s.Ref(v)
+				mark := s.PinTempMark()
+				defer s.UnpinTemp(mark)
+				for _, v := range res {
+					s.PinTemp(v)
 				}
-				defer func() {
-					for _, id := range refs {
-						s.Unref(id)
-					}
-				}()
 				printFn, gerr := s.GetGlobalMM("print")
 				if gerr != nil {
 					lMessage("", fmt.Sprintf("error calling 'print' (%s)", luaToStringErr(s, gerr)))

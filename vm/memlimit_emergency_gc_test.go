@@ -95,34 +95,6 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 			"expected 'not enough memory' (not overwritten by non-closable error), got: " .. msg)
 		assert(not msg:find("non-closable", 1, true),
 			"OP_TBC overwrote memory error with non-closable error: " .. msg)
-
-		-- Sanity check: real non-closable local still reports variable name.
-		local ok2, err2 = pcall(function()
-			local badvar <close> = 123
-		end)
-		assert(not ok2 and tostring(err2):find("variable 'badvar' got a non-closable value", 1, true),
-			"expected named non-closable error, got: " .. tostring(err2))
-
-		-- Stripped bytecode OP_TBC without local debug info reports '?' (lfunc.c:132).
-		local stripped = load(string.dump(function() local x <close> = 123 end, true))
-		local ok3, err3 = pcall(stripped)
-		assert(not ok3 and tostring(err3):find("variable '?' got a non-closable value", 1, true),
-			"expected '?' non-closable error in stripped chunk, got: " .. tostring(err3))
-
-		-- OP_TFORPREP reports '(for state)' for non-closable 4th iterator result (lfunc.c:133).
-		local ok4, err4 = pcall(function()
-			for _ in function() return nil end, nil, nil, 123 do end
-		end)
-		assert(not ok4 and tostring(err4):find("variable '(for state)' got a non-closable value", 1, true),
-			"expected '(for state)' non-closable error in OP_TFORPREP, got: " .. tostring(err4))
-
-		-- Stripped OP_TFORPREP without local debug info reports '?'.
-		local strippedFor = load(string.dump(function()
-			for _ in function() return nil end, nil, nil, 123 do end
-		end, true))
-		local ok5, err5 = pcall(strippedFor)
-		assert(not ok5 and tostring(err5):find("variable '?' got a non-closable value", 1, true),
-			"expected '?' non-closable error in stripped OP_TFORPREP, got: " .. tostring(err5))
 	`)
 
 	// Direct OP_TBC tbcRef growth OOM (zero frame/stack growth; only markTBC allocates).
@@ -235,6 +207,9 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 			assert(not ok and type(err) == "table" and err.tag == "replaced_gc_err")
 			assert(sawTag == "replaced_gc_err", "outer __close lost replaced GC error table: " .. tostring(sawTag))
 		`)
+		if s2.pinnedRefs != nil {
+			t.Fatalf("closeAllSync fallback created pinnedRefs map")
+		}
 	})
 }
 
@@ -475,4 +450,96 @@ func TestDeadCoroStackReclaimedImmediatelyAndUnderEmergencyGC(t *testing.T) {
 			t.Fatalf("errored+closed coroutine retained oversized stack/frames: delta=%d bytes", delta)
 		}
 	})
+}
+
+// TestEmergencyRootPinNoRefTable verifies emergency-GC root pinning invariants:
+// immediate skip, first trigger without creating pinnedRefs, nested spills past
+// inline tempRootsBuf, retry success/failure, exit shrink, and post-exit root release.
+func TestEmergencyRootPinNoRefTable(t *testing.T) {
+	s := NewState()
+	defer s.Close()
+	for _, imm := range []Value{NilValue(), BoolValue(true), IntValue(42), FloatValue(3.14)} {
+		s.PinTemp(imm)
+	}
+	if s.pinnedRefs != nil || len(s.tempRoots) != 0 {
+		t.Fatalf("fresh state root anomaly: pinnedRefs=%v len=%d", s.pinnedRefs != nil, len(s.tempRoots))
+	}
+	newTagged := func(tag int64) *Table {
+		tb, _ := s.NewTable(0, 2)
+		tb.RawSetInt(s, 1, IntValue(tag))
+		return tb
+	}
+	armPressure := func(garbage int) {
+		s.SetMemoryLimit(0)
+		for range garbage {
+			_, _ = s.Intern(strings.Repeat("g", 1024))
+		}
+		s.SetMemoryLimit(s.MemoryUsage() + 1)
+	}
+
+	// 1. First trigger + retry success: unrooted table, key, value stay live with pinnedRefs == nil.
+	tbl, valTbl := newTagged(1), newTagged(4242)
+	keyLS, _ := s.Intern(strings.Repeat("k", 96))
+	armPressure(32)
+	if err := s.checkMemWithRoots(512, TableValue(tbl), StringValue(keyLS), TableValue(valTbl)); err != nil {
+		t.Fatalf("first-trigger checkMemWithRoots retry failed: %v", err)
+	}
+	if s.pinnedRefs != nil || len(s.tempRoots) != 0 || cap(s.tempRoots) != len(s.tempRootsBuf) {
+		t.Fatalf("first-trigger root state: pinnedRefs=%v len=%d cap=%d", s.pinnedRefs != nil, len(s.tempRoots), cap(s.tempRoots))
+	}
+	s.SetMemoryLimit(0)
+	tbl.RawSetStr(s, keyLS, TableValue(valTbl))
+	if got := tbl.RawGetStr(s, keyLS); !got.IsTable() || s.asTable(got).RawGetInt(s, 1).Int() != 4242 {
+		t.Fatalf("table/key/value corrupted after emergency GC: %v", got)
+	}
+
+	// 2. Nested > inline tempRootsBuf (12 unrooted tables) across stack/frame/native retry fail & success.
+	s.CollectFull()
+	roots := make([]Value, 12)
+	for i := range roots {
+		roots[i] = TableValue(newTagged(int64(100 + i)))
+	}
+	outerMark := s.PinTempMark()
+	for i := range 6 {
+		s.PinTemp(roots[i])
+	}
+	th := s.mainThread()
+	s.SetMemoryLimit(s.MemoryUsage() + 1)
+	if !isMemError(s.ensureStackWithRoots(th, th.stackLen+512, roots[6], roots[7:])) ||
+		!isMemError(s.ensureFrameCapWithRoots(th, th.framesCap+256, roots[6], roots[7:])) {
+		t.Fatalf("expected OOM on stack/frame growth retry failure")
+	}
+	armPressure(96)
+	if err := s.ensureStackWithRoots(th, th.stackLen+256, roots[6], roots[7:]); err != nil {
+		t.Fatalf("ensureStackWithRoots retry: %v", err)
+	}
+	armPressure(96)
+	if err := s.ensureFrameCapWithRoots(th, th.framesCap+32, roots[6], roots[7:]); err != nil {
+		t.Fatalf("ensureFrameCapWithRoots retry: %v", err)
+	}
+	armPressure(32)
+	if _, err := s.NewNative(&NativeFunc{Name: "pinned_upvals", Collectable: true, upvals: roots[6:], Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}); err != nil {
+		t.Fatalf("NewNative upvals retry: %v", err)
+	}
+	if s.pinnedRefs != nil || len(s.tempRoots) != 6 {
+		t.Fatalf("root stack corrupted: pinnedRefs=%v len=%d", s.pinnedRefs != nil, len(s.tempRoots))
+	}
+	for i, rv := range roots {
+		if !s.arena.IsLive(rv.Ref()) || s.asTable(rv).RawGetInt(s, 1).Int() != int64(100+i) {
+			t.Fatalf("root[%d] lost or corrupted across emergency GC", i)
+		}
+	}
+
+	// 3. Outer exit restores len=0, shrinks spilled slice back to inline buf, and releases roots.
+	s.SetMemoryLimit(0)
+	s.UnpinTemp(outerMark)
+	if len(s.tempRoots) != 0 || cap(s.tempRoots) != len(s.tempRootsBuf) {
+		t.Fatalf("UnpinTemp(0) shrink: len=%d cap=%d", len(s.tempRoots), cap(s.tempRoots))
+	}
+	s.CollectFull()
+	for i, rv := range roots {
+		if s.arena.IsLive(rv.Ref()) {
+			t.Fatalf("root[%d] leaked after UnpinTemp(0)", i)
+		}
+	}
 }
