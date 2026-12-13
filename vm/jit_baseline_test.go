@@ -6,8 +6,6 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"runtime"
-	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -448,142 +446,16 @@ func TestJITMatchesBenchScripts(t *testing.T) {
 	}
 }
 
-func runOfficialTestSourceJIT(t *testing.T, dir, file, src string) (bool, string, string) {
-	t.Helper()
-	tmpDir := t.TempDir()
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(tmpDir); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.Chdir(origWD) }()
-
-	proto, err := compiler.Compile("@"+file, src, compiler.SkipFileHeader(true))
-	if err != nil {
-		t.Fatalf("compile %s: %v", file, err)
-	}
-
-	s := vm.NewState()
-	defer s.Close()
-	s.SetJITEnabled(true)
-	if !s.JITEnabled() {
-		t.Skip("JIT unavailable at runtime on this host")
-	}
-	var out bytes.Buffer
-	s.SetOutput(&out)
-	s.SetErrOutput(&out)
-
-	s.SetGlobal("_U", vm.TrueValue())
-	s.SetGlobal("_soft", vm.TrueValue())
-	s.SetGlobal("_port", vm.TrueValue())
-	s.SetGlobal("_nomsg", vm.TrueValue())
-	pkg := s.AsTable(s.GetGlobal("package"))
-	str1, err := s.Intern("path")
-	if err != nil {
-		t.Fatal(err)
-	}
-	str2, err := s.Intern(filepath.Join(dir, "?.lua") + ";./?.lua")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pkg.RawSetStr(s, str1, vm.StringValue(str2))
-
-	cl, err := s.Load(proto)
-	if err != nil {
-		t.Fatalf("load %s: %v", file, err)
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("%s (JIT) PANICKED: %v\n%s\n--- output tail ---\n%s", file, r, string(debug.Stack()), tailString(out.String(), 800))
-		}
-	}()
-	s.SetGlobal("__moelua_test_chunk", vm.ClosureValue(cl))
-	wrapProto, err := compiler.Compile("=harness", `local ok, err = xpcall(__moelua_test_chunk, debug.traceback); return ok, err`)
-	if err != nil {
-		t.Fatalf("compile harness: %v", err)
-	}
-	wrapCl, err := s.Load(wrapProto)
-	if err != nil {
-		t.Fatalf("load harness: %v", err)
-	}
-	res, err := s.Call(vm.ClosureValue(wrapCl))
-	if err != nil {
-		return false, err.Error(), out.String()
-	}
-	if len(res) == 0 || res[0].IsFalsy() {
-		var msg string
-		if len(res) > 1 {
-			msg = s.FormatValue(res[1])
-		}
-		return false, msg, out.String()
-	}
-	return true, "", out.String()
-}
-
 func TestOfficialLua55TestesJIT(t *testing.T) {
 	if !vm.JITSupported() {
 		t.Skip("JIT unsupported in this build configuration")
 	}
-	dir := testesDir(t)
-	for _, f := range portableOfficialTestesFiles {
-		t.Run(f, func(t *testing.T) {
-			srcBytes, err := os.ReadFile(filepath.Join(dir, f))
-			if err != nil {
-				t.Fatal(err)
-			}
-			ok, msg, out := runOfficialTestSourceJIT(t, dir, f, string(srcBytes))
-			if !ok {
-				t.Fatalf("%s (JIT) failed: %s\n--- output tail ---\n%s", f, msg, tailString(out, 1500))
-			}
-		})
+	runOfficialTestSuite(t, officialTestOpts{jit: true})
+}
+
+func TestOfficialLua55TestesJITGenerational(t *testing.T) {
+	if !vm.JITSupported() {
+		t.Skip("JIT unsupported in this build configuration")
 	}
-	t.Run("files.lua", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("files.lua exercises POSIX devices and shell utilities")
-		}
-		srcBytes, err := os.ReadFile(filepath.Join(dir, "files.lua"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		src := string(srcBytes)
-		if hasWritableDevFull() {
-			ok, msg, out := runOfficialTestSourceJIT(t, dir, "files.lua", src)
-			if !ok {
-				t.Fatalf("files.lua (JIT) failed: %s\n--- output tail ---\n%s", msg, tailString(out, 1500))
-			}
-			return
-		}
-		const devFullBlock = `  local f = io.output("/dev/full")
-  assert(f:write("abcd"))   -- write to buffer
-  assert(not f:flush())     -- cannot write to device
-  assert(f:write("abcd"))   -- write to buffer
-  assert(not io.flush())    -- cannot write to device
-  assert(f:close())`
-		patched := strings.Replace(src, devFullBlock, "  -- /dev/full unavailable on host OS", 1)
-		ok, msg, out := runOfficialTestSourceJIT(t, dir, "files.lua", patched)
-		if !ok {
-			t.Fatalf("files.lua (JIT) failed: %s\n--- output tail ---\n%s", msg, tailString(out, 1500))
-		}
-	})
-	t.Run("big.lua", func(t *testing.T) {
-		bigPath := filepath.Join(dir, "big.lua")
-		src := fmt.Sprintf(`
-			_soft = nil
-			local fn, err = loadfile(%q)
-			assert(fn, err)
-			local co = coroutine.create(fn)
-			local ok1, v1 = coroutine.resume(co)
-			assert(ok1, tostring(v1))
-			assert(v1 == 'b', "expected yield 'b', got " .. tostring(v1))
-			local ok2, v2 = coroutine.resume(co)
-			assert(ok2, tostring(v2))
-			assert(v2 == 'a', "expected return 'a', got " .. tostring(v2))
-		`, bigPath)
-		ok, msg, out := runOfficialTestSourceJIT(t, dir, "big_driver.lua", src)
-		if !ok {
-			t.Fatalf("big.lua (JIT) failed: %s\n--- output tail ---\n%s", msg, tailString(out, 1500))
-		}
-	})
+	runOfficialTestSuite(t, officialTestOpts{jit: true, generational: true})
 }

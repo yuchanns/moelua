@@ -228,7 +228,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 			}
 		}
 		funcIdx := base
-		if err := s.ensureStackWithRoots(th, funcIdx+3+int(bp.maxStack)+8, hookFn, []Value{lineVal}); err != nil {
+		if err := s.ensureStackWithRoots(th, funcIdx+3+int(bp.maxStack), hookFn, []Value{lineVal}); err != nil {
 			th.top = savedTop
 			return err
 		}
@@ -236,6 +236,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 		stack[funcIdx] = hookFn
 		str4, err := s.intern.Intern(eventName)
 		if err != nil {
+			th.top = savedTop
 			return err
 		}
 		stack[funcIdx+1] = StringValue(str4)
@@ -252,18 +253,41 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 		} else {
 			err = s.runFast(th, entryDepth)
 		}
+		if uerr := th.uncaughtErr(s); uerr != nil {
+			err = uerr
+			th.setUncaughtErr(s, nil)
+		}
+		if err == nil && s.closeSelfPending {
+			err = errCoroCloseSelf
+		}
 		if err != nil {
 			if errors.Is(err, errCoroCloseSelf) {
 				return errCoroCloseSelf
 			}
+			var xpHandled bool
+			if le, ok := err.(*LuaError); ok && le.xpHandled {
+				xpHandled = true
+			}
 			ev := s.runtimeErrorToValue(th, err)
-			ev, _, _ = th.closeAllSync(s, funcIdx, ev, true)
+			th.nframe = entryDepth
+			closeRes := th.closeAllSync(s, funcIdx, closeStatusFromErr(err), ev)
+			if closeRes.raised {
+				xpHandled = false
+			}
 			th.nframe = entryDepth
 			th.top = savedTop
 			if s.closeSelfPending {
 				return errCoroCloseSelf
 			}
-			return &LuaError{Val: ev}
+			if entryDepth == 0 && !th.inErrHandler {
+				th.shrinkStack(s)
+			}
+			return &LuaError{
+				Val:       closeRes.errVal,
+				xpHandled: xpHandled,
+				isMemErr:  closeRes.status == closeErrMem,
+				isErrErr:  closeRes.status == closeErrErr,
+			}
 		}
 		th.top = savedTop
 		return nil

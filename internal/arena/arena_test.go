@@ -78,7 +78,7 @@ func TestSizeClassesAndAlignment(t *testing.T) {
 		}
 	}
 
-	// Free everything (including duplicate Free calls to verify double-free safety) and verify complete reclamation.
+	// Free everything and verify complete reclamation (double-free must panic loudly).
 	for _, ref := range refs {
 		if !a.IsLive(ref) {
 			t.Fatalf("expected ref %v to be live before Free", ref)
@@ -87,8 +87,15 @@ func TestSizeClassesAndAlignment(t *testing.T) {
 		if a.IsLive(ref) {
 			t.Fatalf("expected ref %v to be dead after Free", ref)
 		}
-		a.Free(ref) // idempotent double-free must not corrupt accounting or free list
 	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic on double-free")
+			}
+		}()
+		a.Free(refs[0])
+	}()
 	a.Free(arena.NullRef)
 	if a.LiveObjects() != 0 || a.AllocBytes() != 0 {
 		t.Fatalf("after freeing all: live=%d allocBytes=%d, want 0/0", a.LiveObjects(), a.AllocBytes())

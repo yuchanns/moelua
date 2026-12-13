@@ -773,10 +773,10 @@ reloadFrame:
 			if fn.IsClosure() {
 				callee := s.asClosure(fn)
 				bp := s.boundProtoOf(callee)
-				if !bp.isVararg && th.nframe < th.framesLen() {
+				if b != 0 && !bp.isVararg && th.nframe < th.framesLen() {
 					funcIdx := ev.base + int(a)
 					newBase := funcIdx + 1
-					need := newBase + int(bp.maxStack) + stackSlack
+					need := newBase + nargs + int(bp.maxStack) + stackSlack
 					if need <= th.stackSize() {
 						nparams := int(bp.numParams)
 						if nargs < nparams {

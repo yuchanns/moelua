@@ -793,9 +793,9 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 	}
 	if err := bytecode.Verify(&bytecode.Proto{
 		MaxStackSize: 2,
-		Code:         []bytecode.Instruction{mkNT(0, true), mkAx((1 << 18) + 1), ret0},
+		Code:         []bytecode.Instruction{mkNT(0, true), mkAx(1 << 20), ret0},
 	}); err != nil {
-		t.Fatalf("Verify rejected valid OP_NEWTABLE Ax=(1<<18)+1: %v", err)
+		t.Fatalf("Verify rejected valid OP_NEWTABLE Ax=1<<20: %v", err)
 	}
 	// Mismatched TFORCALL/TFORLOOP A register must be rejected
 	tforCall := bytecode.Instruction(uint32(bytecode.OP_TFORCALL) | (0 << bytecode.PosA) | (1 << bytecode.PosC))

@@ -35,8 +35,7 @@ func runLuaSnippet(t *testing.T, src string) {
 }
 
 // TestAuditVerifierBoundsAndCFG verifies bytecode verifier & undumper safety checks:
-// CFG successor bounds, register range bounds, MMBIN tag range, VARARGPREP flag consistency,
-// and proto nesting depth limits.
+// CFG successor bounds, register range bounds, MMBIN tag range, and VARARGPREP flag consistency.
 func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 	mkABC := func(op bytecode.OpCode, a, b, c int, k bool) bytecode.Instruction {
 		w := uint32(op) | uint32(a)<<bytecode.PosA | uint32(b)<<bytecode.PosB | uint32(c)<<bytecode.PosC
@@ -129,7 +128,8 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 		t.Fatalf("expected Verify to reject OP_VARARGPREP on non-vararg proto")
 	}
 
-	// Deeply nested proto tree (>200 levels) must fail cleanly without Go stack overflow.
+	// Deeply nested binary proto tree (>200 levels) must round-trip without artificial undump/verify depth caps
+	// (matching PUC-Rio lundump.c).
 	root := &bytecode.Proto{
 		MaxStackSize: 2,
 		Code:         []bytecode.Instruction{mkABC(bytecode.OP_RETURN0, 0, 0, 0, false)},
@@ -143,15 +143,15 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 		cur.Protos = []*bytecode.Proto{child}
 		cur = child
 	}
-	if err := bytecode.Verify(root); err == nil {
-		t.Fatalf("expected Verify to reject 210-deep nested proto")
+	if err := bytecode.Verify(root); err != nil {
+		t.Fatalf("Verify rejected 210-deep nested proto: %v", err)
 	}
 	dumped, err := bytecode.Dump(root, false)
 	if err != nil {
 		t.Fatalf("dump deep proto: %v", err)
 	}
-	if _, err := bytecode.Undump(dumped); err == nil {
-		t.Fatalf("expected Undump to reject 210-deep nested proto")
+	if _, err := bytecode.Undump(dumped); err != nil {
+		t.Fatalf("Undump rejected 210-deep nested proto: %v", err)
 	}
 }
 

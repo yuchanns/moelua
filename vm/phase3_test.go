@@ -533,7 +533,7 @@ func TestCodexReviewRound2VMRegressions(t *testing.T) {
 		defer s.Close()
 		s.SetMemoryLimit(65536)
 		cl, err := s.LoadChunk([]byte(`
-			local ok, err = pcall(function() return table.unpack({}, 1, 999999) end)
+			local ok, err = pcall(function() return table.unpack({}, 1, 50000) end)
 			assert(not ok and tostring(err):find("not enough memory", 1, true), "unpack bypassed memLimit: " .. tostring(err))
 			-- Also test vararg stack growth directly.
 			local function rec(n, ...)

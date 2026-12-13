@@ -2014,7 +2014,7 @@ func (c *x64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.LEAQ(amd64.RDI, amd64.BaseDisp(amd64.RDX, 1))
 	c.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(amd64.R8, jitBPMaxStack))
 	c.a.ADDQ(amd64.RCX, amd64.RDI) // frameEnd = newBase + maxStack
-	c.a.LEAQ(amd64.RCX, amd64.BaseDisp(amd64.RCX, stackSlack))
+	c.a.LEAQ(amd64.RCX, amd64.BaseDisp(amd64.RCX, int32(nargs+stackSlack)))
 	c.a.CMPQMem(amd64.RCX, amd64.BaseDisp(amd64.R9, jitThStackLen))
 	c.a.JCC(amd64.G, c.cold(ipc))
 
@@ -2203,11 +2203,8 @@ func (c *x64Baseline) emitTailCall(ipc int, w bytecode.Instruction) {
 	c.a.MOVQLoad(amd64.RDX, amd64.BaseDisp(amd64.R9, jitCFFuncIdx))
 	c.a.LEAQ(amd64.RDI, amd64.BaseDisp(amd64.RDX, 1))
 	c.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(amd64.R8, jitBPMaxStack)) // maxStack
-	c.a.MOVImm32(amd64.R10, uint32(nargs))
-	c.a.CMPQ(amd64.R10, amd64.RCX)
-	c.a.CMOVQ(amd64.G, amd64.RCX, amd64.R10) // max(nargs, maxStack)
 	c.a.ADDQ(amd64.RCX, amd64.RDI)
-	c.a.ADDQImm(amd64.RCX, stackSlack)
+	c.a.ADDQImm(amd64.RCX, int32(1+a+nargs+stackSlack))
 	c.a.MOVQLoad(amd64.R10, amd64.BaseDisp(x64Ctx, jitCtxTh))
 	c.a.CMPQMem(amd64.RCX, amd64.BaseDisp(amd64.R10, jitThStackLen))
 	c.a.JCC(amd64.G, c.cold(ipc))

@@ -305,10 +305,11 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 }
 
 // TestMemLimitStringBucketsAndNoPanic verifies string bucket accounting,
-// emergency GC bucket shrinking, Intern bounds (including memLimit==0 >1GiB),
-// ioFail memory enforcement, and no panic/NullRef fallback on Arena failure.
+// normal vs emergency GC bucket shrinking (matching lgc.c:checkSizes),
+// Intern bounds (including memLimit==0 >1GiB), ioFail memory enforcement,
+// and no panic/NullRef fallback on Arena failure.
 func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
-	t.Run("buckets_accounted_and_shrunk_on_emergency_gc", func(t *testing.T) {
+	t.Run("buckets_accounted_and_shrunk_on_normal_gc", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
 		s.CollectFull()
@@ -320,17 +321,24 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 				t.Fatalf("Intern(%d): %v", i, err)
 			}
 		}
-		if got := s.intern.bucketBytes(); got < 2048*4 {
-			t.Fatalf("expected bucketBytes >= %d, got %d", 2048*4, got)
+		grownBuckets := s.intern.bucketBytes()
+		if grownBuckets < 2048*4 {
+			t.Fatalf("expected bucketBytes >= %d, got %d", 2048*4, grownBuckets)
 		}
-		if s.MemoryUsage() < baseline+s.intern.bucketBytes() {
-			t.Fatalf("MemoryUsage (%d) does not include bucketBytes (%d)", s.MemoryUsage(), s.intern.bucketBytes())
+		if s.MemoryUsage() < baseline+grownBuckets {
+			t.Fatalf("MemoryUsage (%d) does not include bucketBytes (%d)", s.MemoryUsage(), grownBuckets)
 		}
 
-		// Trigger emergency GC: all unreferenced short strings are collected AND buckets shrink back.
+		// Emergency GC must NOT resize/allocate string buckets (lgc.c:936 !g->gcemergency).
 		s.collectEmergency()
-		if got := s.intern.bucketBytes(); got > int64(minStrBuckets)*4 {
-			t.Fatalf("emergency GC did not shrink string buckets: got %d bytes", got)
+		if got := s.intern.bucketBytes(); got != grownBuckets {
+			t.Fatalf("emergency GC resized string buckets: got %d, want unchanged %d", got, grownBuckets)
+		}
+
+		// Normal full GC halves oversized buckets per cycle (lgc.c:937-938).
+		s.CollectFull()
+		if got := s.intern.bucketBytes(); got != grownBuckets/2 {
+			t.Fatalf("normal GC did not halve string buckets: got %d, want %d", got, grownBuckets/2)
 		}
 	})
 

@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
@@ -216,8 +217,11 @@ func (th *Thread) hasHook() bool {
 }
 
 const (
-	defaultFrameCap = 32
-	maxStackSlots   = 2_000_000
+	defaultFrameCap  = 32
+	maxStackSlots    = 1_000_000                                  // LUAI_MAXSTACK (third_party/lua/ldo.c:192)
+	stackErrSpace    = 200                                        // STACKERRSPACE (third_party/lua/ldo.c:182)
+	normalStackLimit = maxStackSlots + stackSlack                 // max backed stackLen in normal mode
+	errorStackLimit  = maxStackSlots + stackErrSpace + stackSlack // backed stackLen at ERRORSTACKSIZE
 )
 
 func arenaRoundedBytes(n int) int64 {
@@ -448,13 +452,10 @@ func (th *Thread) noteFrame(nf int) {
 	}
 }
 
-func (th *Thread) ensureFrameCap(s *State, need, limit int) error {
+func (th *Thread) ensureFrameCap(s *State, need int) error {
 	th.noteFrame(need)
 	if need <= th.framesCap {
 		return nil
-	}
-	if need > limit {
-		return fmt.Errorf("stack overflow")
 	}
 	newCap := th.framesCap * 2
 	if newCap < defaultFrameCap {
@@ -462,9 +463,6 @@ func (th *Thread) ensureFrameCap(s *State, need, limit int) error {
 	}
 	for newCap < need {
 		newCap *= 2
-	}
-	if newCap > limit {
-		newCap = limit
 	}
 	if s.memLimit > 0 {
 		var oldBytes int64
@@ -500,25 +498,39 @@ func (th *Thread) ensureFrameCap(s *State, need, limit int) error {
 }
 
 func (th *Thread) ensureStack(s *State, need int) error {
-	if need+stackSlack <= th.stackLen {
+	if need >= 0 && need <= th.stackLen-stackSlack {
 		return nil
 	}
-	limit := maxStackSlots
-	if th.inErrHandler {
-		limit = maxStackSlots + 8192
+	if th.stackLen > normalStackLimit {
+		// Thread is already using ERRORSTACKSIZE (handling a stack overflow);
+		// overflowing again raises LUA_ERRERR (third_party/lua/ldo.c:363-370).
+		return s.errErrError()
 	}
-	if need < 0 || need+stackSlack > limit {
+	if need < 0 || need > maxStackSlots {
+		// Stack overflow (ldo.c:382-388): expand to ERRORSTACKSIZE so an xpcall
+		// message handler has stackErrSpace headroom before unwinding.
+		if err := th.growStackTo(s, errorStackLimit); err != nil {
+			return err
+		}
 		return fmt.Errorf("stack overflow")
 	}
 	newSize := th.stackLen * 2
 	if newSize < 128 {
 		newSize = 128
 	}
-	for newSize < need+stackSlack {
+	want := need + stackSlack
+	for newSize < want {
 		newSize *= 2
 	}
-	if newSize > limit {
-		newSize = limit
+	if newSize > normalStackLimit {
+		newSize = normalStackLimit
+	}
+	return th.growStackTo(s, newSize)
+}
+
+func (th *Thread) growStackTo(s *State, newSize int) error {
+	if newSize <= th.stackLen {
+		return nil
 	}
 	if s.memLimit > 0 {
 		delta := arenaRoundedBytes(newSize * int(unsafe.Sizeof(Value{})))
@@ -531,7 +543,7 @@ func (th *Thread) ensureStack(s *State, need int) error {
 		if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
 			return err
 		}
-		if need+stackSlack <= th.stackLen {
+		if newSize <= th.stackLen {
 			return nil
 		}
 	}
@@ -559,6 +571,139 @@ func (th *Thread) ensureStack(s *State, need int) error {
 		}
 	}
 	return nil
+}
+
+// checkStack reports whether n additional slots above th.top fit within LUAI_MAXSTACK
+// (or within ERRORSTACKSIZE when already handling a stack overflow), mirroring
+// PUC-Rio lapi.c:lua_checkstack and ldo.c:luaD_growstack(L, n, 0).
+func (th *Thread) checkStack(n int) bool {
+	return th.checkStackAt(th.top, n)
+}
+
+func (th *Thread) checkStackAt(top, n int) bool {
+	if n < 0 {
+		return false
+	}
+	if top < 0 {
+		top = 0
+	}
+	if th.stackLen-stackSlack-top > n {
+		return true
+	}
+	if th.stackLen > normalStackLimit || n >= maxStackSlots {
+		return false
+	}
+	need := top + n
+	return need >= 0 && need <= maxStackSlots
+}
+
+// checkStackErr mirrors PUC-Rio lauxlib.c:luaL_checkstack.
+func (th *Thread) checkStackErr(n int64, msg string) error {
+	if n > math.MaxInt32 || !th.checkStack(int(n)) {
+		return fmt.Errorf("stack overflow (%s)", msg)
+	}
+	return nil
+}
+
+// stackKeepEnd computes the highest stack slot currently in use on th (ldo.c:stackinuse).
+func (th *Thread) stackKeepEnd(s *State) int {
+	a := s.arena
+	keep := th.top
+	frames := th.framesSlice(a)
+	for i := range th.nframe {
+		cf := &frames[i]
+		if cf.base > keep {
+			keep = cf.base
+		}
+		if cf.kind == frameLua && cf.clRef != arena.NullRef {
+			cl := arena.AsSmall[Closure](a, cf.clRef)
+			if end := cf.base + int(s.boundProtoOf(cl).maxStack); end > keep {
+				keep = end
+			}
+		}
+	}
+	if th.self == s.curRef && s.gcSavedTop > keep {
+		keep = s.gcSavedTop
+	}
+	if ups := th.openUpvalsSlice(a); len(ups) > 0 {
+		if end := int(arena.AsSmall[Upvalue](a, ups[len(ups)-1]).stackIdx) + 1; end > keep {
+			keep = end
+		}
+	}
+	if tbc := th.tbcSlice(a); len(tbc) > 0 {
+		if end := int(tbc[len(tbc)-1]) + 1; end > keep {
+			keep = end
+		}
+	}
+	return keep
+}
+
+// shrinkStack restores oversized thread stack and frame storage (including ERRORSTACKSIZE
+// after stack-overflow recovery), matching PUC-Rio ldo.c:luaD_shrinkstack.
+func (th *Thread) shrinkStack(s *State) {
+	if th.stackLen <= 512 && th.framesCap <= defaultFrameCap*2 {
+		return
+	}
+	th.shrinkStackWithKeep(s, th.stackKeepEnd(s))
+}
+
+func (th *Thread) shrinkStackWithKeep(s *State, keepEnd int) {
+	a := s.arena
+	inuse := keepEnd + 1
+	if inuse < 20 { // LUA_MINSTACK
+		inuse = 20
+	}
+	maxSlots := maxStackSlots
+	if inuse <= maxStackSlots/3 {
+		maxSlots = inuse * 3
+	}
+	usable := th.stackLen - stackSlack
+	if inuse <= maxStackSlots && usable > maxSlots && th.stackLen > 512 {
+		newSlots := maxStackSlots
+		if inuse <= maxStackSlots/2 {
+			newSlots = inuse * 2
+		}
+		newLen := max(newSlots+stackSlack, 128)
+		if newLen < th.stackLen {
+			if sref, err := a.Alloc(newLen * int(unsafe.Sizeof(Value{}))); err == nil {
+				stack := th.stackSlice(a)
+				shrunk := arena.SliceFast[Value](a, sref, 0, newLen)
+				copyLen := min(keepEnd, len(stack))
+				copy(shrunk, stack[:copyLen])
+				fillNil(shrunk[copyLen:])
+				oldRef, oldLen := th.stackRef, th.stackLen
+				th.stackRef = sref
+				th.stackLen = newLen
+				if th.highStack > newLen {
+					th.highStack = newLen
+				}
+				th.stackGen++
+				if th.nativeArgsDepth == 0 {
+					a.Free(oldRef)
+				} else {
+					s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
+				}
+			}
+		}
+	}
+	minFrames := max(defaultFrameCap, 16)
+	inuseFrames := max(th.nframe, 1)
+	if th.framesRef != arena.NullRef && th.framesCap > max(inuseFrames*3, minFrames*2) {
+		newCap := max(inuseFrames*2, minFrames)
+		if newCap < th.framesCap {
+			if fref, err := a.AllocZeroed(newCap * int(unsafe.Sizeof(callFrame{}))); err == nil {
+				shrunk := arena.SliceFast[callFrame](a, fref, 0, newCap)
+				copy(shrunk, th.framesSlice(a)[:th.nframe])
+				oldFRef := th.framesRef
+				th.framesRef = fref
+				th.framesCap = newCap
+				if th.highFrames > newCap {
+					th.highFrames = newCap
+				}
+				a.Free(oldFRef)
+			}
+		}
+	}
 }
 
 // finishNativeArgs decrements nativeArgsDepth after a borrowed-stack native call.
@@ -816,17 +961,40 @@ func (th *Thread) discardTBCAtOrAbove(s *State, level int) {
 	}
 }
 
-// closeAllSync closes upvalues and all <close> variables >= level synchronously (used on unwind/close).
-func (th *Thread) closeAllSync(s *State, level int, errVal Value, hasErr bool) (Value, bool, bool) {
-	ev, he, raised, _ := th.closeAllSyncWithKind(s, level, errVal, hasErr, false)
-	return ev, he, raised
+// closeStatus mirrors PUC-Rio lfunc.c:prepcallclosemth status modes.
+type closeStatus uint8
+
+const (
+	closeOK      closeStatus = iota // LUA_OK: rewind th.top to closed slot (lfunc.c:150)
+	closeKeepTop                    // CLOSEKTOP: keep th.top to preserve return values above level (lfunc.c:153)
+	closeErrRun                     // LUA_ERRRUN: pass (obj, errVal), rewind th.top (lfunc.c:156)
+	closeErrMem                     // LUA_ERRMEM: same, skips xpcall message handlers
+	closeErrErr                     // LUA_ERRERR: same, skips xpcall message handlers
+)
+
+func closeStatusFromErr(err error) closeStatus {
+	if isErrErr(err) {
+		return closeErrErr
+	}
+	if isMemError(err) {
+		return closeErrMem
+	}
+	return closeErrRun
 }
 
-// closeAllSyncWithKind closes upvalues and all <close> variables >= level synchronously,
-// also tracking whether the resulting error is a memory error (matching ldo.c:luaD_closeprotected).
-func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr bool, errIsMem bool) (Value, bool, bool, bool) {
+type closeSyncResult struct {
+	errVal Value
+	status closeStatus
+	raised bool
+}
+
+func (r closeSyncResult) hasErr() bool { return r.status >= closeErrRun }
+
+// closeAllSync closes upvalues and all <close> variables >= level synchronously
+// (matching PUC-Rio ldo.c:luaD_closeprotected and lfunc.c:prepcallclosemth).
+func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal Value) closeSyncResult {
 	th.closeUpvals(s, level)
-	raised := false
+	res := closeSyncResult{errVal: errVal, status: status}
 	prevCurRef := s.curRef
 	var prevStatus ThreadStatus
 	var prevCurPin int
@@ -838,7 +1006,7 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 	}
 	s.curRef = th.self
 	savedTop := th.top
-	errSlot := th.pushSyncCloseErr(s, errVal)
+	errSlot := th.pushSyncCloseErr(s, res.errVal)
 	var fallbackErrPin int
 	setErrPin := func(v Value) {
 		if errSlot >= 0 {
@@ -855,13 +1023,12 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 	}
 	if errSlot < 0 && s.memExceeded {
 		s.memExceeded = false
-		if !errIsMem {
-			errVal = StringValue(s.intern.fixedErrorString("not enough memory"))
-			hasErr = true
-			raised = true
-			errIsMem = true
+		if res.status != closeErrMem {
+			res.errVal = StringValue(s.intern.fixedErrorString("not enough memory"))
+			res.status = closeErrMem
+			res.raised = true
 		}
-		setErrPin(errVal)
+		setErrPin(res.errVal)
 	}
 	defer func() {
 		if fallbackErrPin != 0 {
@@ -887,6 +1054,11 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 		stack := th.stackSlice(s.arena)
 		obj := stack[idx]
 		stack[idx] = NilValue()
+		// Match PUC-Rio lfunc.c:145-162: rewind th.top right after the closed slot except in
+		// CLOSEKTOP mode, so stale high th.top from unwound frames never pushes __close into ERRORSTACKSIZE.
+		if res.status != closeKeepTop {
+			th.top = idx + 1
+		}
 		if obj.IsFalsy() {
 			continue
 		}
@@ -894,30 +1066,28 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 		if tm.IsNil() {
 			msg, err := s.Intern("attempt to call a nil value (metamethod 'close')")
 			if err != nil {
-				errVal = errorToLuaValue(s, err)
+				res.errVal = errorToLuaValue(s, err)
+				res.status = closeStatusFromErr(err)
 			} else {
-				errVal = StringValue(msg)
+				res.errVal = StringValue(msg)
+				res.status = closeErrRun
 			}
-			setErrPin(errVal)
-			hasErr = true
-			raised = true
-			errIsMem = isMemError(err)
+			setErrPin(res.errVal)
+			res.raised = true
 			continue
 		}
 		var args []Value
-		if hasErr {
-			args = []Value{obj, errVal}
+		if res.hasErr() {
+			args = []Value{obj, res.errVal}
 		} else {
 			args = []Value{obj}
 		}
-		// Keep th.top >= idx so callOnThread pushes the __close frame at or above idx
-		// and never overwrites surviving outer slots or lower pending <close> variables (lfunc.c:151).
-		if th.top < idx {
-			th.top = idx
+		if res.status == closeKeepTop && th.top < idx+1 {
+			th.top = idx + 1
 		}
 		if _, err := s.callOnThread(th, tm, args); err != nil {
 			if errors.Is(err, errYieldSentinel) {
-				return errVal, hasErr, raised, errIsMem
+				return res
 			}
 			if errors.Is(err, errCoroCloseSelf) {
 				if th.closing {
@@ -925,29 +1095,27 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 					continue
 				}
 				s.closeSelfPending = true
-				return errVal, hasErr, raised, errIsMem
+				return res
 			}
-			errVal = errorToLuaValue(s, err)
-			setErrPin(errVal)
-			hasErr = true
-			errIsMem = isMemError(err)
+			res.errVal = errorToLuaValue(s, err)
+			setErrPin(res.errVal)
+			res.status = closeStatusFromErr(err)
 			if le, ok := err.(*LuaError); ok && le.xpHandled {
-				raised = false
+				res.raised = false
 			} else {
-				raised = true
+				res.raised = true
 			}
 		}
 	}
-	return errVal, hasErr, raised, errIsMem
+	if res.status != closeKeepTop && th.top > level {
+		th.top = level
+	}
+	return res
 }
 
 // pushLuaFrame pushes a Lua closure frame onto th's flat call stack (zero Go recursion!).
 func (th *Thread) pushLuaFrame(s *State, cl *Closure, funcIdx, nargs, nresults int) error {
-	limit := maxFrames
-	if th.inErrHandler {
-		limit = maxFrames + 128
-	}
-	if err := th.ensureFrameCap(s, th.nframe+1, limit); err != nil {
+	if err := th.ensureFrameCap(s, th.nframe+1); err != nil {
 		return err
 	}
 	bp := s.boundProtoOf(cl)
@@ -955,15 +1123,13 @@ func (th *Thread) pushLuaFrame(s *State, cl *Closure, funcIdx, nargs, nresults i
 	maxStack := int(bp.maxStack)
 	base := funcIdx + 1
 
+	// Match PUC-Rio ldo.c:734 (luaD_precall): L->top is base+nargs when checking fsize (maxStack).
+	if err := th.ensureStack(s, base+nargs+maxStack); err != nil {
+		return err
+	}
 	if bp.isVararg {
-		if err := th.ensureStack(s, base+max(nargs, maxStack)+nparams+8); err != nil {
-			return err
-		}
 		th.top = base + nargs
 	} else {
-		if err := th.ensureStack(s, base+maxStack+8); err != nil {
-			return err
-		}
 		stack := th.stackSlice(s.arena)
 		if nargs < nparams {
 			fillNil(stack[base+nargs : base+nparams])
@@ -995,7 +1161,7 @@ func (th *Thread) pushLuaFrame(s *State, cl *Closure, funcIdx, nargs, nresults i
 
 func (th *Thread) placeResults(s *State, dst int, res []Value, nresults int) error {
 	if nresults < 0 {
-		if err := s.ensureStackWithRoots(th, dst+len(res)+4, NilValue(), res); err != nil {
+		if err := s.ensureStackWithRoots(th, dst+len(res), NilValue(), res); err != nil {
 			return err
 		}
 		stack := th.stackSlice(s.arena)

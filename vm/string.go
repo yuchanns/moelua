@@ -325,14 +325,6 @@ func (si *stringInterner) checkSizes() {
 	}
 }
 
-// checkSizesEmergency shrinks oversized short-string buckets during emergency GC so
-// reclaimed short strings immediately release bucket slice memory under SetMemoryLimit.
-func (si *stringInterner) checkSizesEmergency() {
-	for len(si.buckets) > minStrBuckets && int(si.nuse) < len(si.buckets)/4 {
-		si.resizeBuckets(len(si.buckets) / 2)
-	}
-}
-
 func (si *stringInterner) bucketBytes() int64 {
 	return int64(len(si.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0)))
 }

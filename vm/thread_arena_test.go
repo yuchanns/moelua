@@ -227,12 +227,12 @@ func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
 	newFrameBytes := arenaRoundedBytes(defaultFrameCap * 2 * int(unsafe.Sizeof(callFrame{})))
 	growDelta := newFrameBytes - oldFrameBytes
 	s.SetMemoryLimit(beforeGrow + growDelta - 1)
-	if err := co.ensureFrameCap(s, growNeed, maxFrames); err == nil {
+	if err := co.ensureFrameCap(s, growNeed); err == nil {
 		t.Fatalf("ensureFrameCap unexpectedly succeeded under limit=%d (usage=%d)",
 			beforeGrow+growDelta-1, s.MemoryUsage())
 	}
 	s.SetMemoryLimit(beforeGrow + growDelta)
-	if err := co.ensureFrameCap(s, growNeed, maxFrames); err != nil {
+	if err := co.ensureFrameCap(s, growNeed); err != nil {
 		t.Fatalf("ensureFrameCap failed at exact rounded delta=%d: %v", growDelta, err)
 	}
 	if usage := s.MemoryUsage(); usage > beforeGrow+growDelta {

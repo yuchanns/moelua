@@ -466,11 +466,11 @@ func (a *Arena) Free(ref ObjRef) {
 	if ref.IsLarge() {
 		idx := largeRefIndex(ref)
 		if idx == 0 || int(idx) >= len(a.largeSpans) {
-			return
+			panic("arena: Free invalid large ref")
 		}
 		span := &a.largeSpans[idx]
 		if span.base == nil {
-			return
+			panic("arena: double-free of large span")
 		}
 		a.allocBytes -= int64(span.size)
 		*span = largeSpan{nextFree: a.freeLarge}
@@ -481,20 +481,20 @@ func (a *Arena) Free(ref ObjRef) {
 	}
 	pid, wordOff := splitPageRef(ref)
 	if pid == 0 || int(pid) >= len(a.pages) {
-		return
+		panic("arena: Free invalid page ref")
 	}
 	meta := &a.pageMeta[pid]
 	if !meta.active || meta.liveCount == 0 {
-		return
+		panic("arena: Free on inactive or empty page")
 	}
 	cls := meta.class
 	if wordOff >= meta.bumpOff || wordOff%classWords[cls] != 0 {
-		return
+		panic("arena: Free misaligned or unallocated slot")
 	}
 	slotIdx := uint(wordOff / classWords[cls])
 	bitMask := uint64(1) << (slotIdx & 63)
 	if meta.liveBits[slotIdx>>6]&bitMask == 0 {
-		return // already freed (idempotent against double-free)
+		panic("arena: double-free of slab slot")
 	}
 	meta.liveBits[slotIdx>>6] &^= bitMask
 	meta.liveCount--

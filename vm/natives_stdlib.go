@@ -419,10 +419,11 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 	// enforcing the memory limit before allocating result storage.
 	var count int64
 	var strBytes int64
+	th := s.cur()
 	nextPos, err := luastdlib.UnpackEach(fmtStr, data, initPos, func(pv luastdlib.PackValue) error {
 		count++
-		if count > 1_000_000 {
-			return fmt.Errorf("too many results to unpack")
+		if err := th.checkStackErr(count+1, "too many results"); err != nil {
+			return err
 		}
 		if s.memLimit > 0 {
 			checkNow := (count & 63) == 0
@@ -656,10 +657,11 @@ func nativeUTF8Codepoint(s *State, args []Value) ([]Value, error) {
 	// Pass 1: validate UTF-8 and count codepoints with zero allocations, stopping early
 	// before any slice allocation if the final []Value result would exceed memLimit.
 	var count int64
+	th := s.cur()
 	if err := luastdlib.CodepointEach(str, i, j, lax, func(_ int64) error {
 		count++
-		if count > 1_000_000 {
-			return fmt.Errorf("string slice too long")
+		if err := th.checkStackErr(count, "string slice too long"); err != nil {
+			return err
 		}
 		if s.memLimit > 0 && count&63 == 0 {
 			if err := s.checkMem(count * 16); err != nil {
