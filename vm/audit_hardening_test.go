@@ -1,7 +1,6 @@
 package vm
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -291,12 +290,9 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 	}
 }
 
-func TestAuditP0_PackCancel_MinInt64_NoPanic(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+func TestUnpackMinIntegerPosition(t *testing.T) {
 	s := NewState()
 	defer s.Close()
-	s.SetContext(ctx)
 
 	res := auditDoString(t, s, `return string.unpack("b", "abc", math.mininteger)`)
 	if len(res) != 2 || res[0].Int() != 97 || res[1].Int() != 2 {

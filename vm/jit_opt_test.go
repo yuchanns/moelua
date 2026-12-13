@@ -4,10 +4,7 @@ package vm_test
 
 import (
 	"bytes"
-	"context"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/vm"
@@ -595,46 +592,5 @@ print(string.format("%.17g", x), string.format("%.17g", sum), math.type(sum))
 		t.Run(tc.name, func(t *testing.T) {
 			runLua3Way(t, tc.name, tc.src)
 		})
-	}
-}
-
-func TestJITOptStripMinedSIMDCancelContext(t *testing.T) {
-	src := `
-local n = 100000
-local a, b = {}, {}
-for i = 1, n do a[i] = 1.0; b[i] = 2.0 end
-for outer = 1, 1000000 do
-  for i = 1, n do
-    a[i] = a[i] + 1.5 * b[i]
-  end
-end
-return a[1]
-`
-	p, err := compiler.Compile("=cancel_simd", src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	defer cancel()
-
-	s := vm.NewState()
-	defer s.Close()
-	s.SetJITEnabled(true)
-	s.SetContext(ctx)
-	cl, err := s.Load(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t0 := time.Now()
-	_, err = s.Call(vm.ClosureValue(cl))
-	elapsed := time.Since(t0)
-	if err == nil {
-		t.Fatalf("expected context cancellation error inside SIMD loop, got nil")
-	}
-	if !strings.Contains(err.Error(), "deadline") && !strings.Contains(err.Error(), "cancel") && !strings.Contains(err.Error(), "interrupt") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("SIMD loop took too long to cancel: %v", elapsed)
 	}
 }

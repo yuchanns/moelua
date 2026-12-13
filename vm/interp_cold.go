@@ -27,8 +27,8 @@ func (s *State) catchSlow(th *Thread, ev *frameEnv, pushed bool, err error) (boo
 			err = uerr
 			th.setUncaughtErr(s, nil)
 		}
-		if s.abortErr != nil {
-			return false, s.abortErr
+		if s.closeSelfPending {
+			return false, errCoroCloseSelf
 		}
 		return false, err
 	}
@@ -56,8 +56,8 @@ func (s *State) prepareLuaFrame(th *Thread, entryDepth int) (bool, error) {
 					err = uerr
 					th.setUncaughtErr(s, nil)
 				}
-				if s.abortErr != nil {
-					return false, s.abortErr
+				if s.closeSelfPending {
+					return false, errCoroCloseSelf
 				}
 				return false, err
 			}
@@ -76,8 +76,8 @@ func (s *State) prepareLuaFrame(th *Thread, entryDepth int) (bool, error) {
 					err = uerr
 					th.setUncaughtErr(s, nil)
 				}
-				if s.abortErr != nil {
-					return false, s.abortErr
+				if s.closeSelfPending {
+					return false, errCoroCloseSelf
 				}
 				return false, err
 			}
@@ -195,7 +195,7 @@ func (s *State) callXPCallHandler(th *Thread, xpFrameIdx int, msgh Value, errVal
 			overflowMsg := StringValue(s.intern.fixedErrorString("C stack overflow"))
 			hres, herr := invokeMsgh(overflowMsg)
 			if herr != nil {
-				if errors.Is(herr, errCoroCloseSelf) || isUncatchableErr(herr) {
+				if errors.Is(herr, errCoroCloseSelf) {
 					return NilValue(), herr
 				}
 				return StringValue(s.intern.fixedErrorString("error in error handling")), nil
@@ -207,7 +207,7 @@ func (s *State) callXPCallHandler(th *Thread, xpFrameIdx int, msgh Value, errVal
 		}
 		hres, herr := invokeMsgh(errVal)
 		if herr != nil {
-			if errors.Is(herr, errCoroCloseSelf) || isUncatchableErr(herr) {
+			if errors.Is(herr, errCoroCloseSelf) {
 				return NilValue(), herr
 			}
 			// Per Lua 5.5 ldo.c:luaG_errormsg, an error inside msgh re-invokes msgh with the new error (errors.lua:635)!
@@ -273,11 +273,8 @@ func (s *State) rawRuntimeErrorToValue(th *Thread, err error) Value {
 					}
 					prefix = fmt.Sprintf("%s:?: ", src)
 				}
-				joined, jerr := s.joinStringsWithCancel(prefix, msg)
+				joined, jerr := s.joinStrings(prefix, msg)
 				if jerr != nil {
-					if isUncatchableErr(jerr) || s.abortErr != nil {
-						return NilValue()
-					}
 					return StringValue(s.intern.fixedErrorString("not enough memory"))
 				}
 				msg = joined
@@ -291,7 +288,7 @@ func (s *State) rawRuntimeErrorToValue(th *Thread, err error) Value {
 }
 
 func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
-	if err == errYieldSentinel || err == errCoroCloseSelf || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) || isUncatchableErr(err) {
+	if err == errYieldSentinel || err == errCoroCloseSelf || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
 		return false
 	}
 	var alreadyXPHandled bool
@@ -305,7 +302,7 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		}
 	}
 	rawErrVal := s.rawRuntimeErrorToValue(th, err)
-	if s.abortErr != nil {
+	if s.closeSelfPending {
 		return false
 	}
 	// Locate nearest enclosing pcall/xpcall frame before unwinding anything.
@@ -333,7 +330,7 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 			if outerCatch >= 0 && frames[outerCatch].kind == frameXPCall && !frames[outerCatch].errHandling {
 				errVal, uerr := s.callXPCallHandler(th, outerCatch, frames[outerCatch].errFunc, rawErrVal)
 				if uerr != nil {
-					s.abortErr = uerr
+					s.closeSelfPending = true
 					return false
 				}
 				th.setUncaughtErr(s, &LuaError{Val: errVal, xpHandled: true})
@@ -352,7 +349,7 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		var uerr error
 		errVal, uerr = s.callXPCallHandler(th, catchIdx, msgh, rawErrVal)
 		if uerr != nil {
-			s.abortErr = uerr
+			s.closeSelfPending = true
 			return false
 		}
 	} else {
@@ -370,8 +367,8 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		cf.closeResume = 2 // finish protected-call error return after all TBC close
 		cont, cerr := s.resumeCloseTBC(th, cf, entryDepth)
 		if cerr != nil {
-			if errors.Is(cerr, errCoroCloseSelf) || isUncatchableErr(cerr) {
-				s.abortErr = cerr
+			if errors.Is(cerr, errCoroCloseSelf) {
+				s.closeSelfPending = true
 				return false
 			}
 			// Nested sync error during yieldable TBC setup: recurse to handle!
@@ -391,14 +388,14 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		errVal = cf.closeErr
 	} else {
 		newErr, _, raised := th.closeAllSync(s, cf.base, errVal, true)
-		if s.abortErr != nil {
+		if s.closeSelfPending {
 			return false
 		}
 		if raised && isXP {
 			var uerr error
 			errVal, uerr = s.callXPCallHandler(th, catchIdx, th.framesSlice(s.arena)[catchIdx].errFunc, newErr)
 			if uerr != nil {
-				s.abortErr = uerr
+				s.closeSelfPending = true
 				return false
 			}
 		} else {
@@ -408,8 +405,8 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 	if th.hookMask&HookMaskRet != 0 && !th.inHook && !th.suppressHook {
 		if herr := s.fireHook(th, HookReturn, -1); herr != nil {
 			th.nframe--
-			if errors.Is(herr, errCoroCloseSelf) || isUncatchableErr(herr) {
-				s.abortErr = herr
+			if errors.Is(herr, errCoroCloseSelf) {
+				s.closeSelfPending = true
 				return false
 			}
 			if s.handleError(th, entryDepth, herr) {
@@ -530,8 +527,8 @@ func (s *State) completeFinishOp(th *Thread, cf *callFrame, entryDepth int) (boo
 		th.nframe--
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(th.top)
-			if s.abortErr != nil {
-				return false, s.abortErr
+			if s.closeSelfPending {
+				return false, errCoroCloseSelf
 			}
 		}
 		return false, nil
@@ -691,8 +688,8 @@ func (s *State) pushMetamethodFrame(th *Thread, ev *frameEnv, tm Value, args []V
 	}
 	if s.gcNeedsCheck() {
 		s.gcCheckStep(th.top)
-		if s.abortErr != nil {
-			return false, s.abortErr
+		if s.closeSelfPending {
+			return false, errCoroCloseSelf
 		}
 	}
 	return false, nil
@@ -708,9 +705,6 @@ func (s *State) getTabUpSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 	key := s.asString(ev.consts[c])
 	if tv.IsTable() {
 		t := s.asTable(tv)
-		if err := s.ensureLookupStrKeyHash(t, key); err != nil {
-			return s.catchSlow(th, ev, false, err)
-		}
 		if OptimizeEnabled {
 			ic := icAt(ev.bp.ic, ev.bp.icSlots[ipc])
 			if sh := t.shapePtr(s.arena); sh != nil && key.IsShort() {
@@ -827,9 +821,6 @@ func (s *State) getFieldSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 				}
 			}
 		}
-		if err := s.ensureLookupStrKeyHash(t, key); err != nil {
-			return s.catchSlow(th, ev, false, err)
-		}
 		v := t.RawGetStr(s, key)
 		if !v.IsNil() || !t.hasMeta() {
 			regs[a] = v
@@ -853,9 +844,6 @@ func (s *State) walkIndexChainOrFn(orig *Table, key *LuaString) (val Value, fnTM
 			t := s.asTable(cur)
 			if loop > 0 {
 				t.markProto(s)
-				if herr := s.ensureLookupStrKeyHash(t, key); herr != nil {
-					return NilValue(), NilValue(), NilValue(), false, herr
-				}
 				v := t.RawGetStr(s, key)
 				if !v.IsNil() {
 					return v, NilValue(), NilValue(), true, nil
@@ -984,9 +972,6 @@ func (s *State) setFieldSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 				return false, nil
 			}
 		} else {
-			if err := s.ensureLookupStrKeyHash(t, key); err != nil {
-				return s.catchSlow(th, ev, false, err)
-			}
 			if !t.RawGetStr(s, key).IsNil() || !t.hasMeta() || s.getTM(t.Metatable(s), TMNewIndex).IsNil() {
 				t.RawSetStr(s, key, val)
 				if err := s.ConsumeMemErr(); err != nil {
@@ -1024,9 +1009,6 @@ func (s *State) getTableSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, r
 	rc := regs[uint8(w>>bytecode.PosC)]
 	if rb.IsTable() {
 		t := s.asTable(rb)
-		if err := s.ensureLookupKeyHash(t, rc); err != nil {
-			return s.catchSlow(th, ev, false, err)
-		}
 		v := t.RawGet(s, rc)
 		if !v.IsNil() || !t.hasMeta() {
 			regs[a] = v
@@ -1077,9 +1059,6 @@ func (s *State) setTableSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, r
 	ra := regs[a]
 	if ra.IsTable() {
 		t := s.asTable(ra)
-		if err := s.ensureLookupKeyHash(t, rb); err != nil {
-			return s.catchSlow(th, ev, false, err)
-		}
 		if !t.RawGet(s, rb).IsNil() || !t.hasMeta() || s.getTM(t.Metatable(s), TMNewIndex).IsNil() {
 			return s.catchSlow(th, ev, false, t.RawSet(s, rb, val))
 		}
@@ -1122,9 +1101,6 @@ func (s *State) finishGetYieldable(th *Thread, ev *frameEnv, obj, key Value, dst
 		if cur.IsTable() {
 			t := s.asTable(cur)
 			if loop > 0 {
-				if err := s.ensureLookupKeyHash(t, key); err != nil {
-					return false, err
-				}
 				v := t.RawGet(s, key)
 				if !v.IsNil() {
 					th.stackSlice(s.arena)[ev.base+int(dstReg)] = v
@@ -1161,9 +1137,6 @@ func (s *State) finishSetYieldable(th *Thread, ev *frameEnv, obj, key, val Value
 		if cur.IsTable() {
 			t := s.asTable(cur)
 			if loop > 0 {
-				if err := s.ensureLookupKeyHash(t, key); err != nil {
-					return false, err
-				}
 				if !t.RawGet(s, key).IsNil() {
 					return false, t.RawSet(s, key, val)
 				}
@@ -1197,9 +1170,6 @@ func (s *State) finishGet(obj, key Value) (Value, error) {
 		if cur.IsTable() {
 			t := s.asTable(cur)
 			if loop > 0 {
-				if err := s.ensureLookupKeyHash(t, key); err != nil {
-					return NilValue(), err
-				}
 				v := t.RawGet(s, key)
 				if !v.IsNil() {
 					return v, nil
@@ -1357,8 +1327,8 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 					}
 					if s.gcNeedsCheck() {
 						s.gcCheckStep(liveTop)
-						if s.abortErr != nil {
-							return false, s.abortErr
+						if s.closeSelfPending {
+							return false, errCoroCloseSelf
 						}
 					}
 					return false, nil
@@ -1431,8 +1401,8 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 				}
 				if s.gcNeedsCheck() {
 					s.gcCheckStep(liveTop)
-					if s.abortErr != nil {
-						return false, s.abortErr
+					if s.closeSelfPending {
+						return false, errCoroCloseSelf
 					}
 				}
 				return false, nil
@@ -1514,8 +1484,8 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 			}
 			if s.gcNeedsCheck() {
 				s.gcCheckStep(liveTop)
-				if s.abortErr != nil {
-					return false, s.abortErr
+				if s.closeSelfPending {
+					return false, errCoroCloseSelf
 				}
 			}
 			return false, nil
@@ -1612,8 +1582,8 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 			}
 			if s.gcNeedsCheck() {
 				s.gcCheckStep(funcIdx + 1)
-				if s.abortErr != nil {
-					return false, s.abortErr
+				if s.closeSelfPending {
+					return false, errCoroCloseSelf
 				}
 			}
 			return false, nil
@@ -1630,8 +1600,8 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 		}
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(liveTop)
-			if s.abortErr != nil {
-				return false, s.abortErr
+			if s.closeSelfPending {
+				return false, errCoroCloseSelf
 			}
 		}
 		return false, nil
@@ -1695,8 +1665,8 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 			}
 			if s.gcNeedsCheck() {
 				s.gcCheckStep(liveTop)
-				if s.abortErr != nil {
-					return false, s.abortErr
+				if s.closeSelfPending {
+					return false, errCoroCloseSelf
 				}
 			}
 			return false, nil
@@ -1910,8 +1880,8 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 			err = uerr
 			th.setUncaughtErr(s, nil)
 		}
-		if s.abortErr != nil {
-			return s.abortErr
+		if s.closeSelfPending {
+			return errCoroCloseSelf
 		}
 		return err
 	}
@@ -2095,8 +2065,8 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 				}
 				if s.gcNeedsCheck() {
 					s.gcCheckStep(th.top)
-					if s.abortErr != nil {
-						return false, s.abortErr
+					if s.closeSelfPending {
+						return false, errCoroCloseSelf
 					}
 				}
 				return false, nil
@@ -2159,8 +2129,8 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 		}
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(th.top)
-			if s.abortErr != nil {
-				return false, s.abortErr
+			if s.closeSelfPending {
+				return false, errCoroCloseSelf
 			}
 		}
 		return false, nil
@@ -2189,9 +2159,6 @@ func (s *State) tforCallSlow(th *Thread, ev *frameEnv, a uint8, c int) (bool, er
 	if OptimizeEnabled && (th.hookMask&(HookMaskCall|HookMaskRet) == 0 || th.inHook || th.suppressHook) && fn.IsNative() && s.asNative(fn).Intrinsic == intrNext && st[base+int(a)+1].IsTable() {
 		t := s.asTable(st[base+int(a)+1])
 		ctrl := st[base+int(a)+3]
-		if herr := s.ensureLookupKeyHash(t, ctrl); herr != nil {
-			return s.catchSlow(th, ev, false, herr)
-		}
 		k, v, err := t.Next(s, ctrl)
 		if err == nil {
 			st[fnIdx] = k
@@ -2238,8 +2205,8 @@ func (s *State) tforCallSlow(th *Thread, ev *frameEnv, a uint8, c int) (bool, er
 		}
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(liveTop)
-			if s.abortErr != nil {
-				return false, s.abortErr
+			if s.closeSelfPending {
+				return false, errCoroCloseSelf
 			}
 		}
 		return false, nil
@@ -2444,23 +2411,6 @@ func (s *State) resumeCloseTBC(th *Thread, cf *callFrame, entryDepth int) (bool,
 	return true, nil
 }
 
-func (s *State) strToNumForLoop(v Value) (Value, error) {
-	if !v.IsString() {
-		return v, nil
-	}
-	iv, fv, isInt, ok, err := s.strToNum(s.asString(v).Str())
-	if err != nil {
-		return NilValue(), err
-	}
-	if !ok {
-		return v, nil
-	}
-	if isInt {
-		return IntValue(iv), nil
-	}
-	return FloatValue(fv), nil
-}
-
 //go:noinline
 func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 	origInit, origLim, origStep := regs[a], regs[a+1], regs[a+2]
@@ -2470,10 +2420,7 @@ func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 		if step == 0 {
 			return false, fmt.Errorf("'for' step is zero")
 		}
-		plim, err := s.strToNumForLoop(origLim)
-		if err != nil {
-			return false, err
-		}
+		plim := s.coerceNumber(origLim)
 		var lim int64
 		var ok bool
 		if plim.IsInt() {
@@ -2524,18 +2471,9 @@ func (s *State) forPrepSlow(regs *[256]Value, a uint8) (bool, error) {
 		regs[a+2].SetInt(initV)
 		return false, nil
 	}
-	plim, err := s.strToNumForLoop(origLim)
-	if err != nil {
-		return false, err
-	}
-	pstep, err := s.strToNumForLoop(origStep)
-	if err != nil {
-		return false, err
-	}
-	pinit, err := s.strToNumForLoop(origInit)
-	if err != nil {
-		return false, err
-	}
+	plim := s.coerceNumber(origLim)
+	pstep := s.coerceNumber(origStep)
+	pinit := s.coerceNumber(origInit)
 	lim, ok := plim.ToFloat()
 	if !ok {
 		return false, fmt.Errorf("bad 'for' limit (number expected, got %s)", s.objTypeName(plim))
@@ -2573,8 +2511,8 @@ func (s *State) coldOp(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruction
 	th.highStack = th.stackSize()
 	th.highFrames = th.framesLen()
 	act, newPC, err := s.coldOpImpl(th, ev, ipc, w, regs, entryDepth)
-	if err == nil && s.abortErr != nil {
-		err = s.abortErr
+	if err == nil && s.closeSelfPending {
+		err = errCoroCloseSelf
 	}
 	if err != nil {
 		if s.handleError(th, entryDepth, err) {
@@ -2584,8 +2522,8 @@ func (s *State) coldOp(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruction
 			err = uerr
 			th.setUncaughtErr(s, nil)
 		}
-		if s.abortErr != nil {
-			return coldContinue, 0, s.abortErr
+		if s.closeSelfPending {
+			return coldContinue, 0, errCoroCloseSelf
 		}
 		return coldContinue, 0, err
 	}
@@ -2624,9 +2562,6 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				}
 			}
 			key := s.asString(ev.consts[b])
-			if err := s.ensureLookupStrKeyHash(t, key); err != nil {
-				return coldContinue, pc, err
-			}
 			if !t.RawGetStr(s, key).IsNil() || !t.hasMeta() || s.getTM(t.Metatable(s), TMNewIndex).IsNil() {
 				t.RawSetStr(s, key, val)
 				if err := s.ConsumeMemErr(); err != nil {
@@ -2674,13 +2609,13 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		regs[a] = TableValue(t)
 		s.recordNewTableAlloc(estBytes, ev.base+int(a)+1)
-		if s.abortErr != nil {
-			return coldContinue, pc, s.abortErr
+		if s.closeSelfPending {
+			return coldContinue, pc, errCoroCloseSelf
 		}
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(ev.base + int(a) + 1)
-			if s.abortErr != nil {
-				return coldContinue, pc, s.abortErr
+			if s.closeSelfPending {
+				return coldContinue, pc, errCoroCloseSelf
 			}
 		}
 		return coldContinue, pc, nil
@@ -3096,10 +3031,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_EQ:
 		ra, rb := regs[a], regs[uint8(w>>bytecode.PosB)]
-		eq, err := s.rawEqual(ra, rb)
-		if err != nil {
-			return coldContinue, pc, err
-		}
+		eq := s.RawEqual(ra, rb)
 		if eq {
 			if true != w.K() {
 				pc++
@@ -3133,10 +3065,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_EQK:
 		ra, rb := regs[a], ev.consts[uint8(w>>bytecode.PosB)]
-		eq, err := s.rawEqual(ra, rb)
-		if err != nil {
-			return coldContinue, pc, err
-		}
+		eq := s.RawEqual(ra, rb)
 		if eq != w.K() {
 			pc++
 		} else {
@@ -3147,11 +3076,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 	case bytecode.OP_LT:
 		ra, rb := regs[a], regs[uint8(w>>bytecode.PosB)]
 		if ra.IsString() && rb.IsString() {
-			cmp, err := s.compareStrings(s.asString(ra), s.asString(rb))
-			if err != nil {
-				return coldContinue, pc, err
-			}
-			cond := cmp < 0
+			cond := s.asString(ra).Str() < s.asString(rb).Str()
 			if cond != w.K() {
 				pc++
 			} else {
@@ -3196,11 +3121,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 	case bytecode.OP_LE:
 		ra, rb := regs[a], regs[uint8(w>>bytecode.PosB)]
 		if ra.IsString() && rb.IsString() {
-			cmp, err := s.compareStrings(s.asString(ra), s.asString(rb))
-			if err != nil {
-				return coldContinue, pc, err
-			}
-			cond := cmp <= 0
+			cond := s.asString(ra).Str() <= s.asString(rb).Str()
 			if cond != w.K() {
 				pc++
 			} else {
@@ -3511,8 +3432,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 					}
 					if s.gcNeedsCheck() {
 						s.gcCheckStep(th.top)
-						if s.abortErr != nil {
-							return coldContinue, pc, s.abortErr
+						if s.closeSelfPending {
+							return coldContinue, pc, errCoroCloseSelf
 						}
 					}
 					return coldContinue, pc, nil
@@ -3524,8 +3445,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				th.nframe--
 				if s.gcNeedsCheck() {
 					s.gcCheckStep(th.top)
-					if s.abortErr != nil {
-						return coldContinue, pc, s.abortErr
+					if s.closeSelfPending {
+						return coldContinue, pc, errCoroCloseSelf
 					}
 				}
 				if th.nframe <= entryDepth {
@@ -3684,8 +3605,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		th.nframe--
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(th.top)
-			if s.abortErr != nil {
-				return coldContinue, pc, s.abortErr
+			if s.closeSelfPending {
+				return coldContinue, pc, errCoroCloseSelf
 			}
 		}
 		if th.nframe <= entryDepth {
@@ -3797,13 +3718,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			n = max(0, th.stackSize()-1-(ev.base+int(a)))
 		}
 		t := s.asTable(regs[a])
-		cancelFn := s.nativeCancelFunc()
 		for i := 1; i <= n; i++ {
-			if cancelFn != nil && (i&1023) == 0 {
-				if cerr := cancelFn(); cerr != nil {
-					return coldContinue, pc, cerr
-				}
-			}
 			t.RawSetInt(s, int64(last+i), th.stackSlice(s.arena)[ev.base+int(a)+i])
 			if s.memExceeded {
 				s.memExceeded = false
@@ -3820,13 +3735,13 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		regs[a] = ClosureValue(cl)
 		s.recordNewTableAlloc(estBytes, ev.base+int(a)+1)
-		if s.abortErr != nil {
-			return coldContinue, pc, s.abortErr
+		if s.closeSelfPending {
+			return coldContinue, pc, errCoroCloseSelf
 		}
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(ev.base + int(a) + 1)
-			if s.abortErr != nil {
-				return coldContinue, pc, s.abortErr
+			if s.closeSelfPending {
+				return coldContinue, pc, errCoroCloseSelf
 			}
 		}
 		return coldContinue, pc, nil
@@ -3855,13 +3770,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			if err := s.ConsumeMemErr(); err != nil {
 				return coldContinue, pc, err
 			}
-			cancelFn := s.nativeCancelFunc()
 			for i := 0; i < nextra; i++ {
-				if cancelFn != nil && (i&1023) == 1023 {
-					if cerr := cancelFn(); cerr != nil {
-						return coldContinue, pc, cerr
-					}
-				}
 				vt.RawSetInt(s, int64(i+1), th.stackSlice(s.arena)[cf.base+nparams+i])
 				if err := s.ConsumeMemErr(); err != nil {
 					return coldContinue, pc, err
@@ -3891,8 +3800,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			needReload := false
 			if s.gcNeedsCheck() {
 				s.gcCheckStep(th.top)
-				if s.abortErr != nil {
-					return coldContinue, pc, s.abortErr
+				if s.closeSelfPending {
+					return coldContinue, pc, errCoroCloseSelf
 				}
 				needReload = true
 			}
@@ -3999,14 +3908,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			if open {
 				th.top = ev.base + int(a) + want
 			}
-			cancelFn := s.nativeCancelFunc()
 			st := th.stackSlice(s.arena)
 			for i := 0; i < want; i++ {
-				if cancelFn != nil && (i&1023) == 1023 {
-					if cerr := cancelFn(); cerr != nil {
-						return coldContinue, pc, cerr
-					}
-				}
 				if i < n {
 					st[ev.base+int(a)+i] = vt.RawGetInt(s, int64(i+1))
 				} else {
@@ -4030,14 +3933,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			th.top = ev.base + int(a) + want
 		}
 		extraStart := ev.base - nextra
-		cancelFn := s.nativeCancelFunc()
 		st := th.stackSlice(s.arena)
 		for i := 0; i < want; i++ {
-			if cancelFn != nil && (i&1023) == 1023 {
-				if cerr := cancelFn(); cerr != nil {
-					return coldContinue, pc, cerr
-				}
-			}
 			if i < nextra {
 				st[ev.base+int(a)+i] = st[extraStart+i]
 			} else {
@@ -4148,11 +4045,7 @@ func (s *State) compareError(a, b Value) error {
 
 func (s *State) lessThan(a, b Value) (bool, error) {
 	if a.IsString() && b.IsString() {
-		cmp, err := s.compareStrings(s.asString(a), s.asString(b))
-		if err != nil {
-			return false, err
-		}
-		return cmp < 0, nil
+		return s.asString(a).Str() < s.asString(b).Str(), nil
 	}
 	if BothInt(a, b) {
 		return a.Int() < b.Int(), nil
@@ -4184,10 +4077,7 @@ func (s *State) lessThan(a, b Value) (bool, error) {
 }
 
 func (s *State) equalValues(a, b Value) (bool, error) {
-	eq, err := s.rawEqual(a, b)
-	if err != nil {
-		return false, err
-	}
+	eq := s.RawEqual(a, b)
 	if eq {
 		return true, nil
 	}
@@ -4243,19 +4133,8 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 			}
 			st = th.stackSlice(s.arena)
 		}
-		cancelFn := s.nativeCancelFunc()
 		var sb strings.Builder
-		if cancelFn == nil {
-			sb.Grow(totalLen)
-		} else {
-			if totalLen > strCloneCancelChunk {
-				if err := cancelFn(); err != nil {
-					return false, err
-				}
-			}
-			sb.Grow(min(totalLen, strCloneCancelChunk))
-		}
-		copyWork := 0
+		sb.Grow(totalLen)
 		ni := 0
 		for i := 0; i < n; i++ {
 			v := st[start+i]
@@ -4266,9 +4145,7 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 				part = numStrs[ni]
 				ni++
 			}
-			if err := writeStringWithCancel(&sb, part, cancelFn, &copyWork); err != nil {
-				return false, err
-			}
+			sb.WriteString(part)
 		}
 		out := sb.String()
 		ls, err := s.Intern(out)
@@ -4278,8 +4155,8 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 		th.stackSlice(s.arena)[start] = StringValue(ls)
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(start + 1)
-			if s.abortErr != nil {
-				return false, s.abortErr
+			if s.closeSelfPending {
+				return false, errCoroCloseSelf
 			}
 		}
 		return false, nil
@@ -4289,7 +4166,6 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 
 func (s *State) concatStep(th *Thread, cf *callFrame, start, cur int) (bool, error) {
 	cfIdx := th.nframe - 1
-	cancelFn := s.nativeCancelFunc()
 	for cur > start {
 		st := th.stackSlice(s.arena)
 		lhs := st[cur-1]
@@ -4302,20 +4178,7 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur int) (bool, err
 					return false, err
 				}
 			}
-			var joined string
-			if cancelFn != nil && totalLen > strCloneCancelChunk {
-				var sb strings.Builder
-				work := 0
-				if err := writeStringWithCancel(&sb, ls, cancelFn, &work); err != nil {
-					return false, err
-				}
-				if err := writeStringWithCancel(&sb, rs, cancelFn, &work); err != nil {
-					return false, err
-				}
-				joined = sb.String()
-			} else {
-				joined = ls + rs
-			}
+			joined := ls + rs
 			interned, err := s.Intern(joined)
 			if err != nil {
 				return false, err
@@ -4323,8 +4186,8 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur int) (bool, err
 			th.stackSlice(s.arena)[cur-1] = StringValue(interned)
 			if s.gcNeedsCheck() {
 				s.gcCheckStep(cur)
-				if s.abortErr != nil {
-					return false, s.abortErr
+				if s.closeSelfPending {
+					return false, errCoroCloseSelf
 				}
 			}
 			cur--
@@ -4436,8 +4299,8 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur int) (bool, err
 		}
 		if s.gcNeedsCheck() {
 			s.gcCheckStep(cur)
-			if s.abortErr != nil {
-				return false, s.abortErr
+			if s.closeSelfPending {
+				return false, errCoroCloseSelf
 			}
 		}
 		cur--

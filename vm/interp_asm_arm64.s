@@ -391,8 +391,9 @@ gettabup_have_tv:
 	MOVWU	TBL_SELF(R4), R11
 	CMP	R11, R10
 	BNE	exit_cold
-	MOVWU	TBL_HASHREF(R4), R12
-	CBZ	R12, exit_cold
+	MOVBU	TBL_FLAGS(R4), R12
+	TBZ	$TBL_FLAG_HASH_BIT, R12, exit_cold
+	MOVWU	TBL_STORAGEREF(R4), R12
 	RESOLVE_SMALL(R12, R13, R7)         // R13 = *tableHash
 	MOVD	IC_EPOCH(R8), R14
 	MOVD	THASH_DICTGEN(R13), R15
@@ -422,7 +423,7 @@ gettabup_check_own:
 	CMP	R11, R10
 	BNE	exit_cold
 	MOVW	IC_SLOT(R8), R12
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, gettabup_own_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	gettabup_own_load
@@ -486,8 +487,9 @@ settabup_have_val:
 	MOVWU	TBL_SELF(R4), R6
 	CMP	R6, R5
 	BNE	exit_cold
-	MOVWU	TBL_HASHREF(R4), R12
-	CBZ	R12, exit_cold
+	MOVBU	TBL_FLAGS(R4), R12
+	TBZ	$TBL_FLAG_HASH_BIT, R12, exit_cold
+	MOVWU	TBL_STORAGEREF(R4), R12
 	RESOLVE_SMALL(R12, R13, R7)         // R13 = *tableHash
 	MOVD	IC_EPOCH(R8), R14
 	MOVD	THASH_DICTGEN(R13), R15
@@ -536,7 +538,7 @@ op_GETFIELD:
 	CMP	$IC_OWNSLOT, R11
 	BNE	getfield_proto
 	MOVW	IC_SLOT(R8), R12
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, getfield_own_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	getfield_own_load
@@ -594,7 +596,7 @@ getfield_poly_match:
 	CMP	$IC_OWNSLOT, R14
 	BNE	getfield_poly_proto
 	MOVW	POLY_SLOT(R12), R13
-	MOVWU	TBL_SLOTSREF(R4), R15
+	MOVWU	TBL_STORAGEREF(R4), R15
 	CBNZ	R15, getfield_poly_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	getfield_poly_load
@@ -666,7 +668,7 @@ self_own:
 	CMP	$IC_OWNSLOT, R11
 	BNE	self_poly
 	MOVW	IC_SLOT(R8), R12
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, self_own_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	self_own_load
@@ -720,7 +722,7 @@ self_poly_own:
 	CMP	$IC_OWNSLOT, R14
 	BNE	exit_cold
 	MOVW	POLY_SLOT(R12), R13
-	MOVWU	TBL_SLOTSREF(R4), R15
+	MOVWU	TBL_STORAGEREF(R4), R15
 	CBNZ	R15, self_poly_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	self_poly_load
@@ -776,7 +778,7 @@ setfield_have_val:
 	CMP	$IC_OWNSLOT, R11
 	BNE	setfield_addslot
 	MOVW	IC_SLOT(R8), R12
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, setfield_own_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	setfield_own_ptr
@@ -824,7 +826,7 @@ setfield_add_ok_epoch:
 	BGE	exit_cold
 	MOVBU	TBL_MARK(R4), R15
 	TBNZ	$MARK_BLACK_BIT, R15, exit_cold
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, setfield_add_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	setfield_add_store
@@ -856,7 +858,7 @@ setfield_poly_match:
 	CMP	$IC_OWNSLOT, R14
 	BNE	setfield_poly_add
 	MOVW	POLY_SLOT(R12), R13
-	MOVWU	TBL_SLOTSREF(R4), R15
+	MOVWU	TBL_STORAGEREF(R4), R15
 	CBNZ	R15, setfield_poly_own_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	setfield_poly_own_ptr
@@ -896,7 +898,7 @@ setfield_poly_add_epoch:
 	BGE	exit_cold
 	MOVBU	TBL_MARK(R4), R15
 	TBNZ	$MARK_BLACK_BIT, R15, exit_cold
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, setfield_poly_add_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	setfield_add_store
@@ -1146,8 +1148,8 @@ settab_maybe_append:
 	MOVWU	TBL_ARRCAP(R4), R11
 	CMP	R11, R6
 	BHS	exit_cold                   // n >= arrCap
-	MOVWU	TBL_HASHREF(R4), R11
-	CBNZ	R11, exit_cold
+	MOVBU	TBL_FLAGS(R4), R11
+	TBNZ	$TBL_FLAG_HASH_BIT, R11, exit_cold
 	MOVWU	TBL_METAREF(R4), R11
 	CBNZ	R11, exit_cold
 	MOVWU	TBL_ARRREF(R4), R8
@@ -1818,8 +1820,8 @@ op_LEN:
 	RESOLVE_SMALL(R5, R7, R8)
 	MOVWU	TBL_METAREF(R7), R9
 	CBNZ	R9, exit_cold
-	MOVWU	TBL_HASHREF(R7), R9
-	CBNZ	R9, exit_cold
+	MOVBU	TBL_FLAGS(R7), R9
+	TBNZ	$TBL_FLAG_HASH_BIT, R9, exit_cold
 	MOVBU	TBL_ARRKIND(R7), R9
 	SUB	$ARR_INT, R9, R10
 	CMP	$(ARR_BOOL-ARR_INT), R10    // dense arrInt/arrFloat/arrBool

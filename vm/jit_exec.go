@@ -116,7 +116,7 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 func (s *State) runJIT(th *Thread, entryDepth int) error {
 	trampEntry, trampEpilogue, ok := getJITTrampoline()
 	if !ok {
-		if s.hasInterruptControl() {
+		if s.intrFlag != nil {
 			return s.runHooked(th, entryDepth)
 		}
 		return s.runFallbackNoJIT(th, entryDepth)
@@ -167,8 +167,8 @@ reloadFrame:
 	pc = cf.pc
 	ev.stack = th.stackSlice(s.arena)
 	regs = windowIn(ev.stack, ev.base)
-	if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
-		reload, err := s.checkAsyncInterrupt(th, &ev, pc, true, entryDepth)
+	if s.closeSelfPending || s.intrFlag != nil {
+		reload, err := s.checkAsyncInterrupt(th, &ev, pc, entryDepth)
 		if err != nil {
 			return err
 		}
@@ -208,8 +208,8 @@ reloadFrame:
 			if reload {
 				goto reloadFrame
 			}
-			if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
-				ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, true, entryDepth)
+			if s.closeSelfPending || s.intrFlag != nil {
+				ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, entryDepth)
 				if ierr != nil {
 					return ierr
 				}
@@ -282,8 +282,8 @@ reloadFrame:
 				ev.cl = s.frameClosure(cf)
 			}
 			pc = int(ctx.pc)
-			if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
-				reload, err := s.checkAsyncInterrupt(th, &ev, pc, true, entryDepth)
+			if s.closeSelfPending || s.intrFlag != nil {
+				reload, err := s.checkAsyncInterrupt(th, &ev, pc, entryDepth)
 				if err != nil {
 					runtime.KeepAlive(s)
 					return err
@@ -374,8 +374,8 @@ reloadFrame:
 		if reload {
 			goto reloadFrame
 		}
-		if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
-			ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, true, entryDepth)
+		if s.closeSelfPending || s.intrFlag != nil {
+			ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, entryDepth)
 			if ierr != nil {
 				runtime.KeepAlive(s)
 				return ierr

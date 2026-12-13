@@ -1,8 +1,6 @@
 package moelua_test
 
 import (
-	"context"
-	"errors"
 	"runtime"
 	"strings"
 	"testing"
@@ -517,7 +515,6 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 //   - Pure Lua debug.sethook still forbids coroutine.yield.
 //   - ErrHookYield on call/tailcall/return hooks, main thread, or non-yieldable boundary raises Lua error.
 //   - debug.gethook() returns "external hook" for host hooks; debug.sethook and SetHostHook replace each other.
-//   - Context cancellation is not swallowed across hook yields.
 //   - HostHookFunc closures are reclaimed by Go GC when cleared or when the coroutine is collected.
 //   - NewTemplate rejects leftover active host hooks.
 func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
@@ -645,76 +642,7 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 		t.Fatalf("expected C-call boundary error across Go call, got yielded=%v err=%v", yielded, err)
 	}
 
-	// 6. Context cancellation while suspended aborts on resume cleanly.
-	ctx, cancel := context.WithCancel(context.Background())
-	sc := moelua.New(moelua.WithContext(ctx))
-	defer sc.Close()
-	fnC, err := sc.DoString(`return function() local x = 1; local y = x + 1; return y end`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	coC, err := sc.NewThread(fnC[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	coC.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
-		if ev == moelua.HookLine {
-			return moelua.ErrHookYield
-		}
-		return nil
-	}, moelua.HookMaskLine, 0)
-	if _, y, rerr := coC.Resume(); rerr != nil || !y {
-		t.Fatalf("expected initial hook yield: y=%v err=%v", y, rerr)
-	}
-	cancel()
-	if _, _, rerr := coC.Resume(); !errors.Is(rerr, context.Canceled) {
-		t.Fatalf("expected context.Canceled on resume after cancel, got %v", rerr)
-	}
-
-	// 6b. Instruction limit does not double-count the resumed instruction when the hook is
-	// cleared while hook-suspended.
-	measureBudget := func(hookYieldAndClear bool) ([]moelua.Value, error) {
-		sl := moelua.New()
-		defer sl.Close()
-		fnL, derr := sl.DoString(`return function() local a = 1; return a + 2 end`)
-		if derr != nil {
-			t.Fatal(derr)
-		}
-		coL, cerr := sl.NewThread(fnL[0])
-		if cerr != nil {
-			t.Fatal(cerr)
-		}
-		// Exact budget: LOADI, ADDI, RETURN1 = 3 instructions.
-		sl.SetInstructionLimit(3)
-		if hookYieldAndClear {
-			coL.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
-				if ev == moelua.HookCount {
-					return moelua.ErrHookYield
-				}
-				return nil
-			}, moelua.HookMaskCount, 1)
-			_, y, rerr := coL.Resume()
-			if rerr != nil || !y {
-				t.Fatalf("expected hook yield on first instruction: y=%v err=%v", y, rerr)
-			}
-			coL.SetHostHook(nil, 0, 0)
-		}
-		res, y, rerr := coL.Resume()
-		if y {
-			t.Fatalf("expected completion after clearing hook")
-		}
-		return res, rerr
-	}
-	rNoHook, errNoHook := measureBudget(false)
-	if errNoHook != nil || len(rNoHook) != 1 || rNoHook[0].Int() != 3 {
-		t.Fatalf("baseline 3-instruction budget failed: res=%v err=%v", rNoHook, errNoHook)
-	}
-	rClearedHook, errClearedHook := measureBudget(true)
-	if errClearedHook != nil || len(rClearedHook) != 1 || rClearedHook[0].Int() != 3 {
-		t.Fatalf("cleared-hook resume exceeded exact 3-instruction budget: res=%v err=%v", rClearedHook, errClearedHook)
-	}
-
-	// 7. Go GC reclaims HostHookFunc closure payload after coroutine is Lua-GC-collected.
+	// 6. Go GC reclaims HostHookFunc closure payload after coroutine is Lua-GC-collected.
 	type hookPayload struct{ data [64]byte }
 	var wp weak.Pointer[hookPayload]
 	func() {
@@ -747,7 +675,7 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 		t.Fatalf("HostHookFunc payload was not reclaimed after coroutine GC")
 	}
 
-	// 8. Replacing a host hook from inside a line hook does not double-fire the current line.
+	// 7. Replacing a host hook from inside a line hook does not double-fire the current line.
 	var rehookLines []int
 	var hookB moelua.HostHookFunc
 	hookB = func(_ *moelua.State, ev moelua.HookEvent, line int) error {
@@ -772,7 +700,7 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 		t.Fatalf("expected lines [1 2 3] after rehook, got %v", rehookLines)
 	}
 
-	// 9. NewTemplate must reject setup that leaves an active host hook (main thread or coroutine).
+	// 8. NewTemplate must reject setup that leaves an active host hook (main thread or coroutine).
 	if _, err := moelua.NewTemplate(func(ts *moelua.State) error {
 		ts.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error { return nil }, moelua.HookMaskLine, 0)
 		return nil

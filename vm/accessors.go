@@ -185,7 +185,7 @@ func (s *State) setClosureUpval(cl *Closure, idx int, uv *Upvalue) {
 	}
 	cl.upvalsSlice(s.arena)[idx] = uvRef
 	if cl.hdr.IsBlack() && uvRef != arena.NullRef {
-		s.collector.Barrier(cl.self, uvRef)
+		s.collector.Barrier(&cl.hdr.GCHeader, uvRef)
 	}
 }
 
@@ -209,15 +209,10 @@ func (s *State) upvalOwner(uv *Upvalue) *Thread {
 	return arena.AsSmall[Thread](s.arena, uv.ownerRef)
 }
 
-//go:noinline
-func (s *State) barrierObjRef(parent, child arena.ObjRef) {
-	s.collector.Barrier(parent, child)
-}
-
 func (s *State) setClosedUpvalVal(uv *Upvalue, val Value) {
 	uv.closed = val
-	if val.tag >= tagFirstGC && uv.hdr.Mark&arena.MarkBlack != 0 {
-		s.barrierObjRef(uv.self, val.Ref())
+	if val.IsGCObject() && uv.hdr.IsBlack() {
+		s.collector.Barrier(&uv.hdr, val.Ref())
 	}
 }
 
@@ -291,14 +286,14 @@ func (s *State) nativeUpvalSet(fn Value, idx int, val Value) bool {
 	}
 	ups[idx] = val
 	if val.IsGCObject() && an.hdr.IsBlack() {
-		s.collector.Barrier(an.self, val.Ref())
+		s.collector.Barrier(&an.hdr.GCHeader, val.Ref())
 	}
 	return true
 }
 
 func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
 	if fn.IsDynNative() {
-		return s.asArenaNative(fn).upvalID(s, idx)
+		return s.asArenaNative(fn).upvalID(s, fn, idx)
 	}
 	n := s.nativeUpvalCount(fn)
 	sidx := fn.staticNativeIdx()
@@ -327,7 +322,7 @@ func (s *State) userdataUValGet(u *Userdata, idx int) Value {
 // --- Table, Shape & IC accessors ---
 
 func (t *Table) hasMeta() bool { return t.metaRef != arena.NullRef }
-func (t *Table) hasHash() bool { return t.hashRef != arena.NullRef }
+func (t *Table) hasHash() bool { return t.hdr.Flags&tblFlagHasHash != 0 }
 
 func (ic *ICEntry) hitOwnSlot(t *Table) bool {
 	return ic.kind == icOwnSlot && t.shapeRef == ic.shapeRef
@@ -358,7 +353,7 @@ func (sh *Shape) lookupKey(s *State, k *LuaString) int32 { return sh.Lookup(s, k
 func (sh *Shape) hasMeta() bool                          { return sh.metaRef != arena.NullRef || sh.isMetaProxy() }
 
 func (s *State) tableHashValAt(t *Table, slot int) Value {
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 	return h.nodesSlice(s.arena)[slot].val
 }
 
@@ -379,7 +374,7 @@ func (ic *ICEntry) setOwnSlotFor(sh *Shape, slot int32, noMeta, protoAbsent bool
 }
 
 func (ic *ICEntry) setEnvSlotFor(s *State, t *Table, slot int32, noMeta bool) {
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 	ic.setEnvSlot(s.arena, t.self, h.dictGen, slot, noMeta)
 }
 

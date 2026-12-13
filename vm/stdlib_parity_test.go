@@ -1,8 +1,6 @@
 package vm
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,234 +8,6 @@ import (
 	"testing"
 	"time"
 )
-
-// TestSandboxCancelAndBudgetSweep systematically verifies that cooperative context
-// cancellation and instruction budgets stop long-running pure-Lua, stdlib, GC, and
-// OS subprocess operations promptly without hanging or blowing past deadlines.
-func TestSandboxCancelAndBudgetSweep(t *testing.T) {
-	// Pure VM + stdlib operations tested under both a tight context timeout and an instruction budget.
-	pureCases := []struct {
-		name      string
-		src       string
-		insnLimit int64
-	}{
-		{
-			name: "plain_string_find_loop",
-			src: `
-				local s = string.rep("a", 4 * 1024 * 1024)
-				for i = 1, 10000 do
-					s:find("ab", 1, true)
-				end
-			`,
-			insnLimit: 10000,
-		},
-		{
-			name: "nospecial_string_find_loop",
-			src: `
-				local s = string.rep("a", 4 * 1024 * 1024)
-				for i = 1, 10000 do
-					s:find("ab")
-				end
-			`,
-			insnLimit: 10000,
-		},
-		{
-			name: "string_format_q_large",
-			src: `
-				local s = string.rep("a\nb\"c", 1024 * 1024)
-				for i = 1, 1000 do
-					string.format("%q", s)
-				end
-			`,
-			insnLimit: 10000,
-		},
-		{
-			name: "vararg_table_copy_loop",
-			src: `
-				local args = {}
-				for i = 1, 20000 do args[i] = i end
-				local function sink(...)
-					for i = 1, 10000 do
-						local t = {...}
-						if #t == 0 then break end
-					end
-				end
-				sink(table.unpack(args))
-			`,
-			insnLimit: 100000,
-		},
-		{
-			name: "named_vararg_prep_loop",
-			src: `
-				local args = {}
-				for i = 1, 10000 do args[i] = i end
-				local function mk(...t) return #t end
-				for i = 1, 10000 do
-					mk(table.unpack(args))
-				end
-			`,
-			insnLimit: 100000,
-		},
-		{
-			name: "table_move_huge",
-			src: `
-				local t = {1, 2, 3}
-				table.move(t, 1, 1000000000, 2)
-			`,
-			insnLimit: 20000,
-		},
-		{
-			name: "gc_finalizer_sweep_loop",
-			src: `
-				local mt = {__gc = function() end}
-				while true do
-					for i = 1, 50000 do
-						setmetatable({}, mt)
-					end
-					collectgarbage()
-				end
-			`,
-			insnLimit: 50000,
-		},
-		{
-			name: "pcall_cannot_swallow_cancel",
-			src: `
-				while true do
-					pcall(function()
-						for i = 1, 1000000 do end
-					end)
-				end
-			`,
-			insnLimit: 10000,
-		},
-		{
-			name: "xpcall_handler_loop",
-			src: `
-				xpcall(function() error("x") end, function()
-					while true do end
-				end)
-			`,
-			insnLimit: 10000,
-		},
-	}
-
-	for _, tc := range pureCases {
-		t.Run("ctx_"+tc.name, func(t *testing.T) {
-			s := NewState()
-			defer s.Close()
-			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
-			if err != nil {
-				t.Fatalf("load: %v", err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
-			defer cancel()
-			s.SetContext(ctx)
-
-			start := time.Now()
-			_, err = s.Call(cl)
-			elapsed := time.Since(start)
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("expected context.DeadlineExceeded, got %v (elapsed %v)", err, elapsed)
-			}
-			if elapsed > 2*time.Second {
-				t.Fatalf("cancellation overshot deadline badly: elapsed %v", elapsed)
-			}
-			// Stale abortErr must not poison subsequent host writes after Call returns.
-			if leaked := s.ConsumeMemErr(); leaked != nil {
-				t.Fatalf("stale abortErr leaked after ctx cancel: %v", leaked)
-			}
-		})
-
-		t.Run("insn_"+tc.name, func(t *testing.T) {
-			s := NewState()
-			defer s.Close()
-			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
-			if err != nil {
-				t.Fatalf("load: %v", err)
-			}
-			s.SetInstructionLimit(tc.insnLimit)
-			_, err = s.Call(cl)
-			if !errors.Is(err, ErrInstructionLimit) {
-				t.Fatalf("expected ErrInstructionLimit, got %v", err)
-			}
-			if leaked := s.ConsumeMemErr(); leaked != nil {
-				t.Fatalf("stale abortErr leaked after instruction limit: %v", leaked)
-			}
-		})
-	}
-
-	// Shell subprocess cancellation: os.execute and io.popen must respect State context.
-	sleepCmd := "sleep 5"
-	timeout := 150 * time.Millisecond
-	maxElapsed := 2 * time.Second
-	if runtime.GOOS == "windows" {
-		sleepCmd = "ping -n 6 127.0.0.1 > NUL"
-		timeout = 250 * time.Millisecond
-		maxElapsed = 3 * time.Second
-	}
-
-	t.Run("ctx_os_execute", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`return os.execute(%q)`, sleepCmd)), "=ctx_osexec")
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		s.SetContext(ctx)
-
-		start := time.Now()
-		_, err = s.Call(cl)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("os.execute expected context.DeadlineExceeded, got %v (elapsed %v)", err, elapsed)
-		}
-		if elapsed > maxElapsed {
-			t.Fatalf("os.execute cancellation took too long: %v", elapsed)
-		}
-	})
-
-	t.Run("ctx_io_popen_read", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`
-			local f = assert(io.popen(%q, "r"))
-			return f:read("a")
-		`, sleepCmd)), "=ctx_popen")
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		s.SetContext(ctx)
-
-		start := time.Now()
-		_, err = s.Call(cl)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("io.popen:read expected context.DeadlineExceeded, got %v (elapsed %v)", err, elapsed)
-		}
-		if elapsed > maxElapsed {
-			t.Fatalf("io.popen:read cancellation took too long: %v", elapsed)
-		}
-	})
-
-	t.Run("ctx_precanceled_shell", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		cl, err := s.LoadChunk([]byte(`return os.execute("echo should_not_run")`), "=ctx_pre")
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		s.SetContext(ctx)
-		if _, err := s.Call(cl); !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-	})
-}
 
 // TestLua55SemanticParityRegressions locks down all Lua 5.5.1 semantic parity fixes
 // verified against PUC-Rio Lua 5.5.1 in Track 3.
@@ -401,6 +171,22 @@ func TestLua55SemanticParityRegressions(t *testing.T) {
 				string.format("got %s, %s, %s", tostring(fn), tostring(msg), tostring(where)))
 		end
 
+		-- A coroutine that closes itself inside a hook still runs its pending __close once.
+		do
+			local closed = 0
+			local co = coroutine.create(function()
+				local guard <close> = setmetatable({}, {__close = function() closed = closed + 1 end})
+				debug.sethook(function() coroutine.close() end, "l")
+				error("unreachable")
+			end)
+			assert(coroutine.resume(co))
+			assert(coroutine.status(co) == "dead" and closed == 1)
+		end
+
+		-- Execution order of searchers determines the order of require diagnostics.
+		package.searchers = { function() return "no foo" end, function() return "no bar" end }
+		local ok, msg = pcall(require, "demo")
+		assert(not ok and msg == "module 'demo' not found:\n\tno foo\n\tno bar", tostring(msg))
 		return "ok"
 	`), "=parity")
 	if err != nil {
@@ -416,95 +202,6 @@ func TestLua55SemanticParityRegressions(t *testing.T) {
 
 	// Ensure temp dir check doesn't leave stray files.
 	_ = os.Remove(nonExist)
-}
-
-// TestBulkFileWriteCancelAndBudget verifies PR #4 Round 37 P1:
-// both buffered and unbuffered file:write poll context deadlines and instruction budgets
-// in bounded chunks without blocking or bypassing execution limits.
-func TestBulkFileWriteCancelAndBudget(t *testing.T) {
-	for _, bufMode := range []string{"full", "no"} {
-		t.Run("expired_ctx_"+bufMode, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "out.bin")
-			s := NewState()
-			defer s.Close()
-			str2, err := s.Intern(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetGlobal("OUT_PATH", StringValue(str2))
-			str3, err := s.Intern(bufMode)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetGlobal("BUF_MODE", StringValue(str3))
-			setup, err := s.LoadChunk([]byte(`
-				F = assert(io.open(OUT_PATH, "wb"))
-				F:setvbuf(BUF_MODE)
-				BIG = string.rep("x", 2 * 1024 * 1024)
-			`), "=write_setup")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.Call(setup); err != nil {
-				t.Fatal(err)
-			}
-			writeFn, err := s.LoadChunk([]byte(`return F:write(BIG)`), "=write_run")
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-			defer cancel()
-			<-ctx.Done()
-			s.SetContext(ctx)
-			if _, err := s.Call(writeFn); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("bufMode=%s: expected context.DeadlineExceeded, got %v", bufMode, err)
-			}
-		})
-
-		t.Run("insn_limit_"+bufMode, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "out.bin")
-			s := NewState()
-			defer s.Close()
-			str4, err := s.Intern(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetGlobal("OUT_PATH", StringValue(str4))
-			str5, err := s.Intern(bufMode)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetGlobal("BUF_MODE", StringValue(str5))
-			setup, err := s.LoadChunk([]byte(`
-				F = assert(io.open(OUT_PATH, "wb"))
-				F:setvbuf(BUF_MODE)
-				BIG = string.rep("x", 2 * 1024 * 1024)
-			`), "=write_setup")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.Call(setup); err != nil {
-				t.Fatal(err)
-			}
-			smallFn, err := s.LoadChunk([]byte(`return F:write("hello")`), "=write_small")
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetInstructionLimit(100)
-			if _, err := s.Call(smallFn); err != nil {
-				t.Fatalf("bufMode=%s: small write failed under 100-insn budget: %v", bufMode, err)
-			}
-
-			bigFn, err := s.LoadChunk([]byte(`return F:write(BIG)`), "=write_big")
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetInstructionLimit(100)
-			if _, err := s.Call(bigFn); !errors.Is(err, ErrInstructionLimit) {
-				t.Fatalf("bufMode=%s: expected ErrInstructionLimit on 2 MiB write, got %v", bufMode, err)
-			}
-		})
-	}
 }
 
 // TestNewUserdataInitializesUValuesToNil verifies PR #4 Round 37 P2:
@@ -532,73 +229,6 @@ func TestNewUserdataInitializesUValuesToNil(t *testing.T) {
 	}
 	if _, err := s.Call(cl); err != nil {
 		t.Fatal(err)
-	}
-}
-
-// TestCanceledGCSeparationPreservesAllFinalizers verifies PR #4 Round 38 P2:
-// if a full GC is cancelled mid-Step-3 (finalizer/file separation), no gcFnzed flags
-// are left mutated, so a subsequent uncancelled collection runs 100% of finalizers.
-func TestCanceledGCSeparationPreservesAllFinalizers(t *testing.T) {
-	tmpFile := filepath.Join(t.TempDir(), "probe.txt")
-	if err := os.WriteFile(tmpFile, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	s := NewState()
-	defer s.Close()
-	str6, err := s.Intern(tmpFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.SetGlobal("PROBE_PATH", StringValue(str6))
-	cl, err := s.LoadChunk([]byte(`
-		collectgarbage("stop")
-		TBL_FNZ = 0
-		FILE_FNZ = 0
-		local tmt = { __gc = function() TBL_FNZ = TBL_FNZ + 1 end }
-		local sample = assert(io.open(PROBE_PATH, "r"))
-		local fmt = debug.getmetatable(sample)
-		local origGC = fmt.__gc
-		fmt.__gc = function(f)
-			FILE_FNZ = FILE_FNZ + 1
-			return origGC(f)
-		end
-		sample:close()
-		-- Interleave discarded files and finalizable tables (> 4096 total entries so
-		-- Step 3 hits tickCancel mid-loop under SetInstructionLimit(1)).
-		for i = 1, 50 do
-			assert(io.open(PROBE_PATH, "r"))
-		end
-		for i = 1, 5000 do
-			setmetatable({}, tmt)
-		end
-		for i = 1, 50 do
-			assert(io.open(PROBE_PATH, "r"))
-		end
-	`), "=cancel_gc_sep")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Call(cl); err != nil {
-		t.Fatal(err)
-	}
-
-	// Abort CollectFull mid-way with a 1-instruction budget.
-	s.SetInstructionLimit(1)
-	s.CollectFull()
-
-	// Disable budget and collect cleanly: every single table & file finalizer must run.
-	s.SetInstructionLimit(0)
-	s.CollectFull()
-
-	tblCount := s.GetGlobal("TBL_FNZ").Int()
-	fileCount := s.GetGlobal("FILE_FNZ").Int()
-	if tblCount != 5000 {
-		t.Fatalf("lost table finalizers after cancelled GC separation: got %d, want 5000", tblCount)
-	}
-	// sample + 50 + 50 = 101 files total
-	if fileCount < 100 {
-		t.Fatalf("lost file finalizers after cancelled GC separation: got %d, want >= 100", fileCount)
 	}
 }
 
@@ -671,7 +301,7 @@ func TestNumericConcatRespectsMemLimit(t *testing.T) {
 	s.SetMemoryLimit(limit)
 
 	_, err = s.Call(cl)
-	if err == nil || !errors.Is(err, err) || err.Error() != "not enough memory" {
+	if !isMemError(err) || err.Error() != "not enough memory" {
 		t.Fatalf("expected 'not enough memory', got %v", err)
 	}
 	s.CollectFull()
@@ -711,7 +341,7 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 	t.Run("newFileUD_kills_started_child_before_wait", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		cmd := shellCommand(context.Background(), sleepCmd)
+		cmd := shellCommand(sleepCmd)
 		pr, pw, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)

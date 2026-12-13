@@ -149,16 +149,15 @@ type callFrame struct {
 // Thread is a zero-pointer (noscan, ptrdata == 0) Lua 5.5 coroutine / execution thread
 // stored in State.arena (ZERO Go goroutines, ZERO Go GC pointer scanning!).
 type Thread struct {
-	hdr            arena.GCHeader // 8B: Kind=gcKindThread, Flags=thFlag*
-	self           arena.ObjRef   // 4B: own ObjRef inside State.arena
-	callerRef      arena.ObjRef   // 4B: resuming parent Thread ObjRef (NullRef if none)
-	stackRef       arena.ObjRef   // 4B: raw Arena []Value
-	framesRef      arena.ObjRef   // 4B: raw Arena []callFrame
-	openUpvalsRef  arena.ObjRef   // 4B: raw Arena []arena.ObjRef (ascending stackIdx)
-	tbcRef         arena.ObjRef   // 4B: raw Arena []int32 (ascending stackIdx)
-	yieldValsRef   arena.ObjRef   // 4B: raw Arena []Value
-	syncCloseRef   arena.ObjRef   // 4B: raw Arena []Value
-	uncaughtErrRef arena.GoHandle // 8B: GoRefs handle for replacement error escaping protected call
+	hdr            arena.WorkHeader // 12B: Kind=gcKindThread, Flags=thFlag*
+	self           arena.ObjRef     // 4B: own ObjRef inside State.arena
+	stackRef       arena.ObjRef     // 4B: raw Arena []Value
+	framesRef      arena.ObjRef     // 4B: raw Arena []callFrame
+	openUpvalsRef  arena.ObjRef     // 4B: raw Arena []arena.ObjRef (ascending stackIdx)
+	tbcRef         arena.ObjRef     // 4B: raw Arena []int32 (ascending stackIdx)
+	yieldValsRef   arena.ObjRef     // 4B: raw Arena []Value
+	syncCloseRef   arena.ObjRef     // 4B: raw Arena []Value
+	uncaughtErrRef arena.GoHandle   // 8B: GoRefs handle for replacement error escaping protected call
 
 	stackLen      int
 	top           int
@@ -179,7 +178,8 @@ type Thread struct {
 	yieldNRes     int
 	baseHookCount int
 	hookCount     int
-	stackGen      uint32 // window generation counter for -tags moeluaregcheck verification
+	stackGen      uint32       // window generation counter for -tags moeluaregcheck verification
+	callerRef     arena.ObjRef // 4B: resuming parent Thread ObjRef (NullRef if none)
 
 	errObj        Value          // last error object when dead due to error
 	lastErrNative Value          // native function that raised an uncaught error on this thread
@@ -701,15 +701,13 @@ func (th *Thread) findOrCreateUpvalPinned(s *State, stackIdx int, pin Value) *Up
 func closeUpvalObj(s *State, uv *Upvalue, val Value) {
 	uv.closed = val
 	uv.ownerRef = arena.NullRef
-	// Open upvalues are kept Gray (never Black) while open. When closing into a
-	// closed upvalue, ensure GC traverses uv.closed if uv is already Gray or Old!
-	if uv.hdr.IsGray() {
+	// Upvalues have no work link. Mark the captured value directly, as in
+	// luaF_closeupval, instead of requeuing the upvalue itself.
+	if !uv.hdr.IsWhite() {
 		uv.hdr.SetBlack()
 		if val.IsGCObject() {
-			s.collector.BarrierBack(uv.self)
+			s.collector.Barrier(&uv.hdr, val.Ref())
 		}
-	} else if val.IsGCObject() && uv.hdr.IsBlack() {
-		s.collector.Barrier(uv.self, val.Ref())
 	}
 }
 
@@ -801,7 +799,7 @@ func (th *Thread) hasTBCAtOrAbove(a *arena.Arena, level int) bool {
 }
 
 // discardTBCAtOrAbove removes pending <close> entries >= level without executing user Lua
-// __close callbacks (used when unwinding after an uncatchable context/instruction-limit abort).
+// __close callbacks.
 func (th *Thread) discardTBCAtOrAbove(s *State, level int) {
 	th.closeUpvals(s, level)
 	if th.tbcLen == 0 {
@@ -923,17 +921,10 @@ func (th *Thread) closeAllSyncWithKind(s *State, level int, errVal Value, hasErr
 			}
 			if errors.Is(err, errCoroCloseSelf) {
 				if th.closing {
-					if errors.Is(s.abortErr, errCoroCloseSelf) {
-						s.abortErr = nil
-					}
+					s.closeSelfPending = false
 					continue
 				}
-				s.abortErr = err
-				return errVal, hasErr, raised, errIsMem
-			}
-			if isUncatchableErr(err) {
-				s.abortErr = err
-				th.discardTBCAtOrAbove(s, level)
+				s.closeSelfPending = true
 				return errVal, hasErr, raised, errIsMem
 			}
 			errVal = errorToLuaValue(s, err)
@@ -1037,6 +1028,7 @@ func (th *Thread) IsYieldable() bool {
 // immediately shrinking the coroutine's backing stack and freeing framesRef so
 // dead coroutine stacks are reclaimed immediately (including under emergency GC).
 func (th *Thread) clearDeadRefs(s *State) {
+	th.inHook = false
 	a := s.arena
 	if th.self != s.mainThreadRef {
 		if th.stackRef != arena.NullRef {

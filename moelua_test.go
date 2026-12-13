@@ -2,7 +2,6 @@ package moelua_test
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,7 +10,6 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
-	"time"
 
 	"github.com/yuchanns/moelua"
 )
@@ -254,146 +252,6 @@ func TestPublicAPIDoFileBOMAndShebang(t *testing.T) {
 	}
 }
 
-func TestPublicAPIContextCancellationAndDeadline(t *testing.T) {
-	// 1. Pre-canceled context aborts before executing any instruction.
-	cctx, cancelNow := context.WithCancel(context.Background())
-	cancelNow()
-	s0 := moelua.New(moelua.WithContext(cctx))
-	defer s0.Close()
-	if _, err := s0.DoString(`return 1 + 1`); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
-	}
-
-	// 2. Deadline aborts infinite loops and CANNOT be trapped by pcall, xpcall, or coroutine.resume.
-	for _, tc := range []struct {
-		name string
-		src  string
-	}{
-		{"plain_loop", `while true do end`},
-		{"pcall_escape", `while true do pcall(function() while true do end end) end`},
-		{"xpcall_escape", `while true do xpcall(function() while true do end end, function(e) return e end) end`},
-		{"coro_resume_escape", `while true do local co = coroutine.create(function() while true do end end); coroutine.resume(co) end`},
-		{"coro_wrap_escape", `while true do local f = coroutine.wrap(function() while true do end end); pcall(f) end`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-			defer cancel()
-			s := moelua.New(moelua.WithContext(ctx))
-			defer s.Close()
-			_, err := s.DoString(tc.src)
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("%s: expected context.DeadlineExceeded, got %v", tc.name, err)
-			}
-			// Clearing context restores usability of the State.
-			s.SetContext(nil)
-			res, err := s.DoString(`return 21 * 2`)
-			if err != nil || len(res) != 1 || res[0].Int() != 42 {
-				t.Fatalf("%s: state unusable after SetContext(nil): res=%v err=%v", tc.name, res, err)
-			}
-		})
-	}
-}
-
-func TestPublicAPIInstructionLimit(t *testing.T) {
-	s := moelua.New(moelua.WithInstructionLimit(5000))
-	defer s.Close()
-
-	// Within budget succeeds and counts instructions.
-	res, err := s.DoString(`local sum = 0; for i = 1, 100 do sum = sum + i end; return sum`)
-	if err != nil {
-		t.Fatalf("unexpected error within budget: %v", err)
-	}
-	if len(res) != 1 || res[0].Int() != 5050 {
-		t.Fatalf("got %v want 5050", res)
-	}
-	if n := s.InstructionsExecuted(); n <= 0 || n > 5000 {
-		t.Fatalf("unexpected InstructionsExecuted: %d", n)
-	}
-
-	// Exceeding budget aborts with ErrInstructionLimit and cannot be trapped by pcall or coroutine.resume.
-	s.SetInstructionLimit(2000)
-	_, err = s.DoString(`while true do pcall(function() while true do end end) end`)
-	if !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit, got %v", err)
-	}
-
-	s.SetInstructionLimit(2000)
-	_, err = s.DoString(`while true do local co = coroutine.create(function() while true do end end); coroutine.resume(co) end`)
-	if !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit from coroutine, got %v", err)
-	}
-
-	// Resetting limit restores normal execution; setting limit from inside a host callback takes effect immediately.
-	s.SetInstructionLimit(0)
-	if err := s.RegisterFunc("arm_limit", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-		st.SetInstructionLimit(1000)
-		return nil, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	_, err = s.DoString(`arm_limit(); while true do end`)
-	if !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit after dynamic arm_limit, got %v", err)
-	}
-
-	// Regression: uncatchable instruction limit across all indirect native/metamethod/GC/TBC paths.
-	uncatchableCases := []struct {
-		name string
-		src  string
-	}{
-		{"index_pcall", `local function spin() while true do end end; local t = setmetatable({}, {__index = function() return pcall(spin) end}); return t.x`},
-		{"native_pcall_metatable", `local t = setmetatable({}, {__index = pcall}); local _ = t[1]; local a = {function() while true do end end, function() while true do end end}; table.sort(a, pcall)`},
-		{"xpcall_msgh_spin", `xpcall(function() error("boom") end, function() while true do end end)`},
-		{"load_reader_spin", `load(function() while true do end end)`},
-		{"tbc_close_spin_in_pcall", `pcall(function() local _ <close> = setmetatable({}, {__close = function() while true do end end}); error("boom") end)`},
-		{"gc_finalizer_spin", `do local _ = setmetatable({}, {__gc = function() while true do end end}) end; collectgarbage()`},
-		{"pattern_backtracking", `string.find(string.rep("a", 30), "a*a*a*a*a*a*a*a*a*b")`},
-	}
-	for _, tc := range uncatchableCases {
-		t.Run(tc.name, func(t *testing.T) {
-			st := moelua.New(moelua.WithInstructionLimit(5000))
-			defer st.Close()
-			_, err := st.DoString(tc.src)
-			if !errors.Is(err, moelua.ErrInstructionLimit) {
-				t.Fatalf("%s: expected ErrInstructionLimit, got %v", tc.name, err)
-			}
-			// After hard abort (including TBC discard), clearing limit keeps State cleanly usable.
-			st.SetInstructionLimit(0)
-			out, err := st.DoString(`local _ <close> = setmetatable({}, {__close = function() end}); return 42`)
-			if err != nil || len(out) != 1 || out[0].Int() != 42 {
-				t.Fatalf("%s: state broken after abort: out=%v err=%v", tc.name, out, err)
-			}
-		})
-	}
-
-	// Regression: catastrophic string.find backtracking respects context deadline promptly.
-	t.Run("pattern_ctx_deadline", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-		defer cancel()
-		st := moelua.New(moelua.WithContext(ctx))
-		defer st.Close()
-		start := time.Now()
-		_, err := st.DoString(`return string.find(string.rep("a", 30), "a*a*a*a*a*a*a*a*a*b")`)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
-		}
-		if elapsed > time.Second {
-			t.Fatalf("pattern deadline took too long: %v", elapsed)
-		}
-	})
-
-	// Non-cancelable context.Background() must not error or leak abort state.
-	t.Run("background_ctx_noop", func(t *testing.T) {
-		st := moelua.New(moelua.WithContext(context.Background()))
-		defer st.Close()
-		out, err := st.DoString(`return 6 * 7`)
-		if err != nil || len(out) != 1 || out[0].Int() != 42 {
-			t.Fatalf("unexpected background ctx result: %v %v", out, err)
-		}
-	})
-}
-
 func TestPublicAPIFSModuleLoaderAndCustomSearcher(t *testing.T) {
 	binChunk, err := moelua.Compile("=binmod", `return { kind = "bytecode", val = 99 }`)
 	if err != nil {
@@ -500,16 +358,13 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	nilState.SetOutput(nil)
 	nilState.SetErrorOutput(nil)
 	nilState.SetMemoryLimit(100)
-	nilState.SetContext(context.Background())
-	nilState.SetInstructionLimit(100)
-	nilState.ResetInstructionCount()
 	nilState.CollectGarbage()
 	nilState.AddFS(nil)
 	nilState.AddSearcher("x", nil)
 	nilState.RegisterFunc("x", nil)
 	nilState.RegisterFunc1("x", nil)
 	nilState.SetGlobal("x", moelua.Int(1))
-	if nilState.Raw() != nil || nilState.MemoryUsage() != 0 || nilState.InstructionsExecuted() != 0 {
+	if nilState.Raw() != nil || nilState.MemoryUsage() != 0 {
 		t.Fatalf("unexpected non-zero nil State getters")
 	}
 	if v, err := nilState.GetGlobal("x"); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
@@ -924,22 +779,6 @@ func TestGoDrivenCoroutines(t *testing.T) {
 	if th2.Status() != moelua.ThreadDead || !abortedClosed.IsTrue() {
 		t.Fatalf("expected th2 dead and <close> executed; status=%v closed=%v", th2.Status(), abortedClosed)
 	}
-
-	// Test instruction limit propagation out of Thread.Resume.
-	limState := moelua.New(moelua.WithInstructionLimit(5000))
-	defer limState.Close()
-	fnRes, err := limState.DoString(`return function() while true do end end`)
-	if err != nil {
-		t.Fatalf("DoString lim: %v", err)
-	}
-	limTh, err := limState.NewThread(fnRes[0])
-	if err != nil {
-		t.Fatalf("NewThread lim: %v", err)
-	}
-	_, yielded, err = limTh.Resume()
-	if yielded || !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit from Thread.Resume, got yielded=%v err=%v", yielded, err)
-	}
 }
 
 func TestDynamicGoFuncsCollectableInWeakTables(t *testing.T) {
@@ -1301,7 +1140,6 @@ func TestCallbackFactoryMemoryLimitAccounting(t *testing.T) {
 	if usage := s.MemoryUsage(); usage < int64(len(pinned))*48 {
 		t.Fatalf("expected MemoryUsage (%d) to account for %d pinned callbacks (>= %d)", usage, len(pinned), int64(len(pinned))*48)
 	}
-
 }
 
 func TestUserdataMemoryLimitAccounting(t *testing.T) {
@@ -1338,7 +1176,7 @@ func TestUserdataMemoryLimitAccounting(t *testing.T) {
 	}
 }
 
-func TestStateCompileEnforcesSandboxControls(t *testing.T) {
+func TestStateCompileChecksStateAndMemoryLimit(t *testing.T) {
 	// 1. Closed / nil State returns ErrStateClosed from Compile and CompileReader.
 	var nilState *moelua.State
 	if _, err := nilState.Compile("=nil", "return 1"); !errors.Is(err, moelua.ErrStateClosed) {
@@ -1368,39 +1206,6 @@ func TestStateCompileEnforcesSandboxControls(t *testing.T) {
 	}
 	if _, err := sMem.DoString(hugeLit); err == nil || !strings.Contains(err.Error(), "not enough memory") {
 		t.Fatalf("expected memory error from State.DoString, got %v", err)
-	}
-
-	// 3. State.Compile and State.CompileReader honor pre-canceled context.
-	cctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	sCtx := moelua.New(moelua.WithContext(cctx))
-	defer sCtx.Close()
-	if _, err := sCtx.Compile("=cancel", "return 1"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled from State.Compile, got %v", err)
-	}
-	if _, err := sCtx.CompileReader("=cancel", strings.NewReader("return 1")); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled from State.CompileReader, got %v", err)
-	}
-
-	// 4. State.Compile, State.CompileReader, and State.DoString honor WithInstructionLimit on huge source.
-	hugeComments := strings.Repeat("-- "+strings.Repeat("x", 1020)+"\n", 64) + "return 1\n"
-	sInsn := moelua.New(moelua.WithInstructionLimit(500))
-	defer sInsn.Close()
-	if _, err := sInsn.Compile("=huge", hugeComments); !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit from State.Compile, got %v", err)
-	}
-	sInsn.SetInstructionLimit(500)
-	if _, err := sInsn.CompileReader("=huge", strings.NewReader(hugeComments)); !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit from State.CompileReader, got %v", err)
-	}
-	sInsn.SetInstructionLimit(500)
-	if _, err := sInsn.DoString(hugeComments); !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit from State.DoString, got %v", err)
-	}
-	sInsn.SetInstructionLimit(0)
-	res, err := sInsn.DoString("return 21 + 21")
-	if err != nil || len(res) != 1 || res[0].Int() != 42 {
-		t.Fatalf("State unusable after compile abort: res=%v err=%v", res, err)
 	}
 }
 

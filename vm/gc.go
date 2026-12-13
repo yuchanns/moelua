@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
@@ -20,7 +21,7 @@ func (s *State) initCollector() {
 	s.collector = arena.NewCollector(s.arena, arena.Callbacks{
 		MarkRoots:         s.gcMarkRoots,
 		MarkAtomicRoots:   s.gcMarkRoots,
-		AfterGrayAgain:    s.gcRemarkUpvals,
+		RemarkUpvalues:    s.gcRemarkUpvals,
 		PreSweep:          s.gcPreSweep,
 		AuxBytes:          s.gcAuxBytes,
 		Traverse:          s.gcTraverse,
@@ -33,7 +34,6 @@ func (s *State) initCollector() {
 		FreeObject:        s.gcFreeObject,
 		RunFinalizer:      s.gcRunFinalizer,
 		CheckSizes:        s.gcCheckSizes,
-		CancelCheck:       s.gcCancelCheck,
 	})
 	s.intern.arena = s.arena
 	s.intern.collector = s.collector
@@ -43,16 +43,6 @@ func (s *State) markValue(c *arena.Collector, v Value) {
 	if v.IsGCObject() {
 		c.MarkObject(v.Ref())
 	}
-}
-
-func (s *State) gcCancelCheck() error {
-	if s.abortErr != nil {
-		return s.abortErr
-	}
-	if s.ctx != nil || s.insnLimit > 0 {
-		return s.checkNativeCancelStep()
-	}
-	return nil
 }
 
 func (s *State) gcIsThread(ref arena.ObjRef) bool {
@@ -68,7 +58,14 @@ func (s *State) gcIsOpenUpval(ref arena.ObjRef) bool {
 
 func (s *State) gcMarkLeaf(c *arena.Collector, ref arena.ObjRef) bool {
 	kind := s.arena.Header(ref).Kind
-	return kind == gcKindShortStr || kind == gcKindLongStr
+	switch kind {
+	case gcKindShortStr, gcKindLongStr:
+		return true
+	case gcKindUpvalue:
+		s.markValue(c, arena.AsSmall[Upvalue](s.arena, ref).Get(s))
+		return true
+	}
+	return false
 }
 
 func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
@@ -81,12 +78,11 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		} else if t.arrHint > 0 {
 			total += int64(t.arrHint) * 8
 		}
-		if t.slotsRef != arena.NullRef {
-			total += int64(a.SlotSize(t.slotsRef))
+		if t.storageRef != arena.NullRef {
+			total += int64(a.SlotSize(t.storageRef))
 		}
-		if t.hashRef != arena.NullRef {
-			total += int64(a.SlotSize(t.hashRef))
-			h := arena.AsSmall[tableHash](a, t.hashRef)
+		if t.hasHash() {
+			h := arena.AsSmall[tableHash](a, t.storageRef)
 			if h.nodesRef != arena.NullRef {
 				total += int64(a.SlotSize(h.nodesRef))
 			}
@@ -257,21 +253,8 @@ func (s *State) weakModeOf(t *Table) (weakK, weakV bool) {
 		return false, false
 	}
 	ms := s.asString(mv).Str()
-	cancelFn := s.nativeCancelFunc()
-	if nul, err := indexByteWithCancel(ms, 0, cancelFn); err != nil {
-		return false, false
-	} else if nul >= 0 {
-		ms = ms[:nul]
-	}
-	wk, err := containsByteWithCancel(ms, 'k', cancelFn)
-	if err != nil {
-		return false, false
-	}
-	wv, err := containsByteWithCancel(ms, 'v', cancelFn)
-	if err != nil {
-		return false, false
-	}
-	return wk, wv
+	ms, _, _ = strings.Cut(ms, "\x00")
+	return strings.Contains(ms, "k"), strings.Contains(ms, "v")
 }
 
 func (s *State) gcTraverse(c *arena.Collector, ref arena.ObjRef) int64 {
@@ -301,12 +284,6 @@ func (s *State) gcTraverse(c *arena.Collector, ref arena.ObjRef) int64 {
 			}
 		}
 		return int64(1 + len(ups))
-	case gcKindUpvalue:
-		uv := arena.AsSmall[Upvalue](a, ref)
-		if uv.ownerRef == arena.NullRef {
-			s.markValue(c, uv.closed)
-		}
-		return 1
 	case gcKindNative:
 		an := arena.AsSmall[ArenaNative](a, ref)
 		ups := an.upvalsSlice(a)
@@ -362,17 +339,10 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 	}
 	var work int64 = 1
 	weakK, weakV := s.weakModeOf(t)
-	checkCancel := s.hasInterruptControl()
 	if !weakK && !weakV {
 		if t.arrKind == arrGeneric && t.arrLen > 0 {
 			arr := t.arrValSlice(a)
-			for i, v := range arr {
-				if checkCancel && (i&4095) == 4095 {
-					if err := s.gcCancelCheck(); err != nil {
-						c.SetCancelErr(err)
-						return work + int64(i)
-					}
-				}
+			for _, v := range arr {
 				s.markValue(c, v)
 			}
 			work += int64(len(arr))
@@ -383,15 +353,9 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 			}
 			work += int64(len(slots))
 		}
-		if t.hashRef != arena.NullRef {
-			nodes := arena.AsSmall[tableHash](a, t.hashRef).nodesSlice(a)
+		if t.hasHash() {
+			nodes := arena.AsSmall[tableHash](a, t.storageRef).nodesSlice(a)
 			for i := range nodes {
-				if checkCancel && (i&4095) == 4095 {
-					if err := s.gcCancelCheck(); err != nil {
-						c.SetCancelErr(err)
-						return work + int64(i)
-					}
-				}
 				nd := &nodes[i]
 				if nd.state == nodeLive && !nd.val.IsNil() {
 					s.markValue(c, nd.key)
@@ -405,13 +369,7 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 	if weakK && weakV {
 		// All-weak table: mark non-weak values/keys (e.g. strings, non-collectable natives).
 		if t.arrKind == arrGeneric && t.arrLen > 0 {
-			for i, v := range t.arrValSlice(a) {
-				if checkCancel && (i&4095) == 4095 {
-					if err := s.gcCancelCheck(); err != nil {
-						c.SetCancelErr(err)
-						return work + int64(i)
-					}
-				}
+			for _, v := range t.arrValSlice(a) {
 				if !v.IsNil() && !s.isWeakCollectable(v) {
 					s.markValue(c, v)
 				}
@@ -422,15 +380,9 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 				s.markValue(c, v)
 			}
 		}
-		if t.hashRef != arena.NullRef {
-			nodes := arena.AsSmall[tableHash](a, t.hashRef).nodesSlice(a)
+		if t.hasHash() {
+			nodes := arena.AsSmall[tableHash](a, t.storageRef).nodesSlice(a)
 			for i := range nodes {
-				if checkCancel && (i&4095) == 4095 {
-					if err := s.gcCancelCheck(); err != nil {
-						c.SetCancelErr(err)
-						return work + int64(i)
-					}
-				}
 				nd := &nodes[i]
 				if nd.state == nodeLive && !nd.val.IsNil() {
 					if !s.isWeakCollectable(nd.key) {
@@ -450,13 +402,7 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 		hasClears := false
 		if t.arrKind == arrGeneric && t.arrLen > 0 {
 			arr := t.arrValSlice(a)
-			for i, v := range arr {
-				if checkCancel && (i&4095) == 4095 {
-					if err := s.gcCancelCheck(); err != nil {
-						c.SetCancelErr(err)
-						return work + int64(i)
-					}
-				}
+			for _, v := range arr {
 				if !v.IsNil() {
 					if !s.isWeakCollectable(v) {
 						s.markValue(c, v)
@@ -479,15 +425,9 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 			}
 			work += int64(len(slots))
 		}
-		if t.hashRef != arena.NullRef {
-			nodes := arena.AsSmall[tableHash](a, t.hashRef).nodesSlice(a)
+		if t.hasHash() {
+			nodes := arena.AsSmall[tableHash](a, t.storageRef).nodesSlice(a)
 			for i := range nodes {
-				if checkCancel && (i&4095) == 4095 {
-					if err := s.gcCancelCheck(); err != nil {
-						c.SetCancelErr(err)
-						return work + int64(i)
-					}
-				}
 				nd := &nodes[i]
 				if nd.state == nodeLive && !nd.val.IsNil() {
 					s.markValue(c, nd.key)
@@ -506,13 +446,7 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 	// Ephemeron table (__mode = "k"): array & shape slots have non-weak int/string keys -> strong values!
 	if t.arrKind == arrGeneric && t.arrLen > 0 {
 		arr := t.arrValSlice(a)
-		for i, v := range arr {
-			if checkCancel && (i&4095) == 4095 {
-				if err := s.gcCancelCheck(); err != nil {
-					c.SetCancelErr(err)
-					return work + int64(i)
-				}
-			}
+		for _, v := range arr {
 			s.markValue(c, v)
 		}
 		work += int64(len(arr))
@@ -524,8 +458,8 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 		work += int64(len(slots))
 	}
 	s.gcTraverseEphemeron(c, t.self, 0)
-	if t.hashRef != arena.NullRef {
-		work += int64(arena.AsSmall[tableHash](a, t.hashRef).mask) + 1
+	if t.hasHash() {
+		work += int64(arena.AsSmall[tableHash](a, t.storageRef).mask) + 1
 	}
 	return work
 }
@@ -536,8 +470,8 @@ func (s *State) gcTraverseEphemeron(c *arena.Collector, ref arena.ObjRef, dir in
 	hasWW := false
 	hasClears := false
 	marked := false
-	if t.hashRef != arena.NullRef {
-		nodes := arena.AsSmall[tableHash](a, t.hashRef).nodesSlice(a)
+	if t.hasHash() {
+		nodes := arena.AsSmall[tableHash](a, t.storageRef).nodesSlice(a)
 		n := len(nodes)
 		for step := range n {
 			i := step
@@ -550,16 +484,12 @@ func (s *State) gcTraverseEphemeron(c *arena.Collector, ref arena.ObjRef, dir in
 			}
 			if s.isClearedWeak(c, nd.key) {
 				hasClears = true
-				if !s.isWeakCollectable(nd.val) {
-					s.markValue(c, nd.val)
-				} else if c.IsWhite(nd.val.Ref()) {
+				// A white key delays marking any collectable value (lgc.c:valiswhite).
+				if !hasWW && nd.val.IsGCObject() && c.IsWhite(nd.val.Ref()) {
 					hasWW = true
 				}
-			} else {
-				if nd.val.IsGCObject() && c.IsWhite(nd.val.Ref()) {
-					c.MarkObject(nd.val.Ref())
-					marked = true
-				}
+			} else if nd.val.IsGCObject() && c.MarkObject(nd.val.Ref()) {
+				marked = true
 			}
 		}
 	}
@@ -588,8 +518,8 @@ func (s *State) gcClearByValues(c *arena.Collector, ref arena.ObjRef) {
 			}
 		}
 	}
-	if t.hashRef != arena.NullRef {
-		h := arena.AsSmall[tableHash](a, t.hashRef)
+	if t.hasHash() {
+		h := arena.AsSmall[tableHash](a, t.storageRef)
 		nodes := h.nodesSlice(a)
 		for i := range nodes {
 			nd := &nodes[i]
@@ -611,10 +541,10 @@ func (s *State) gcClearByValues(c *arena.Collector, ref arena.ObjRef) {
 func (s *State) gcClearByKeys(c *arena.Collector, ref arena.ObjRef) {
 	a := s.arena
 	t := arena.AsSmall[Table](a, ref)
-	if t.hashRef == arena.NullRef {
+	if !t.hasHash() {
 		return
 	}
-	h := arena.AsSmall[tableHash](a, t.hashRef)
+	h := arena.AsSmall[tableHash](a, t.storageRef)
 	nodes := h.nodesSlice(a)
 	cleared := false
 	for i := range nodes {
@@ -635,8 +565,9 @@ func (s *State) gcClearByKeys(c *arena.Collector, ref arena.ObjRef) {
 
 func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	a := s.arena
-	// Threads always stay on grayAgain so stack writes need zero write barriers (lgc.c:traversethread).
-	c.MarkGrayAgain(th.self)
+	if th.hdr.IsOld() || c.State() == arena.GCSPropagate {
+		c.MarkGrayAgain(th.self)
+	}
 
 	if th.callerRef != arena.NullRef {
 		c.MarkObject(th.callerRef)
@@ -751,72 +682,72 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 				th.syncCloseCap = 0
 			}
 		} else if !c.IsEmergency() && !th.inErrHandler {
-				if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 && th.yieldValsCap > 16 {
-					a.Free(th.yieldValsRef)
-					th.yieldValsRef = arena.NullRef
-					th.yieldValsCap = 0
+			if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 && th.yieldValsCap > 16 {
+				a.Free(th.yieldValsRef)
+				th.yieldValsRef = arena.NullRef
+				th.yieldValsCap = 0
+			}
+			keepEnd := max(lim, maxFrameEnd, th.top)
+			if th.self == s.curRef && s.gcSavedTop > keepEnd {
+				keepEnd = s.gcSavedTop
+			}
+			if maxOpenUpvalIdx+1 > keepEnd {
+				keepEnd = maxOpenUpvalIdx + 1
+			}
+			if tbc := th.tbcSlice(a); len(tbc) > 0 && int(tbc[len(tbc)-1])+1 > keepEnd {
+				keepEnd = int(tbc[len(tbc)-1]) + 1
+			}
+			needed := max(keepEnd+stackSlack, 128)
+			if th.stackLen > needed*3 && th.stackLen > 512 {
+				newLen := max(keepEnd*2+stackSlack, 128)
+				if newLen < needed {
+					newLen = needed
 				}
-				keepEnd := max(lim, maxFrameEnd, th.top)
-				if th.self == s.curRef && s.gcSavedTop > keepEnd {
-					keepEnd = s.gcSavedTop
-				}
-				if maxOpenUpvalIdx+1 > keepEnd {
-					keepEnd = maxOpenUpvalIdx + 1
-				}
-				if tbc := th.tbcSlice(a); len(tbc) > 0 && int(tbc[len(tbc)-1])+1 > keepEnd {
-					keepEnd = int(tbc[len(tbc)-1]) + 1
-				}
-				needed := max(keepEnd+stackSlack, 128)
-				if th.stackLen > needed*3 && th.stackLen > 512 {
-					newLen := max(keepEnd*2+stackSlack, 128)
-					if newLen < needed {
-						newLen = needed
-					}
-					if newLen < th.stackLen {
-						if sref, err := a.Alloc(newLen * int(unsafe.Sizeof(Value{}))); err == nil {
-							shrunk := arena.SliceFast[Value](a, sref, 0, newLen)
-							copyLen := min(keepEnd, len(stack))
-							copy(shrunk, stack[:copyLen])
-							fillNil(shrunk[copyLen:])
-							oldRef, oldLen := th.stackRef, th.stackLen
-							th.stackRef = sref
-							th.stackLen = newLen
-							if th.highStack > newLen {
-								th.highStack = newLen
-							}
-							th.stackGen++
-							if th.nativeArgsDepth == 0 {
-								a.Free(oldRef)
-							} else {
-								s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
-							}
+				if newLen < th.stackLen {
+					if sref, err := a.Alloc(newLen * int(unsafe.Sizeof(Value{}))); err == nil {
+						shrunk := arena.SliceFast[Value](a, sref, 0, newLen)
+						copyLen := min(keepEnd, len(stack))
+						copy(shrunk, stack[:copyLen])
+						fillNil(shrunk[copyLen:])
+						oldRef, oldLen := th.stackRef, th.stackLen
+						th.stackRef = sref
+						th.stackLen = newLen
+						if th.highStack > newLen {
+							th.highStack = newLen
 						}
-					}
-				}
-				minFrames := max(defaultFrameCap, 16)
-				inuseFrames := max(th.nframe, 1)
-				if th.framesRef != arena.NullRef && th.framesCap > max(inuseFrames*3, minFrames*2) {
-					newCap := max(inuseFrames*2, minFrames)
-					if newCap < th.framesCap {
-						if fref, err := a.AllocZeroed(newCap * int(unsafe.Sizeof(callFrame{}))); err == nil {
-							shrunk := arena.SliceFast[callFrame](a, fref, 0, newCap)
-							copy(shrunk, frames[:th.nframe])
-							oldFRef := th.framesRef
-							th.framesRef = fref
-							th.framesCap = newCap
-							if th.highFrames > newCap {
-								th.highFrames = newCap
-							}
-							a.Free(oldFRef)
+						th.stackGen++
+						if th.nativeArgsDepth == 0 {
+							a.Free(oldRef)
+						} else {
+							s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
 						}
 					}
 				}
 			}
+			minFrames := max(defaultFrameCap, 16)
+			inuseFrames := max(th.nframe, 1)
+			if th.framesRef != arena.NullRef && th.framesCap > max(inuseFrames*3, minFrames*2) {
+				newCap := max(inuseFrames*2, minFrames)
+				if newCap < th.framesCap {
+					if fref, err := a.AllocZeroed(newCap * int(unsafe.Sizeof(callFrame{}))); err == nil {
+						shrunk := arena.SliceFast[callFrame](a, fref, 0, newCap)
+						copy(shrunk, frames[:th.nframe])
+						oldFRef := th.framesRef
+						th.framesRef = fref
+						th.framesCap = newCap
+						if th.highFrames > newCap {
+							th.highFrames = newCap
+						}
+						a.Free(oldFRef)
+					}
+				}
+			}
 		}
+	}
 	return int64(1 + th.nframe + lim)
 }
 
-// gcRemarkUpvals runs during atomic() right after grayAgain propagation (lgc.c:remarkupvals):
+// gcRemarkUpvals runs during atomic() before grayAgain propagation (lgc.c:remarkupvals):
 // marks the captured stack values of any open upvalue reachable from a live closure,
 // even if the upvalue's owning coroutine thread itself is unreachable.
 func (s *State) gcRemarkUpvals(c *arena.Collector) {
@@ -902,13 +833,9 @@ func (s *State) gcPreSweep(c *arena.Collector) {
 			continue
 		}
 		t := arena.AsSmall[Table](a, tRef)
-		if t.hashRef == arena.NullRef {
-			t.hdr.Flags &^= tblFlagTrackedHash | tblFlagHasDeadKeys
-			continue
-		}
 		if s.hasDeadHashKeys && t.hdr.Flags&tblFlagHasDeadKeys != 0 {
 			tableHasDead := false
-			nodes := arena.AsSmall[tableHash](a, t.hashRef).nodesSlice(a)
+			nodes := arena.AsSmall[tableHash](a, t.storageRef).nodesSlice(a)
 			for i := range nodes {
 				nd := &nodes[i]
 				if nd.state == nodeDead && nd.key.IsGCObject() {
@@ -948,7 +875,7 @@ func (s *State) icPrimaryAlive(c *arena.Collector, ic *ICEntry) bool {
 			return false
 		}
 		h := arena.AsSmall[Table](s.arena, ic.holderRef)
-		if h.hashRef == arena.NullRef || arena.AsSmall[tableHash](s.arena, h.hashRef).dictGen != ic.epoch {
+		if !h.hasHash() || arena.AsSmall[tableHash](s.arena, h.storageRef).dictGen != ic.epoch {
 			return false
 		}
 		return true
@@ -1076,15 +1003,14 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		if t.arrRef != arena.NullRef {
 			a.Free(t.arrRef)
 		}
-		if t.slotsRef != arena.NullRef {
-			a.Free(t.slotsRef)
-		}
-		if t.hashRef != arena.NullRef {
-			h := arena.AsSmall[tableHash](a, t.hashRef)
+		if t.hasHash() {
+			h := arena.AsSmall[tableHash](a, t.storageRef)
 			if h.nodesRef != arena.NullRef {
 				a.Free(h.nodesRef)
 			}
-			a.Free(t.hashRef)
+		}
+		if t.storageRef != arena.NullRef {
+			a.Free(t.storageRef)
 		}
 		a.Free(ref)
 	case gcKindShape:
@@ -1248,7 +1174,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 		return
 	}
 	if !tm.IsClosure() && !tm.IsNative() && s.getTMByObj(tm, TMCall).IsNil() {
-		s.emitWarning(fmt.Sprintf("error in __gc (attempt to call a %s value (metamethod '__gc'))", s.objTypeName(tm)))
+		s.emitWarning("error in __gc (attempt to call a ", s.objTypeName(tm), " value (metamethod '__gc'))")
 		return
 	}
 	th := s.cur()
@@ -1264,25 +1190,19 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 	th.nny--
 	th.suppressHook = savedSuppress
 	if err != nil {
-		if errors.Is(err, errCoroCloseSelf) || isUncatchableErr(err) {
-			s.abortErr = err
+		if errors.Is(err, errCoroCloseSelf) {
+			s.closeSelfPending = true
 			return
 		}
 		var le *LuaError
 		if errors.As(err, &le) {
 			if le.Val.IsString() {
-				if werr := s.emitWarningParts("error in __gc (", s.asString(le.Val).Str(), ")"); werr != nil {
-					s.abortErr = werr
-					return
-				}
+				s.emitWarning("error in __gc (", s.asString(le.Val).Str(), ")")
 			} else {
 				s.emitWarning("error in __gc (error object is not a string)")
 			}
 		} else {
-			if werr := s.emitWarningParts("error in __gc (", err.Error(), ")"); werr != nil {
-				s.abortErr = werr
-				return
-			}
+			s.emitWarning("error in __gc (", err.Error(), ")")
 		}
 	}
 }
@@ -1324,9 +1244,6 @@ func (s *State) gcCheckStep(liveTop int) {
 		}
 	} else {
 		s.collector.Step()
-	}
-	if err := s.collector.CancelErr(); err != nil && s.abortErr == nil {
-		s.abortErr = err
 	}
 }
 
@@ -1412,9 +1329,6 @@ func (s *State) CollectFull() {
 		return
 	}
 	s.collector.Full(false)
-	if err := s.collector.CancelErr(); err != nil && s.abortErr == nil {
-		s.abortErr = err
-	}
 	s.compactOpenFiles()
 	if s.arena != nil {
 		s.arena.TrimIdle()
@@ -1431,9 +1345,6 @@ func (s *State) collectEmergency() {
 	s.collector.Full(true)
 	s.preserveFramesInGC = prev
 	s.intern.checkSizesEmergency()
-	if err := s.collector.CancelErr(); err != nil && s.abortErr == nil {
-		s.abortErr = err
-	}
 }
 
 // Close closes the State: closes remaining mainThread <close> variables, runs ALL remaining
@@ -1500,8 +1411,8 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			return []Value{NilValue()}, nil
 		}
 		s.CollectFull()
-		if s.abortErr != nil {
-			return nil, s.abortErr
+		if s.closeSelfPending {
+			return nil, errCoroCloseSelf
 		}
 		return []Value{IntValue(0)}, nil
 	case "stop":
@@ -1525,12 +1436,10 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 	case "step":
 		var stepBytes int64
 		if len(args) >= 2 && !args[1].IsNil() {
-			n, ok, nonInt, err := s.coerceIntKind(args[1])
-			if err != nil {
-				return nil, err
-			}
+			number := s.coerceNumber(args[1])
+			n, ok := number.ToInt()
 			if !ok {
-				if nonInt {
+				if number.IsFloat() {
 					return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (number has no integer representation)")
 				}
 				return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (number expected, got %s)", s.objTypeName(args[1]))
@@ -1543,12 +1452,8 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			return []Value{NilValue()}, nil
 		}
 		finished := s.collector.StepBytes(stepBytes)
-		if err := s.collector.CancelErr(); err != nil {
-			s.abortErr = err
-			return nil, err
-		}
-		if s.abortErr != nil {
-			return nil, s.abortErr
+		if s.closeSelfPending {
+			return nil, errCoroCloseSelf
 		}
 		return []Value{BoolValue(finished)}, nil
 	case "isrunning":
@@ -1599,14 +1504,11 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		}
 		nv := int64(-1)
 		if len(args) >= 3 && !args[2].IsNil() {
-			var ok, nonInt bool
-			var err error
-			nv, ok, nonInt, err = s.coerceIntKind(args[2])
-			if err != nil {
-				return nil, err
-			}
+			var ok bool
+			number := s.coerceNumber(args[2])
+			nv, ok = number.ToInt()
 			if !ok {
-				if nonInt {
+				if number.IsFloat() {
 					return nil, fmt.Errorf("bad argument #3 to 'collectgarbage' (number has no integer representation)")
 				}
 				return nil, fmt.Errorf("bad argument #3 to 'collectgarbage' (number expected, got %s)", s.objTypeName(args[2]))

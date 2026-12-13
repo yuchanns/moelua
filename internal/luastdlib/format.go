@@ -204,72 +204,35 @@ func formatArgToString(arg FormatArg) string {
 	}
 }
 
-func writeStringChunked(b *strings.Builder, s string, cancelFn func() error) error {
-	const copyChunk = 65536
-	if cancelFn == nil || len(s) <= copyChunk {
-		b.WriteString(s)
-		return nil
-	}
-	for off := 0; off < len(s); off += copyChunk {
-		if err := cancelFn(); err != nil {
-			return err
-		}
-		end := min(len(s), off+copyChunk)
-		b.WriteString(s[off:end])
-	}
-	return nil
-}
-
-func hasZeroByteChunked(s string, cancelFn func() error) (bool, error) {
-	const scanChunk = 65536
-	if cancelFn == nil || len(s) <= scanChunk {
-		return strings.IndexByte(s, 0) >= 0, nil
-	}
-	for off := 0; off < len(s); off += scanChunk {
-		if err := cancelFn(); err != nil {
-			return false, err
-		}
-		end := min(len(s), off+scanChunk)
-		if strings.IndexByte(s[off:end], 0) >= 0 {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func writePadded(b *strings.Builder, prefix, body string, width int, flagMinus, flagZero bool) {
-	_ = writePaddedWithCancel(b, prefix, body, width, flagMinus, flagZero, nil)
-}
-
-func writePaddedWithCancel(b *strings.Builder, prefix, body string, width int, flagMinus, flagZero bool, cancelFn func() error) error {
 	total := len(prefix) + len(body)
 	pad := width - total
 	if pad <= 0 {
 		b.WriteString(prefix)
-		return writeStringChunked(b, body, cancelFn)
+		b.WriteString(body)
+		return
 	}
 	if flagMinus {
 		b.WriteString(prefix)
-		if err := writeStringChunked(b, body, cancelFn); err != nil {
-			return err
-		}
+		b.WriteString(body)
 		for i := 0; i < pad; i++ {
 			b.WriteByte(' ')
 		}
-		return nil
+		return
 	}
 	if flagZero {
 		b.WriteString(prefix)
 		for i := 0; i < pad; i++ {
 			b.WriteByte('0')
 		}
-		return writeStringChunked(b, body, cancelFn)
+		b.WriteString(body)
+		return
 	}
 	for i := 0; i < pad; i++ {
 		b.WriteByte(' ')
 	}
 	b.WriteString(prefix)
-	return writeStringChunked(b, body, cancelFn)
+	b.WriteString(body)
 }
 
 func formatInteger(b *strings.Builder, pf parsedFormat, n int64) {
@@ -577,14 +540,9 @@ func formatDecFloat(b *strings.Builder, pf parsedFormat, f float64) {
 	writePadded(b, prefix, body, pf.width, pf.flagMinus, pf.flagZero && !pf.flagMinus)
 }
 
-func quotedStringLen(s string, checkCancel func() error) (int, error) {
+func quotedStringLen(s string) int {
 	n := 2 // opening and closing quotes
 	for i := 0; i < len(s); i++ {
-		if checkCancel != nil && (i&4095) == 4095 {
-			if err := checkCancel(); err != nil {
-				return 0, err
-			}
-		}
 		c := s[i]
 		if c == '"' || c == '\\' || c == '\n' {
 			n += 2
@@ -602,17 +560,12 @@ func quotedStringLen(s string, checkCancel func() error) (int, error) {
 			n++
 		}
 	}
-	return n, nil
+	return n
 }
 
-func addQuotedString(b *strings.Builder, s string, checkCancel func() error) error {
+func addQuotedString(b *strings.Builder, s string) {
 	b.WriteByte('"')
 	for i := 0; i < len(s); i++ {
-		if checkCancel != nil && (i&4095) == 4095 {
-			if err := checkCancel(); err != nil {
-				return err
-			}
-		}
 		c := s[i]
 		if c == '"' || c == '\\' || c == '\n' {
 			b.WriteByte('\\')
@@ -631,13 +584,13 @@ func addQuotedString(b *strings.Builder, s string, checkCancel func() error) err
 		}
 	}
 	b.WriteByte('"')
-	return nil
 }
 
-func addLiteral(b *strings.Builder, arg FormatArg, argIdx int, checkCancel func() error) error {
+func addLiteral(b *strings.Builder, arg FormatArg, argIdx int) error {
 	switch arg.Kind {
 	case ArgString:
-		return addQuotedString(b, arg.Str, checkCancel)
+		addQuotedString(b, arg.Str)
+		return nil
 	case ArgInt:
 		if arg.Int == math.MinInt64 {
 			b.WriteString("0x8000000000000000")
@@ -682,12 +635,6 @@ func Format(fmtStr string, args []FormatArg) (string, error) {
 // checkSize(newLen) before growing the output buffer so callers can enforce memory limits
 // before allocating large formatted results.
 func FormatWithLimits(fmtStr string, args []FormatArg, checkSize func(int64) error) (string, error) {
-	return FormatWithControls(fmtStr, args, checkSize, nil)
-}
-
-// FormatWithControls is like FormatWithLimits, additionally polling cancelFn periodically
-// while scanning the format string.
-func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) error, cancelFn func() error) (string, error) {
 	var b strings.Builder
 	checkGrow := func(add int) error {
 		if checkSize == nil || add <= 0 {
@@ -697,31 +644,11 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 	}
 	argIdx := 0
 	i := 0
-	var steps int64
 	for i < len(fmtStr) {
-		steps++
-		if cancelFn != nil && (steps&1023) == 0 {
-			if err := cancelFn(); err != nil {
-				return "", err
-			}
-		}
 		if fmtStr[i] != lEsc {
 			start := i
-			if cancelFn == nil {
-				for i < len(fmtStr) && fmtStr[i] != lEsc {
-					i++
-				}
-			} else {
-				const litChunk = 65536
-				limit := min(len(fmtStr), i+litChunk)
-				for i < limit && fmtStr[i] != lEsc {
-					i++
-				}
-				if i == limit && i < len(fmtStr) && fmtStr[i] != lEsc {
-					if err := cancelFn(); err != nil {
-						return "", err
-					}
-				}
+			for i < len(fmtStr) && fmtStr[i] != lEsc {
+				i++
 			}
 			if err := checkGrow(i - start); err != nil {
 				return "", err
@@ -865,25 +792,16 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 			if len(form) != 2 {
 				return "", errors.New("specifier '%q' cannot have modifiers")
 			}
-			if cancelFn != nil {
-				if err := cancelFn(); err != nil {
-					return "", err
-				}
-			}
 			if checkSize != nil {
 				est := 32
 				if arg.Kind == ArgString {
-					var qerr error
-					est, qerr = quotedStringLen(arg.Str, cancelFn)
-					if qerr != nil {
-						return "", qerr
-					}
+					est = quotedStringLen(arg.Str)
 				}
 				if err := checkGrow(est); err != nil {
 					return "", err
 				}
 			}
-			if err := addLiteral(&b, arg, argNum, cancelFn); err != nil {
+			if err := addLiteral(&b, arg, argNum); err != nil {
 				return "", err
 			}
 
@@ -902,15 +820,9 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 				if err := checkGrow(len(s)); err != nil {
 					return "", err
 				}
-				if err := writeStringChunked(&b, s, cancelFn); err != nil {
-					return "", err
-				}
+				b.WriteString(s)
 			} else {
-				hasZero, zerr := hasZeroByteChunked(s, cancelFn)
-				if zerr != nil {
-					return "", zerr
-				}
-				if hasZero {
+				if strings.IndexByte(s, 0) >= 0 {
 					return "", fmt.Errorf("bad argument #%d to 'format' (string contains zeros)", argNum)
 				}
 				pf, err := checkAndParseFormat(form, fmtFlagsC, true)
@@ -923,9 +835,7 @@ func FormatWithControls(fmtStr string, args []FormatArg, checkSize func(int64) e
 				if err := checkGrow(max(len(s), pf.width)); err != nil {
 					return "", err
 				}
-				if err := writePaddedWithCancel(&b, "", s, pf.width, pf.flagMinus, false, cancelFn); err != nil {
-					return "", err
-				}
+				writePadded(&b, "", s, pf.width, pf.flagMinus, false)
 			}
 
 		default:

@@ -1,7 +1,6 @@
 package arena_test
 
 import (
-	"errors"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -26,7 +25,7 @@ type toyEntry struct {
 }
 
 type toyTable struct {
-	hdr     arena.GCHeader
+	hdr     arena.WorkHeader
 	id      uint32
 	weak    arena.WeakKind
 	len     uint32
@@ -39,7 +38,7 @@ type toyString struct {
 }
 
 type toyUserdata struct {
-	hdr    arena.GCHeader
+	hdr    arena.WorkHeader
 	id     uint32
 	goRef  arena.GoHandle
 	meta   arena.ObjRef
@@ -47,20 +46,20 @@ type toyUserdata struct {
 }
 
 type toyThread struct {
-	hdr  arena.GCHeader
+	hdr  arena.WorkHeader
 	id   uint32
 	slot arena.ObjRef
 }
 
 type toyVM struct {
-	a       *arena.Arena
-	goRefs  *arena.GoRefs
-	gc      *arena.Collector
-	roots   []arena.ObjRef
-	nextID  uint32
-	finLog  []uint32
-	onFin   func(id uint32, ref arena.ObjRef)
-	freed   map[uint32]bool
+	a      *arena.Arena
+	goRefs *arena.GoRefs
+	gc     *arena.Collector
+	roots  []arena.ObjRef
+	nextID uint32
+	finLog []uint32
+	onFin  func(id uint32, ref arena.ObjRef)
+	freed  map[uint32]bool
 }
 
 func newToyVM() *toyVM {
@@ -671,7 +670,9 @@ func TestGCRandomizedIncrementalAndGenerationalSoundness(t *testing.T) {
 			if target := vm.roots[rng.IntN(rootSlots)]; target != arena.NullRef {
 				u := arena.As[toyUserdata](vm.a, ref)
 				u.meta = target
-				vm.gc.Barrier(ref, target)
+				if u.hdr.IsBlack() {
+					vm.gc.Barrier(&u.hdr.GCHeader, target)
+				}
 			}
 			vm.roots[rng.IntN(rootSlots)] = ref
 		case op < 70:
@@ -737,7 +738,7 @@ func TestGCAtomicHooksAndAuxBytesAccounting(t *testing.T) {
 	defer a.Close()
 
 	type auxObj struct {
-		hdr    arena.GCHeader
+		hdr    arena.WorkHeader
 		bufRef arena.ObjRef
 		auxSz  int64
 	}
@@ -762,8 +763,8 @@ func TestGCAtomicHooksAndAuxBytesAccounting(t *testing.T) {
 		MarkRoots: func(c *arena.Collector) {
 			c.MarkObject(rootObj)
 		},
-		AfterGrayAgain: func(c *arena.Collector) {
-			order = append(order, "afterGrayAgain")
+		RemarkUpvalues: func(c *arena.Collector) {
+			order = append(order, "remarkUpvalues")
 			c.MarkObject(remarkedObj)
 		},
 		PreSweep: func(c *arena.Collector) {
@@ -821,8 +822,8 @@ func TestGCAtomicHooksAndAuxBytesAccounting(t *testing.T) {
 	if !preSweepSaw.deadWhite || !preSweepSaw.deadStillLive {
 		t.Fatalf("PreSweep expected dead object white & still live before sweep: %+v", preSweepSaw)
 	}
-	// Verify order: afterGrayAgain -> preSweep -> free -> finalizer.
-	wantOrder := []string{"afterGrayAgain", "preSweep", "free", "finalizer"}
+	// Verify order: remarkUpvalues -> preSweep -> free -> finalizer.
+	wantOrder := []string{"remarkUpvalues", "preSweep", "free", "finalizer"}
 	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("hook order = %v, want %v", order, wantOrder)
 	}
@@ -1010,499 +1011,4 @@ func TestGCInFinalizerIsClosingAndReentrantFreeAll(t *testing.T) {
 	}
 	// Idempotent repeated FreeAll.
 	vm.gc.FreeAll()
-}
-
-func TestGCCancelPreservesFinalizersAndLiveObjectsAcrossModes(t *testing.T) {
-	errCanceled := errors.New("canceled")
-
-	t.Run("separateToBeFnz_and_callFin_preserve_all_finalizers", func(t *testing.T) {
-		a := arena.New()
-		defer a.Close()
-
-		var (
-			cancelNow bool
-			finCount  int
-		)
-		var c *arena.Collector
-		c = arena.NewCollector(a, arena.Callbacks{
-			CancelCheck: func() error {
-				if cancelNow {
-					return errCanceled
-				}
-				return nil
-			},
-			FreeObject: func(a *arena.Arena, ref arena.ObjRef) {
-				a.Free(ref)
-			},
-			RunFinalizer: func(c *arena.Collector, ref arena.ObjRef) {
-				finCount++
-				if finCount == 10 {
-					// Cancel mid-GCSCallFin after 10 finalizers.
-					cancelNow = true
-				}
-			},
-		})
-
-		const total = 4500 // > 2048 so separateToBeFnz hits its cooperative CancelCheck poll
-		for range total {
-			ref, err := c.Alloc(int(unsafe.Sizeof(toyUserdata{})), toyKindUD)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c.RegisterFinalizer(ref)
-		}
-
-		// 1. Cancel during separateToBeFnz -> must abort before flipping white and lose ZERO finalizers.
-		cancelNow = true
-		c.Full(false)
-		if !c.HasCancelErr() || !errors.Is(c.CancelErr(), errCanceled) {
-			t.Fatalf("expected cancel error from separateToBeFnz")
-		}
-		if c.HasCancelErr() {
-			t.Fatalf("CancelErr() must clear stored error")
-		}
-		if finCount != 0 {
-			t.Fatalf("expected 0 finalizers run while canceled, got %d", finCount)
-		}
-
-		// 2. Resume; RunFinalizer sets cancelNow after 10 finalizers -> GCSCallFin must stop cleanly.
-		cancelNow = false
-		c.Full(false)
-		if !errors.Is(c.CancelErr(), errCanceled) {
-			t.Fatalf("expected cancel error from GCSCallFin")
-		}
-		if finCount != 10 {
-			t.Fatalf("expected exactly 10 finalizers before GCSCallFin cancel, got %d", finCount)
-		}
-
-		// 3. Resume cleanly -> all remaining finalizers must run with ZERO lost.
-		cancelNow = false
-		c.Full(false)
-		if err := c.CancelErr(); err != nil {
-			t.Fatalf("unexpected cancel error on resumed Full: %v", err)
-		}
-		if finCount != total {
-			t.Fatalf("finalizer count = %d, want %d (lost finalizers across cancel)", finCount, total)
-		}
-		c.FreeAll()
-		if a.LiveObjects() != 0 {
-			t.Fatalf("expected 0 live objects after FreeAll, got %d", a.LiveObjects())
-		}
-	})
-
-	t.Run("traverse_setCancelErr_in_gen_minor_and_enterGen_keeps_live_objects", func(t *testing.T) {
-		a := arena.New()
-		defer a.Close()
-
-		var (
-			roots     []arena.ObjRef
-			cancelTrv bool
-		)
-		var c *arena.Collector
-		c = arena.NewCollector(a, arena.Callbacks{
-			MarkRoots: func(c *arena.Collector) {
-				for _, r := range roots {
-					c.MarkObject(r)
-				}
-			},
-			Traverse: func(c *arena.Collector, ref arena.ObjRef) int64 {
-				if cancelTrv {
-					c.SetCancelErr(errCanceled)
-					return 1
-				}
-				tbl := arena.As[toyTable](a, ref)
-				for i := range tbl.len {
-					c.MarkObject(tbl.entries[i].key)
-					c.MarkObject(tbl.entries[i].val)
-				}
-				return int64(tbl.len) + 1
-			},
-			FreeObject: func(a *arena.Arena, ref arena.ObjRef) {
-				a.Free(ref)
-			},
-		})
-
-		allocTbl := func() arena.ObjRef {
-			ref, err := c.Alloc(int(unsafe.Sizeof(toyTable{})), toyKindTable)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return ref
-		}
-
-		root := allocTbl()
-		child := allocTbl()
-		rt := arena.As[toyTable](a, root)
-		rt.entries[0] = toyEntry{key: child, val: child}
-		rt.len = 1
-		roots = append(roots, root)
-
-		// Cancel during SetMode(ModeGenMinor) (enterGen) -> must NOT enter sweep2Old and free child!
-		cancelTrv = true
-		c.SetMode(arena.ModeGenMinor)
-		if !errors.Is(c.CancelErr(), errCanceled) {
-			t.Fatalf("expected cancel error from SetMode(ModeGenMinor)")
-		}
-		if !a.IsLive(root) || !a.IsLive(child) {
-			t.Fatalf("canceled enterGen prematurely freed live objects: root=%v child=%v", a.IsLive(root), a.IsLive(child))
-		}
-
-		// Now switch cleanly to generational minor mode.
-		cancelTrv = false
-		c.SetMode(arena.ModeGenMinor)
-		if c.Mode() != arena.ModeGenMinor {
-			t.Fatalf("expected ModeGenMinor after un-canceled SetMode, got %v", c.Mode())
-		}
-
-		// Link a brand-new young object into old root via BarrierBack, then cancel mid-minor GC!
-		youngLive := allocTbl()
-		rt.entries[1] = toyEntry{key: youngLive, val: youngLive}
-		rt.len = 2
-		c.BarrierBack(root)
-		deadYoung := allocTbl()
-
-		cancelTrv = true
-		if finished := c.StepBytes(0); finished {
-			t.Fatalf("canceled generational minor StepBytes reported finished=true")
-		}
-		if !errors.Is(c.CancelErr(), errCanceled) {
-			t.Fatalf("expected cancel error from generational minor StepBytes")
-		}
-		if !a.IsLive(youngLive) {
-			t.Fatalf("canceled minor collection prematurely freed reachable youngLive!")
-		}
-
-		// Resume minor GC cleanly -> youngLive survives (BarrierBack grayAgain preserved!), deadYoung is collected!
-		cancelTrv = false
-		if finished := c.StepBytes(0); finished {
-			t.Fatalf("resumed generational minor StepBytes(0) reported finished=true (expected false in GCSPropagate)")
-		}
-		if err := c.CancelErr(); err != nil {
-			t.Fatalf("unexpected cancel error on resumed minor StepBytes(0): %v", err)
-		}
-		if !a.IsLive(root) || !a.IsLive(child) || !a.IsLive(youngLive) {
-			t.Fatalf("resumed minor GC lost reachable object: root=%v child=%v youngLive=%v",
-				a.IsLive(root), a.IsLive(child), a.IsLive(youngLive))
-		}
-		if a.IsLive(deadYoung) {
-			t.Fatalf("resumed minor GC failed to collect unreachable deadYoung")
-		}
-		c.FreeAll()
-	})
-
-	t.Run("incremental_traverse_cancel_requeues_parent_and_keeps_child", func(t *testing.T) {
-		a := arena.New()
-		defer a.Close()
-
-		var (
-			parent    arena.ObjRef
-			cancelTrv bool
-		)
-		var c *arena.Collector
-		c = arena.NewCollector(a, arena.Callbacks{
-			MarkRoots: func(c *arena.Collector) {
-				c.MarkObject(parent)
-			},
-			Traverse: func(c *arena.Collector, ref arena.ObjRef) int64 {
-				if cancelTrv && ref == parent {
-					// Simulate interrupting Traverse before marking outgoing child refs.
-					c.SetCancelErr(errCanceled)
-					return 1
-				}
-				tbl := arena.As[toyTable](a, ref)
-				for i := range tbl.len {
-					c.MarkObject(tbl.entries[i].key)
-					c.MarkObject(tbl.entries[i].val)
-				}
-				return int64(tbl.len) + 1
-			},
-			FreeObject: func(a *arena.Arena, ref arena.ObjRef) {
-				a.Free(ref)
-			},
-		})
-
-		allocTbl := func() arena.ObjRef {
-			ref, err := c.Alloc(int(unsafe.Sizeof(toyTable{})), toyKindTable)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return ref
-		}
-		parent = allocTbl()
-		child := allocTbl()
-		dead := allocTbl()
-		pt := arena.As[toyTable](a, parent)
-		pt.entries[0] = toyEntry{key: child, val: child}
-		pt.len = 1
-
-		// Step into GCSPropagate and cancel parent's Traverse before it marks child.
-		cancelTrv = true
-		for range 10 {
-			c.StepBytes(0)
-			if c.HasCancelErr() {
-				break
-			}
-		}
-		if !errors.Is(c.CancelErr(), errCanceled) {
-			t.Fatalf("expected cancel error from interrupted incremental Traverse")
-		}
-
-		// Clear cancellation and resume via incremental StepBytes until cycle finishes.
-		cancelTrv = false
-		finished := false
-		for range 100 {
-			if c.StepBytes(0) {
-				finished = true
-				break
-			}
-		}
-		if !finished {
-			t.Fatalf("incremental StepBytes did not complete after Traverse cancel; state=%v", c.State())
-		}
-		if !a.IsLive(parent) || !a.IsLive(child) {
-			t.Fatalf("resumed incremental GC prematurely swept live object: parent=%v child=%v",
-				a.IsLive(parent), a.IsLive(child))
-		}
-		if a.IsLive(dead) {
-			t.Fatalf("resumed incremental GC failed to sweep unreachable dead object")
-		}
-		c.FreeAll()
-	})
-
-	t.Run("late_atomic_callback_cancel_remains_resumable", func(t *testing.T) {
-		for _, hook := range []string{"clearByValues", "clearByKeys", "preSweep"} {
-			t.Run(hook, func(t *testing.T) {
-				a := arena.New()
-				defer a.Close()
-
-				var (
-					root      arena.ObjRef
-					weakValT  arena.ObjRef
-					weakKeyT  arena.ObjRef
-					cancelNow bool
-				)
-				var c *arena.Collector
-				c = arena.NewCollector(a, arena.Callbacks{
-					MarkRoots: func(c *arena.Collector) {
-						c.MarkObject(root)
-						c.MarkObject(weakValT)
-						c.MarkObject(weakKeyT)
-					},
-					Traverse: func(c *arena.Collector, ref arena.ObjRef) int64 {
-						tbl := arena.As[toyTable](a, ref)
-						switch tbl.weak {
-						case arena.WeakValues:
-							c.MarkWeakValues(ref, true)
-						case arena.WeakKeys:
-							c.MarkEphemeron(ref, false, true)
-						}
-						return 1
-					},
-					ClearByValues: func(c *arena.Collector, ref arena.ObjRef) {
-						if hook == "clearByValues" && cancelNow {
-							c.SetCancelErr(errCanceled)
-						}
-					},
-					ClearByKeys: func(c *arena.Collector, ref arena.ObjRef) {
-						if hook == "clearByKeys" && cancelNow {
-							c.SetCancelErr(errCanceled)
-						}
-					},
-					PreSweep: func(c *arena.Collector) {
-						if hook == "preSweep" && cancelNow {
-							c.SetCancelErr(errCanceled)
-						}
-					},
-					FreeObject: func(a *arena.Arena, ref arena.ObjRef) {
-						a.Free(ref)
-					},
-				})
-
-				allocTbl := func(wk arena.WeakKind) arena.ObjRef {
-					ref, err := c.Alloc(int(unsafe.Sizeof(toyTable{})), toyKindTable)
-					if err != nil {
-						t.Fatal(err)
-					}
-					arena.As[toyTable](a, ref).weak = wk
-					return ref
-				}
-				root = allocTbl(arena.WeakNone)
-				weakValT = allocTbl(arena.WeakValues)
-				weakKeyT = allocTbl(arena.WeakKeys)
-				dead := allocTbl(arena.WeakNone)
-
-				// Cancel inside the late atomic callback via incremental StepBytes.
-				cancelNow = true
-				for range 50 {
-					c.StepBytes(0)
-					if c.HasCancelErr() {
-						break
-					}
-				}
-				if !errors.Is(c.CancelErr(), errCanceled) {
-					t.Fatalf("hook %s did not trigger expected cancel error", hook)
-				}
-				if c.State() == arena.GCSAtomic {
-					t.Fatalf("hook %s left collector stranded in GCSAtomic", hook)
-				}
-
-				// Clear cancellation and verify Full(false) finishes cleanly (no infinite loop!) and sweeps dead.
-				cancelNow = false
-				c.Full(false)
-				if err := c.CancelErr(); err != nil {
-					t.Fatalf("unexpected cancel error on resumed Full: %v", err)
-				}
-				if c.State() != arena.GCSPause {
-					t.Fatalf("expected GCSPause after resumed Full, got %v", c.State())
-				}
-				if !a.IsLive(root) || !a.IsLive(weakValT) || !a.IsLive(weakKeyT) {
-					t.Fatalf("live roots swept after %s cancel recovery", hook)
-				}
-				if a.IsLive(dead) {
-					t.Fatalf("unreachable dead object not swept after %s cancel recovery", hook)
-				}
-				c.FreeAll()
-			})
-		}
-	})
-
-	t.Run("atomic_abort_requeues_weak_tables_for_subsequent_strong_keys", func(t *testing.T) {
-		a := arena.New()
-		defer a.Close()
-
-		var (
-			weakValRoot arena.ObjRef
-			cancelAfter bool
-		)
-		var c *arena.Collector
-		c = arena.NewCollector(a, arena.Callbacks{
-			MarkAtomicRoots: func(c *arena.Collector) {
-				// Root discovered only during atomic phase (not in savedGrayAgain).
-				c.MarkObject(weakValRoot)
-			},
-			Traverse: func(c *arena.Collector, ref arena.ObjRef) int64 {
-				tbl := arena.As[toyTable](a, ref)
-				if tbl.weak == arena.WeakValues {
-					for i := range tbl.len {
-						c.MarkObject(tbl.entries[i].key)
-					}
-					c.MarkWeakValues(ref, false)
-				}
-				return int64(tbl.len) + 1
-			},
-			AfterGrayAgain: func(c *arena.Collector) {
-				if cancelAfter {
-					c.SetCancelErr(errCanceled)
-				}
-			},
-			FreeObject: func(a *arena.Arena, ref arena.ObjRef) {
-				a.Free(ref)
-			},
-		})
-
-		allocTbl := func(wk arena.WeakKind) arena.ObjRef {
-			ref, err := c.Alloc(int(unsafe.Sizeof(toyTable{})), toyKindTable)
-			if err != nil {
-				t.Fatal(err)
-			}
-			arena.As[toyTable](a, ref).weak = wk
-			return ref
-		}
-		weakValRoot = allocTbl(arena.WeakValues)
-
-		// Drive into atomic where weakValRoot is discovered by MarkAtomicRoots and AfterGrayAgain cancels.
-		cancelAfter = true
-		for range 50 {
-			c.StepBytes(0)
-			if c.HasCancelErr() {
-				break
-			}
-		}
-		if !errors.Is(c.CancelErr(), errCanceled) {
-			t.Fatalf("expected cancel error in AfterGrayAgain")
-		}
-
-		// Mutator inserts a brand-new strong key into the already-gray weak-v table while canceled.
-		newStrongKey := allocTbl(arena.WeakNone)
-		wt := arena.As[toyTable](a, weakValRoot)
-		wt.entries[0] = toyEntry{key: newStrongKey, val: weakValRoot}
-		wt.len = 1
-		c.BarrierBack(weakValRoot) // no-op when weakValRoot is already gray
-
-		// Resume incremental collection -> weakValRoot MUST be re-traversed and keep newStrongKey alive!
-		cancelAfter = false
-		finished := false
-		for range 100 {
-			if c.StepBytes(0) {
-				finished = true
-				break
-			}
-		}
-		if !finished {
-			t.Fatalf("resumed StepBytes did not complete; state=%v", c.State())
-		}
-		if !a.IsLive(weakValRoot) || !a.IsLive(newStrongKey) {
-			t.Fatalf("weak table strong key swept after atomic abort: weakValRoot=%v newStrongKey=%v",
-				a.IsLive(weakValRoot), a.IsLive(newStrongKey))
-		}
-		c.FreeAll()
-	})
-
-	t.Run("generational_finalizer_setCancelErr_stops_draining_remaining_finalizers", func(t *testing.T) {
-		a := arena.New()
-		defer a.Close()
-
-		var (
-			cancelOnFirst = true
-			finOrder      []uint32
-		)
-		var c *arena.Collector
-		c = arena.NewCollector(a, arena.Callbacks{
-			FreeObject: func(a *arena.Arena, ref arena.ObjRef) {
-				a.Free(ref)
-			},
-			RunFinalizer: func(c *arena.Collector, ref arena.ObjRef) {
-				id := arena.As[toyUserdata](a, ref).id
-				finOrder = append(finOrder, id)
-				if cancelOnFirst {
-					c.SetCancelErr(errCanceled)
-				}
-			},
-		})
-
-		c.SetParam(arena.ParamMinorMajor, 0, true) // stay in minor mode across resumed StepBytes
-		c.SetMode(arena.ModeGenMinor)
-		for i := uint32(1); i <= 3; i++ {
-			ref, err := c.Alloc(int(unsafe.Sizeof(toyUserdata{})), toyKindUD)
-			if err != nil {
-				t.Fatal(err)
-			}
-			arena.As[toyUserdata](a, ref).id = i
-			c.RegisterFinalizer(ref)
-		}
-
-		// First minor collection runs only the first (LIFO id=3) finalizer, which calls SetCancelErr.
-		if finished := c.StepBytes(0); finished {
-			t.Fatalf("expected StepBytes to report finished=false after finalizer SetCancelErr")
-		}
-		if !errors.Is(c.CancelErr(), errCanceled) {
-			t.Fatalf("expected cancel error from generational RunFinalizer")
-		}
-		if !slices.Equal(finOrder, []uint32{3}) {
-			t.Fatalf("expected only first finalizer [3] to run before stopping, got %v", finOrder)
-		}
-
-		// Clear cancellation and resume -> remaining finalizers [2, 1] must still run in LIFO order.
-		cancelOnFirst = false
-		if finished := c.StepBytes(0); finished {
-			t.Fatalf("expected resumed generational minor StepBytes(0) to return false in GCSPropagate")
-		}
-		if err := c.CancelErr(); err != nil {
-			t.Fatalf("unexpected cancel error on resumed generational StepBytes(0): %v", err)
-		}
-		if !slices.Equal(finOrder, []uint32{3, 2, 1}) {
-			t.Fatalf("expected all 3 finalizers in LIFO order [3 2 1], got %v", finOrder)
-		}
-		c.FreeAll()
-	})
 }

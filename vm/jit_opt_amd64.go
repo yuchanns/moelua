@@ -1286,7 +1286,7 @@ func (e *x64OptEmit) emitBlockInsts(blk *ir.Block) {
 				e.a.CMPLMemImm(amd64.BaseDisp(tblR, jitTblMetaRef), 0)
 				e.a.JCC(amd64.NE, e.deopt)
 			}
-			e.a.MOVLLoad(amd64.RCX, amd64.BaseDisp(tblR, jitTblSlotsRef))
+			e.a.MOVLLoad(amd64.RCX, amd64.BaseDisp(tblR, jitTblStorageRef))
 			lExt := e.a.NewLabel()
 			lDone := e.a.NewLabel()
 			e.a.TESTL(amd64.RCX, amd64.RCX)

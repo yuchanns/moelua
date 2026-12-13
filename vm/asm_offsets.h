@@ -70,12 +70,11 @@
 #define TBL_SIZE             80
 #define TBL_MARK             5
 #define TBL_FLAGS            7
-#define TBL_SELF             8
-#define TBL_SHAPEREF         12
-#define TBL_METAREF          16
-#define TBL_HASHREF          20
+#define TBL_SELF             12
+#define TBL_SHAPEREF         16
+#define TBL_METAREF          20
 #define TBL_ARRREF           24
-#define TBL_SLOTSREF         28
+#define TBL_STORAGEREF       28
 #define TBL_ARRLEN           32
 #define TBL_ARRCAP           36
 #define TBL_SLOTSLEN         44
@@ -83,6 +82,7 @@
 #define TBL_ARRKIND          46
 #define TBL_TMFLAGS          47
 #define TBL_INLINESLOTS      48
+#define TBL_FLAG_HASH_BIT    3
 #define TBL_FLAG_ISPROTO_BIT 0
 
 // Table array kinds
@@ -94,11 +94,11 @@
 
 // Closure layout (sizeof == 32)
 #define CL_SIZE      32
-#define CL_SELF      8
-#define CL_PROTOREF  12
-#define CL_UPVALSREF 16
-#define CL_PROTOIDX  20
-#define CL_NUPVALS   24
+#define CL_SELF      12
+#define CL_PROTOREF  16
+#define CL_UPVALSREF 20
+#define CL_PROTOIDX  24
+#define CL_NUPVALS   28
 
 // Upvalue layout (sizeof == 48)
 #define UV_SIZE     48
@@ -177,7 +177,7 @@
 #define FINISH_NONE     0
 
 // Thread layout
-#define TH_SELF       8
+#define TH_SELF       12
 #define TH_STACKLEN   48
 #define TH_TOP        56
 #define TH_HIGHSTACK  64

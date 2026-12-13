@@ -121,8 +121,6 @@ type lexState struct {
 	nCcalls      int
 	checkMem     func(int64) error
 	memUsed      int64
-	cancelFn     func() error
-	scanSteps    int64
 
 	fs  *funcState
 	dyd dynData
@@ -137,7 +135,6 @@ func newLexState(name string, src string, cfg config) *lexState {
 		compatGlobal: cfg.compatGlobal,
 		maxRecursion: cfg.maxRecursion,
 		checkMem:     cfg.checkMem,
-		cancelFn:     cfg.cancelFn,
 		buff:         make([]byte, 0, 64),
 	}
 	ls.lookahead.tok = tkEOS
@@ -159,7 +156,6 @@ func newLexState(name string, src string, cfg config) *lexState {
 		isShebang := ls.pos+1 < len(ls.src) && ls.src[ls.pos+1] == '!'
 		if allowAnyHash || (allowShebang && isShebang) {
 			for ls.pos < len(ls.src) && ls.src[ls.pos] != '\n' {
-				ls.tickCancel()
 				ls.pos++
 			}
 			// Leave the '\n' for the lexer so line 2 stays line 2 (matching luaL_loadfilex).
@@ -184,7 +180,6 @@ func newLexStateReader(name string, r io.Reader, cfg config) *lexState {
 		compatGlobal: cfg.compatGlobal,
 		maxRecursion: cfg.maxRecursion,
 		checkMem:     cfg.checkMem,
-		cancelFn:     cfg.cancelFn,
 		buff:         make([]byte, 0, 64),
 	}
 	ls.lookahead.tok = tkEOS
@@ -233,18 +228,6 @@ func (ls *lexState) accountMem(delta int64) {
 		panic(compilePanic{err: err})
 	}
 	ls.memUsed += delta
-}
-
-func (ls *lexState) tickCancel() {
-	if ls.cancelFn == nil {
-		return
-	}
-	ls.scanSteps++
-	if (ls.scanSteps & 4095) == 0 {
-		if err := ls.cancelFn(); err != nil {
-			panic(compilePanic{err: err})
-		}
-	}
 }
 
 func (ls *lexState) copyTokenBytes(b []byte) string {
@@ -299,9 +282,6 @@ func (ls *lexState) ensureStreamBytes(need int) {
 }
 
 func (ls *lexState) nextChar() int {
-	if ls.cancelFn != nil {
-		ls.tickCancel()
-	}
 	if ls.r == nil {
 		if ls.pos >= len(ls.src) {
 			ls.current = eoz

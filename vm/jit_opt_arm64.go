@@ -1173,7 +1173,7 @@ func (e *a64OptEmit) emitBlockInsts(blk *ir.Block) {
 			}
 			// Resolve slotsBase pointer once (inlineSlots or PtrSmall(slotsRef))!
 			d := e.dstG(loc, arm64.X15)
-			e.a.LDRW(arm64.X13, tblR, jitTblSlotsRef)
+			e.a.LDRW(arm64.X13, tblR, jitTblStorageRef)
 			lExt := e.a.NewLabel()
 			lDone := e.a.NewLabel()
 			e.a.CBNZ(arm64.X13, lExt)

@@ -26,37 +26,19 @@ func (s *State) checkInstructionHook(th *Thread, ev *frameEnv, pc int, entryDept
 }
 
 func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error {
-	if s.abortErr != nil {
-		return s.abortErr
+	if s.closeSelfPending {
+		return errCoroCloseSelf
 	}
-	if s.intrFlag != nil || s.ctx != nil {
-		s.intrTicks++
-		if s.intrTicks&0x3ff == 0 || s.intrTicks == 1 {
-			if s.intrFlag != nil && s.intrFlag.Load() {
-				s.intrFlag.Store(false)
-				return &LuaError{Val: StringValue(s.intern.fixedErrorString("interrupted!"))}
-			}
-			if s.ctx != nil {
-				if err := s.ctx.Err(); err != nil {
-					s.abortErr = err
-					return err
-				}
-			}
-		}
+	if s.intrFlag != nil && s.intrFlag.Load() {
+		s.intrFlag.Store(false)
+		return &LuaError{Val: StringValue(s.intern.fixedErrorString("interrupted!"))}
 	}
 	// Per PUC-Rio ldebug.c:952-955 (CIST_HOOKYIELD): when resuming an instruction
 	// previously suspended by a line/count hook yield, clear the flag and execute
-	// the instruction without re-firing hooks or double-counting instruction limits.
+	// the instruction without re-firing hooks.
 	if th.hookYielded {
 		th.hookYielded = false
 		return nil
-	}
-	if s.insnLimit > 0 {
-		s.insnCount++
-		if s.insnCount > s.insnLimit {
-			s.abortErr = ErrInstructionLimit
-			return ErrInstructionLimit
-		}
 	}
 	if th.hookMask == 0 || th.inHook || th.suppressHook {
 		return nil
@@ -153,10 +135,14 @@ func (s *State) fireLuaCallHook(th *Thread, cl *Closure, nargs int) error {
 }
 
 //go:noinline
-func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
+func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 	if !th.hasHook() || th.inHook || th.suppressHook {
 		return nil
 	}
+	// lua_closethread resets the stack before luaD_hook can enable hooks again.
+	// Keep hooks disabled until that reset has run the pending __close methods.
+	th.inHook = true
+	defer func() { th.inHook = errors.Is(err, errCoroCloseSelf) }()
 	if th.hostHookRef != arena.NullGoHandle {
 		hfn, ok := s.goRefs.GetAs[HostHookFunc](th.hostHookRef)
 		if !ok || hfn == nil {
@@ -168,18 +154,16 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		savedTop := th.top
 		savedNFrame := th.nframe
 		s.nCcalls++
-		th.inHook = true
 		defer func() {
 			th.top = savedTop
-			th.inHook = false
 			s.nCcalls--
 		}()
 		err := hfn(s, th, event, line)
 		if th.nframe > savedNFrame {
 			return errCoroCloseSelf
 		}
-		if err == nil && s.abortErr != nil {
-			err = s.abortErr
+		if err == nil && s.closeSelfPending {
+			err = errCoroCloseSelf
 		}
 		if err == nil {
 			return nil
@@ -226,12 +210,8 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 	if event == HookLine && line >= 0 {
 		lineVal = IntValue(int64(line))
 	}
-	th.inHook = true
 	th.nny++
-	defer func() {
-		th.nny--
-		th.inHook = false
-	}()
+	defer func() { th.nny-- }()
 	if hookFn.IsClosure() {
 		cl := s.asClosure(hookFn)
 		bp := s.boundProtoOf(cl)
@@ -274,31 +254,14 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
 		}
 		if err != nil {
 			if errors.Is(err, errCoroCloseSelf) {
-				if errors.Is(s.abortErr, errCoroCloseSelf) {
-					s.abortErr = nil
-				}
-				_, _, _ = th.closeAllSync(s, funcIdx, NilValue(), false)
-				th.nframe = entryDepth
-				th.top = savedTop
 				return errCoroCloseSelf
-			}
-			if isUncatchableErr(err) {
-				s.abortErr = err
-				th.discardTBCAtOrAbove(s, funcIdx)
-				th.closeUpvals(s, funcIdx)
-				th.nframe = entryDepth
-				th.top = savedTop
-				return err
 			}
 			ev := s.runtimeErrorToValue(th, err)
 			ev, _, _ = th.closeAllSync(s, funcIdx, ev, true)
 			th.nframe = entryDepth
 			th.top = savedTop
-			if errors.Is(s.abortErr, errCoroCloseSelf) {
+			if s.closeSelfPending {
 				return errCoroCloseSelf
-			}
-			if isUncatchableErr(s.abortErr) {
-				return s.abortErr
 			}
 			return &LuaError{Val: ev}
 		}

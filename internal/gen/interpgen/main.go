@@ -89,15 +89,15 @@ func generateHooked(src string, withRegcheck bool) string {
 	fn = strings.Replace(fn, "func (s *State) run(", "func (s *State) runHooked(", 1)
 	// Remove self-switches into runHooked (already executing in runHooked).
 	for _, block := range []string{
-		"\t\tif (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {\n\t\t\tth.framesSlice(s.arena)[ev.ci].pc = pc\n\t\t\treturn s.runHooked(th, entryDepth)\n\t\t}\n",
-		"\t\tif (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {\n\t\t\treturn s.runHooked(th, entryDepth)\n\t\t}\n",
+		"\t\tif (th.hookMask != 0 && !th.inHook) || s.intrFlag != nil {\n\t\t\tth.framesSlice(s.arena)[ev.ci].pc = pc\n\t\t\treturn s.runHooked(th, entryDepth)\n\t\t}\n",
+		"\t\tif (th.hookMask != 0 && !th.inHook) || s.intrFlag != nil {\n\t\t\treturn s.runHooked(th, entryDepth)\n\t\t}\n",
 	} {
 		fn = strings.ReplaceAll(fn, block, "")
 	}
 	// Inject instruction hook / interrupt check at top of dispatch loop!
 	fn = strings.Replace(fn,
 		"\tfor {\n\t\tregs = nonNilWindow(regs)\n",
-		"\tfor {\n\t\tregs = nonNilWindow(regs)\n\t\tif (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {\n\t\t\tev.frames[ev.ci].pc = pc\n\t\t\treload, err := s.checkInstructionHook(th, &ev, pc, entryDepth)\n\t\t\tif err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tif reload {\n\t\t\t\tgoto reloadFrame\n\t\t\t}\n\t\t\tev.frames = th.framesSlice(s.arena)\n\t\t\tev.stack = th.stackSlice(s.arena)\n\t\t\tregs = windowIn(ev.stack, ev.base)\n\t\t}\n",
+		"\tfor {\n\t\tregs = nonNilWindow(regs)\n\t\tif (th.hookMask != 0 && !th.inHook) || s.intrFlag != nil {\n\t\t\tev.frames[ev.ci].pc = pc\n\t\t\treload, err := s.checkInstructionHook(th, &ev, pc, entryDepth)\n\t\t\tif err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tif reload {\n\t\t\t\tgoto reloadFrame\n\t\t\t}\n\t\t\tev.frames = th.framesSlice(s.arena)\n\t\t\tev.stack = th.stackSlice(s.arena)\n\t\t\tregs = windowIn(ev.stack, ev.base)\n\t\t}\n",
 		1,
 	)
 	// Disable native intrinsic fast-inlining when call/return hooks are active so native hooks fire (db.lua:554)!
@@ -106,11 +106,10 @@ func generateHooked(src string, withRegcheck bool) string {
 		"\t\t\t} else if OptimizeEnabled && fn.IsNative() && th.hookMask&(HookMaskCall|HookMaskRet) == 0 {\n",
 		1,
 	)
-	// Disable ipairs OP_TFORCALL fast path when any debug hook or instruction limit is active
-	// so iterator hooks, line/count hooks, and instruction budgets account for OP_TFORLOOP.
+	// Disable ipairs OP_TFORCALL fast path when any debug hook is active
 	fn = strings.Replace(fn,
 		"\t\t\tif OptimizeEnabled && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() {\n",
-		"\t\t\tif OptimizeEnabled && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() && th.hookMask == 0 && s.insnLimit <= 0 {\n",
+		"\t\t\tif OptimizeEnabled && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() && th.hookMask == 0 {\n",
 		1,
 	)
 	// Fire call hook on inline OP_CALL Lua frame push (via noinline helper to keep runHooked compact).

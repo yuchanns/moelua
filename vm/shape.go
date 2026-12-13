@@ -37,22 +37,21 @@ const (
 // Metatable identity (metaRef) is encoded directly inside the Shape so a single
 // shapeID comparison covers receiver layout, __index/__newindex, and metatable identity.
 type Shape struct {
-	hdr        arena.GCHeader // 8B: Kind=gcKindShape, Flags=nTrans|shapeFlagTracked
-	id         uint64         // 8B: monotonic shape ID
-	keyVal     Value          // 16B: short LuaString Value added by this transition (Nil on root)
-	self       arena.ObjRef   // 4B: own ObjRef in State.arena
-	parentRef  arena.ObjRef   // 4B: parent Shape ObjRef (NullRef on root)
-	metaRef    arena.ObjRef   // 4B: metatable Table ObjRef (NullRef if none)
-	transRef   arena.ObjRef   // 4B: optional raw Arena []shapeTrans overflow array
-	indexRef   arena.ObjRef   // 4B: lazily-built compact Arena []shapeIndexEntry for >8 props
-	slot       int16          // 2B: slot index for keyVal (-1 on root)
-	length     int16          // 2B: total number of properties in this shape
-	transLen   uint16         // 2B: live entries in transRef
-	transCap   uint16         // 2B: capacity of transRef
-	indexMask  uint8          // 1B: 0 if no index, else len(entries)-1 (31/63/127)
-	lookupHits uint8          // 1B: saturated lookup count; builds index lazily on 2nd lookup
-	_          uint16         // 2B pad
-	transSmall [4]shapeTrans  // 64B: inline small transition cache (weak edges)
+	hdr        arena.WorkHeader // 12B: Kind=gcKindShape, Flags=nTrans|shapeFlagTracked
+	self       arena.ObjRef     // 4B: own ObjRef in State.arena
+	id         uint64           // 8B: monotonic shape ID
+	keyVal     Value            // 16B: short LuaString Value added by this transition (Nil on root)
+	parentRef  arena.ObjRef     // 4B: parent Shape ObjRef (NullRef on root)
+	metaRef    arena.ObjRef     // 4B: metatable Table ObjRef (NullRef if none)
+	transRef   arena.ObjRef     // 4B: optional raw Arena []shapeTrans overflow array
+	indexRef   arena.ObjRef     // 4B: lazily-built compact Arena []shapeIndexEntry for >8 props
+	slot       int8             // 1B: slot index for keyVal (-1 on root)
+	length     int8             // 1B: total number of properties in this shape
+	transLen   uint16           // 2B: live entries in transRef
+	transCap   uint16           // 2B: capacity of transRef
+	indexMask  uint8            // 1B: 0 if no index, else len(entries)-1 (31/63/127)
+	lookupHits uint8            // 1B: saturated lookup count; builds index lazily on 2nd lookup
+	transSmall [4]shapeTrans    // 64B: inline small transition cache (weak edges)
 }
 
 const (
@@ -375,7 +374,7 @@ func (sr *shapeRegistry) poisonProxyProto(a *arena.Arena, protoRef arena.ObjRef)
 	sr.proxyShapes = sr.proxyShapes[:kept]
 }
 
-func (sr *shapeRegistry) allocShape(s *State, parentRef, metaRef arena.ObjRef, proxyFlags uint8, keyVal Value, slot, length int16) (*Shape, error) {
+func (sr *shapeRegistry) allocShape(s *State, parentRef, metaRef arena.ObjRef, proxyFlags uint8, keyVal Value, slot, length int8) (*Shape, error) {
 	ref, err := s.collector.Alloc(int(unsafe.Sizeof(Shape{})), gcKindShape)
 	if err != nil {
 		return nil, err
@@ -576,11 +575,11 @@ func (sr *shapeRegistry) WithMeta(s *State, shRef, metaRef arena.ObjRef, metaPro
 type icKind uint8
 
 const (
-	icEmpty icKind = iota
-	icOwnSlot      // receiver.shape.id == shapeID => receiver.slots[slot]
-	icProtoVal     // receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => ic.val
-	icAddSlot      // SETFIELD transition: receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => targetShapeRef
-	icEnvSlot      // GETTABUP on dict table: holderRef == t.self && holder.hash.dictGen == epoch => holder.nodes[slot].val
+	icEmpty    icKind = iota
+	icOwnSlot         // receiver.shape.id == shapeID => receiver.slots[slot]
+	icProtoVal        // receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => ic.val
+	icAddSlot         // SETFIELD transition: receiver.shape.id == shapeID && (noMeta || s.protoEpoch == epoch) => targetShapeRef
+	icEnvSlot         // GETTABUP on dict table: holderRef == t.self && holder.hash.dictGen == epoch => holder.nodes[slot].val
 )
 
 // polyEntry is a 40-byte noscan slot in a lazily-allocated 4-way polymorphic IC in State.arena.
@@ -625,8 +624,8 @@ const (
 )
 
 func (ic *ICEntry) getTabUpFast(a *arena.Arena, t *Table) (Value, bool) {
-	if ic.kind == icEnvSlot && ic.holderRef == t.self && t.hashRef != arena.NullRef {
-		h := arena.AsSmall[tableHash](a, t.hashRef)
+	if ic.kind == icEnvSlot && ic.holderRef == t.self && t.hasHash() {
+		h := arena.AsSmall[tableHash](a, t.storageRef)
 		if ic.epoch == h.dictGen && h.nodesRef != arena.NullRef {
 			v := (*hashNode)(unsafe.Add(a.PtrFast(h.nodesRef), uintptr(ic.slot)*unsafe.Sizeof(hashNode{}))).val
 			if !v.IsNil() || ic.noMeta {
@@ -645,8 +644,8 @@ func (ic *ICEntry) getTabUpFast(a *arena.Arena, t *Table) (Value, bool) {
 }
 
 func (ic *ICEntry) setTabUpFast(s *State, t *Table, val Value) bool {
-	if ic.kind == icEnvSlot && ic.holderRef == t.self && !t.isProto() && !val.IsNil() && t.hashRef != arena.NullRef {
-		h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	if ic.kind == icEnvSlot && ic.holderRef == t.self && !t.isProto() && !val.IsNil() && t.hasHash() {
+		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 		if ic.epoch == h.dictGen && h.nodesRef != arena.NullRef {
 			nd := (*hashNode)(unsafe.Add(s.arena.PtrFast(h.nodesRef), uintptr(ic.slot)*unsafe.Sizeof(hashNode{})))
 			if !nd.val.IsNil() {

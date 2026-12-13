@@ -87,15 +87,15 @@ func staticNativeValue(idx uint32) Value {
 // Its Go host payload is bridged via dataRef in State.goRefs and released automatically
 // when Lua's Arena GC sweeps the userdata.
 type Userdata struct {
-	hdr       arena.GCHeader // 8B: Kind=gcKindUserdata
-	dataRef   arena.GoHandle // 8B: GoRefs handle for Go `any` payload (NullGoHandle if nil)
-	self      arena.ObjRef   // 4B: own ObjRef inside State.arena
-	metaRef   arena.ObjRef   // 4B: metatable Table ObjRef (NullRef if nil)
-	uvalsRef  arena.ObjRef   // 4B: raw Arena []Value for Lua user values (NullRef if nUValues==0)
-	gcRefsRef arena.ObjRef   // 4B: raw Arena []Value for internal GC-traced refs (NullRef if nGCRefs==0)
-	nUValues  uint32         // 4B
-	nGCRefs   uint32         // 4B
-	_         uint64         // 8B pad -> 48B exact
+	hdr       arena.WorkHeader // 12B: Kind=gcKindUserdata
+	self      arena.ObjRef     // 4B: own ObjRef inside State.arena
+	dataRef   arena.GoHandle   // 8B: GoRefs handle for Go `any` payload (NullGoHandle if nil)
+	metaRef   arena.ObjRef     // 4B: metatable Table ObjRef (NullRef if nil)
+	uvalsRef  arena.ObjRef     // 4B: raw Arena []Value for Lua user values (NullRef if nUValues==0)
+	gcRefsRef arena.ObjRef     // 4B: raw Arena []Value for internal GC-traced refs (NullRef if nGCRefs==0)
+	nUValues  uint32           // 4B
+	nGCRefs   uint32           // 4B
+	_         uint32
 }
 
 const (
@@ -111,14 +111,13 @@ const (
 // The Go *NativeFunc callback descriptor is bridged via goRef in State.goRefs and released
 // when Lua's Arena GC sweeps this ArenaNative.
 type ArenaNative struct {
-	hdr         arena.GCHeader // 8B: Kind=gcKindNative, Flags=natFlag*
-	goRef       arena.GoHandle // 8B: GoRefs handle for *NativeFunc
-	self        arena.ObjRef   // 4B: own ObjRef inside State.arena
-	upvalsRef   arena.ObjRef   // 4B: raw Arena []Value of captured C upvalues
-	upvalIDsRef arena.ObjRef   // 4B: raw Arena []uint64 of lazy debug.upvalueid tokens
-	nUpvals     uint16         // 2B: actual captured upvals length
-	numUpvals   uint8          // 1B: logical C closure upvalue count
-	intrinsic   uint8          // 1B: cached Intrinsic ID
+	hdr         arena.WorkHeader // 12B: Kind=gcKindNative, Flags=natFlag*
+	upvalsRef   arena.ObjRef     // 4B: raw Arena []Value of captured C upvalues
+	goRef       arena.GoHandle   // 8B: GoRefs handle for *NativeFunc
+	upvalIDsRef arena.ObjRef     // 4B: raw Arena []uint64 of lazy debug.upvalueid tokens
+	nUpvals     uint16           // 2B: actual captured upvals length
+	numUpvals   uint8            // 1B: logical C closure upvalue count
+	_           uint8
 }
 
 const (
@@ -180,13 +179,6 @@ func ClosureValue(c *Closure) Value {
 		return NilValue()
 	}
 	return Value{bits: uint64(c.self), tag: tagClosure}
-}
-
-func ArenaNativeValue(an *ArenaNative) Value {
-	if an == nil {
-		return NilValue()
-	}
-	return Value{bits: uint64(an.self), tag: tagNative}
 }
 
 func ThreadValue(th *Thread) Value {
@@ -355,42 +347,29 @@ func (v Value) ToInt() (int64, bool) {
 	return 0, false
 }
 
-// CoerceFloat converts an int, float, or numeric string Value to float64 (matching lua_tonumberx).
-func (s *State) CoerceFloat(v Value) (float64, bool) {
-	if v.IsFloat() {
-		return v.Float(), true
+// coerceNumber keeps failed conversions intact for Lua's type-specific errors.
+func (s *State) coerceNumber(v Value) Value {
+	if !v.IsString() {
+		return v
 	}
-	if v.IsInt() {
-		return float64(v.Int()), true
+	iv, fv, isInt, ok := luastdlib.StrToNum(s.asString(v).Str())
+	if !ok {
+		return v
 	}
-	if v.IsString() {
-		if i, f, isInt, ok := luastdlib.StrToNum(s.asString(v).Str()); ok {
-			if isInt {
-				return float64(i), true
-			}
-			return f, true
-		}
+	if isInt {
+		return IntValue(iv)
 	}
-	return 0, false
+	return FloatValue(fv)
 }
 
-// CoerceInt converts an int, exact-integer float, or numeric string Value to int64 (matching lua_tointegerx).
+// CoerceFloat converts a number or numeric string to a float.
+func (s *State) CoerceFloat(v Value) (float64, bool) {
+	return s.coerceNumber(v).ToFloat()
+}
+
+// CoerceInt converts a number or numeric string to an exact integer.
 func (s *State) CoerceInt(v Value) (int64, bool) {
-	if v.IsInt() {
-		return v.Int(), true
-	}
-	if v.IsFloat() {
-		return FloatToIntExact(v.Float())
-	}
-	if v.IsString() {
-		if i, f, isInt, ok := luastdlib.StrToNum(s.asString(v).Str()); ok {
-			if isInt {
-				return i, true
-			}
-			return FloatToIntExact(f)
-		}
-	}
-	return 0, false
+	return s.coerceNumber(v).ToInt()
 }
 
 var valTypeTags = [16]int{

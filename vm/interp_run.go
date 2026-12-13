@@ -48,7 +48,7 @@ reloadFrame:
 		if done {
 			return nil
 		}
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if (th.hookMask != 0 && !th.inHook) || s.intrFlag != nil {
 			return s.runHooked(th, entryDepth)
 		}
 		ev.frames = th.framesSlice(s.arena)
@@ -991,7 +991,7 @@ reloadFrame:
 		}
 
 	slowContinue:
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if (th.hookMask != 0 && !th.inHook) || s.intrFlag != nil {
 			th.framesSlice(s.arena)[ev.ci].pc = pc
 			return s.runHooked(th, entryDepth)
 		}
@@ -1001,7 +1001,7 @@ reloadFrame:
 		continue
 
 	slowReload:
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if (th.hookMask != 0 && !th.inHook) || s.intrFlag != nil {
 			return s.runHooked(th, entryDepth)
 		}
 		goto reloadFrame
@@ -1072,12 +1072,6 @@ func execIntrinsic1(s *State, intr uint8, regs *[256]Value, a uint8, nargs int) 
 		if nargs >= 2 && arg0.IsTable() {
 			t := s.asTable(arg0)
 			k := regs[a+2]
-			if t.hasHash() && k.IsString() {
-				ls := s.asString(k)
-				if !ls.IsShort() && int(ls.Len) > strHashCancelChunk && ls.Hash == 0 {
-					return false
-				}
-			}
 			regs[a] = t.RawGet(s, k)
 			return true
 		}

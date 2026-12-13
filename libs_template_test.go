@@ -1,7 +1,6 @@
 package moelua
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -525,7 +524,7 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 			defer wg.Done()
 			for i := range statesPerG {
 				var opts []Option
-				opts = append(opts, WithMemoryLimit(4<<20), WithInstructionLimit(200_000))
+				opts = append(opts, WithMemoryLimit(4<<20))
 				if (gid+i)%2 == 1 {
 					opts = append(opts, WithJIT())
 				}
@@ -587,15 +586,6 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 	if got := finalized.Load(); got != goroutines*statesPerG {
 		t.Fatalf("worker_guard __gc finalized %d times, want %d", got, goroutines*statesPerG)
 	}
-
-	// Per-State cancellation & instruction limits work cleanly on cloned States.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	sCancel := tmpl.NewState(WithContext(ctx))
-	defer sCancel.Close()
-	if _, err := sCancel.DoString(`for i = 1, 1e6 do end`); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled on cloned State, got %v", err)
-	}
 }
 
 func TestNewTemplateErrorPaths(t *testing.T) {
@@ -645,16 +635,6 @@ func TestNewTemplateErrorPaths(t *testing.T) {
 		}, WithLibs(LibBase|LibDebug))
 		if err == nil || !strings.Contains(err.Error(), "hook") {
 			t.Fatalf("expected active hook error, got %v", err)
-		}
-	})
-
-	t.Run("SetupInstructionLimit", func(t *testing.T) {
-		_, err := NewTemplate(func(s *State) error {
-			_, err := s.DoString(`while true do end`)
-			return err
-		}, WithLibs(LibSafe), WithInstructionLimit(500))
-		if !errors.Is(err, ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit, got %v", err)
 		}
 	})
 }
@@ -1060,15 +1040,6 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 		close(errCh)
 		for err := range errCh {
 			t.Fatal(err)
-		}
-
-		// Verify cloned gmatch iterator also honors per-clone context cancellation.
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		sc := tmpl.NewState(WithContext(ctx))
-		defer sc.Close()
-		if _, err := sc.DoString(`return iter()`); !errors.Is(err, context.Canceled) {
-			t.Fatalf("cloned gmatch iterator expected context.Canceled, got %v", err)
 		}
 	})
 

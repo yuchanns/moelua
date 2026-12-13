@@ -3,7 +3,6 @@ package arena
 import (
 	"math"
 	"math/bits"
-	"slices"
 )
 
 // GCState identifies the current phase of the incremental Lua 5.5.1 GC state machine
@@ -35,10 +34,10 @@ const (
 type WeakKind uint8
 
 const (
-	WeakNone WeakKind = iota
-	WeakKeys          // ephemeron ('k')
-	WeakValues        // weak values ('v')
-	WeakAll           // weak keys and values ('kv')
+	WeakNone   WeakKind = iota
+	WeakKeys            // ephemeron ('k')
+	WeakValues          // weak values ('v')
+	WeakAll             // weak keys and values ('kv')
 )
 
 // Lua 5.5.1 GC parameter indices (matching LUA_GCP*).
@@ -121,9 +120,8 @@ type Callbacks struct {
 	// (e.g. active thread, registry, global type metatables).
 	MarkAtomicRoots func(c *Collector)
 
-	// AfterGrayAgain optionally runs during atomic() right after grayAgain propagation
-	// and before ephemeron convergence / weak clearing (e.g. lgc.c:remarkupvals).
-	AfterGrayAgain func(c *Collector)
+	// RemarkUpvalues re-marks captured values before traversing grayAgain.
+	RemarkUpvalues func(c *Collector)
 
 	// PreSweep optionally runs at the end of atomic() right after resurrection & weak-table
 	// clearing and right before flipping currentWhite and sweeping. At this point every
@@ -174,9 +172,6 @@ type Callbacks struct {
 	// CheckSizes optionally shrinks internal tables (e.g. string intern table) at GCSswpend
 	// when not in emergency mode.
 	CheckSizes func(c *Collector)
-
-	// CancelCheck optionally polls cooperative execution controls during long GC work.
-	CancelCheck func() error
 }
 
 // Collector implements PUC-Rio Lua 5.5.1's per-State incremental tri-color mark-sweep
@@ -214,13 +209,9 @@ type Collector struct {
 	sweepList uint8
 	sweepPrev ObjRef
 
-	// Noscan []ObjRef gray and weak worklists (ptrdata == 0 -> invisible to Go GC).
-	gray           []ObjRef
-	grayAgain      []ObjRef
-	weak           []ObjRef
-	allWeak        []ObjRef
-	ephemeron      []ObjRef
-	ephemeronClear []ObjRef
+	// Intrusive work lists, linked through WorkHeader.link.
+	gray, grayAgain          ObjRef
+	weak, allWeak, ephemeron ObjRef
 
 	// Pacing and generational promotion accounting (exact lgc.c semantics).
 	gcMarked     int64
@@ -232,7 +223,6 @@ type Collector struct {
 	// Diagnostic counters for tests and observability.
 	minorCycles uint64
 	majorCycles uint64
-	cancelErr   error
 }
 
 // NewCollector creates a Lua 5.5.1 Collector managing GC objects inside a.
@@ -324,7 +314,6 @@ func (c *Collector) RestoreSnapshot(snap CollectorSnapshot) {
 	c.inFinalizer = false
 	c.closing = false
 	c.freedAll = false
-	c.cancelErr = nil
 	c.survival, c.old1, c.reallyold, c.firstold1 = NullRef, NullRef, NullRef, NullRef
 	c.finobjsur, c.finobjold1, c.finobjrold = NullRef, NullRef, NullRef
 	c.sweepList = sweepListNone
@@ -337,7 +326,7 @@ func (c *Collector) RestoreSnapshot(snap CollectorSnapshot) {
 
 // IsWhite reports whether ref is currently white (unmarked / dead during atomic weak clearing & PreSweep).
 func (c *Collector) IsWhite(ref ObjRef) bool {
-	return ref != NullRef && c.arena.Header(ref).IsWhite()
+	return ref != NullRef && AsFast[GCHeader](c.arena, ref).IsWhite()
 }
 
 // MinorCycles returns the total number of generational minor collections completed.
@@ -348,25 +337,6 @@ func (c *Collector) MajorCycles() uint64 { return c.majorCycles }
 
 // MarkedBytes returns bytes marked in the last/current cycle (or added old bytes in minor mode).
 func (c *Collector) MarkedBytes() int64 { return c.gcMarked }
-
-// CancelErr returns and clears any cooperative cancellation error observed during GC.
-func (c *Collector) CancelErr() error {
-	err := c.cancelErr
-	c.cancelErr = nil
-	return err
-}
-
-// SetCancelErr records a cooperative cancellation error observed inside a VM GC callback.
-func (c *Collector) SetCancelErr(err error) {
-	if err != nil && c.cancelErr == nil {
-		c.cancelErr = err
-	}
-}
-
-// HasCancelErr reports whether a cooperative cancellation error has been recorded in this cycle.
-func (c *Collector) HasCancelErr() bool {
-	return c.cancelErr != nil
-}
 
 // SetParam updates GC parameter idx to val (or returns its current decoded value if val == math.MaxUint64).
 // Returns the previous decoded value (matching Lua 5.5 collectgarbage("param", name, val)).
@@ -411,6 +381,7 @@ func (c *Collector) isSweepPhase() bool {
 
 // Alloc allocates a zeroed GC-managed object of at least size bytes in the Arena,
 // initializes its GCHeader with currentWhite and AgeNew, links it onto allgc, and records debt.
+// Objects not handled by MarkLeaf must start with WorkHeader.
 func (c *Collector) Alloc(size int, kind uint8) (ObjRef, error) {
 	ref, err := c.arena.AllocGC(size, kind, c.currentWhite)
 	if err != nil {
@@ -437,16 +408,23 @@ func (c *Collector) Fix(ref ObjRef) {
 	c.fixedgc = ref
 }
 
-// MarkObject marks ref if it is currently white, either via MarkLeaf or by painting it gray
-// and pushing it onto the gray stack (matching markobject / reallymarkobject).
-func (c *Collector) MarkObject(ref ObjRef) {
-	if ref == NullRef {
-		return
-	}
-	if !c.arena.Header(ref).IsWhite() {
-		return
+// MarkObject reports whether it marked a previously white object.
+func (c *Collector) MarkObject(ref ObjRef) bool {
+	if !c.IsWhite(ref) {
+		return false
 	}
 	c.reallyMarkObject(ref)
+	return true
+}
+
+func (c *Collector) work(ref ObjRef) *WorkHeader {
+	return AsFast[WorkHeader](c.arena, ref)
+}
+
+func (c *Collector) link(ref ObjRef, head *ObjRef) {
+	obj := c.work(ref)
+	obj.SetGray()
+	obj.link, *head = *head, ref
 }
 
 func (c *Collector) reallyMarkObject(ref ObjRef) {
@@ -465,30 +443,20 @@ func (c *Collector) reallyMarkObject(ref ObjRef) {
 		}
 		return
 	}
-	if c.cb.IsOpenUpval != nil && c.cb.IsOpenUpval(ref) {
-		hdr.SetGray()
-		return
-	}
-	hdr.SetGray()
-	c.gray = append(c.gray, ref)
+	c.link(ref, &c.gray)
 }
 
-// GenLink maintains generational grayAgain linkage for touched old objects
-// after traversal (matching lgc.c:genlink).
-func (c *Collector) GenLink(ref ObjRef) {
-	if ref == NullRef {
+// A weak table or thread may have already linked itself during traversal.
+// Only objects still black need generational processing.
+func (c *Collector) finishTraversal(ref ObjRef, obj *WorkHeader) {
+	if !obj.IsBlack() {
 		return
 	}
-	hdr := c.arena.Header(ref)
-	if !hdr.IsBlack() {
-		return
-	}
-	switch hdr.Age() {
+	switch obj.Age() {
 	case AgeTouched1:
-		hdr.SetGray()
-		c.grayAgain = append(c.grayAgain, ref)
+		c.link(ref, &c.grayAgain)
 	case AgeTouched2:
-		hdr.SetAge(AgeOld)
+		obj.SetAge(AgeOld)
 	}
 }
 
@@ -502,8 +470,7 @@ func (c *Collector) MarkGrayAgain(ref ObjRef) {
 	if hdr.IsGray() {
 		return
 	}
-	hdr.SetGray()
-	c.grayAgain = append(c.grayAgain, ref)
+	c.link(ref, &c.grayAgain)
 }
 
 // MarkWeakValues links a weak-value table to the appropriate list after traversing its keys
@@ -515,10 +482,7 @@ func (c *Collector) MarkWeakValues(ref ObjRef, hasClears bool) {
 	if c.state == GCSPropagate {
 		c.MarkGrayAgain(ref)
 	} else if hasClears {
-		c.arena.Header(ref).SetGray()
-		c.weak = append(c.weak, ref)
-	} else {
-		c.GenLink(ref)
+		c.link(ref, &c.weak)
 	}
 }
 
@@ -531,13 +495,9 @@ func (c *Collector) MarkEphemeron(ref ObjRef, hasWW, hasClears bool) {
 	if c.state == GCSPropagate {
 		c.MarkGrayAgain(ref)
 	} else if hasWW {
-		c.arena.Header(ref).SetGray()
-		c.ephemeron = append(c.ephemeron, ref)
+		c.link(ref, &c.ephemeron)
 	} else if hasClears {
-		c.arena.Header(ref).SetGray()
-		c.ephemeronClear = append(c.ephemeronClear, ref)
-	} else {
-		c.GenLink(ref)
+		c.link(ref, &c.allWeak)
 	}
 }
 
@@ -549,29 +509,25 @@ func (c *Collector) MarkAllWeak(ref ObjRef) {
 	if c.state == GCSPropagate {
 		c.MarkGrayAgain(ref)
 	} else {
-		c.arena.Header(ref).SetGray()
-		c.allWeak = append(c.allWeak, ref)
+		c.link(ref, &c.allWeak)
 	}
 }
 
-// Barrier implements the forward write barrier (matching luaC_barrier_):
-// call whenever parent (black) is updated to reference child (white).
-func (c *Collector) Barrier(parent, child ObjRef) {
-	if parent == NullRef || child == NullRef {
-		return
-	}
-	ph := c.arena.Header(parent)
-	ch := c.arena.Header(child)
-	if !ph.IsBlack() || !ch.IsWhite() {
+// Barrier preserves the marking and generational invariants when a black
+// parent acquires a live child (lgc.c:luaC_barrier_). Callers already hold
+// the parent header and must check its color before calling.
+func (c *Collector) Barrier(parent *GCHeader, child ObjRef) {
+	ch := AsFast[GCHeader](c.arena, child)
+	if !ch.IsWhite() {
 		return
 	}
 	if c.keepInvariant() {
-		c.MarkObject(child)
-		if ph.IsOld() {
+		c.reallyMarkObject(child)
+		if parent.IsOld() {
 			ch.SetAge(AgeOld0)
 		}
 	} else if c.mode != ModeGenMinor {
-		ph.SetWhite(c.currentWhite)
+		parent.SetWhite(c.currentWhite)
 	}
 }
 
@@ -589,8 +545,7 @@ func (c *Collector) BarrierBack(tbl ObjRef) {
 		// Already present in grayAgain; paint gray to mark touched in this cycle.
 		hdr.SetGray()
 	} else {
-		hdr.SetGray()
-		c.grayAgain = append(c.grayAgain, tbl)
+		c.link(tbl, &c.grayAgain)
 	}
 	if hdr.IsOld() {
 		hdr.SetAge(AgeTouched1)
@@ -666,12 +621,8 @@ func (c *Collector) freeObj(ref ObjRef) {
 }
 
 func (c *Collector) clearGrayLists() {
-	c.gray = c.gray[:0]
-	c.grayAgain = c.grayAgain[:0]
-	c.weak = c.weak[:0]
-	c.allWeak = c.allWeak[:0]
-	c.ephemeron = c.ephemeron[:0]
-	c.ephemeronClear = c.ephemeronClear[:0]
+	c.gray, c.grayAgain = NullRef, NullRef
+	c.weak, c.allWeak, c.ephemeron = NullRef, NullRef, NullRef
 }
 
 func (c *Collector) restartCollection() {
@@ -684,13 +635,9 @@ func (c *Collector) restartCollection() {
 }
 
 func (c *Collector) propagateOne() int64 {
-	n := len(c.gray)
-	if n == 0 {
-		return 0
-	}
-	ref := c.gray[n-1]
-	c.gray = c.gray[:n-1]
-	hdr := c.arena.Header(ref)
+	ref := c.gray
+	hdr := c.work(ref)
+	c.gray = hdr.link
 	hdr.SetBlack()
 	var work int64 = 1
 	if c.cb.Traverse != nil {
@@ -698,60 +645,36 @@ func (c *Collector) propagateOne() int64 {
 			work = w
 		}
 	}
-	if c.cancelErr != nil {
-		// Traverse was interrupted before visiting all outgoing references;
-		// requeue ref as gray so resuming GC completes its traversal.
-		hdr.SetGray()
-		c.gray = append(c.gray, ref)
-		return work
-	}
-	if hdr.IsBlack() {
-		c.GenLink(ref)
-	}
+	c.finishTraversal(ref, hdr)
 	return work
 }
 
 func (c *Collector) propagateAll() {
-	for len(c.gray) > 0 && c.cancelErr == nil {
+	for c.gray != NullRef {
 		c.propagateOne()
 	}
 }
 
 func (c *Collector) convergeEphemerons() {
-	dir := 0
-	for {
-		if len(c.ephemeron) == 0 || c.cancelErr != nil {
-			return
-		}
-		list := make([]ObjRef, len(c.ephemeron))
-		copy(list, c.ephemeron)
-		c.ephemeron = c.ephemeron[:0]
+	for dir := 0; c.ephemeron != NullRef; dir ^= 1 {
+		list := c.ephemeron
+		c.ephemeron = NullRef
 		changed := false
-		for i, ref := range list {
-			if c.cancelErr != nil {
-				c.ephemeron = append(c.ephemeron, list[i:]...)
-				return
-			}
-			hdr := c.arena.Header(ref)
-			hdr.SetBlack()
-			if c.cb.TraverseEphemeron != nil {
-				if c.cb.TraverseEphemeron(c, ref, dir) {
-					c.propagateAll()
-					changed = true
-				}
-			}
-			if c.cancelErr != nil {
-				if !slices.Contains(c.ephemeron, ref) {
-					c.ephemeron = append(c.ephemeron, ref)
-				}
-				c.ephemeron = append(c.ephemeron, list[i+1:]...)
-				return
+		for list != NullRef {
+			ref := list
+			obj := c.work(ref)
+			list = obj.link
+			obj.SetBlack()
+			marked := c.cb.TraverseEphemeron(c, ref, dir)
+			c.finishTraversal(ref, obj)
+			if marked {
+				changed = true
+				c.propagateAll()
 			}
 		}
 		if !changed {
 			return
 		}
-		dir ^= 1
 	}
 }
 
@@ -767,15 +690,7 @@ func (c *Collector) separateToBeFnz(all bool) {
 	}
 	var prev ObjRef
 	cur := c.finobj
-	steps := 0
 	for cur != limit && cur != NullRef {
-		if !all && c.cb.CancelCheck != nil && (steps&2047) == 2047 {
-			if err := c.cb.CancelCheck(); err != nil {
-				c.cancelErr = err
-				break
-			}
-		}
-		steps++
 		hdr := c.arena.Header(cur)
 		next := hdr.Next
 		if !all && !hdr.IsWhite() {
@@ -814,33 +729,18 @@ func (c *Collector) markBeingFnz() {
 	}
 }
 
-func (c *Collector) abortAtomic(savedGrayAgain []ObjRef) {
-	requeue := func(list []ObjRef) {
-		for _, ref := range list {
-			c.arena.Header(ref).SetGray()
-			if !slices.Contains(c.grayAgain, ref) {
-				c.grayAgain = append(c.grayAgain, ref)
-			}
-		}
+func (c *Collector) clearWeak(head, stop ObjRef, clearTable func(*Collector, ObjRef)) {
+	if clearTable == nil {
+		return
 	}
-	requeue(savedGrayAgain)
-	requeue(c.weak)
-	requeue(c.ephemeron)
-	requeue(c.ephemeronClear)
-	requeue(c.allWeak)
-	c.weak = c.weak[:0]
-	c.ephemeron = c.ephemeron[:0]
-	c.ephemeronClear = c.ephemeronClear[:0]
-	c.allWeak = c.allWeak[:0]
-	c.state = GCSPropagate
+	for ref := head; ref != stop; ref = c.work(ref).link {
+		clearTable(c, ref)
+	}
 }
 
 func (c *Collector) atomic() {
-	// Save grayAgain before re-marking roots.
-	savedGrayAgain := make([]ObjRef, len(c.grayAgain))
-	copy(savedGrayAgain, c.grayAgain)
-	c.grayAgain = c.grayAgain[:0]
-
+	pending := c.grayAgain
+	c.grayAgain = NullRef
 	c.state = GCSAtomic
 	if c.cb.MarkAtomicRoots != nil {
 		c.cb.MarkAtomicRoots(c)
@@ -848,125 +748,30 @@ func (c *Collector) atomic() {
 		c.cb.MarkRoots(c)
 	}
 	c.propagateAll()
-	if c.cancelErr != nil {
-		c.abortAtomic(savedGrayAgain)
-		return
-	}
-
-	// Re-traverse grayAgain objects (tables hit by BarrierBack, active threads, etc.).
-	c.gray = append(c.gray, savedGrayAgain...)
-	c.propagateAll()
-
-	if c.cancelErr != nil {
-		c.abortAtomic(savedGrayAgain)
-		return
-	}
-
-	if c.cb.AfterGrayAgain != nil {
-		c.cb.AfterGrayAgain(c)
+	if c.cb.RemarkUpvalues != nil {
+		c.cb.RemarkUpvalues(c)
 		c.propagateAll()
 	}
-	if c.cancelErr != nil {
-		c.abortAtomic(savedGrayAgain)
-		return
-	}
 
-	// 1. Converge ephemeron tables before clearing weak values.
+	c.gray = pending
+	c.propagateAll()
 	c.convergeEphemerons()
-	if c.cancelErr != nil {
-		c.abortAtomic(savedGrayAgain)
-		return
-	}
+	c.clearWeak(c.weak, NullRef, c.cb.ClearByValues)
+	c.clearWeak(c.allWeak, NullRef, c.cb.ClearByValues)
 
-	// 2. Clear dead values from weak-v and all-weak tables BEFORE checking finalizers.
-	if c.cb.ClearByValues != nil {
-		for _, ref := range c.weak {
-			c.cb.ClearByValues(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-		for _, ref := range c.allWeak {
-			c.cb.ClearByValues(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-	}
-	origWeakLen := len(c.weak)
-	origAllWeakLen := len(c.allWeak)
-
-	// 3. Separate unreachable objects with __gc into tobefnz (strict LIFO).
+	// Finalizers can resurrect objects and expose additional weak tables.
+	// Save the heads so the second pass stops at the original tables.
+	origWeak, origAll := c.weak, c.allWeak
 	c.separateToBeFnz(false)
-	if c.cancelErr != nil {
-		c.abortAtomic(savedGrayAgain)
-		return
-	}
-
-	// 4. Mark objects pending finalization and propagate resurrection (keeps weak keys alive during __gc!).
 	c.markBeingFnz()
 	c.propagateAll()
-	if c.cancelErr != nil {
-		c.abortAtomic(savedGrayAgain)
-		return
-	}
-
-	// 5. Re-converge ephemerons and clear dead keys from ephemeron & all-weak tables.
 	c.convergeEphemerons()
-	if c.cancelErr != nil {
-		c.abortAtomic(savedGrayAgain)
-		return
-	}
-	if c.cb.ClearByKeys != nil {
-		for _, ref := range c.ephemeron {
-			c.cb.ClearByKeys(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-		for _, ref := range c.ephemeronClear {
-			c.cb.ClearByKeys(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-		for _, ref := range c.allWeak {
-			c.cb.ClearByKeys(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-	}
-
-	// 6. Clear dead values from weak tables newly discovered during resurrection.
-	if c.cb.ClearByValues != nil {
-		for _, ref := range c.weak[origWeakLen:] {
-			c.cb.ClearByValues(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-		for _, ref := range c.allWeak[origAllWeakLen:] {
-			c.cb.ClearByValues(c, ref)
-			if c.cancelErr != nil {
-				c.abortAtomic(savedGrayAgain)
-				return
-			}
-		}
-	}
-
+	c.clearWeak(c.ephemeron, NullRef, c.cb.ClearByKeys)
+	c.clearWeak(c.allWeak, NullRef, c.cb.ClearByKeys)
+	c.clearWeak(c.weak, origWeak, c.cb.ClearByValues)
+	c.clearWeak(c.allWeak, origAll, c.cb.ClearByValues)
 	if c.cb.PreSweep != nil {
 		c.cb.PreSweep(c)
-		if c.cancelErr != nil {
-			c.abortAtomic(savedGrayAgain)
-			return
-		}
 	}
 
 	// Flip current white for the upcoming sweep phase.
@@ -1109,15 +914,6 @@ func (c *Collector) runOneFinalizer() bool {
 
 func (c *Collector) callAllPendingFinalizers() {
 	for c.tobefnz != NullRef && !c.emergency {
-		if c.cancelErr != nil {
-			break
-		}
-		if c.cb.CancelCheck != nil {
-			if err := c.cb.CancelCheck(); err != nil {
-				c.cancelErr = err
-				break
-			}
-		}
 		if !c.runOneFinalizer() {
 			break
 		}
@@ -1160,8 +956,7 @@ func (c *Collector) sweep2Old(head *ObjRef) {
 		}
 		hdr.SetAge(AgeOld)
 		if c.cb.IsThread != nil && c.cb.IsThread(cur) {
-			hdr.SetGray()
-			c.grayAgain = append(c.grayAgain, cur)
+			c.link(cur, &c.grayAgain)
 		} else if c.cb.IsOpenUpval != nil && c.cb.IsOpenUpval(cur) {
 			hdr.SetGray()
 		} else {
@@ -1226,43 +1021,33 @@ func (c *Collector) nextOf(head ObjRef, prev ObjRef) ObjRef {
 	return c.arena.Header(prev).Next
 }
 
-func (c *Collector) correctGrayList(src []ObjRef, dst []ObjRef) []ObjRef {
-	for _, ref := range src {
-		hdr := c.arena.Header(ref)
-		if hdr.IsWhite() {
-			continue
-		}
-		switch {
-		case hdr.Age() == AgeTouched1:
-			hdr.SetBlack()
-			hdr.SetAge(AgeTouched2)
-			dst = append(dst, ref)
-		case c.cb.IsThread != nil && c.cb.IsThread(ref):
-			hdr.SetGray()
-			dst = append(dst, ref)
-		default:
-			if hdr.Age() == AgeTouched2 {
-				hdr.SetAge(AgeOld)
+func (c *Collector) correctGrayLists() {
+	// Stitch the survivors together in Lua's list order. The tail always
+	// points to the link that will receive the next survivor.
+	tail := &c.grayAgain
+	for _, head := range [...]ObjRef{c.grayAgain, c.weak, c.allWeak, c.ephemeron} {
+		for ref := head; ref != NullRef; {
+			obj := c.work(ref)
+			next := obj.link
+			switch {
+			case obj.IsWhite():
+			case obj.Age() == AgeTouched1:
+				obj.SetBlack()
+				obj.SetAge(AgeTouched2)
+				*tail, tail = ref, &obj.link
+			case c.cb.IsThread != nil && c.cb.IsThread(ref):
+				*tail, tail = ref, &obj.link
+			default:
+				if obj.Age() == AgeTouched2 {
+					obj.SetAge(AgeOld)
+				}
+				obj.SetBlack()
 			}
-			hdr.SetBlack()
+			ref = next
 		}
 	}
-	return dst
-}
-
-func (c *Collector) correctGrayLists() {
-	// Compact grayAgain, weak, allWeak, ephemeron, and ephemeronClear into grayAgain.
-	dst := make([]ObjRef, 0, len(c.grayAgain))
-	dst = c.correctGrayList(c.grayAgain, dst)
-	dst = c.correctGrayList(c.weak, dst)
-	dst = c.correctGrayList(c.allWeak, dst)
-	dst = c.correctGrayList(c.ephemeron, dst)
-	dst = c.correctGrayList(c.ephemeronClear, dst)
-	c.grayAgain = dst
-	c.weak = c.weak[:0]
-	c.allWeak = c.allWeak[:0]
-	c.ephemeron = c.ephemeron[:0]
-	c.ephemeronClear = c.ephemeronClear[:0]
+	*tail = NullRef
+	c.weak, c.allWeak, c.ephemeron = NullRef, NullRef, NullRef
 }
 
 func (c *Collector) markOld(from, to ObjRef) {
@@ -1374,9 +1159,6 @@ func (c *Collector) youngCollection() {
 	c.markOld(c.tobefnz, NullRef)
 
 	c.atomic()
-	if c.cancelErr != nil {
-		return
-	}
 
 	// Sweep nursery [allgc..survival) and survival [survival..old1).
 	c.state = GCSSwpAllGC
@@ -1415,7 +1197,7 @@ func (c *Collector) singleStep(fast bool) int64 {
 		c.state = GCSPropagate
 		res = 1
 	case GCSPropagate:
-		if fast || len(c.gray) == 0 {
+		if fast || c.gray == NullRef {
 			c.state = GCSEnterAtomic
 			res = 1
 		} else {
@@ -1423,9 +1205,6 @@ func (c *Collector) singleStep(fast bool) int64 {
 		}
 	case GCSEnterAtomic:
 		c.atomic()
-		if c.cancelErr != nil {
-			return 0
-		}
 		if c.checkMajorMinor() {
 			res = stepRes2Minor
 		} else {
@@ -1449,15 +1228,6 @@ func (c *Collector) singleStep(fast bool) int64 {
 		res = gcSweepMax
 	case GCSCallFin:
 		if c.tobefnz != NullRef && !c.emergency {
-			if c.cancelErr != nil {
-				return 0
-			}
-			if c.cb.CancelCheck != nil {
-				if err := c.cb.CancelCheck(); err != nil {
-					c.cancelErr = err
-					return 0
-				}
-			}
 			c.runOneFinalizer()
 			res = cwuFin
 		} else {
@@ -1469,22 +1239,8 @@ func (c *Collector) singleStep(fast bool) int64 {
 }
 
 func (c *Collector) runUntilState(target GCState, fast bool) {
-	iters := 0
 	for c.state != target {
-		if c.cancelErr != nil {
-			return
-		}
-		if c.cb.CancelCheck != nil && (iters&4095) == 4095 {
-			if err := c.cb.CancelCheck(); err != nil {
-				c.cancelErr = err
-				return
-			}
-		}
 		c.singleStep(fast)
-		if c.cancelErr != nil {
-			return
-		}
-		iters++
 	}
 }
 
@@ -1492,12 +1248,8 @@ func (c *Collector) incStep(stepSize int64) bool {
 	work2Do := ApplyGCParam(c.params[ParamStepMul], stepSize/8)
 	fast := work2Do == 0
 	finishedCycle := false
-	iters := 0
 	for {
 		stres := c.singleStep(fast)
-		if c.cancelErr != nil {
-			break
-		}
 		if stres == stepRes2Minor {
 			return true
 		}
@@ -1514,13 +1266,6 @@ func (c *Collector) incStep(stepSize int64) bool {
 		if !fast && work2Do <= 0 {
 			break
 		}
-		iters++
-		if c.cb.CancelCheck != nil && (iters&1023) == 1023 {
-			if err := c.cb.CancelCheck(); err != nil {
-				c.cancelErr = err
-				break
-			}
-		}
 	}
 	if c.state == GCSPause {
 		c.setPause()
@@ -1532,17 +1277,8 @@ func (c *Collector) incStep(stepSize int64) bool {
 
 func (c *Collector) enterGen() {
 	c.runUntilState(GCSPause, true)
-	if c.cancelErr != nil {
-		return
-	}
 	c.runUntilState(GCSPropagate, true)
-	if c.cancelErr != nil {
-		return
-	}
 	c.atomic()
-	if c.cancelErr != nil {
-		return
-	}
 	c.atomic2Gen()
 	c.setMinorDebt()
 }
@@ -1553,7 +1289,6 @@ func (c *Collector) SetMode(newMode GCMode) {
 		return
 	}
 	c.inGC = true
-	c.cancelErr = nil
 	defer func() { c.inGC = false }()
 	c.setModeLocked(newMode)
 }
@@ -1585,7 +1320,6 @@ func (c *Collector) Step() {
 		return
 	}
 	c.inGC = true
-	c.cancelErr = nil
 	defer func() { c.inGC = false }()
 	switch c.mode {
 	case ModeIncremental, ModeGenMajor:
@@ -1610,7 +1344,6 @@ func (c *Collector) StepBytes(stepBytes int64) bool {
 		return false
 	}
 	c.inGC = true
-	c.cancelErr = nil
 	defer func() { c.inGC = false }()
 	if stepBytes <= 0 {
 		if c.debt < c.debtThresh {
@@ -1632,15 +1365,9 @@ func (c *Collector) StepBytes(stepBytes int64) bool {
 		c.incStep(stepSize)
 	case ModeGenMinor:
 		c.youngCollection()
-		if c.cancelErr != nil {
-			return false
-		}
 		if c.mode == ModeGenMinor {
 			c.setMinorDebt()
 		}
-	}
-	if c.cancelErr != nil {
-		return false
 	}
 	return c.state == GCSPause
 }
@@ -1654,7 +1381,6 @@ func (c *Collector) Full(emergency bool) {
 		return
 	}
 	c.inGC = true
-	c.cancelErr = nil
 	prevEmergency := c.emergency
 	c.emergency = emergency
 	defer func() {
@@ -1681,17 +1407,8 @@ func (c *Collector) fullInc() {
 		c.enterSweep()
 	}
 	c.runUntilState(GCSPause, true)
-	if c.cancelErr != nil {
-		return
-	}
 	c.runUntilState(GCSCallFin, true)
-	if c.cancelErr != nil {
-		return
-	}
 	c.runUntilState(GCSPause, true)
-	if c.cancelErr != nil {
-		return
-	}
 	c.setPause()
 }
 
@@ -1707,8 +1424,6 @@ func (c *Collector) FreeAll() {
 			c.callAllPendingFinalizers()
 			return
 		}
-	} else if !wasInFin {
-		c.cancelErr = nil
 	}
 	c.closing = true
 	c.inGC = true

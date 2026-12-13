@@ -3,7 +3,6 @@ package vm
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -186,27 +185,15 @@ func (lf *luaFile) closeFile() error {
 	return err
 }
 
-func (s *State) emitWarning(msg string) {
+func (s *State) emitWarning(parts ...string) {
 	if !s.warnOn || s.errOut == nil {
 		return
 	}
-	_, _ = fmt.Fprintf(s.errOut, "Lua warning: %s\n", msg)
-}
-
-func (s *State) emitWarningParts(parts ...string) error {
-	if !s.warnOn || s.errOut == nil {
-		return nil
-	}
-	cancelFn := s.nativeCancelFunc()
-	work := 0
 	_, _ = io.WriteString(s.errOut, "Lua warning: ")
 	for _, p := range parts {
-		if err := writeIOStringWithCancel(s.errOut, p, cancelFn, &work); err != nil {
-			return err
-		}
+		_, _ = io.WriteString(s.errOut, p)
 	}
 	_, _ = io.WriteString(s.errOut, "\n")
-	return nil
 }
 
 func nativeWarn(s *State, args []Value) ([]Value, error) {
@@ -239,8 +226,6 @@ func nativeWarn(s *State, args []Value) ([]Value, error) {
 	}
 	// Stream arguments directly to s.errOut without allocating a concatenated buffer
 	// (matches Lua 5.5 lbaselib.c:luaB_warn).
-	cancelFn := s.nativeCancelFunc()
-	work := 0
 	_, _ = io.WriteString(s.errOut, "Lua warning: ")
 	for _, a := range args {
 		var str string
@@ -249,9 +234,7 @@ func nativeWarn(s *State, args []Value) ([]Value, error) {
 		} else {
 			str = s.FormatValue(a)
 		}
-		if err := writeIOStringWithCancel(s.errOut, str, cancelFn, &work); err != nil {
-			return nil, err
-		}
+		_, _ = io.WriteString(s.errOut, str)
 	}
 	_, _ = io.WriteString(s.errOut, "\n")
 	return nil, nil
@@ -310,7 +293,7 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 	res, err := r.s.Call(r.fn)
 	if err != nil {
 		r.eof = true
-		if errors.Is(err, errCoroCloseSelf) || isUncatchableErr(err) {
+		if errors.Is(err, errCoroCloseSelf) {
 			return 0, err
 		}
 		ev := errorToLuaValue(r.s, err)
@@ -338,15 +321,8 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 }
 
 func (s *State) undumpBytes(data []byte) (*bytecode.Proto, error) {
-	cancelFn := s.nativeCancelFunc()
-	if s.memLimit > 0 || cancelFn != nil {
-		var checkMem func(int64) error
-		if s.memLimit > 0 {
-			checkMem = func(n int64) error {
-				return s.checkMem(n)
-			}
-		}
-		return bytecode.UndumpWithControls(data, checkMem, cancelFn)
+	if s.memLimit > 0 {
+		return bytecode.UndumpWithLimit(data, s.checkMem)
 	}
 	return bytecode.Undump(data)
 }
@@ -361,19 +337,15 @@ func (s *State) setChunkEnv(cl *Closure, env Value) error {
 	}
 	cl.upvalsSlice(s.arena)[0] = uv.self
 	if cl.hdr.IsBlack() {
-		s.collector.Barrier(cl.self, uv.self)
+		s.collector.Barrier(&cl.hdr.GCHeader, uv.self)
 	}
 	return nil
 }
 
 func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (Value, error) {
-	cancelFn := s.nativeCancelFunc()
 	isBin := len(src) > 0 && src[0] == 0x1b
 	if isBin {
-		allowBin, cerr := containsByteWithCancel(mode, 'b', cancelFn)
-		if cerr != nil {
-			return NilValue(), cerr
-		}
+		allowBin := strings.IndexByte(mode, 'b') >= 0
 		if !allowBin {
 			return NilValue(), fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode)
 		}
@@ -392,10 +364,7 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 		}
 		return ClosureValue(cl), nil
 	}
-	allowText, cerr := containsByteWithCancel(mode, 't', cancelFn)
-	if cerr != nil {
-		return NilValue(), cerr
-	}
+	allowText := strings.IndexByte(mode, 't') >= 0
 	if !allowText {
 		return NilValue(), fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode)
 	}
@@ -405,16 +374,13 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 	var p *bytecode.Proto
 	var err error
 	if s.compilerReaderFn != nil {
-		// Default compiler: preserve string fast path while honoring memLimit, execution controls,
+		// Default compiler: preserve string fast path while honoring memLimit
 		// and exact Lua 5.5 file-header stripping policy (load(str) does NOT strip BOM/#!).
 		opts := []compiler.Option{compiler.SkipFileHeader(stripFileHeader)}
 		if s.memLimit > 0 {
 			opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
 				return s.checkMem(n)
 			}))
-		}
-		if cancelFn != nil {
-			opts = append(opts, compiler.WithCancel(cancelFn))
 		}
 		p, err = compiler.Compile(chunkName, src, opts...)
 	} else {
@@ -438,10 +404,7 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, hasEnv bool) (Value, error) {
 	isBin := len(data) > 0 && data[0] == 0x1b
 	if isBin {
-		allowBin, cerr := containsByteWithCancel(mode, 'b', s.nativeCancelFunc())
-		if cerr != nil {
-			return NilValue(), cerr
-		}
+		allowBin := strings.IndexByte(mode, 'b') >= 0
 		if !allowBin {
 			return NilValue(), fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode)
 		}
@@ -489,15 +452,7 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 			return NilValue(), loadFileReadErr{err: err}
 		}
 		if len(b0) == 1 && b0[0] == '#' {
-			cancelFn := s.nativeCancelFunc()
-			var skipped int64
 			for {
-				skipped++
-				if cancelFn != nil && (skipped&4095) == 0 {
-					if cerr := cancelFn(); cerr != nil {
-						return NilValue(), cerr
-					}
-				}
 				pb, perr := br.Peek(1)
 				if perr != nil {
 					if errors.Is(perr, io.EOF) {
@@ -553,16 +508,12 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 			return nil
 		}
 	}
-	cancelFn := s.nativeCancelFunc()
 	if isBin {
-		allowBin, cerr := containsByteWithCancel(mode, 'b', cancelFn)
-		if cerr != nil {
-			return NilValue(), cerr
-		}
+		allowBin := strings.IndexByte(mode, 'b') >= 0
 		if !allowBin {
 			return NilValue(), fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode)
 		}
-		p, uerr := bytecode.UndumpReaderWithControls(br, checkMem, cancelFn)
+		p, uerr := bytecode.UndumpReaderWithLimit(br, checkMem)
 		if uerr != nil {
 			return NilValue(), uerr
 		}
@@ -579,10 +530,7 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 		}
 		return ClosureValue(cl), nil
 	}
-	allowText, cerr := containsByteWithCancel(mode, 't', cancelFn)
-	if cerr != nil {
-		return NilValue(), cerr
-	}
+	allowText := strings.IndexByte(mode, 't') >= 0
 	if !allowText {
 		return NilValue(), fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode)
 	}
@@ -594,9 +542,6 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 		opts := []compiler.Option{compiler.SkipFileHeader(false)}
 		if checkMem != nil {
 			opts = append(opts, compiler.WithMemoryCheck(checkMem))
-		}
-		if cancelFn != nil {
-			opts = append(opts, compiler.WithCancel(cancelFn))
 		}
 		p, err = s.compilerReaderFn(chunkName, br, opts...)
 		if err != nil {
@@ -630,15 +575,12 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 func (s *State) readBoundedStream(r io.Reader) ([]byte, error) {
 	var buf bytes.Buffer
 	var readBytes int64
-	var reads int64
 	defer func() {
 		s.tempBytes -= readBytes
 	}()
-	cancelFn := s.nativeCancelFunc()
 	var tmp [4096]byte
 	for {
 		n, err := r.Read(tmp[:])
-		reads++
 		if n > 0 {
 			if merr := s.checkMem(int64(n)); merr != nil {
 				return nil, merr
@@ -646,19 +588,9 @@ func (s *State) readBoundedStream(r io.Reader) ([]byte, error) {
 			if int64(n) > int64(maxLuaStringLen)-readBytes {
 				return nil, s.memError()
 			}
-			prevStride := readBytes / 4096
 			buf.Write(tmp[:n])
 			readBytes += int64(n)
 			s.tempBytes += int64(n)
-			if cancelFn != nil && (readBytes/4096 > prevStride || (reads&63) == 0) {
-				if cerr := cancelFn(); cerr != nil {
-					return nil, cerr
-				}
-			}
-		} else if cancelFn != nil && (reads&63) == 0 {
-			if cerr := cancelFn(); cerr != nil {
-				return nil, cerr
-			}
 		}
 		if errors.Is(err, io.EOF) {
 			return buf.Bytes(), nil
@@ -702,10 +634,7 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 		}
 		mode = s.FormatValue(args[2])
 		// Lua 5.5 rejects fixed-buffer mode 'B' from Lua scripts (lbaselib.c:342-349).
-		hasB, cerr := containsByteWithCancel(mode, 'B', s.nativeCancelFunc())
-		if cerr != nil {
-			return nil, cerr
-		}
+		hasB := strings.IndexByte(mode, 'B') >= 0
 		if hasB {
 			return nil, fmt.Errorf("bad argument #3 to 'load' (invalid mode)")
 		}
@@ -724,7 +653,7 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 		fn, err = s.loadChunkReader(lr, chunkName, mode, env, hasEnv, false)
 	}
 	if err != nil {
-		if errors.Is(err, errCoroCloseSelf) || isUncatchableErr(err) {
+		if errors.Is(err, errCoroCloseSelf) {
 			return nil, err
 		}
 		var rle loadReaderLuaErr
@@ -740,29 +669,9 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 	return []Value{fn}, nil
 }
 
-func (s *State) checkPreCancel() error {
-	if s.abortErr != nil {
-		return s.abortErr
-	}
-	if s.insnLimit > 0 && s.insnCount >= s.insnLimit {
-		s.abortErr = ErrInstructionLimit
-		return ErrInstructionLimit
-	}
-	if s.ctx != nil {
-		if err := s.ctx.Err(); err != nil {
-			s.abortErr = err
-			return err
-		}
-	}
-	return nil
-}
-
 // CompileString compiles Lua 5.5.1 source text into a verified *bytecode.Proto while
-// honoring the State's memory limit, cancellation context, and instruction budget.
+// honoring the State's memory limit.
 func (s *State) CompileString(name, src string) (*bytecode.Proto, error) {
-	if err := s.checkPreCancel(); err != nil {
-		return nil, err
-	}
 	var compileTempBytes int64
 	defer func() {
 		s.tempBytes -= compileTempBytes
@@ -781,21 +690,15 @@ func (s *State) CompileString(name, src string) (*bytecode.Proto, error) {
 			s.tempBytes += delta
 			return nil
 		}))
-	}
-	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
-		opts = append(opts, compiler.WithCancel(cancelFn))
 	}
 	return compiler.Compile(name, src, opts...)
 }
 
 // CompileReader streams Lua 5.5.1 source text from r into a verified *bytecode.Proto while
-// honoring the State's memory limit, cancellation context, and instruction budget.
+// honoring the State's memory limit.
 func (s *State) CompileReader(name string, r io.Reader) (*bytecode.Proto, error) {
 	if r == nil {
 		return nil, fmt.Errorf("cannot read %s: nil reader", name)
-	}
-	if err := s.checkPreCancel(); err != nil {
-		return nil, err
 	}
 	var compileTempBytes int64
 	defer func() {
@@ -815,9 +718,6 @@ func (s *State) CompileReader(name string, r io.Reader) (*bytecode.Proto, error)
 			s.tempBytes += delta
 			return nil
 		}))
-	}
-	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
-		opts = append(opts, compiler.WithCancel(cancelFn))
 	}
 	return compiler.CompileReader(name, r, opts...)
 }
@@ -867,10 +767,7 @@ func nativeLoadFile(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("bad argument #2 to 'loadfile' (string expected, got %s)", s.objTypeName(args[1]))
 		}
 		mode = s.FormatValue(args[1])
-		hasB, cerr := containsByteWithCancel(mode, 'B', s.nativeCancelFunc())
-		if cerr != nil {
-			return nil, cerr
-		}
+		hasB := strings.IndexByte(mode, 'B') >= 0
 		if hasB {
 			return nil, fmt.Errorf("bad argument #2 to 'loadfile' (invalid mode)")
 		}
@@ -904,7 +801,7 @@ func nativeLoadFile(s *State, args []Value) ([]Value, error) {
 	}
 	fn, err := s.loadChunkReader(r, chunkName, mode, env, hasEnv, true)
 	if err != nil {
-		if errors.Is(err, errCoroCloseSelf) || isUncatchableErr(err) {
+		if errors.Is(err, errCoroCloseSelf) {
 			return nil, err
 		}
 		var le *LuaError
@@ -1122,11 +1019,7 @@ func (s *State) newFileUD(lf *luaFile) (Value, error) {
 			}
 			if lf.cmd != nil {
 				if lf.cmd.Process != nil {
-					if lf.cmd.Cancel != nil {
-						_ = lf.cmd.Cancel()
-					} else {
-						_ = lf.cmd.Process.Kill()
-					}
+					_ = lf.cmd.Process.Kill()
 				}
 				_ = lf.cmd.Wait()
 			}
@@ -1449,17 +1342,7 @@ func nativeIOType(s *State, args []Value) ([]Value, error) {
 	return []Value{StringValue(str7)}, nil
 }
 
-func shellCommand(ctx context.Context, cmdStr string) *exec.Cmd {
-	var cmd *exec.Cmd
-	if ctx != nil {
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(ctx, "cmd", "/C", cmdStr)
-		} else {
-			cmd = exec.CommandContext(ctx, "/bin/sh", "-c", cmdStr)
-		}
-		configureCancelableCmd(cmd)
-		return cmd
-	}
+func shellCommand(cmdStr string) *exec.Cmd {
 	if runtime.GOOS == "windows" {
 		return exec.Command("cmd", "/C", cmdStr)
 	}
@@ -1529,14 +1412,6 @@ func nativeIOPopen(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("bad argument #2 to 'popen' (invalid mode)")
 		}
 	}
-	if err := s.checkPreCancel(); err != nil {
-		return nil, err
-	}
-	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
-		if cerr := cancelFn(); cerr != nil {
-			return nil, cerr
-		}
-	}
 	if s.memLimit > 0 {
 		// Pre-check file userdata budget before spawning a child OS process.
 		if err := s.checkMem(128); err != nil {
@@ -1547,7 +1422,7 @@ func nativeIOPopen(s *State, args []Value) ([]Value, error) {
 	// (matches Lua 5.5 liolib.c:l_popen calling fflush(NULL) before popen).
 	s.flushOpenFiles()
 	// Clone prog because exec.Cmd persists on luaFile across GC cycles.
-	cmd := shellCommand(s.ctx, strings.Clone(prog))
+	cmd := shellCommand(strings.Clone(prog))
 	s.inheritedStdStreams(cmd)
 	var f *os.File
 	if mode[0] == 'w' {
@@ -1636,12 +1511,6 @@ func nativeFileClose(s *State, args []Value) ([]Value, error) {
 	if freed > 0 {
 		s.subExtraMem(freed)
 	}
-	if isPipe && s.ctx != nil {
-		if cerr := s.ctx.Err(); cerr != nil {
-			s.abortErr = cerr
-			return nil, cerr
-		}
-	}
 	if isPipe {
 		return execResult(s, err)
 	}
@@ -1721,12 +1590,10 @@ func nativeFileSetvbuf(s *State, args []Value) ([]Value, error) {
 	}
 	sz := int64(4096)
 	if len(args) >= 3 && !args[2].IsNil() {
-		v, ok, nonInt, err := s.coerceIntKind(args[2])
-		if err != nil {
-			return nil, err
-		}
+		number := s.coerceNumber(args[2])
+		v, ok := number.ToInt()
 		if !ok {
-			if nonInt {
+			if number.IsFloat() {
 				return nil, fmt.Errorf("bad argument #3 to 'setvbuf' (number has no integer representation)")
 			}
 			return nil, fmt.Errorf("bad argument #3 to 'setvbuf' (number expected, got %s)", s.objTypeName(args[2]))
@@ -1830,11 +1697,8 @@ func nativeFileSeek(s *State, args []Value) ([]Value, error) {
 	}
 	if len(args) >= 3 && !args[2].IsNil() {
 		var ok bool
-		var err error
-		offset, ok, err = s.coerceInt(args[2])
-		if err != nil {
-			return nil, err
-		}
+
+		offset, ok = s.CoerceInt(args[2])
 		if !ok {
 			return nil, fmt.Errorf("bad argument #%d to 'seek' (number expected)", s.methodArgNum(3))
 		}
@@ -1918,17 +1782,10 @@ type ioReadErr struct{ err error }
 func (e ioReadErr) Error() string { return e.err.Error() }
 
 // readBoundedLine reads one line in bufio-sized fragments, checking each fragment against the
-// memory limit (when set) and polling execution controls (context deadline / instruction limit).
+// memory limit (when set).
 func readBoundedLine(s *State, r *bufio.Reader, keepNL bool) (string, bool, error) {
 	var buf bytes.Buffer
-	cancelFn := s.nativeCancelFunc()
 	for {
-		// Poll only once a line spans multiple fragments so short-line reads are not charged.
-		if cancelFn != nil && buf.Len() > 0 {
-			if cerr := cancelFn(); cerr != nil {
-				return "", false, cerr
-			}
-		}
 		frag, err := r.ReadSlice('\n')
 		if len(frag) > 0 {
 			if s.memLimit > 0 {
@@ -1939,12 +1796,6 @@ func readBoundedLine(s *State, r *bufio.Reader, keepNL bool) (string, bool, erro
 			buf.Write(frag)
 		}
 		if err == nil {
-			if s.ctx != nil {
-				if cerr := s.ctx.Err(); cerr != nil {
-					s.abortErr = cerr
-					return "", false, cerr
-				}
-			}
 			line := buf.String()
 			if !keepNL {
 				line = strings.TrimSuffix(line, "\n")
@@ -1955,12 +1806,6 @@ func readBoundedLine(s *State, r *bufio.Reader, keepNL bool) (string, bool, erro
 			continue
 		}
 		if errors.Is(err, io.EOF) {
-			if s.ctx != nil {
-				if cerr := s.ctx.Err(); cerr != nil {
-					s.abortErr = cerr
-					return "", false, cerr
-				}
-			}
 			if buf.Len() == 0 {
 				return "", false, nil
 			}
@@ -1970,28 +1815,15 @@ func readBoundedLine(s *State, r *bufio.Reader, keepNL bool) (string, bool, erro
 			}
 			return line, true, nil
 		}
-		if s.ctx != nil {
-			if cerr := s.ctx.Err(); cerr != nil {
-				s.abortErr = cerr
-				return "", false, cerr
-			}
-		}
 		return "", false, ioReadErr{err}
 	}
 }
 
-// readBoundedAll reads to EOF in chunks, checking each chunk against the memory limit (when set)
-// and polling execution controls (context deadline / instruction limit).
+// readBoundedAll reads to EOF in chunks, checking each chunk against the memory limit (when set).
 func readBoundedAll(s *State, r *bufio.Reader) (string, error) {
 	var buf bytes.Buffer
 	var chunk [32768]byte
-	cancelFn := s.nativeCancelFunc()
 	for {
-		if cancelFn != nil && buf.Len() > 0 {
-			if cerr := cancelFn(); cerr != nil {
-				return "", cerr
-			}
-		}
 		n, err := r.Read(chunk[:])
 		if n > 0 {
 			if s.memLimit > 0 {
@@ -2002,24 +1834,78 @@ func readBoundedAll(s *State, r *bufio.Reader) (string, error) {
 			buf.Write(chunk[:n])
 		}
 		if err == io.EOF {
-			if s.ctx != nil {
-				if cerr := s.ctx.Err(); cerr != nil {
-					s.abortErr = cerr
-					return "", cerr
-				}
-			}
 			return buf.String(), nil
 		}
 		if err != nil {
-			if s.ctx != nil {
-				if cerr := s.ctx.Err(); cerr != nil {
-					s.abortErr = cerr
-					return "", cerr
-				}
-			}
 			return "", ioReadErr{err}
 		}
 	}
+}
+
+func readFixedBytes(s *State, r *bufio.Reader, n int64) (Value, bool, error) {
+	if n <= int64(r.Size()) {
+		peek, err := r.Peek(int(n))
+		if err != nil && !errors.Is(err, io.EOF) {
+			if len(peek) > 0 {
+				_, _ = r.Discard(len(peek))
+			}
+			return NilValue(), false, ioReadErr{err}
+		}
+		if len(peek) == 0 {
+			return NilValue(), false, nil
+		}
+		ls, ierr := s.Intern(unsafe.String(unsafe.SliceData(peek), len(peek)))
+		if ierr != nil {
+			return NilValue(), false, ierr
+		}
+		_, _ = r.Discard(len(peek))
+		return StringValue(ls), true, nil
+	}
+	if n <= 65536 {
+		buf := make([]byte, n)
+		got, err := io.ReadFull(r, buf)
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return NilValue(), false, ioReadErr{err}
+		}
+		if got == 0 {
+			return NilValue(), false, nil
+		}
+		ls, ierr := s.Intern(unsafe.String(unsafe.SliceData(buf), got))
+		if ierr != nil {
+			return NilValue(), false, ierr
+		}
+		return StringValue(ls), true, nil
+	}
+	return readLargeFixedBytes(s, r, n)
+}
+
+func readLargeFixedBytes(s *State, r *bufio.Reader, n int64) (Value, bool, error) {
+	var out bytes.Buffer
+	var chunk [32768]byte
+	rem := n
+	for rem > 0 {
+		want := min(rem, int64(len(chunk)))
+		got, err := r.Read(chunk[:want])
+		if got > 0 {
+			out.Write(chunk[:got])
+			rem -= int64(got)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return NilValue(), false, ioReadErr{err}
+		}
+	}
+	if out.Len() == 0 {
+		return NilValue(), false, nil
+	}
+	b := out.Bytes()
+	ls, ierr := s.Intern(unsafe.String(unsafe.SliceData(b), len(b)))
+	if ierr != nil {
+		return NilValue(), false, ierr
+	}
+	return StringValue(ls), true, nil
 }
 
 func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
@@ -2032,12 +1918,6 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 		if n == 0 {
 			_, err := r.Peek(1)
 			if err != nil {
-				if s.ctx != nil {
-					if cerr := s.ctx.Err(); cerr != nil {
-						s.abortErr = cerr
-						return NilValue(), false, cerr
-					}
-				}
 				if errors.Is(err, io.EOF) {
 					return NilValue(), false, nil
 				}
@@ -2064,78 +1944,7 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 				return NilValue(), false, err
 			}
 		}
-		if n <= 65536 {
-			buf := make([]byte, n)
-			got, err := io.ReadFull(r, buf)
-			if s.ctx != nil {
-				if cerr := s.ctx.Err(); cerr != nil {
-					s.abortErr = cerr
-					return NilValue(), false, cerr
-				}
-			}
-			if got == 0 && err != nil {
-				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-					return NilValue(), false, nil
-				}
-				return NilValue(), false, ioReadErr{err}
-			}
-			ls, ierr := s.Intern(string(buf[:got]))
-			if ierr != nil {
-				return NilValue(), false, ierr
-			}
-			return StringValue(ls), true, nil
-		}
-		var out bytes.Buffer
-		var readBytes int64
-		defer func() {
-			s.tempBytes -= readBytes
-		}()
-		var chunk [32768]byte
-		rem := n
-		cancelFn := s.nativeCancelFunc()
-		for rem > 0 {
-			if cancelFn != nil && rem < n {
-				if cerr := cancelFn(); cerr != nil {
-					return NilValue(), false, cerr
-				}
-			}
-			want := min(rem, int64(len(chunk)))
-			got, err := r.Read(chunk[:want])
-			if got > 0 {
-				if merr := s.checkMem(int64(got)); merr != nil {
-					return NilValue(), false, merr
-				}
-				out.Write(chunk[:got])
-				readBytes += int64(got)
-				s.tempBytes += int64(got)
-				rem -= int64(got)
-			}
-			if err != nil {
-				if s.ctx != nil {
-					if cerr := s.ctx.Err(); cerr != nil {
-						s.abortErr = cerr
-						return NilValue(), false, cerr
-					}
-				}
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				if out.Len() == 0 {
-					return NilValue(), false, ioReadErr{err}
-				}
-				break
-			}
-		}
-		if out.Len() == 0 {
-			return NilValue(), false, nil
-		}
-		s.tempBytes -= readBytes
-		readBytes = 0
-		ls, ierr := s.Intern(out.String())
-		if ierr != nil {
-			return NilValue(), false, ierr
-		}
-		return StringValue(ls), true, nil
+		return readFixedBytes(s, r, n)
 	}
 	if !fmtArg.IsString() {
 		return NilValue(), false, fmt.Errorf("string expected, got %s", s.objTypeName(fmtArg))
@@ -2146,7 +1955,7 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 	}
 	switch spec[0] {
 	case 'l', 'L':
-		if s.memLimit > 0 || s.nativeCancelFunc() != nil {
+		if s.memLimit > 0 {
 			line, ok, err := readBoundedLine(s, r, spec[0] == 'L')
 			if err != nil || !ok {
 				return NilValue(), false, err
@@ -2173,7 +1982,7 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 		}
 		return StringValue(ls), true, nil
 	case 'a':
-		if s.memLimit > 0 || s.nativeCancelFunc() != nil {
+		if s.memLimit > 0 {
 			all, err := readBoundedAll(s, r)
 			if err != nil {
 				return NilValue(), false, err
@@ -2202,24 +2011,10 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 
 // readLuaNumber implements exact PUC-Rio Lua 5.5 liolib.c:read_number state machine.
 func readLuaNumber(s *State, r *bufio.Reader) (Value, bool, error) {
-	// Skip leading whitespace, polling execution controls so long whitespace prefixes
-	// cannot bypass context deadlines or instruction limits.
 	var cur byte
-	cancelFn := s.nativeCancelFunc()
-	for skipped := 0; ; skipped++ {
-		if cancelFn != nil && skipped&4095 == 4095 {
-			if err := cancelFn(); err != nil {
-				return NilValue(), false, err
-			}
-		}
+	for {
 		b, err := r.ReadByte()
 		if err != nil {
-			if s.ctx != nil {
-				if cerr := s.ctx.Err(); cerr != nil {
-					s.abortErr = cerr
-					return NilValue(), false, cerr
-				}
-			}
 			if !errors.Is(err, io.EOF) {
 				return NilValue(), false, ioReadErr{err}
 			}
@@ -2434,13 +2229,7 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 		}
 		th.top = savedTop
 	}()
-	cancelFn := s.nativeCancelFunc()
-	for idx, f := range fmts {
-		if cancelFn != nil && idx > 0 && (idx&1023) == 0 {
-			if err := cancelFn(); err != nil {
-				return nil, err
-			}
-		}
+	for _, f := range fmts {
 		v, ok, err := readOneItem(s, lf, f)
 		if err != nil {
 			if re, ok := err.(ioReadErr); ok {
@@ -2468,85 +2257,33 @@ func nativeFileWrite(s *State, args []Value) ([]Value, error) {
 	if !ok || lf.closed {
 		return nil, fmt.Errorf("attempt to use a closed file")
 	}
-	const writeCancelChunk = 64 * 1024
-	cancelFn := s.nativeCancelFunc()
-	if cancelFn != nil {
-		if err := s.checkPreCancel(); err != nil {
-			return nil, err
-		}
-	}
 	var totalBytes int64
-	var bytesSincePoll int
-	writeChunk := func(chunk string) ([]Value, error) {
-		if lf.w != nil {
-			n, err := lf.w.WriteString(chunk)
-			totalBytes += int64(n)
-			if err != nil {
-				written := max(int64(0), totalBytes-int64(lf.w.Buffered()))
-				lf.w.Reset(lf.f)
-				res, ferr := ioFail(s, err)
-				if ferr != nil {
-					return nil, ferr
-				}
-				return append(res, IntValue(written)), nil
-			}
-			if lf.bufMode == bufModeLine && strings.ContainsRune(chunk, '\n') {
-				if err := lf.w.Flush(); err != nil {
-					written := max(int64(0), totalBytes-int64(lf.w.Buffered()))
-					lf.w.Reset(lf.f)
-					res, ferr := ioFail(s, err)
-					if ferr != nil {
-						return nil, ferr
-					}
-					return append(res, IntValue(written)), nil
-				}
-			}
-			return nil, nil
+	for i, a := range args[1:] {
+		if !a.IsString() && !a.IsNumber() {
+			return nil, fmt.Errorf("bad argument #%d to 'write' (string expected, got %s)", s.methodArgNum(i+2), s.objTypeName(a))
 		}
-		n, err := lf.f.WriteString(chunk)
+		str := s.FormatValue(a)
+		var n int
+		var err error
+		if lf.w == nil {
+			n, err = lf.f.WriteString(str)
+		} else {
+			n, err = lf.w.WriteString(str)
+			if err == nil && lf.bufMode == bufModeLine && strings.ContainsRune(str, '\n') {
+				err = lf.w.Flush()
+			}
+		}
 		totalBytes += int64(n)
 		if err != nil {
+			if lf.w != nil {
+				totalBytes = max(0, totalBytes-int64(lf.w.Buffered()))
+				lf.w.Reset(lf.f)
+			}
 			res, ferr := ioFail(s, err)
 			if ferr != nil {
 				return nil, ferr
 			}
 			return append(res, IntValue(totalBytes)), nil
-		}
-		return nil, nil
-	}
-	for i, a := range args[1:] {
-		if !a.IsString() && !a.IsNumber() {
-			return nil, fmt.Errorf("bad argument #%d to 'write' (string expected, got %s)", s.methodArgNum(i+2), s.objTypeName(a))
-		}
-		if cancelFn != nil && i > 0 && (i&1023) == 0 {
-			if err := cancelFn(); err != nil {
-				return nil, err
-			}
-		}
-		str := s.FormatValue(a)
-		if cancelFn == nil || (len(str) < writeCancelChunk && bytesSincePoll+len(str) < writeCancelChunk) {
-			if cancelFn != nil {
-				bytesSincePoll += len(str)
-			}
-			if fail, err := writeChunk(str); fail != nil || err != nil {
-				return fail, err
-			}
-			continue
-		}
-		for off := 0; off < len(str); {
-			end := min(off+writeCancelChunk, len(str))
-			chunk := str[off:end]
-			bytesSincePoll += len(chunk)
-			if bytesSincePoll >= writeCancelChunk {
-				bytesSincePoll = 0
-				if err := cancelFn(); err != nil {
-					return nil, err
-				}
-			}
-			if fail, err := writeChunk(chunk); fail != nil || err != nil {
-				return fail, err
-			}
-			off = end
 		}
 	}
 	return []Value{args[0]}, nil
@@ -2719,10 +2456,7 @@ func nativeOSTime(s *State, args []Value) ([]Value, error) {
 			}
 			return def, nil
 		}
-		iv, ok, err := s.coerceInt(v)
-		if err != nil {
-			return 0, err
-		}
+		iv, ok := s.CoerceInt(v)
 		if !ok {
 			return 0, fmt.Errorf("field '%s' is not an integer", name)
 		}
@@ -2870,14 +2604,12 @@ func checkTimeArg(s *State, args []Value, idx int, fnName string) (int64, error)
 		return 0, fmt.Errorf("bad argument #%d to '%s' (number expected, got no value)", idx+1, fnName)
 	}
 	a := args[idx]
-	i, ok, nonInt, err := s.coerceIntKind(a)
-	if err != nil {
-		return 0, err
-	}
+	number := s.coerceNumber(a)
+	i, ok := number.ToInt()
 	if ok {
 		return i, nil
 	}
-	if nonInt {
+	if number.IsFloat() {
 		return 0, fmt.Errorf("bad argument #%d to '%s' (number has no integer representation)", idx+1, fnName)
 	}
 	return 0, fmt.Errorf("bad argument #%d to '%s' (number expected, got %s)", idx+1, fnName, s.objTypeName(a))
@@ -2911,12 +2643,10 @@ func nativeOSDate(s *State, args []Value) ([]Value, error) {
 	}
 	tm := time.Now()
 	if len(args) >= 2 && !args[1].IsNil() {
-		sec, ok, nonInt, err := s.coerceIntKind(args[1])
-		if err != nil {
-			return nil, err
-		}
+		number := s.coerceNumber(args[1])
+		sec, ok := number.ToInt()
 		if !ok {
-			if nonInt {
+			if number.IsFloat() {
 				return nil, fmt.Errorf("bad argument #2 to 'date' (number has no integer representation)")
 			}
 			return nil, fmt.Errorf("bad argument #2 to 'date' (number expected, got %s)", s.objTypeName(args[1]))
@@ -3027,15 +2757,7 @@ func nativeOSDate(s *State, args []Value) ([]Value, error) {
 		sb.WriteString(chunk)
 		return nil
 	}
-	cancelFn := s.nativeCancelFunc()
-	var steps int64
 	for i := 0; i < len(fmtStr); i++ {
-		steps++
-		if cancelFn != nil && (steps&1023) == 0 {
-			if err := cancelFn(); err != nil {
-				return nil, err
-			}
-		}
 		if fmtStr[i] != '%' {
 			if err := writeByte(fmtStr[i]); err != nil {
 				return nil, err
@@ -3280,25 +3002,11 @@ func nativeOSExecute(s *State, args []Value) ([]Value, error) {
 	if !args[0].IsString() && !args[0].IsNumber() {
 		return nil, fmt.Errorf("bad argument #1 to 'os.execute' (string expected, got %s)", s.objTypeName(args[0]))
 	}
-	if err := s.checkPreCancel(); err != nil {
-		return nil, err
-	}
-	if cancelFn := s.nativeCancelFunc(); cancelFn != nil {
-		if cerr := cancelFn(); cerr != nil {
-			return nil, cerr
-		}
-	}
-	cmd := shellCommand(s.ctx, s.FormatValue(args[0]))
+	cmd := shellCommand(s.FormatValue(args[0]))
 	s.inheritedStdStreams(cmd)
 	s.childExecDepth.Add(1)
 	defer s.childExecDepth.Add(-1)
 	err := cmd.Run()
-	if s.ctx != nil {
-		if cerr := s.ctx.Err(); cerr != nil {
-			s.abortErr = cerr
-			return nil, cerr
-		}
-	}
 	return execResult(s, err)
 }
 
@@ -3311,13 +3019,11 @@ func nativeOSExit(s *State, args []Value) ([]Value, error) {
 				code = 1
 			}
 		} else {
-			i, ok, nonInt, err := s.coerceIntKind(a)
-			if err != nil {
-				return nil, err
-			}
+			number := s.coerceNumber(a)
+			i, ok := number.ToInt()
 			if ok {
 				code = int(i)
-			} else if nonInt {
+			} else if number.IsFloat() {
 				return nil, fmt.Errorf("bad argument #1 to 'os.exit' (number has no integer representation)")
 			} else {
 				return nil, fmt.Errorf("bad argument #1 to 'os.exit' (number expected, got %s)", s.objTypeName(a))
@@ -3363,9 +3069,6 @@ func (s *State) registryField(name string) (Value, error) {
 func (s *State) tableGetStrAny(obj Value, key *LuaString) (Value, error) {
 	if obj.IsTable() {
 		t := s.asTable(obj)
-		if err := s.ensureLookupStrKeyHash(t, key); err != nil {
-			return NilValue(), err
-		}
 		v := t.RawGetStr(s, key)
 		if !v.IsNil() || !t.hasMeta() {
 			return v, nil
@@ -3402,7 +3105,7 @@ func nativeSearcherPreload(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	if v.IsNil() {
-		msg, jerr := s.joinStringsWithCancel("no field package.preload['", name, "']")
+		msg, jerr := s.joinStrings("no field package.preload['", name, "']")
 		if jerr != nil {
 			return nil, jerr
 		}
@@ -3451,7 +3154,7 @@ func nativeSearcherLua(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	if res[0].IsNil() {
-		msg, jerr := s.joinStringsWithCancel("error loading module '", name, "' from file '", fname, "':\n\t", s.FormatValue(res[1]))
+		msg, jerr := s.joinStrings("error loading module '", name, "' from file '", fname, "':\n\t", s.FormatValue(res[1]))
 		if jerr != nil {
 			return nil, jerr
 		}
@@ -3477,7 +3180,7 @@ func nativeSearcherC(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	if fname != "" {
-		msg, jerr := s.joinStringsWithCancel("error loading module '", name, "' from file '", fname, "':\n\tdynamic libraries not enabled; check your Lua installation")
+		msg, jerr := s.joinStrings("error loading module '", name, "' from file '", fname, "':\n\tdynamic libraries not enabled; check your Lua installation")
 		if jerr != nil {
 			return nil, jerr
 		}
@@ -3512,7 +3215,7 @@ func nativeSearcherCroot(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	if fname != "" {
-		msg, jerr := s.joinStringsWithCancel("error loading module '", name, "' from file '", fname, "':\n\tdynamic libraries not enabled; check your Lua installation")
+		msg, jerr := s.joinStrings("error loading module '", name, "' from file '", fname, "':\n\tdynamic libraries not enabled; check your Lua installation")
 		if jerr != nil {
 			return nil, jerr
 		}
@@ -3593,9 +3296,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 	}
 	st := s.asTable(sv)
 	th.stackSlice(s.arena)[baseTop+1] = sv
-	cancelFn := s.nativeCancelFunc()
 	var errs strings.Builder
-	errWork := 0
 	hasErrPrefix := false
 	ensureErrPrefix := func() error {
 		if hasErrPrefix {
@@ -3607,20 +3308,13 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 			}
 		}
 		errs.WriteString("module '")
-		if cerr := writeStringWithCancel(&errs, name, cancelFn, &errWork); cerr != nil {
-			return cerr
-		}
+		errs.WriteString(name)
 		errs.WriteString("' not found:")
 		hasErrPrefix = true
 		return nil
 	}
 	var loader, extra Value
 	for i := int64(1); ; i++ {
-		if cancelFn != nil && i > 1 && (i&63) == 0 {
-			if cerr := cancelFn(); cerr != nil {
-				return nil, cerr
-			}
-		}
 		searcher := st.RawGetInt(s, i)
 		if searcher.IsNil() {
 			if cerr := ensureErrPrefix(); cerr != nil {
@@ -3652,9 +3346,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 				}
 			}
 			errs.WriteString("\n\t")
-			if cerr := writeStringWithCancel(&errs, smsg, cancelFn, &errWork); cerr != nil {
-				return nil, cerr
-			}
+			errs.WriteString(smsg)
 		}
 	}
 	stSlice = th.stackSlice(s.arena)
@@ -3688,10 +3380,7 @@ func (s *State) checkedReplaceSize(src, oldStr, newStr string) (int64, error) {
 	if oldStr == "" {
 		return baseLen, nil
 	}
-	cnt, err := countStringWithCancel(src, oldStr, s.nativeCancelFunc())
-	if err != nil {
-		return 0, err
-	}
+	cnt := int64(strings.Count(src, oldStr))
 	if cnt == 0 {
 		return baseLen, nil
 	}
@@ -3710,28 +3399,15 @@ func (s *State) checkedReplaceSize(src, oldStr, newStr string) (int64, error) {
 
 // forEachSearchCandidate streams ';' -delimited candidates after replacing '?' with name
 // (matching PUC-Rio loadlib.c:488-495: '?' expansion happens BEFORE ';' splitting), while
-// enforcing memLimit and cooperative cancellation without materializing quadratic expansions.
-func (s *State) forEachSearchCandidate(path, name string, cancelFn func() error, fn func(cand string) (bool, error)) error {
-	var steps int64
-	hasSemi, err := containsByteWithCancel(name, ';', cancelFn)
-	if err != nil {
-		return err
-	}
+// enforcing memLimit without materializing quadratic expansions.
+func (s *State) forEachSearchCandidate(path, name string, fn func(cand string) (bool, error)) error {
+	hasSemi := strings.IndexByte(name, ';') >= 0
 	if !hasSemi {
 		for tmpl := range strings.SplitSeq(path, ";") {
-			steps++
-			if cancelFn != nil && (steps&1023) == 0 {
-				if err := cancelFn(); err != nil {
-					return err
-				}
-			}
 			if _, err := s.checkedReplaceSize(tmpl, "?", name); err != nil {
 				return err
 			}
-			cand, err := replaceAllWithCancel(tmpl, "?", name, cancelFn)
-			if err != nil {
-				return err
-			}
+			cand := strings.ReplaceAll(tmpl, "?", name)
 			stop, err := fn(cand)
 			if err != nil || stop {
 				return err
@@ -3741,7 +3417,6 @@ func (s *State) forEachSearchCandidate(path, name string, cancelFn func() error,
 	}
 	var cur strings.Builder
 	var stopped bool
-	copyWork := 0
 	emitPiece := func(piece string) error {
 		for len(piece) > 0 {
 			semi := strings.IndexByte(piece, ';')
@@ -3751,7 +3426,8 @@ func (s *State) forEachSearchCandidate(path, name string, cancelFn func() error,
 						return err
 					}
 				}
-				return writeStringWithCancel(&cur, piece, cancelFn, &copyWork)
+				cur.WriteString(piece)
+				return nil
 			}
 			if semi > 0 {
 				if s.memLimit > 0 {
@@ -3759,15 +3435,7 @@ func (s *State) forEachSearchCandidate(path, name string, cancelFn func() error,
 						return err
 					}
 				}
-				if err := writeStringWithCancel(&cur, piece[:semi], cancelFn, &copyWork); err != nil {
-					return err
-				}
-			}
-			steps++
-			if cancelFn != nil && (steps&1023) == 0 {
-				if err := cancelFn(); err != nil {
-					return err
-				}
+				cur.WriteString(piece[:semi])
 			}
 			cand := cur.String()
 			cur.Reset()
@@ -3811,22 +3479,16 @@ func (s *State) forEachSearchCandidate(path, name string, cancelFn func() error,
 }
 
 func (s *State) searchPath(name, path, sep, rep string) (string, string, error) {
-	cancelFn := s.nativeCancelFunc()
 	if sep != "" {
 		if _, err := s.checkedReplaceSize(name, sep, rep); err != nil {
 			return "", "", err
 		}
-		var err error
-		name, err = replaceAllWithCancel(name, sep, rep, cancelFn)
-		if err != nil {
-			return "", "", err
-		}
+		name = strings.ReplaceAll(name, sep, rep)
 	}
 	var errBuf strings.Builder
 	var found string
-	errWork := 0
 	idx := 0
-	err := s.forEachSearchCandidate(path, name, cancelFn, func(cand string) (bool, error) {
+	err := s.forEachSearchCandidate(path, name, func(cand string) (bool, error) {
 		if cand != "" {
 			if f, oerr := os.Open(cand); oerr == nil {
 				_ = f.Close()
@@ -3849,9 +3511,7 @@ func (s *State) searchPath(name, path, sep, rep string) (string, string, error) 
 		} else {
 			errBuf.WriteString("'\n\tno file '")
 		}
-		if cerr := writeStringWithCancel(&errBuf, cand, cancelFn, &errWork); cerr != nil {
-			return false, cerr
-		}
+		errBuf.WriteString(cand)
 		idx++
 		return false, nil
 	})
@@ -4035,17 +3695,12 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 			pathStr = s.asString(pv).Str()
 		}
 	}
-	cancelFn := s.nativeCancelFunc()
 	if _, err := s.checkedReplaceSize(name, ".", "/"); err != nil {
 		return nil, err
 	}
-	rel, err := replaceAllWithCancel(name, ".", "/", cancelFn)
-	if err != nil {
-		return nil, err
-	}
+	rel := strings.ReplaceAll(name, ".", "/")
 	var tried strings.Builder
 	var triedCount int
-	triedWork := 0
 	appendTried := func(prefix, cand, suffix string) error {
 		add := int64(len(prefix)) + int64(len(cand)) + int64(len(suffix))
 		if triedCount > 0 {
@@ -4060,22 +3715,17 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 			tried.WriteString("\n\t")
 		}
 		tried.WriteString(prefix)
-		if cerr := writeStringWithCancel(&tried, cand, cancelFn, &triedWork); cerr != nil {
-			return cerr
-		}
+		tried.WriteString(cand)
 		tried.WriteString(suffix)
 		triedCount++
 		return nil
 	}
 	var loadedRes []Value
-	err = s.forEachSearchCandidate(pathStr, rel, cancelFn, func(rawCand string) (bool, error) {
+	err := s.forEachSearchCandidate(pathStr, rel, func(rawCand string) (bool, error) {
 		if rawCand == "" {
 			return false, nil
 		}
-		cand, cerr := replaceAllWithCancel(rawCand, "\\", "/", cancelFn)
-		if cerr != nil {
-			return false, cerr
-		}
+		cand := strings.ReplaceAll(rawCand, "\\", "/")
 		for strings.HasPrefix(cand, "./") {
 			cand = cand[2:]
 		}
@@ -4093,7 +3743,7 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 				}
 				return false, nil
 			}
-			msg, jerr := s.joinStringsWithCancel("error reading module '", name, "' from file '", cand, "': ", err.Error())
+			msg, jerr := s.joinStrings("error reading module '", name, "' from file '", cand, "': ", err.Error())
 			if jerr != nil {
 				return false, jerr
 			}
@@ -4101,7 +3751,7 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 		}
 		if fi, serr := f.Stat(); serr == nil && fi.IsDir() {
 			_ = f.Close()
-			msg, jerr := s.joinStringsWithCancel("error reading module '", name, "' from file '", cand, "': is a directory")
+			msg, jerr := s.joinStrings("error reading module '", name, "' from file '", cand, "': is a directory")
 			if jerr != nil {
 				return false, jerr
 			}
@@ -4110,12 +3760,12 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 		fn, err := s.LoadChunkReader(fileErrReader{r: f}, "@"+cand)
 		_ = f.Close()
 		if err != nil {
-			if errors.Is(err, errCoroCloseSelf) || isUncatchableErr(err) {
+			if errors.Is(err, errCoroCloseSelf) {
 				return false, err
 			}
 			var fre loadFileReadErr
 			if errors.As(err, &fre) {
-				msg, jerr := s.joinStringsWithCancel("error reading module '", name, "' from file '", cand, "': ", fre.err.Error())
+				msg, jerr := s.joinStrings("error reading module '", name, "' from file '", cand, "': ", fre.err.Error())
 				if jerr != nil {
 					return false, jerr
 				}
@@ -4124,7 +3774,7 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 			if strings.Contains(err.Error(), "not enough memory") {
 				return false, err
 			}
-			msg, jerr := s.joinStringsWithCancel("error loading module '", name, "' from file '", cand, "':\n\t", err.Error())
+			msg, jerr := s.joinStrings("error loading module '", name, "' from file '", cand, "':\n\t", err.Error())
 			if jerr != nil {
 				return false, jerr
 			}

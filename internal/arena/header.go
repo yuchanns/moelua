@@ -101,6 +101,14 @@ type GCHeader struct {
 	Flags uint8  // per-kind flags
 }
 
+// WorkHeader prefixes objects that require deferred traversal. An object can
+// belong to one marking list independently of its owning GCHeader.Next list.
+// Strings and upvalues are marked immediately and only need GCHeader.
+type WorkHeader struct {
+	GCHeader
+	link ObjRef
+}
+
 // Compile-time assertions: GCHeader is exactly 8 bytes and fits within minimum alignment.
 const (
 	_ = uint(8 - unsafe.Sizeof(GCHeader{}))

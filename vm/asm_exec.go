@@ -63,8 +63,8 @@ reloadFrame:
 	pc = cf.pc
 	ev.stack = th.stackSlice(s.arena)
 	regs = windowIn(ev.stack, ev.base)
-	if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
-		reload, err := s.checkAsyncInterrupt(th, &ev, pc, true, entryDepth)
+	if s.closeSelfPending || s.intrFlag != nil {
+		reload, err := s.checkAsyncInterrupt(th, &ev, pc, entryDepth)
 		if err != nil {
 			return err
 		}
@@ -111,7 +111,7 @@ reloadFrame:
 			return nil
 		}
 		if exitCode == asmExitPoll {
-			if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
+			if s.closeSelfPending || s.intrFlag != nil {
 				if ci := int(ctx.ci); ci != ev.ci || int(ctx.base) != ev.base || ctx.curBP != uintptr(unsafe.Pointer(ev.bp)) {
 					ev.ci = ci
 					ev.base = int(ctx.base)
@@ -126,7 +126,7 @@ reloadFrame:
 				} else if cf := &ev.frames[ev.ci]; cf.clRef != ev.cl.self {
 					ev.cl = s.frameClosure(cf)
 				}
-				reload, err := s.checkAsyncInterrupt(th, &ev, int(ctx.pc), true, entryDepth)
+				reload, err := s.checkAsyncInterrupt(th, &ev, int(ctx.pc), entryDepth)
 				if err != nil {
 					runtime.KeepAlive(s)
 					return err
@@ -179,8 +179,8 @@ reloadFrame:
 		if reload {
 			goto reloadFrame
 		}
-		if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
-			ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, true, entryDepth)
+		if s.closeSelfPending || s.intrFlag != nil {
+			ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, entryDepth)
 			if ierr != nil {
 				runtime.KeepAlive(s)
 				return ierr

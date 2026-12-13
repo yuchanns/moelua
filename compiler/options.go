@@ -21,7 +21,6 @@ type config struct {
 	skipFileHeader   bool
 	hasSkipHeaderOpt bool
 	checkMem         func(int64) error
-	cancelFn         func() error
 }
 
 // Option configures compilation behavior.
@@ -62,14 +61,6 @@ func MaxRecursionDepth(depth int) Option {
 func WithMemoryCheck(fn func(int64) error) Option {
 	return func(c *config) {
 		c.checkMem = fn
-	}
-}
-
-// WithCancel registers an optional cooperative cancellation callback polled
-// periodically during lexical scanning and compilation.
-func WithCancel(fn func() error) Option {
-	return func(c *config) {
-		c.cancelFn = fn
 	}
 }
 
@@ -135,7 +126,7 @@ func Compile(name string, src string, opts ...Option) (proto *bytecode.Proto, er
 			return cfg.checkMem(ls.memUsed + extra)
 		}
 	}
-	if verr := bytecode.VerifyWithControls(p, verifyMem, cfg.cancelFn); verr != nil {
+	if verr := bytecode.VerifyWithLimit(p, verifyMem); verr != nil {
 		return nil, verr
 	}
 	return p, nil
@@ -168,7 +159,7 @@ func CompileReader(name string, r io.Reader, opts ...Option) (proto *bytecode.Pr
 			return cfg.checkMem(ls.memUsed + extra)
 		}
 	}
-	if verr := bytecode.VerifyWithControls(p, verifyMem, cfg.cancelFn); verr != nil {
+	if verr := bytecode.VerifyWithLimit(p, verifyMem); verr != nil {
 		return nil, verr
 	}
 	return p, nil

@@ -2,8 +2,6 @@ package vm_test
 
 import (
 	"bytes"
-	"context"
-	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -343,54 +341,12 @@ func TestJITDifferentialFuzz(t *testing.T) {
 	}
 }
 
-func TestJITLimitsHooksAndProtoGCChurn(t *testing.T) {
+func TestJITInterruptsAndProtoGCChurn(t *testing.T) {
 	if !vm.JITSupported() {
 		t.Skip("JIT unsupported in this build configuration")
 	}
 
-	// 1. Instruction limit must remain uncatchable even when JIT is enabled.
-	t.Run("instruction_limit", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		s.SetJITEnabled(true)
-		s.SetInstructionLimit(500)
-		proto, err := compiler.Compile("=limit", `local ok = pcall(function() local x = 0; for i = 1, 100000 do x = x + i end end); return ok`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cl, err := s.Load(proto)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = s.Call(vm.ClosureValue(cl))
-		if !errors.Is(err, vm.ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit, got %v", err)
-		}
-	})
-
-	// 2. Context cancellation must remain uncatchable when JIT is enabled.
-	t.Run("context_cancel", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		s := vm.NewState()
-		defer s.Close()
-		s.SetJITEnabled(true)
-		s.SetContext(ctx)
-		proto, err := compiler.Compile("=ctx", `local x = 0; for i = 1, 100000 do x = x + i end; return x`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cl, err := s.Load(proto)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = s.Call(vm.ClosureValue(cl))
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-	})
-
-	// 3. load() + collectgarbage() proto churn must invalidate and free old JIT regions cleanly.
+	// load() + collectgarbage() proto churn must invalidate and free old JIT regions cleanly.
 	t.Run("proto_gc_churn", func(t *testing.T) {
 		src := `
 local total = 0
@@ -414,36 +370,11 @@ return total
 		}
 	})
 
-	// 4. Live mid-loop context cancellation (not pre-cancelled) must interrupt native loops
-	// promptly for both noJIT (Plan 9 asm) and JIT without falling back to runHooked.
 	for _, useJIT := range []bool{false, true} {
 		mode := "noJIT"
 		if useJIT {
 			mode = "JIT"
 		}
-		t.Run("live_ctx_cancel_"+mode, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-			defer cancel()
-			s := vm.NewState()
-			defer s.Close()
-			if useJIT {
-				s.SetJITEnabled(true)
-			}
-			s.SetContext(ctx)
-			proto, err := compiler.Compile("=live_ctx", `local x = 0; while true do x = x + 1 end; return x`)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cl, err := s.Load(proto)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = s.Call(vm.ClosureValue(cl))
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("%s: expected DeadlineExceeded, got %v", mode, err)
-			}
-		})
-
 		t.Run("live_intr_flag_pcall_"+mode, func(t *testing.T) {
 			var flag atomic.Bool
 			s := vm.NewState()
