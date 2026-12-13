@@ -26,8 +26,7 @@ func runMemLimitLua(t *testing.T, s *State, name, src string) []Value {
 }
 
 // TestMemLimitFindOrCreateUpvalAndOPClosure verifies that open-upvalue creation
-// and openUpvalsRef growth enforce SetMemoryLimit via checkMem -> collectEmergency()
-// without leaving dangling closures or panicking.
+// enforces SetMemoryLimit via checkMem -> collectEmergency().
 func TestMemLimitFindOrCreateUpvalAndOPClosure(t *testing.T) {
 	s := NewState()
 	defer s.Close()

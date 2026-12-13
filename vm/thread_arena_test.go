@@ -141,45 +141,45 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 	}
 }
 
-func TestFindOrCreateUpvalOOMClearsOwnerRef(t *testing.T) {
-	s := NewState()
-	defer s.Close()
-
-	th := s.mainThread()
-	// Fill initial openUpvalsCap (4) and measure exact single-Upvalue Arena byte cost.
-	for i := range 3 {
-		if uv := th.findOrCreateUpval(s, i); uv == nil {
-			t.Fatalf("findOrCreateUpval(%d) unexpectedly failed", i)
+func TestOpenUpvalTwupsZeroAllocAndResurrection(t *testing.T) {
+	states := [2]*State{NewStateWithLibs(0, true), NewStateWithLibs(0, true)}
+	for _, s := range states {
+		t.Cleanup(s.Close)
+		seed, err := s.allocClosedUpval(NilValue())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.tempRoots = append(s.tempRoots, seed.self)
+		s.mainThread().top = 12
+		s.SetMemoryLimit(s.MemoryUsage() + 16*arenaRoundedBytes(int(unsafe.Sizeof(Upvalue{}))))
+	}
+	cur, batches := states[0], [2][]int{{6, 2, 10, 4, 6, 2}, {3}}
+	for _, runs := range []int{1, 3} {
+		if n := testing.AllocsPerRun(runs, func() {
+			th := cur.mainThread()
+			for _, batch := range batches {
+				for _, idx := range batch {
+					if th.findOrCreateUpval(cur, idx) == nil {
+						t.Fatal("findOrCreateUpval failed")
+					}
+				}
+				th.closeUpvals(cur, 0)
+				cur.CollectFull()
+			}
+			cur = states[1]
+		}); n != 0 {
+			t.Fatalf("runs=%d allocs=%v", runs, n)
 		}
 	}
-	before := s.arena.AllocBytes()
-	if uv := th.findOrCreateUpval(s, 3); uv == nil {
-		t.Fatalf("findOrCreateUpval(3) unexpectedly failed")
-	}
-	uvBytes := s.arena.AllocBytes() - before
-	if uvBytes <= 0 {
-		t.Fatalf("expected positive Upvalue alloc bytes, got %d", uvBytes)
-	}
-
-	// Set Arena limit so the 5th Upvalue allocation fits, but growing openUpvalsRef (cap 4 -> 8) fails.
-	s.arena.SetLimit(s.arena.AllocBytes() + uvBytes)
-	defer s.arena.SetLimit(0)
-
-	if uv := th.findOrCreateUpval(s, 4); uv != nil {
-		t.Fatalf("expected nil Upvalue on openUpvalsRef growth OOM, got %+v (ownerRef=%v)", uv, uv.ownerRef)
-	}
-	if !s.memExceeded {
-		t.Fatalf("expected s.memExceeded=true after openUpvalsRef OOM")
-	}
-	if th.openUpvalsLen != 4 {
-		t.Fatalf("openUpvalsLen = %d, want 4", th.openUpvalsLen)
-	}
-
-	// Lift limit, close remaining open upvalues, and run a full GC to verify zero dangling ownerRef.
-	s.arena.SetLimit(0)
-	s.memExceeded = false
-	th.closeUpvals(s, 0)
-	s.CollectFull()
+	s := NewState()
+	defer s.Close()
+	runMemLimitLua(t, s, "twups_resurrect", `local saved, get, set
+		local co = coroutine.create(function() local v={1}; get,set=function() return v end,function(x) v=x end; coroutine.yield() end)
+		assert(coroutine.resume(co)); local c = setmetatable({t=co},{__gc=function(self) saved=self.t end})
+		co, c = nil, nil; collectgarbage("collect")
+		local fresh={2}; local wf=setmetatable({fresh},{__mode="v"}); set(fresh); fresh=nil
+		local wc=setmetatable({saved},{__mode="v"}); saved=nil; collectgarbage("collect")
+		assert(wc[1]==nil and wf[1]~=nil and get()[1]==2)`)
 }
 
 func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
@@ -293,8 +293,8 @@ func TestDeadCoroutineReleasesAuxiliaryArenaBuffers(t *testing.T) {
 	if deadCo.yieldValsRef != arena.NullRef || deadCo.yieldValsCap != 0 {
 		t.Fatalf("completed coroutine retained yieldValsRef=%v cap=%d", deadCo.yieldValsRef, deadCo.yieldValsCap)
 	}
-	if deadCo.openUpvalsRef != arena.NullRef || deadCo.openUpvalsCap != 0 {
-		t.Fatalf("completed coroutine retained openUpvalsRef=%v cap=%d", deadCo.openUpvalsRef, deadCo.openUpvalsCap)
+	if deadCo.openUpval != arena.NullRef {
+		t.Fatalf("completed coroutine retained openUpval=%v", deadCo.openUpval)
 	}
 	if deadCo.tbcRef != arena.NullRef || deadCo.tbcCap != 0 {
 		t.Fatalf("completed coroutine retained tbcRef=%v cap=%d", deadCo.tbcRef, deadCo.tbcCap)
@@ -308,7 +308,7 @@ func TestDeadCoroutineReleasesAuxiliaryArenaBuffers(t *testing.T) {
 		t.Fatalf("errored coroutine retained yieldValsRef=%v cap=%d", errCo.yieldValsRef, errCo.yieldValsCap)
 	}
 
-	// Closing the errored coroutine must also release its remaining TBC/openUpvals/syncClose buffers.
+	// Closing the errored coroutine must also release its remaining TBC/syncClose buffers and close upvalues.
 	closeCl, err := s.LoadChunk([]byte(`
 		local ok, err = coroutine.close(ERR_CO)
 		assert(not ok and string.find(tostring(err), "boom", 1, true))
@@ -320,8 +320,8 @@ func TestDeadCoroutineReleasesAuxiliaryArenaBuffers(t *testing.T) {
 	if _, err := s.Call(closeCl); err != nil {
 		t.Fatalf("close_err_co failed: %v", err)
 	}
-	if errCo.tbcRef != arena.NullRef || errCo.openUpvalsRef != arena.NullRef || errCo.syncCloseRef != arena.NullRef {
-		t.Fatalf("closed errored coroutine retained aux buffers: tbc=%v upvals=%v syncClose=%v",
-			errCo.tbcRef, errCo.openUpvalsRef, errCo.syncCloseRef)
+	if errCo.tbcRef != arena.NullRef || errCo.openUpval != arena.NullRef || errCo.syncCloseRef != arena.NullRef {
+		t.Fatalf("closed errored coroutine retained aux buffers/upvals: tbc=%v openUpval=%v syncClose=%v",
+			errCo.tbcRef, errCo.openUpval, errCo.syncCloseRef)
 	}
 }

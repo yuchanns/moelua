@@ -84,7 +84,7 @@ type Template struct {
 	transShapes     []arena.ObjRef
 	proxyShapes     []arena.ObjRef
 	hashedTables    []arena.ObjRef
-	twups           []arena.ObjRef
+	twups           arena.ObjRef
 	hasDeadHashKeys bool
 	warnOn          bool
 	immUpvalTokens  map[uint32][]uint64
@@ -326,7 +326,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		transShapes:           slices.Clone(b.shapes.transShapes),
 		proxyShapes:           slices.Clone(b.shapes.proxyShapes),
 		hashedTables:          slices.Clone(b.hashedTables),
-		twups:                 slices.Clone(b.twups),
+		twups:                 b.twups,
 		hasDeadHashKeys:       b.hasDeadHashKeys,
 		warnOn:                b.warnOn,
 		immUpvalTokens:        cloneUpvalTokens(b.immUpvalTokens),
@@ -427,7 +427,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 			proxyShapes: slices.Clone(tmpl.proxyShapes),
 		},
 		hashedTables:          slices.Clone(tmpl.hashedTables),
-		twups:                 slices.Clone(tmpl.twups),
+		twups:                 tmpl.twups,
 		hasDeadHashKeys:       tmpl.hasDeadHashKeys,
 		warnOn:                tmpl.warnOn,
 		immUpvalTokens:        cloneUpvalTokens(tmpl.immUpvalTokens),

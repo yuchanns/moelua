@@ -132,9 +132,6 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		if th.framesRef != arena.NullRef {
 			total += int64(a.SlotSize(th.framesRef))
 		}
-		if th.openUpvalsRef != arena.NullRef {
-			total += int64(a.SlotSize(th.openUpvalsRef))
-		}
 		if th.tbcRef != arena.NullRef {
 			total += int64(a.SlotSize(th.tbcRef))
 		}
@@ -613,14 +610,15 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 		s.markValue(c, stack[i])
 	}
 	maxOpenUpvalIdx := -1
-	for _, uvRef := range th.openUpvalsSlice(a) {
-		uv := arena.AsSmall[Upvalue](a, uvRef)
-		idx := int(uv.stackIdx)
-		if idx < len(stack) {
-			s.markValue(c, stack[idx])
-		}
-		if idx > maxOpenUpvalIdx {
-			maxOpenUpvalIdx = idx
+	if th.openUpval != arena.NullRef {
+		maxOpenUpvalIdx = int(arena.AsSmall[Upvalue](a, th.openUpval).stackIdx)
+		for uvRef := th.openUpval; uvRef != arena.NullRef; {
+			uv := arena.AsSmall[Upvalue](a, uvRef)
+			c.MarkObject(uvRef)
+			if idx := int(uv.stackIdx); idx >= lim && idx < len(stack) {
+				s.markValue(c, stack[idx])
+			}
+			uvRef = uv.openNext()
 		}
 	}
 
@@ -628,14 +626,14 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 		if th.nframe < len(frames) {
 			clear(frames[th.nframe:])
 		}
-		if lim < len(stack) {
-			fillNil(stack[lim:])
+		if clearStart := max(lim, maxOpenUpvalIdx+1); clearStart < len(stack) {
+			fillNil(stack[clearStart:])
 		}
 		// Always reclaim dead-coroutine stacks/frames (even during emergency GC),
 		// and shrink oversized live-thread stacks/frames on non-emergency cycles
 		// (matching lgc.c:traversethread, ldo.c:luaD_shrinkstack, lstate.c:luaE_shrinkCI).
 		if th.self != s.curRef && th.self != s.mainThreadRef &&
-			th.status == ThreadDead && th.nframe == 0 && th.top == 0 && th.openUpvalsLen == 0 && th.tbcLen == 0 {
+			th.status == ThreadDead && th.nframe == 0 && th.top == 0 && th.openUpval == arena.NullRef && th.tbcLen == 0 {
 			if th.stackLen > 8 && th.stackRef != arena.NullRef {
 				if sref, err := a.Alloc(16); err == nil {
 					arena.SliceFast[Value](a, sref, 0, 1)[0] = NilValue()
@@ -657,11 +655,6 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 				th.framesRef = arena.NullRef
 				th.framesCap = 0
 				th.highFrames = 0
-			}
-			if th.openUpvalsRef != arena.NullRef {
-				a.Free(th.openUpvalsRef)
-				th.openUpvalsRef = arena.NullRef
-				th.openUpvalsCap = 0
 			}
 			if th.tbcRef != arena.NullRef {
 				a.Free(th.tbcRef)
@@ -696,25 +689,41 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 			}
 			th.shrinkStackWithKeep(s, keepEnd)
 		}
+		// 'remarkupvals' may have removed a thread that was later marked via grayAgain
+		// or finalizer resurrection; re-link it into twups if it still has open upvalues
+		// (matching lgc.c:traversethread).
+		if !th.isInTwups() && th.openUpval != arena.NullRef {
+			th.linkTwups(s)
+		}
 	}
 	return int64(1 + th.nframe + lim)
 }
 
 // gcRemarkUpvals runs during atomic() before grayAgain propagation (lgc.c:remarkupvals):
-// marks the captured stack values of any open upvalue reachable from a live closure,
-// even if the upvalue's owning coroutine thread itself is unreachable.
+// keeps marked threads with open upvalues in s.twups, unlinks unmarked threads or
+// threads without open upvalues, and marks captured stack values of visited open upvalues.
 func (s *State) gcRemarkUpvals(c *arena.Collector) {
 	a := s.arena
-	for _, thRef := range s.twups {
+	p := &s.twups
+	for *p != arena.NullRef {
+		thRef := *p
 		th := arena.AsSmall[Thread](a, thRef)
+		if !c.IsWhite(thRef) && th.openUpval != arena.NullRef {
+			p = &th.twups
+			continue
+		}
+		*p = th.twups
+		th.twups = thRef
+		if th.openUpval == arena.NullRef {
+			continue
+		}
 		stack := th.stackSlice(a)
-		for _, uvRef := range th.openUpvalsSlice(a) {
-			if !c.IsWhite(uvRef) {
-				uv := arena.AsSmall[Upvalue](a, uvRef)
-				if uv.ownerRef == thRef && int(uv.stackIdx) < len(stack) {
-					s.markValue(c, stack[uv.stackIdx])
-				}
+		for uvRef := th.openUpval; uvRef != arena.NullRef; {
+			uv := arena.AsSmall[Upvalue](a, uvRef)
+			if !c.IsWhite(uvRef) && int(uv.stackIdx) < len(stack) {
+				s.markValue(c, stack[uv.stackIdx])
 			}
+			uvRef = uv.openNext()
 		}
 	}
 }
@@ -725,59 +734,18 @@ func (s *State) gcRemarkUpvals(c *arena.Collector) {
 func (s *State) gcPreSweep(c *arena.Collector) {
 	a := s.arena
 
-	// 1. Close surviving open upvalues on dead threads; prune dead open upvalues on live threads.
-	keptTwups := 0
-	for _, thRef := range s.twups {
-		th := arena.AsSmall[Thread](a, thRef)
-		if c.IsWhite(thRef) {
-			stack := th.stackSlice(a)
-			for _, uvRef := range th.openUpvalsSlice(a) {
-				if !c.IsWhite(uvRef) {
-					uv := arena.AsSmall[Upvalue](a, uvRef)
-					if uv.ownerRef == thRef {
-						val := NilValue()
-						if int(uv.stackIdx) < len(stack) {
-							val = stack[uv.stackIdx]
-						}
-						closeUpvalObj(s, uv, val)
-					}
-				}
-			}
-			th.openUpvalsLen = 0
-			th.hdr.Flags &^= thFlagInTwups
-			continue
-		}
-		// Live thread: unlink dead open upvalues before sweep frees them.
-		ups := th.openUpvalsSlice(a)
-		k := 0
-		for _, uvRef := range ups {
-			if !c.IsWhite(uvRef) {
-				ups[k] = uvRef
-				k++
-			}
-		}
-		th.openUpvalsLen = int32(k)
-		if k == 0 {
-			th.hdr.Flags &^= thFlagInTwups
-			continue
-		}
-		s.twups[keptTwups] = thRef
-		keptTwups++
-	}
-	s.twups = s.twups[:keptTwups]
-
-	// 2. Prune dead weak shape transitions and metatable shape caches.
+	// 1. Prune dead weak shape transitions and metatable shape caches.
 	s.shapes.pruneDead(a, c)
 
-	// 3. Sweep inline caches on all surviving ArenaProtos so no IC entry outlives a White shape/table/val.
+	// 2. Sweep inline caches on all surviving ArenaProtos so no IC entry outlives a White shape/table/val.
 	s.gcSweepInlineCaches(c)
 
-	// 3b. Invalidate Tier-2 JIT code whose embedded Shape ObjRef or inlined callee proto is white.
+	// 2b. Invalidate Tier-2 JIT code whose embedded Shape ObjRef or inlined callee proto is white.
 	if s.jit != nil {
 		s.jit.invalidateTier2Deps(s, c)
 	}
 
-	// 4. Sweep dead collectable tombstoned hash keys (replacing dead keys with deadKeyValue)
+	// 3. Sweep dead collectable tombstoned hash keys (replacing dead keys with deadKeyValue)
 	// and compact dead tables out of s.hashedTables.
 	anyDead := false
 	keptHashed := 0
@@ -982,6 +950,10 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		}
 		a.Free(ref)
 	case gcKindUpvalue:
+		uv := arena.AsSmall[Upvalue](a, ref)
+		if uv.ownerRef != arena.NullRef {
+			uv.unlinkOpen(a)
+		}
 		a.Free(ref)
 	case gcKindNative:
 		an := arena.AsSmall[ArenaNative](a, ref)
@@ -1025,14 +997,12 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		a.Free(ref)
 	case gcKindThread:
 		th := arena.AsSmall[Thread](a, ref)
+		th.closeUpvals(s, 0)
 		if th.stackRef != arena.NullRef {
 			a.Free(th.stackRef)
 		}
 		if th.framesRef != arena.NullRef {
 			a.Free(th.framesRef)
-		}
-		if th.openUpvalsRef != arena.NullRef {
-			a.Free(th.openUpvalsRef)
 		}
 		if th.tbcRef != arena.NullRef {
 			a.Free(th.tbcRef)
@@ -1322,7 +1292,7 @@ func (s *State) Close() {
 		s.pinnedRefs = nil
 		s.tempRoots = nil
 		s.hashedTables = nil
-		s.twups = nil
+		s.twups = arena.NullRef
 		s.deferredStackFrees = nil
 		s.protos = nil
 		s.freeProtoIDs = nil

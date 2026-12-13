@@ -76,12 +76,14 @@ func (nf *NativeFunc) callMulti(s *State, args []Value) ([]Value, error) {
 }
 
 // Upvalue is a 48-byte zero-pointer (noscan, ptrdata == 0) Lua 5.5 open or closed upvalue
-// stored inside State.arena. Open iff ownerRef != arena.NullRef.
+// stored inside State.arena. Open iff ownerRef != arena.NullRef. While open, closed.bits
+// and closed.tag store the doubly-linked openNext/openPrev ObjRefs on the owning Thread's
+// descending stackIdx list (matching PUC-Rio lobject.h:UpVal.u union).
 type Upvalue struct {
 	hdr      arena.GCHeader // 8B: Kind=gcKindUpvalue
 	self     arena.ObjRef   // 4B: own ObjRef in State.arena
 	ownerRef arena.ObjRef   // 4B: owning Thread ObjRef (NullRef when closed)
-	closed   Value          // 16B: value when closed
+	closed   Value          // 16B: closed value, or openNext/openPrev links while open
 	id       uint64         // 8B: lazily assigned non-owning debug.upvalueid token
 	stackIdx int32          // 4B: stack index on owner thread when open
 	_        uint32         // 4B pad -> 48B exact
@@ -91,6 +93,30 @@ const (
 	_ = uint(48 - unsafe.Sizeof(Upvalue{}))
 	_ = uint(unsafe.Sizeof(Upvalue{}) - 48)
 )
+
+func (u *Upvalue) openNext() arena.ObjRef { return arena.ObjRef(u.closed.bits) }
+func (u *Upvalue) openPrev() arena.ObjRef { return arena.ObjRef(u.closed.tag) }
+
+func (u *Upvalue) setOpenNext(ref arena.ObjRef) { u.closed.bits = uint64(ref) }
+func (u *Upvalue) setOpenPrev(ref arena.ObjRef) { u.closed.tag = uint64(ref) }
+
+func (u *Upvalue) setOpenLinks(next, prev arena.ObjRef) {
+	u.closed.bits = uint64(next)
+	u.closed.tag = uint64(prev)
+}
+
+func (u *Upvalue) unlinkOpen(a *arena.Arena) {
+	next := u.openNext()
+	prev := u.openPrev()
+	if next != arena.NullRef {
+		arena.AsSmall[Upvalue](a, next).setOpenPrev(prev)
+	}
+	if prev != arena.NullRef {
+		arena.AsSmall[Upvalue](a, prev).setOpenNext(next)
+	} else {
+		arena.AsSmall[Thread](a, u.ownerRef).openUpval = next
+	}
+}
 
 func (s *State) newUpvalTokenID() uint64 {
 	s.lastUpvalTokenID++
@@ -264,9 +290,9 @@ type State struct {
 	protos       []*boundProto
 	freeProtoIDs []uint32
 
-	// Weak/auxiliary GC tracking lists (noscan []ObjRef; maintained in PreSweep).
+	// Weak/auxiliary GC tracking lists.
 	hashedTables       []arena.ObjRef
-	twups              []arena.ObjRef
+	twups              arena.ObjRef // intrusive head of threads with open upvalues (lstate.h:global_State.twups)
 	deferredStackFrees []deferredStackFree
 	hasDeadHashKeys    bool
 	preserveFramesInGC bool
@@ -1523,7 +1549,7 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		th.nframe = entryDepth
 		stack := th.stackSlice(s.arena)
 		fslice := th.framesSlice(s.arena)
-		if entryDepth == 0 && th.openUpvalsLen == 0 {
+		if entryDepth == 0 && th.openUpval == arena.NullRef {
 			if end := min(max(th.highStack, th.top, setupEnd), len(stack)); base < end {
 				fillNil(stack[base:end])
 			}
@@ -1882,7 +1908,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 
 func (th *Thread) clearCallTop(s *State, funcIdx, entryDepth int) {
 	th.top = funcIdx
-	if entryDepth == 0 && th.openUpvalsLen == 0 {
+	if entryDepth == 0 && th.openUpval == arena.NullRef {
 		st := th.stackSlice(s.arena)
 		if end := min(max(th.highStack, th.top), len(st)); funcIdx < end {
 			fillNil(st[funcIdx:end])

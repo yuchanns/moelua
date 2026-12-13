@@ -234,14 +234,19 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 	upvals := cl.upvalsSlice(s.arena)
 	curUpvals := curCl.upvalsSlice(s.arena)
 	for i, ud := range sub.Upvalues {
+		var uvRef arena.ObjRef
 		if ud.InStack != 0 {
 			uv := th.findOrCreateUpvalPinned(s, base+int(ud.Idx), ClosureValue(cl))
 			if uv == nil {
 				return nil, 0, s.memError()
 			}
-			upvals[i] = uv.self
+			uvRef = uv.self
 		} else {
-			upvals[i] = curUpvals[ud.Idx]
+			uvRef = curUpvals[ud.Idx]
+		}
+		upvals[i] = uvRef
+		if cl.hdr.IsBlack() && uvRef != arena.NullRef {
+			s.collector.Barrier(&cl.hdr.GCHeader, uvRef)
 		}
 	}
 	return cl, 0, nil
