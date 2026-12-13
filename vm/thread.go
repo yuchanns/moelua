@@ -338,7 +338,7 @@ func (th *Thread) setYieldVals(s *State, vals []Value) error {
 			if delta < 0 {
 				delta = 0
 			}
-			if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
+			if err := s.checkMemWithRootSlice(delta, ThreadValue(th), NilValue(), vals); err != nil {
 				return err
 			}
 		}
@@ -451,6 +451,10 @@ func (th *Thread) noteFrame(nf int) {
 }
 
 func (th *Thread) ensureFrameCap(s *State, need int) error {
+	return th.ensureFrameCapWithRoots(s, need, NilValue(), nil)
+}
+
+func (th *Thread) ensureFrameCapWithRoots(s *State, need int, extra Value, args []Value) error {
 	th.noteFrame(need)
 	if need <= th.framesCap {
 		return nil
@@ -471,7 +475,7 @@ func (th *Thread) ensureFrameCap(s *State, need int) error {
 		if delta < 0 {
 			delta = 0
 		}
-		if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
+		if err := s.checkMemWithRootSlice(delta, ThreadValue(th), extra, args); err != nil {
 			return err
 		}
 		if need <= th.framesCap {
@@ -496,6 +500,10 @@ func (th *Thread) ensureFrameCap(s *State, need int) error {
 }
 
 func (th *Thread) ensureStack(s *State, need int) error {
+	return th.ensureStackWithRoots(s, need, NilValue(), nil)
+}
+
+func (th *Thread) ensureStackWithRoots(s *State, need int, extra Value, args []Value) error {
 	if need >= 0 && need <= th.stackLen-stackSlack {
 		return nil
 	}
@@ -507,7 +515,7 @@ func (th *Thread) ensureStack(s *State, need int) error {
 	if need < 0 || need > maxStackSlots {
 		// Stack overflow (ldo.c:382-388): expand to ERRORSTACKSIZE so an xpcall
 		// message handler has stackErrSpace headroom before unwinding.
-		if err := th.growStackTo(s, errorStackLimit); err != nil {
+		if err := th.growStackToWithRoots(s, errorStackLimit, extra, args); err != nil {
 			return err
 		}
 		return fmt.Errorf("stack overflow")
@@ -523,10 +531,10 @@ func (th *Thread) ensureStack(s *State, need int) error {
 	if newSize > normalStackLimit {
 		newSize = normalStackLimit
 	}
-	return th.growStackTo(s, newSize)
+	return th.growStackToWithRoots(s, newSize, extra, args)
 }
 
-func (th *Thread) growStackTo(s *State, newSize int) error {
+func (th *Thread) growStackToWithRoots(s *State, newSize int, extra Value, args []Value) error {
 	if newSize <= th.stackLen {
 		return nil
 	}
@@ -538,7 +546,7 @@ func (th *Thread) growStackTo(s *State, newSize int) error {
 				delta = 0
 			}
 		}
-		if err := s.checkMemWithRoots(delta, ThreadValue(th), NilValue(), NilValue()); err != nil {
+		if err := s.checkMemWithRootSlice(delta, ThreadValue(th), extra, args); err != nil {
 			return err
 		}
 		if newSize <= th.stackLen {
@@ -974,29 +982,26 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 	res := closeSyncResult{errVal: errVal, status: status}
 	prevCurRef := s.curRef
 	var prevStatus ThreadStatus
-	var prevCurPin int
+	pinMark := s.PinTempMark()
 	if prevCurRef != arena.NullRef && prevCurRef != th.self {
 		prevCur := arena.AsSmall[Thread](s.arena, prevCurRef)
 		prevStatus = prevCur.status
 		prevCur.status = ThreadNormal
-		prevCurPin = s.Ref(threadRefValue(prevCurRef))
+		s.pinTempRef(prevCurRef)
 	}
 	s.curRef = th.self
 	savedTop := th.top
 	errSlot := th.pushSyncCloseErr(s, res.errVal)
-	var fallbackErrPin int
+	fallbackErrIdx := -1
+	if errSlot < 0 {
+		fallbackErrIdx = s.pushTempRootSlot(res.errVal)
+	}
 	setErrPin := func(v Value) {
 		if errSlot >= 0 {
 			th.setSyncCloseErr(s, errSlot, v)
 			return
 		}
-		if fallbackErrPin != 0 {
-			s.Unref(fallbackErrPin)
-			fallbackErrPin = 0
-		}
-		if v.IsGCObject() {
-			fallbackErrPin = s.Ref(v)
-		}
+		s.setTempRootSlot(fallbackErrIdx, v)
 	}
 	if errSlot < 0 && s.memExceeded {
 		s.memExceeded = false
@@ -1008,9 +1013,6 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 		setErrPin(res.errVal)
 	}
 	defer func() {
-		if fallbackErrPin != 0 {
-			s.Unref(fallbackErrPin)
-		}
 		th.popSyncCloseErr(s, errSlot)
 		if th.top > savedTop {
 			th.top = savedTop
@@ -1018,8 +1020,8 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 		s.curRef = prevCurRef
 		if prevCurRef != arena.NullRef && prevCurRef != th.self {
 			arena.AsSmall[Thread](s.arena, prevCurRef).status = prevStatus
-			s.Unref(prevCurPin)
 		}
+		s.UnpinTemp(pinMark)
 	}()
 	for th.tbcLen > 0 {
 		tbc := th.tbcSlice(s.arena)

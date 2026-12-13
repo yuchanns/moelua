@@ -1214,14 +1214,7 @@ func (s *State) PinTempMark() int {
 	return len(s.tempRoots)
 }
 
-// PinTemp pushes a GC-managed Value onto the linear transient root stack so an emergency
-// GC triggered by a subsequent allocation still traces and recounts it. Immediate non-GC
-// values (nil, bool, int, float, light userdata, frozen strings, static natives) are skipped.
-func (s *State) PinTemp(v Value) {
-	if !v.IsGCObject() {
-		return
-	}
-	ref := v.Ref()
+func (s *State) pinTempRef(ref arena.ObjRef) {
 	if ref == arena.NullRef {
 		return
 	}
@@ -1231,12 +1224,46 @@ func (s *State) PinTemp(v Value) {
 	s.tempRoots = append(s.tempRoots, ref)
 }
 
-// UnpinTemp restores the transient GC root stack to mark.
-func (s *State) UnpinTemp(mark int) {
-	if mark < 0 || mark >= len(s.tempRoots) {
+func (s *State) pushTempRootSlot(v Value) int {
+	if s.tempRoots == nil {
+		s.tempRoots = s.tempRootsBuf[:0]
+	}
+	idx := len(s.tempRoots)
+	ref := arena.NullRef
+	if v.IsGCObject() {
+		ref = v.Ref()
+	}
+	s.tempRoots = append(s.tempRoots, ref)
+	return idx
+}
+
+func (s *State) setTempRootSlot(idx int, v Value) {
+	if idx < 0 || idx >= len(s.tempRoots) {
 		return
 	}
-	if mark == 0 && cap(s.tempRoots) > 64 {
+	if v.IsGCObject() {
+		s.tempRoots[idx] = v.Ref()
+	} else {
+		s.tempRoots[idx] = arena.NullRef
+	}
+}
+
+// PinTemp pushes a GC-managed Value onto the linear transient root stack so an emergency
+// GC triggered by a subsequent allocation still traces and recounts it. Immediate non-GC
+// values (nil, bool, int, float, light userdata, frozen strings, static natives) are skipped.
+func (s *State) PinTemp(v Value) {
+	if !v.IsGCObject() {
+		return
+	}
+	s.pinTempRef(v.Ref())
+}
+
+// UnpinTemp restores the transient GC root stack to mark.
+func (s *State) UnpinTemp(mark int) {
+	if mark < 0 || mark > len(s.tempRoots) {
+		return
+	}
+	if mark == 0 && cap(s.tempRoots) > len(s.tempRootsBuf) {
 		s.tempRoots = s.tempRootsBuf[:0]
 		return
 	}

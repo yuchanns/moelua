@@ -734,87 +734,66 @@ func (s *State) checkMemWithRoots(delta int64, r1, r2, r3 Value) error {
 	if delta < 0 {
 		return s.memError()
 	}
-	if s.memLimit > 0 && (delta > s.memLimit || s.MemoryUsage() > s.memLimit-delta) {
-		if delta > s.memLimit {
-			return s.memError()
-		}
-		var id1, id2, id3 int
-		if isGCRootable(r1) {
-			id1 = s.Ref(r1)
-		}
-		if isGCRootable(r2) {
-			id2 = s.Ref(r2)
-		}
-		if isGCRootable(r3) {
-			id3 = s.Ref(r3)
-		}
-		err := s.checkMem(delta)
-		if id1 != 0 {
-			s.Unref(id1)
-		}
-		if id2 != 0 {
-			s.Unref(id2)
-		}
-		if id3 != 0 {
-			s.Unref(id3)
-		}
-		return err
+	if s.memLimit <= 0 {
+		return nil
 	}
-	return s.checkMem(delta)
+	if delta > s.memLimit {
+		return s.memError()
+	}
+	if s.MemoryUsage() <= s.memLimit-delta {
+		return nil
+	}
+	mark := s.PinTempMark()
+	s.PinTemp(r1)
+	s.PinTemp(r2)
+	s.PinTemp(r3)
+	s.collectEmergency()
+	s.UnpinTemp(mark)
+	if s.MemoryUsage() > s.memLimit-delta {
+		return s.memError()
+	}
+	return nil
 }
 
-func isGCRootable(v Value) bool {
-	return v.IsGCObject()
+// checkMemWithRootSlice behaves like checkMemWithRoots with an additional slice of
+// live Values rooted only when allocation pressure triggers emergency GC.
+func (s *State) checkMemWithRootSlice(delta int64, r1, r2 Value, extra []Value) error {
+	if delta < 0 {
+		return s.memError()
+	}
+	if s.memLimit <= 0 {
+		return nil
+	}
+	if delta > s.memLimit {
+		return s.memError()
+	}
+	if s.MemoryUsage() <= s.memLimit-delta {
+		return nil
+	}
+	mark := s.PinTempMark()
+	s.PinTemp(r1)
+	s.PinTemp(r2)
+	for _, v := range extra {
+		s.PinTemp(v)
+	}
+	s.collectEmergency()
+	s.UnpinTemp(mark)
+	if s.MemoryUsage() > s.memLimit-delta {
+		return s.memError()
+	}
+	return nil
 }
 
 // ensureStackWithRoots grows th.stack to hold need slots while rooting extra and args
 // across any emergency GC triggered when s.memLimit > 0. Zero overhead when stack fits.
 func (s *State) ensureStackWithRoots(th *Thread, need int, extra Value, args []Value) error {
-	if need >= 0 && need <= th.stackLen-stackSlack {
-		return nil
-	}
-	if s.memLimit > 0 {
-		var ids []int
-		if isGCRootable(extra) {
-			ids = append(ids, s.Ref(extra))
-		}
-		for _, a := range args {
-			if isGCRootable(a) {
-				ids = append(ids, s.Ref(a))
-			}
-		}
-		err := th.ensureStack(s, need)
-		for _, id := range ids {
-			s.Unref(id)
-		}
-		return err
-	}
-	return th.ensureStack(s, need)
+	return th.ensureStackWithRoots(s, need, extra, args)
 }
 
 // ensureFrameCapWithRoots grows th.frames to hold need entries while rooting extra and args
 // across any emergency GC triggered when s.memLimit > 0. Zero overhead when frames fit.
 func (s *State) ensureFrameCapWithRoots(th *Thread, need int, extra Value, args []Value) error {
-	if need <= th.framesCap {
-		return nil
-	}
-	if s.memLimit > 0 {
-		var ids []int
-		if isGCRootable(extra) {
-			ids = append(ids, s.Ref(extra))
-		}
-		for _, a := range args {
-			if isGCRootable(a) {
-				ids = append(ids, s.Ref(a))
-			}
-		}
-		err := th.ensureFrameCap(s, need)
-		for _, id := range ids {
-			s.Unref(id)
-		}
-		return err
-	}
-	return th.ensureFrameCap(s, need)
+	return th.ensureFrameCapWithRoots(s, need, extra, args)
 }
 
 // SetCompiler registers a source-to-bytecode compiler for load()/loadfile()/dofile()/require().
@@ -968,30 +947,8 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 			oldBytes = int64(s.arena.SlotSize(u.gcRefsRef))
 		}
 		if delta := newBytes - oldBytes; delta > 0 {
-			if len(refs) <= 2 {
-				var r2, r3 Value
-				r2 = refs[0]
-				if len(refs) == 2 {
-					r3 = refs[1]
-				}
-				if err := s.checkMemWithRoots(delta, UserdataValue(u), r2, r3); err != nil {
-					return err
-				}
-			} else {
-				pins := make([]int, 0, len(refs)+1)
-				pins = append(pins, s.Ref(UserdataValue(u)))
-				for _, rv := range refs {
-					if rv.IsGCObject() {
-						pins = append(pins, s.Ref(rv))
-					}
-				}
-				err := s.checkMem(delta)
-				for _, id := range pins {
-					s.Unref(id)
-				}
-				if err != nil {
-					return err
-				}
+			if err := s.checkMemWithRootSlice(delta, UserdataValue(u), NilValue(), refs); err != nil {
+				return err
 			}
 		}
 	}
@@ -1129,8 +1086,9 @@ func (s *State) PreloadTable() *Table {
 		s.memExceeded = true
 		return nil
 	}
-	pin := s.pinRuntime(TableValue(t))
-	defer s.unpinRuntime(pin)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(TableValue(t))
 	reg.RawSetStr(s, key, TableValue(t))
 	if s.memExceeded {
 		return nil
@@ -1510,38 +1468,48 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 			}
 		}
 	}
-	var nargs int
+	var need, nargs int
 	if isXP {
-		rootArgs := make([]Value, 2+len(args))
-		rootArgs[0] = nativeFn
-		rootArgs[1] = msgh
-		copy(rootArgs[2:], args)
-		if err := s.ensureStackWithRoots(th, base+3+len(args), fn, rootArgs); err != nil {
-			th.shrinkStack(s)
-			return nil, errorToLuaValue(s, err), false, nil
-		}
-		stack := th.stackSlice(s.arena)
-		stack[base] = nativeFn
-		stack[base+1] = fn
-		stack[base+2] = msgh
-		copy(stack[base+3:base+3+len(args)], args)
-		th.top = base + 3 + len(args)
+		need = base + 3 + len(args)
 		nargs = 2 + len(args)
 	} else {
-		rootArgs := make([]Value, 1+len(args))
-		rootArgs[0] = nativeFn
-		copy(rootArgs[1:], args)
-		if err := s.ensureStackWithRoots(th, base+2+len(args), fn, rootArgs); err != nil {
+		need = base + 2 + len(args)
+		nargs = 1 + len(args)
+	}
+	if need < 0 || need > th.stackLen-stackSlack {
+		argOff := -1
+		if len(args) > 0 {
+			if oldStack := th.stackSlice(s.arena); slicesOverlapValues(args, oldStack) {
+				argOff = int((uintptr(unsafe.Pointer(&args[0])) - uintptr(unsafe.Pointer(&oldStack[0]))) / unsafe.Sizeof(Value{}))
+			}
+		}
+		mark := s.PinTempMark()
+		if s.memLimit > 0 {
+			s.PinTemp(nativeFn)
+			if isXP {
+				s.PinTemp(msgh)
+			}
+		}
+		err := th.ensureStackWithRoots(s, need, fn, args)
+		s.UnpinTemp(mark)
+		if err != nil {
 			th.shrinkStack(s)
 			return nil, errorToLuaValue(s, err), false, nil
 		}
-		stack := th.stackSlice(s.arena)
-		stack[base] = nativeFn
-		stack[base+1] = fn
-		copy(stack[base+2:base+2+len(args)], args)
-		th.top = base + 2 + len(args)
-		nargs = 1 + len(args)
+		if argOff >= 0 {
+			args = th.stackSlice(s.arena)[argOff : argOff+len(args)]
+		}
 	}
+	stack := th.stackSlice(s.arena)
+	stack[base] = nativeFn
+	stack[base+1] = fn
+	if isXP {
+		stack[base+2] = msgh
+		copy(stack[base+3:base+3+len(args)], args)
+	} else {
+		copy(stack[base+2:base+2+len(args)], args)
+	}
+	th.top = need
 	setupEnd := base + 1 + nargs
 	th.noteStack(setupEnd)
 	entryDepth := th.nframe
@@ -1615,7 +1583,7 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 		clearTop()
 		return nil, NilValue(), true, nil
 	}
-	stack := th.stackSlice(s.arena)
+	stack = th.stackSlice(s.arena)
 	if stack[base].IsFalsy() {
 		ev := NilValue()
 		if nres > 1 {
@@ -1802,16 +1770,12 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 					th.top = base + len(res)
 					s.gcCheckStep(th.top)
 				} else if !s.closeSelfPending {
-					var refs []int
+					mark := s.PinTempMark()
 					for _, v := range res {
-						if isGCRootable(v) {
-							refs = append(refs, s.Ref(v))
-						}
+						s.PinTemp(v)
 					}
 					s.gcCheckStep(th.top)
-					for _, id := range refs {
-						s.Unref(id)
-					}
+					s.UnpinTemp(mark)
 				}
 			} else {
 				s.gcCheckStep(th.top)
@@ -2336,7 +2300,8 @@ func (s *State) NewNative(nf *NativeFunc) (Value, error) {
 		return staticNativeValue(idx), nil
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMem(int64(unsafe.Sizeof(ArenaNative{})) + int64(len(nf.upvals))*16); err != nil {
+		delta := int64(unsafe.Sizeof(ArenaNative{})) + int64(len(nf.upvals))*16
+		if err := s.checkMemWithRootSlice(delta, NilValue(), NilValue(), nf.upvals); err != nil {
 			return NilValue(), err
 		}
 	}

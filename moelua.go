@@ -1308,6 +1308,8 @@ func (t *Table) Next(key Value) (nextKey, nextVal Value, ok bool, err error) {
 
 // ForEach iterates over all raw entries in t using Lua next() traversal order,
 // stopping early and returning the error if fn returns a non-nil error.
+// The table and current key/value are kept rooted during iteration so GC inside fn
+// cannot reclaim them.
 func (t *Table) ForEach(fn func(key, val Value) error) error {
 	if !t.ready() {
 		return ErrStateClosed
@@ -1315,6 +1317,12 @@ func (t *Table) ForEach(fn func(key, val Value) error) error {
 	if fn == nil {
 		return nil
 	}
+	v := t.state.vm
+	mark := v.PinTempMark()
+	defer v.UnpinTemp(mark)
+	v.PinTemp(vm.TableValue(t.raw))
+	iterMark := v.PinTempMark()
+	pinnedIter := false
 	k := vm.NilValue()
 	for {
 		nk, nv, ok, err := t.Next(k)
@@ -1323,6 +1331,18 @@ func (t *Table) ForEach(fn func(key, val Value) error) error {
 		}
 		if !ok {
 			return nil
+		}
+		if pinnedIter {
+			v.UnpinTemp(iterMark)
+			pinnedIter = false
+		}
+		if nk.IsGCObject() {
+			v.PinTemp(nk)
+			pinnedIter = true
+		}
+		if nv.IsGCObject() {
+			v.PinTemp(nv)
+			pinnedIter = true
 		}
 		if err := fn(nk, nv); err != nil {
 			return err
