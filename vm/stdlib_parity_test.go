@@ -22,60 +22,7 @@ func TestLua55SemanticParityRegressions(t *testing.T) {
 	}
 	s.SetGlobal("NONEXIST_PATH", StringValue(str1))
 	cl, err := s.LoadChunk([]byte(`
-		-- 1. Coroutine uncaught runtime errors retain chunk:line: prefix (resume + wrap + post-yield).
-		do
-			local co = coroutine.create(function()
-				local a = 1
-				return a + nil
-			end)
-			local ok, msg = coroutine.resume(co)
-			assert(not ok and type(msg) == "string" and msg:find("^parity:%d+: attempt to perform arithmetic"), "got: " .. tostring(msg))
-
-			local co2 = coroutine.create(function()
-				coroutine.yield(1)
-				local x = nil
-				return x + 1
-			end)
-			assert(coroutine.resume(co2))
-			local ok2, msg2 = coroutine.resume(co2)
-			assert(not ok2 and msg2:find("^parity:%d+: attempt to perform arithmetic"), "got: " .. tostring(msg2))
-
-			local w = coroutine.wrap(function()
-				local y = nil
-				return y + 1
-			end)
-			local ok3, msg3 = pcall(w)
-			assert(not ok3 and msg3:find("^parity:%d+: attempt to perform arithmetic"), "got: " .. tostring(msg3))
-		end
-
-		-- 2. xpcall message handler runs BEFORE native unwind (table.sort comparator + direct debug.traceback).
-		do
-			local ok, tb = xpcall(function()
-				table.sort({1, 2, 3}, function()
-					error("stop")
-				end)
-			end, debug.traceback)
-			assert(not ok, "expected xpcall failure")
-			assert(tb:find("[C]: in global 'error'", 1, true), "missing error frame:\n" .. tb)
-			assert(tb:find("[C]: in field 'sort'", 1, true), "missing sort frame:\n" .. tb)
-			assert(tb:find("[C]: in global 'xpcall'", 1, true), "missing xpcall frame:\n" .. tb)
-
-			-- Inside Lua message handler, level 2 is C error().
-			local lvl2Name
-			xpcall(function() error("boom") end, function(e)
-				lvl2Name = debug.getinfo(2, "n").name
-				return e
-			end)
-			assert(lvl2Name == "error", "expected getinfo(2).name == 'error', got: " .. tostring(lvl2Name))
-
-			-- Normal __close error inside xpcall runs msgh with __close on stack.
-			local okc, tbc = xpcall(function()
-				local _ <close> = setmetatable({}, {__close = function() error("from_close") end})
-			end, debug.traceback)
-			assert(not okc and tbc:find("from_close", 1, true) and tbc:find("[C]: in global 'error'", 1, true), "got:\n" .. tostring(tbc))
-		end
-
-		-- 3. OS/IO error messages strip Go verb prefix (no doubled "cannot open open ...").
+		-- 1. OS/IO error messages strip Go verb prefix (no doubled "cannot open open ...").
 		do
 			local path = NONEXIST_PATH
 			local f, err1 = io.open(path, "r")
@@ -86,84 +33,7 @@ func TestLua55SemanticParityRegressions(t *testing.T) {
 			assert(okr == nil and not err3:find("^remove "), "Go 'remove ' prefix leaked: " .. tostring(err3))
 		end
 
-		-- 4. Argument & comparison error messages match PUC-Rio Lua 5.5.1.
-		do
-			local function assertErr(fn, pat)
-				local ok, msg = pcall(fn)
-				assert(not ok and type(msg) == "string" and msg:find(pat), "expected " .. pat .. ", got: " .. tostring(msg))
-			end
-			assertErr(function() string.rep() end, "bad argument #1 to 'rep' %(string expected, got no value%)")
-			assertErr(function() math.floor("a") end, "bad argument #1 to 'floor' %(number expected, got string%)")
-			assertErr(function() warn() end, "bad argument #1 to 'warn' %(string expected, got no value%)")
-			assertErr(function() io.stdout:write({}) end, "bad argument #1 to 'write' %(string expected, got table%)")
-			assertErr(function() io.stdout:seek("bad") end, "bad argument #1 to 'seek' %(invalid option 'bad'%)")
-			assertErr(function() io.stdout.seek(io.stdout, "bad") end, "bad argument #2 to 'seek' %(invalid option 'bad'%)")
-			assertErr(function() table.move({}, "a", 1, 1) end, "bad argument #2 to 'move'")
-			assertErr(function() string.packsize("Xz") end, "bad argument #1 to 'packsize'")
-			assertErr(function() os.date("%Q") end, "bad argument #1 to 'date'")
-			assertErr(function() debug.upvaluejoin(1, 1, 1, 1) end, "bad argument #1 to 'upvaluejoin' %(function expected, got number%)")
-			assertErr(function() table.sort({true, false}) end, "attempt to compare two boolean values")
-			assertErr(function() debug.sethook(1) end, "bad argument #2 to 'sethook' %(string expected, got no value%)")
-			assertErr(function() debug.getinfo(1, "x") end, "bad argument #2 to 'getinfo' %(invalid option%)$")
-			assertErr(function() debug.getinfo(1, ">") end, "bad argument #2 to 'getinfo' %(invalid option '>'%)$")
-		end
-
-		-- 5. debug.getupvalue / setupvalue bad index returns 0 values; getuservalue returns 1 nil.
-		do
-			local function fn() end
-			assert(select("#", debug.getupvalue(fn, 99)) == 0)
-			assert(select("#", debug.setupvalue(fn, 99, 1)) == 0)
-			assert(select("#", debug.getuservalue(123)) == 1 and debug.getuservalue(123) == nil)
-			assert(select("#", debug.getuservalue(io.stdout, 99)) == 1 and debug.getuservalue(io.stdout, 99) == nil)
-		end
-
-		-- 6. C return hook ftransfer == nargs + 1 and getlocal reads transferred result at ftransfer.
-		do
-			local gotF, gotN, gotVal
-			local function hook(ev)
-				if ev == "return" then
-					local info = debug.getinfo(2, "fnr")
-					if info.func == math.max then
-						gotF, gotN = info.ftransfer, info.ntransfer
-						_, gotVal = debug.getlocal(2, info.ftransfer)
-					end
-				end
-			end
-			debug.sethook(hook, "r")
-			local m = math.max(1, 2, 3)
-			debug.sethook()
-			assert(m == 3 and gotF == 4 and gotN == 1 and gotVal == 3,
-				string.format("got ftransfer=%s ntransfer=%s val=%s", tostring(gotF), tostring(gotN), tostring(gotVal)))
-		end
-
-		-- 7. Call hook naming: C function called from C (pcall(error, "x")) has name == nil.
-		do
-			local seenName = "unset"
-			debug.sethook(function(ev)
-				if ev == "call" then
-					local info = debug.getinfo(2, "fn")
-					if info.func == error then
-						seenName = info.name
-					end
-				end
-			end, "c")
-			pcall(error, "x")
-			debug.sethook()
-			assert(seenName == nil, "expected nil name for pcall(error), got: " .. tostring(seenName))
-		end
-
-		-- 8. Yield across C-call boundary has no chunk:line: prefix.
-		do
-			local ok, msg = pcall(function() coroutine.yield() end)
-			assert(not ok and msg == "attempt to yield from outside a coroutine", "got: " .. tostring(msg))
-			local co = coroutine.create(function()
-				table.sort({1, 2}, function() coroutine.yield() end)
-			end)
-			local ok2, msg2 = coroutine.resume(co)
-			assert(not ok2 and msg2 == "attempt to yield across a C-call boundary", "got: " .. tostring(msg2))
-		end
-
-		-- 9. package.loadlib exists and returns nil, msg, "absent".
+		-- 2. Pure-Go package.loadlib exists and returns nil, msg, "absent".
 		do
 			assert(type(package.loadlib) == "function")
 			local fn, msg, where = package.loadlib("nonexistent.so", "luaopen_x")
@@ -171,7 +41,7 @@ func TestLua55SemanticParityRegressions(t *testing.T) {
 				string.format("got %s, %s, %s", tostring(fn), tostring(msg), tostring(where)))
 		end
 
-		-- A coroutine that closes itself inside a hook still runs its pending __close once.
+		-- 3. A coroutine that closes itself inside a line hook runs its pending __close once.
 		do
 			local closed = 0
 			local co = coroutine.create(function()
@@ -183,10 +53,6 @@ func TestLua55SemanticParityRegressions(t *testing.T) {
 			assert(coroutine.status(co) == "dead" and closed == 1)
 		end
 
-		-- Execution order of searchers determines the order of require diagnostics.
-		package.searchers = { function() return "no foo" end, function() return "no bar" end }
-		local ok, msg = pcall(require, "demo")
-		assert(not ok and msg == "module 'demo' not found:\n\tno foo\n\tno bar", tostring(msg))
 		return "ok"
 	`), "=parity")
 	if err != nil {

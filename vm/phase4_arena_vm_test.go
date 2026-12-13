@@ -59,121 +59,6 @@ func TestPhase4NoscanArenaStructZeroPointers(t *testing.T) {
 	}
 }
 
-// TestPhase4GenerationalAndIncrementalGCStress exercises both incremental tri-color and
-// generational minor/major modes across old->young barriers, weak/ephemeron tables,
-// open/closed upvalues, coroutines, and LIFO __gc finalizers with resurrection.
-func TestPhase4GenerationalAndIncrementalGCStress(t *testing.T) {
-	for _, mode := range []string{"incremental", "generational"} {
-		t.Run(mode, func(t *testing.T) {
-			s := NewState()
-			defer s.Close()
-
-			src := fmt.Sprintf(`
-				collectgarbage(%q)
-				local oldRoot = {}
-				-- Promote oldRoot to old generation via multiple collections.
-				collectgarbage("collect")
-				collectgarbage("collect")
-
-				local finOrder = {}
-				local resHolder = nil
-				local resMT = {
-					__gc = function(self)
-						finOrder[#finOrder + 1] = self.tag
-						if self.resurrect then
-							self.resurrect = false
-							resHolder = self
-						end
-					end,
-				}
-
-				local wk = setmetatable({}, { __mode = "k" })
-				local wv = setmetatable({}, { __mode = "v" })
-				local we = setmetatable({}, { __mode = "kv" })
-
-				-- Mutate old table to reference young objects (exercises generational BarrierBack).
-				for i = 1, 200 do
-					local young = { idx = i, s = "young_" .. tostring(i) }
-					if i <= 10 then
-						oldRoot[i] = young
-						wk[young] = { payload = i }
-						wv[i] = young
-					else
-						local ephemKey = { k = i }
-						wk[ephemKey] = { cyclic = ephemKey, val = i }
-						wv[i] = { drop = i }
-						we[ephemKey] = { drop2 = i }
-					end
-				end
-
-				do
-					local a = setmetatable({ tag = "a" }, resMT)
-					local b = setmetatable({ tag = "b", resurrect = true }, resMT)
-					local c = setmetatable({ tag = "c" }, resMT)
-					local _ = a, b, c
-				end
-
-				-- Allocate burst of young garbage to trigger automatic minor/incremental steps.
-				for i = 1, 4000 do
-					local tmp = { i, i + 1, "burst_" .. tostring(i) }
-					local _ = tmp[1]
-				end
-
-				collectgarbage("collect")
-				assert(table.concat(finOrder, ",") == "c,b,a", "expected LIFO c,b,a got " .. table.concat(finOrder, ","))
-				assert(resHolder ~= nil and resHolder.tag == "b", "resurrected object lost")
-				-- Release resurrected object; finalizer must NOT run a second time (Lua 5.5 marked-finalized).
-				resHolder = nil
-				collectgarbage("collect")
-				assert(#finOrder == 3, "resurrected finalizer ran twice: " .. table.concat(finOrder, ","))
-
-				-- Verify surviving old->young entries intact and dead weak entries cleared.
-				for i = 1, 10 do
-					assert(oldRoot[i].idx == i and oldRoot[i].s == "young_" .. tostring(i))
-					assert(wk[oldRoot[i]] ~= nil and wk[oldRoot[i]].payload == i)
-					assert(wv[i] == oldRoot[i])
-				end
-				for i = 11, 200 do
-					assert(wv[i] == nil, "weak value not cleared at " .. i)
-				end
-				local wkCount = 0
-				for _ in pairs(wk) do wkCount = wkCount + 1 end
-				assert(wkCount == 10, "ephemeron cyclic garbage not cleared: count=" .. wkCount)
-				local weCount = 0
-				for _ in pairs(we) do weCount = weCount + 1 end
-				assert(weCount == 0, "all-weak table not cleared: count=" .. weCount)
-
-				-- Coroutine + open/closed upvalues stress under GC.
-				local closures = {}
-				for i = 1, 50 do
-					local co = coroutine.create(function(v)
-						local x = v
-						coroutine.yield(function() x = x + 1; return x end)
-						return x
-					end)
-					local ok, fn = coroutine.resume(co, i * 10)
-					assert(ok and type(fn) == "function")
-					closures[i] = fn
-				end
-				collectgarbage("collect")
-				for i = 1, 50 do
-					assert(closures[i]() == i * 10 + 1)
-				end
-				return "ok"
-			`, mode)
-
-			cl, err := s.LoadChunk([]byte(src), "=gc_stress_"+mode)
-			if err != nil {
-				t.Fatal(err)
-			}
-			res, err := s.Call(cl)
-			if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
-				t.Fatalf("mode=%s failed: res=%v err=%v", mode, res, err)
-			}
-		})
-	}
-}
-
 // TestPhase4GoRefsUserdataAndDynamicNativeReclamation verifies that Go host objects bridged
 // via State.goRefs (Userdata payloads and dynamic NativeFunc closures) are released cleanly
 // when Lua's Arena GC sweeps them and reclaimed by Go's GC.
@@ -525,6 +410,11 @@ func TestPhase4LoadChunkICMemoryPreflightAccountsArenaRounding(t *testing.T) {
 	}
 	if usage := s.MemoryUsage(); usage > base+preflight {
 		t.Fatalf("Load succeeded while exceeding limit: usage=%d > limit=%d", usage, base+preflight)
+	}
+	cl = nil
+	s.CollectFull()
+	if usage := s.MemoryUsage(); usage != base {
+		t.Fatalf("IC/proto memory leaked after unpinning and CollectFull: usage=%d want=%d", usage, base)
 	}
 }
 

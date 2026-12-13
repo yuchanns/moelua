@@ -349,6 +349,15 @@ func TestTableSortCustomComparatorAndSetTabUpIC(t *testing.T) {
 		-- 4. Invalid order function error propagation still matches Lua 5.5.
 		local ok, err = pcall(table.sort, {1, 2, 3, 4}, function() return true end)
 		assert(not ok and tostring(err):find("invalid order function"))
+
+		-- 5. Float typed-array sort with NaN falls back to PUC-Rio auxsort (not Go slices.Sort).
+		local tnan = {3.0, 1.0, 0/0, 2.0, 4.0}
+		table.sort(tnan)
+		assert(tnan[1] == 2.0 and tnan[2] == 3.0 and tnan[3] ~= tnan[3] and tnan[4] == 1.0 and tnan[5] == 4.0)
+		local tmany = {0/0, 5.5, 0/0, 1.5, 0/0, 3.5, 2.5, 0/0}
+		table.sort(tmany)
+		assert(tmany[1] ~= tmany[1] and tmany[2] ~= tmany[2] and tmany[3] ~= tmany[3] and
+			tmany[4] == 1.5 and tmany[5] == 2.5 and tmany[6] == 3.5 and tmany[7] == 5.5 and tmany[8] ~= tmany[8])
 		return "ok"
 	`), "=sort_settabup")
 	if err != nil {

@@ -389,17 +389,24 @@ func TestCompactSnapshotAndCloneSnapshot(t *testing.T) {
 	}
 	copy(src.Bytes(r512, 10), "slot-512-x")
 
+	rLarge, err := src.AllocZeroed(40000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(src.Bytes(rLarge, 10), "large-span")
+
 	beforeBacking := src.BackingBytes()
 	src.CompactSnapshot()
 	afterBacking := src.BackingBytes()
-	// Exact bumped prefix: 16B + 3*64B (192B) + 512B = 720B.
-	if afterBacking != 16+192+512 {
-		t.Fatalf("CompactSnapshot BackingBytes=%d, want %d (before=%d)", afterBacking, 16+192+512, beforeBacking)
+	// Exact bumped prefix: 16B + 3*64B (192B) + 512B + 40000B large span = 40720B.
+	if afterBacking != 16+192+512+40000 {
+		t.Fatalf("CompactSnapshot BackingBytes=%d, want %d (before=%d)", afterBacking, 16+192+512+40000, beforeBacking)
 	}
 	if !bytes.Equal(src.Bytes(r16, 16), []byte("0123456789abcdef")) ||
 		!bytes.Equal(src.Bytes(r64a, 12), []byte("keep-slot-64")) ||
 		!bytes.Equal(src.Bytes(r64b, 12), []byte("tail-slot-64")) ||
-		!bytes.Equal(src.Bytes(r512, 10), []byte("slot-512-x")) {
+		!bytes.Equal(src.Bytes(r512, 10), []byte("slot-512-x")) ||
+		!bytes.Equal(src.Bytes(rLarge, 10), []byte("large-span")) {
 		t.Fatalf("CompactSnapshot corrupted live slot contents")
 	}
 
@@ -409,6 +416,16 @@ func TestCompactSnapshotAndCloneSnapshot(t *testing.T) {
 	if clone.BackingBytes() != afterBacking || clone.AllocBytes() != src.AllocBytes() || clone.LiveObjects() != src.LiveObjects() {
 		t.Fatalf("clone stats mismatch: got (backing=%d alloc=%d live=%d) want (%d %d %d)",
 			clone.BackingBytes(), clone.AllocBytes(), clone.LiveObjects(), afterBacking, src.AllocBytes(), src.LiveObjects())
+	}
+	if clone.PtrSmall(r16) != clone.Ptr(r16) || clone.PtrFast(r16) != clone.Ptr(r16) || clone.PtrSmall(r16) == src.PtrSmall(r16) {
+		t.Fatalf("clone PtrSmall/PtrFast mismatch or aliased src")
+	}
+	if clone.PtrFast(rLarge) != clone.Ptr(rLarge) || !bytes.Equal(clone.Bytes(rLarge, 10), []byte("large-span")) {
+		t.Fatalf("clone large span mismatch: %q", clone.Bytes(rLarge, 10))
+	}
+	copy(clone.Bytes(rLarge, 10), "MUTATED_LG")
+	if !bytes.Equal(src.Bytes(rLarge, 10), []byte("large-span")) {
+		t.Fatalf("mutating clone large span affected src: %q", src.Bytes(rLarge, 10))
 	}
 
 	// First 64B alloc in clone must reuse preserved r64free slot without opening a new page.
@@ -447,7 +464,7 @@ func TestCompactSnapshotAndCloneSnapshot(t *testing.T) {
 	}
 
 	// Free the remaining objects on the other two shared sub-pages -> shared flat slab bytes are now released,
-	// leaving only the standalone 2 KiB runtime page holding fresh64.
+	// leaving only the standalone 2 KiB runtime page holding fresh64 plus the 40000B large span.
 	clone.Free(r64a)
 	clone.Free(reused)
 	clone.Free(r64b)
@@ -456,10 +473,11 @@ func TestCompactSnapshotAndCloneSnapshot(t *testing.T) {
 			clone.ActivePages(), clone.BackingBytes(), afterBacking+2048)
 	}
 	clone.Free(r512)
-	if clone.ActivePages() != 1 || clone.BackingBytes() != 2048 {
-		t.Fatalf("after releasing final shared sub-page: pages=%d backing=%d want (1, 2048)",
-			clone.ActivePages(), clone.BackingBytes())
+	if clone.ActivePages() != 1 || clone.BackingBytes() != 2048+40000 {
+		t.Fatalf("after releasing final shared sub-page: pages=%d backing=%d want (1, %d)",
+			clone.ActivePages(), clone.BackingBytes(), 2048+40000)
 	}
+	clone.Free(rLarge)
 	clone.Free(fresh64)
 	if clone.ActivePages() != 0 || clone.BackingBytes() != 0 {
 		t.Fatalf("after freeing all pages: pages=%d backing=%d want (0, 0)",
@@ -497,74 +515,6 @@ func TestMemoryLimitEnforcement(t *testing.T) {
 	a.Free(refs[0])
 	if _, err := a.Alloc(64); err != nil {
 		t.Fatalf("expected allocation after Free to succeed, got %v", err)
-	}
-}
-
-func TestCloneSnapshotIndependence(t *testing.T) {
-	src := arena.New()
-	defer src.Close()
-
-	r1, err := src.AllocZeroed(64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	copy(src.Bytes(r1, 12), "hello moelua")
-
-	rLarge, err := src.AllocZeroed(40000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	copy(src.Bytes(rLarge, 10), "large-span")
-
-	// Also exercise cloning a non-empty free list inside a slab page.
-	rTemp, err := src.AllocZeroed(64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	src.Free(rTemp)
-
-	clone := src.CloneSnapshot()
-	defer clone.Close()
-
-	if clone.AllocBytes() != src.AllocBytes() || clone.LiveObjects() != src.LiveObjects() {
-		t.Fatalf("clone accounting mismatch: (%d,%d) vs (%d,%d)",
-			clone.AllocBytes(), clone.LiveObjects(), src.AllocBytes(), src.LiveObjects())
-	}
-	if !bytes.Equal(clone.Bytes(r1, 12), []byte("hello moelua")) {
-		t.Fatalf("clone small bytes mismatch: %q", clone.Bytes(r1, 12))
-	}
-	if !bytes.Equal(clone.Bytes(rLarge, 10), []byte("large-span")) {
-		t.Fatalf("clone large bytes mismatch: %q", clone.Bytes(rLarge, 10))
-	}
-
-	// Mutating clone must not affect src (and vice versa).
-	copy(clone.Bytes(r1, 12), "MUTATED_CLON")
-	copy(clone.Bytes(rLarge, 10), "MUTATED_LG")
-	if !bytes.Equal(src.Bytes(r1, 12), []byte("hello moelua")) {
-		t.Fatalf("mutating clone small slot affected src: %q", src.Bytes(r1, 12))
-	}
-	if !bytes.Equal(src.Bytes(rLarge, 10), []byte("large-span")) {
-		t.Fatalf("mutating clone large span affected src: %q", src.Bytes(rLarge, 10))
-	}
-
-	// Reusing freed slot in clone must work independently.
-	rReused, err := clone.AllocZeroed(64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rReused != rTemp {
-		t.Fatalf("expected clone free-list reuse of %v, got %v", rTemp, rReused)
-	}
-
-	// Verify fast pointer accessors on cloned Arena match Ptr() and stay isolated from src.
-	if clone.PtrSmall(r1) != clone.Ptr(r1) || clone.PtrFast(r1) != clone.Ptr(r1) {
-		t.Fatalf("clone PtrSmall/PtrFast mismatch on small ref")
-	}
-	if clone.PtrFast(rLarge) != clone.Ptr(rLarge) {
-		t.Fatalf("clone PtrFast mismatch on large ref")
-	}
-	if clone.PtrSmall(r1) == src.PtrSmall(r1) {
-		t.Fatalf("clone PtrSmall aliased src backing page")
 	}
 }
 

@@ -287,6 +287,10 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 		s := NewState()
 		defer s.Close()
 		s.CollectFull()
+		runMemLimitLua(t, s, "emergency_fin_setup", `
+			finRan = false
+			do local _ = setmetatable({}, {__gc = function() finRan = true end}) end
+		`)
 		baseline := s.MemoryUsage()
 
 		// Create enough unique short strings to grow si.buckets past minStrBuckets.
@@ -303,16 +307,23 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 			t.Fatalf("MemoryUsage (%d) does not include bucketBytes (%d)", s.MemoryUsage(), grownBuckets)
 		}
 
-		// Emergency GC must NOT resize/allocate string buckets (lgc.c:936 !g->gcemergency).
+		// Emergency GC must NOT resize/allocate string buckets (lgc.c:936 !g->gcemergency)
+		// and must NOT invoke __gc finalizers mid-allocation.
 		s.collectEmergency()
 		if got := s.intern.bucketBytes(); got != grownBuckets {
 			t.Fatalf("emergency GC resized string buckets: got %d, want unchanged %d", got, grownBuckets)
 		}
+		if s.GetGlobal("finRan").IsTrue() {
+			t.Fatalf("emergency GC unexpectedly invoked __gc finalizer")
+		}
 
-		// Normal full GC halves oversized buckets per cycle (lgc.c:937-938).
+		// Normal full GC halves oversized buckets per cycle (lgc.c:937-938) and drains finalizers.
 		s.CollectFull()
 		if got := s.intern.bucketBytes(); got != grownBuckets/2 {
 			t.Fatalf("normal GC did not halve string buckets: got %d, want %d", got, grownBuckets/2)
+		}
+		if !s.GetGlobal("finRan").IsTrue() {
+			t.Fatalf("normal CollectFull did not drain deferred __gc finalizer")
 		}
 	})
 
@@ -542,4 +553,15 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 			t.Fatalf("root[%d] leaked after UnpinTemp(0)", i)
 		}
 	}
+
+	// 4. Static builtin NewNative returns original static reference without allocating even under 1B limit.
+	static := s.GetGlobal("type")
+	s.SetMemoryLimit(1)
+	if got, err := s.NewNative(s.AsNative(static)); err != nil || got != static {
+		t.Fatalf("NewNative(static) under 1B limit = (%v, %v), want (%v, nil)", got, err, static)
+	}
+	if got, err := s.NewNative(&NativeFunc{Name: "dyn", Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}); !got.IsNil() || !isMemError(err) {
+		t.Fatalf("NewNative(dynamic) under 1B limit = (%v, %v), want (nil, memerr)", got, err)
+	}
+	s.SetMemoryLimit(0)
 }

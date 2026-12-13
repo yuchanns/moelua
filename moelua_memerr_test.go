@@ -2,6 +2,7 @@ package moelua_test
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -158,6 +159,15 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			_ = s.Preload("mod_sweep", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 				return []moelua.Value{moelua.Int(1)}, nil
 			})
+			if tbl, _ := s.NewTable(0, 8); tbl != nil {
+				_ = tbl.SetString("k", moelua.Int(1))
+				_ = tbl.SetInt(1, moelua.Int(1))
+				_ = tbl.Set(moelua.Int(2), moelua.Int(2))
+			}
+			_, _ = s.NewString("str_sweep")
+			_, _ = s.NewFunc("fn_sweep", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) { return nil, nil })
+			_, _ = s.NewFunc1("fn1_sweep", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) { return moelua.Nil(), nil })
+			_, _ = s.NewUserdata(delta)
 			mt, _, _ := s.NewMetatable("mt_sweep")
 			if mt != nil {
 				_, _ = s.NewUserdataWithMeta("payload", mt)
@@ -173,6 +183,196 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 				t.Fatalf("delta=%d: leaked mem error poisoned SetGlobal: %v", delta, err)
 			}
 			s.Close()
+		}
+	})
+
+	t.Run("operand_rooting_and_lookup_preserves_limit", func(t *testing.T) {
+		check := func(t *testing.T, name string, fn func(*testing.T, *moelua.State) (int64, *moelua.Handle)) {
+			t.Run(name, func(t *testing.T) {
+				s := moelua.New()
+				defer s.Close()
+				lim, pin := fn(t, s)
+				if pin != nil {
+					defer pin.Release()
+				}
+				s.CollectGarbage()
+				if usage := s.MemoryUsage(); usage > lim {
+					t.Fatalf("%s: recounted MemoryUsage()=%d exceeded limit=%d", name, usage, lim)
+				}
+			})
+		}
+
+		check(t, "TableGetString_before_SetString", func(t *testing.T, s *moelua.State) (int64, *moelua.Handle) {
+			const lim = int64(65536)
+			s.SetMemoryLimit(lim)
+			tbl, err := s.NewTable(0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = s.SetGlobal("t", tbl.Value())
+			s.CollectGarbage()
+			for i := range 500 {
+				k := fmt.Sprintf("k%039d", i)
+				_ = tbl.GetString(k)
+				_ = tbl.SetString(k, moelua.Nil())
+				if err := tbl.SetString(k, moelua.Int(int64(i))); err != nil {
+					return lim, nil
+				}
+			}
+			t.Fatal("expected memory limit error")
+			return lim, nil
+		})
+		check(t, "GetMetatableByName_before_NewMetatable", func(t *testing.T, s *moelua.State) (int64, *moelua.Handle) {
+			const lim = int64(65536)
+			s.SetMemoryLimit(lim)
+			s.CollectGarbage()
+			for i := range 300 {
+				n := fmt.Sprintf("m%039d", i)
+				_ = s.GetMetatableByName(n)
+				if _, _, err := s.NewMetatable(n); err != nil {
+					return lim, nil
+				}
+			}
+			t.Fatal("expected memory limit error")
+			return lim, nil
+		})
+		t.Run("GlobalKeyAllocationErrors", func(t *testing.T) {
+			name := strings.Repeat("global-key", 8192)
+			for _, op := range []string{"get", "set", "set_nil"} {
+				s := moelua.New()
+				s.CollectGarbage()
+				s.SetMemoryLimit(s.MemoryUsage() + 1024)
+				var err error
+				switch op {
+				case "get":
+					_, err = s.GetGlobal(name)
+				case "set":
+					err = s.SetGlobal(name, moelua.Int(1))
+				case "set_nil":
+					err = s.SetGlobal(name, moelua.Nil())
+				}
+				if err == nil || !strings.Contains(err.Error(), "not enough memory") {
+					s.Close()
+					t.Fatalf("%s error = %v", op, err)
+				}
+				s.SetMemoryLimit(0)
+				if got, err := s.GetGlobal(name); err != nil || !got.IsNil() {
+					s.Close()
+					t.Fatalf("%s mutated global: %v, %v", op, got, err)
+				}
+				if err := s.SetGlobal(name, moelua.Int(7)); err != nil {
+					s.Close()
+					t.Fatalf("%s recovery: %v", op, err)
+				}
+				s.Close()
+			}
+		})
+
+		for _, tc := range []struct {
+			name string
+			run  func(*testing.T, *moelua.State) (int64, *moelua.Handle)
+		}{
+			{"SetGlobal_val_key", func(t *testing.T, s *moelua.State) (int64, *moelua.Handle) {
+				const lim = int64(65536)
+				s.SetMemoryLimit(lim)
+				s.CollectGarbage()
+				n := int((lim - s.MemoryUsage()) * 3 / 5)
+				v, err := s.NewString(strings.Repeat("v", n))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = s.SetGlobal(strings.Repeat("k", n), v)
+				return lim, nil
+			}},
+			{"TableSetString_val_key", func(t *testing.T, s *moelua.State) (int64, *moelua.Handle) {
+				const lim = int64(65536)
+				s.SetMemoryLimit(lim)
+				tbl, _ := s.NewTable(0, 0)
+				_ = s.SetGlobal("t", tbl.Value())
+				s.CollectGarbage()
+				n := int((lim - s.MemoryUsage()) * 3 / 5)
+				v, err := s.NewString(strings.Repeat("v", n))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = tbl.SetString(strings.Repeat("k", n), v)
+				return lim, nil
+			}},
+			{"TableSetInt", func(t *testing.T, s *moelua.State) (int64, *moelua.Handle) {
+				tbl, _ := s.NewTable(2000, 0)
+				_ = s.SetGlobal("t", tbl.Value())
+				s.CollectGarbage()
+				lim := s.MemoryUsage() + 50000
+				s.SetMemoryLimit(lim)
+				v, _ := s.NewString(strings.Repeat("v", 30000))
+				_ = tbl.SetInt(1, v)
+				return lim, nil
+			}},
+			{"TableSet_int", func(t *testing.T, s *moelua.State) (int64, *moelua.Handle) {
+				tbl, _ := s.NewTable(2000, 0)
+				_ = s.SetGlobal("t", tbl.Value())
+				s.CollectGarbage()
+				lim := s.MemoryUsage() + 50000
+				s.SetMemoryLimit(lim)
+				v, _ := s.NewString(strings.Repeat("v", 30000))
+				_ = tbl.Set(moelua.Int(1), v)
+				return lim, nil
+			}},
+			{"TableSetString_key", func(t *testing.T, s *moelua.State) (int64, *moelua.Handle) {
+				tbl, _ := s.NewTable(0, 0)
+				_ = s.SetGlobal("t", tbl.Value())
+				s.CollectGarbage()
+				lim := s.MemoryUsage() + 30048
+				s.SetMemoryLimit(lim)
+				_ = tbl.SetString(strings.Repeat("k", 30000), moelua.Int(1))
+				return lim, nil
+			}},
+			{"Preload", func(t *testing.T, s *moelua.State) (int64, *moelua.Handle) {
+				name := strings.Repeat("p", 30000)
+				s.CollectGarbage()
+				lim := s.MemoryUsage() + int64(len(name)) + 56
+				s.SetMemoryLimit(lim)
+				_ = s.Preload(name, func(*moelua.State, []moelua.Value) ([]moelua.Value, error) { return nil, nil })
+				return lim, nil
+			}},
+			{"NewMetatable", func(t *testing.T, s *moelua.State) (int64, *moelua.Handle) {
+				name := strings.Repeat("m", 30000)
+				s.CollectGarbage()
+				lim := s.MemoryUsage() + int64(len(name)) + 56
+				s.SetMemoryLimit(lim)
+				_, _, _ = s.NewMetatable(name)
+				return lim, nil
+			}},
+			{"NewThread", func(t *testing.T, s *moelua.State) (int64, *moelua.Handle) {
+				rets, err := s.DoString(`local big = string.rep("c", 35000) return function() return #big end`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				lim := s.MemoryUsage() + 5000
+				s.SetMemoryLimit(lim)
+				if th, err := s.NewThread(rets[0]); err == nil {
+					return lim, s.Pin(th.Value())
+				}
+				return lim, nil
+			}},
+			{"NewUserdataWithMeta", func(t *testing.T, s *moelua.State) (int64, *moelua.Handle) {
+				rets, err := s.DoString(`return {payload = string.rep("m", 30000)}`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mt := s.TableOf(rets[0])
+				pin := s.Pin(rets[0])
+				s.CollectGarbage()
+				pin.Release()
+				lim := s.MemoryUsage() + 32
+				s.SetMemoryLimit(lim)
+				if u, err := s.NewUserdataWithMeta(struct{}{}, mt); err == nil {
+					return lim, s.Pin(u)
+				}
+				return lim, nil
+			}},
+		} {
+			check(t, tc.name, tc.run)
 		}
 	})
 }
