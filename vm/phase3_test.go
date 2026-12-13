@@ -238,7 +238,7 @@ func TestCoroutineStackShrinkWithOpenUpvalues(t *testing.T) {
 	getter := res[1]
 	setter := res[2]
 
-	if co.openUpvalsRef == arena.NullRef {
+	if co.openUpval == arena.NullRef {
 		t.Fatalf("expected coroutine to have open upvalues before GC shrink")
 	}
 	beforeLen := co.stackLen

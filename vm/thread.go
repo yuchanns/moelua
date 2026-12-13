@@ -19,10 +19,6 @@ const (
 	ThreadDead                          // finished normally, errored, or explicitly closed
 )
 
-const (
-	thFlagInTwups uint8 = 1 << 0 // true while Thread is registered in State.twups (has open upvalues)
-)
-
 // errYieldSentinel is returned internally by run() when coroutine.yield suspends a Thread.
 // No Go panic/recover is involved; all frames remain intact on Thread's Arena frame stack.
 var errYieldSentinel = errors.New("moelua: yield")
@@ -150,30 +146,29 @@ type callFrame struct {
 // Thread is a zero-pointer (noscan, ptrdata == 0) Lua 5.5 coroutine / execution thread
 // stored in State.arena (ZERO Go goroutines, ZERO Go GC pointer scanning!).
 type Thread struct {
-	hdr            arena.WorkHeader // 12B: Kind=gcKindThread, Flags=thFlag*
+	hdr            arena.WorkHeader // 12B: Kind=gcKindThread
 	self           arena.ObjRef     // 4B: own ObjRef inside State.arena
 	stackRef       arena.ObjRef     // 4B: raw Arena []Value
 	framesRef      arena.ObjRef     // 4B: raw Arena []callFrame
-	openUpvalsRef  arena.ObjRef     // 4B: raw Arena []arena.ObjRef (ascending stackIdx)
+	openUpval      arena.ObjRef     // 4B: intrusive head of open upvalues (descending stackIdx, lstate.h:openupval)
 	tbcRef         arena.ObjRef     // 4B: raw Arena []int32 (ascending stackIdx)
 	yieldValsRef   arena.ObjRef     // 4B: raw Arena []Value
 	syncCloseRef   arena.ObjRef     // 4B: raw Arena []Value
 	uncaughtErrRef arena.GoHandle   // 8B: GoRefs handle for replacement error escaping protected call
 
-	stackLen      int
-	top           int
-	highStack     int // high-water mark of written stack slots since last top-level clear
-	framesCap     int
-	nframe        int
-	highFrames    int // high-water mark of written frame slots since last top-level clear
-	openUpvalsLen int32
-	openUpvalsCap int32
-	tbcLen        int32
-	tbcCap        int32
-	yieldValsLen  int32
-	yieldValsCap  int32
-	syncCloseLen  int32
-	syncCloseCap  int32
+	stackLen     int
+	top          int
+	highStack    int // high-water mark of written stack slots since last top-level clear
+	framesCap    int
+	nframe       int
+	highFrames   int          // high-water mark of written frame slots since last top-level clear
+	twups        arena.ObjRef // next Thread in State.twups; th.twups == th.self when not in list (lfunc.h:isintwups)
+	tbcLen       int32
+	tbcCap       int32
+	yieldValsLen int32
+	yieldValsCap int32
+	syncCloseLen int32
+	syncCloseCap int32
 
 	yieldDst      int
 	yieldNRes     int
@@ -257,6 +252,7 @@ func (s *State) newThread(stackCap, frameCap int) (*Thread, error) {
 	}
 	th := arena.AsSmall[Thread](s.arena, ref)
 	th.self = ref
+	th.twups = ref // not in State.twups (matches lstate.c:preinit_thread L->twups = L)
 	th.status = ThreadOK
 	th.errObj = NilValue()
 	th.lastErrNative = NilValue()
@@ -296,11 +292,13 @@ func (th *Thread) framesSlice(a *arena.Arena) []callFrame {
 	return arena.SliceFast[callFrame](a, th.framesRef, 0, th.framesCap)
 }
 
-func (th *Thread) openUpvalsSlice(a *arena.Arena) []arena.ObjRef {
-	if th.openUpvalsRef == arena.NullRef || th.openUpvalsLen == 0 {
-		return nil
-	}
-	return arena.SliceFast[arena.ObjRef](a, th.openUpvalsRef, 0, int(th.openUpvalsLen))
+func (th *Thread) isInTwups() bool {
+	return th.twups != th.self
+}
+
+func (th *Thread) linkTwups(s *State) {
+	th.twups = s.twups
+	s.twups = th.self
 }
 
 func (th *Thread) tbcSlice(a *arena.Arena) []int32 {
@@ -625,8 +623,8 @@ func (th *Thread) stackKeepEnd(s *State) int {
 	if th.self == s.curRef && s.gcSavedTop > keep {
 		keep = s.gcSavedTop
 	}
-	if ups := th.openUpvalsSlice(a); len(ups) > 0 {
-		if end := int(arena.AsSmall[Upvalue](a, ups[len(ups)-1]).stackIdx) + 1; end > keep {
+	if th.openUpval != arena.NullRef {
+		if end := int(arena.AsSmall[Upvalue](a, th.openUpval).stackIdx) + 1; end > keep {
 			keep = end
 		}
 	}
@@ -757,47 +755,44 @@ func windowIn(stack []Value, base int) *[256]Value {
 	return (*[256]Value)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(stack)), base*int(unsafe.Sizeof(Value{}))))
 }
 
+func (th *Thread) findOpenUpval(a *arena.Arena, stackIdx int) (prevRef, curRef arena.ObjRef, found *Upvalue) {
+	curRef = th.openUpval
+	for curRef != arena.NullRef {
+		uv := arena.AsSmall[Upvalue](a, curRef)
+		if int(uv.stackIdx) < stackIdx {
+			break
+		}
+		if int(uv.stackIdx) == stackIdx {
+			return prevRef, curRef, uv
+		}
+		prevRef = curRef
+		curRef = uv.openNext()
+	}
+	return prevRef, curRef, nil
+}
+
 func (th *Thread) findOrCreateUpval(s *State, stackIdx int) *Upvalue {
 	return th.findOrCreateUpvalPinned(s, stackIdx, NilValue())
 }
 
 func (th *Thread) findOrCreateUpvalPinned(s *State, stackIdx int, pin Value) *Upvalue {
 	a := s.arena
-	n := int(th.openUpvalsLen)
-	ups := th.openUpvalsSlice(a)
-	i := n
-	for i > 0 && int(arena.AsSmall[Upvalue](a, ups[i-1]).stackIdx) > stackIdx {
-		i--
-	}
-	if i > 0 && int(arena.AsSmall[Upvalue](a, ups[i-1]).stackIdx) == stackIdx {
-		return arena.AsSmall[Upvalue](a, ups[i-1])
+	prevRef, nextRef, uv := th.findOpenUpval(a, stackIdx)
+	if uv != nil {
+		return uv
 	}
 	if s.memLimit > 0 {
 		delta := arenaRoundedBytes(int(unsafe.Sizeof(Upvalue{})))
-		if n >= int(th.openUpvalsCap) {
-			newCap := max(int(th.openUpvalsCap)*2, 4)
-			newBytes := arenaRoundedBytes(newCap * int(unsafe.Sizeof(arena.ObjRef(0))))
-			var oldBytes int64
-			if th.openUpvalsRef != arena.NullRef {
-				oldBytes = int64(a.SlotSize(th.openUpvalsRef))
-			}
-			if d := newBytes - oldBytes; d > 0 {
-				delta += d
-			}
-		}
+		cycles := s.collector.MajorCycles() + s.collector.MinorCycles()
 		if err := s.checkMemWithRoots(delta, threadRefValue(th.self), pin, NilValue()); err != nil {
 			s.memExceeded = true
 			return nil
 		}
-		// Emergency GC may have unlinked dead open upvalues; refresh slice and insertion point.
-		n = int(th.openUpvalsLen)
-		ups = th.openUpvalsSlice(a)
-		i = n
-		for i > 0 && int(arena.AsSmall[Upvalue](a, ups[i-1]).stackIdx) > stackIdx {
-			i--
-		}
-		if i > 0 && int(arena.AsSmall[Upvalue](a, ups[i-1]).stackIdx) == stackIdx {
-			return arena.AsSmall[Upvalue](a, ups[i-1])
+		if s.collector.MajorCycles()+s.collector.MinorCycles() != cycles {
+			prevRef, nextRef, uv = th.findOpenUpval(a, stackIdx)
+			if uv != nil {
+				return uv
+			}
 		}
 	}
 	uvRef, err := s.collector.Alloc(int(unsafe.Sizeof(Upvalue{})), gcKindUpvalue)
@@ -805,44 +800,28 @@ func (th *Thread) findOrCreateUpvalPinned(s *State, stackIdx int, pin Value) *Up
 		s.memExceeded = true
 		return nil
 	}
-	uv := arena.AsSmall[Upvalue](a, uvRef)
+	uv = arena.AsSmall[Upvalue](a, uvRef)
 	uv.self = uvRef
 	uv.ownerRef = th.self
 	uv.stackIdx = int32(stackIdx)
-	uv.closed = NilValue()
-
-	if n >= int(th.openUpvalsCap) {
-		newCap := max(int(th.openUpvalsCap)*2, 4)
-		newRef, aerr := a.Alloc(newCap * int(unsafe.Sizeof(arena.ObjRef(0))))
-		if aerr != nil {
-			uv.ownerRef = arena.NullRef
-			s.memExceeded = true
-			return nil
-		}
-		s.collector.AddDebt(int64(a.SlotSize(newRef)))
-		dst := arena.SliceFast[arena.ObjRef](a, newRef, 0, newCap)
-		if n > 0 {
-			copy(dst, ups)
-		}
-		if th.openUpvalsRef != arena.NullRef {
-			a.Free(th.openUpvalsRef)
-		}
-		th.openUpvalsRef = newRef
-		th.openUpvalsCap = int32(newCap)
+	uv.setOpenLinks(nextRef, prevRef)
+	if nextRef != arena.NullRef {
+		arena.AsSmall[Upvalue](a, nextRef).setOpenPrev(uvRef)
 	}
-	buf := arena.SliceFast[arena.ObjRef](a, th.openUpvalsRef, 0, int(th.openUpvalsCap))
-	copy(buf[i+1:n+1], buf[i:n])
-	buf[i] = uvRef
-	th.openUpvalsLen = int32(n + 1)
-	if th.hdr.Flags&thFlagInTwups == 0 {
-		th.hdr.Flags |= thFlagInTwups
-		s.twups = append(s.twups, th.self)
+	if prevRef != arena.NullRef {
+		arena.AsSmall[Upvalue](a, prevRef).setOpenNext(uvRef)
+	} else {
+		th.openUpval = uvRef
+	}
+	if !th.isInTwups() {
+		th.linkTwups(s)
 	}
 	return uv
 }
 
-// closeUpvalObj transitions an open upvalue uv into its closed state holding val,
-// preserving both incremental and generational GC write-barrier invariants.
+// closeUpvalObj transitions an already-unlinked open upvalue uv into its closed state
+// holding val, preserving both incremental and generational GC write-barrier invariants
+// (matching lfunc.c:luaF_closeupval).
 func closeUpvalObj(s *State, uv *Upvalue, val Value) {
 	uv.closed = val
 	uv.ownerRef = arena.NullRef
@@ -858,28 +837,26 @@ func closeUpvalObj(s *State, uv *Upvalue, val Value) {
 
 func (th *Thread) closeUpvals(s *State, level int) {
 	a := s.arena
-	n := int(th.openUpvalsLen)
-	if n == 0 {
+	if th.openUpval == arena.NullRef {
 		return
 	}
-	ups := arena.SliceFast[arena.ObjRef](a, th.openUpvalsRef, 0, int(th.openUpvalsCap))
 	stack := th.stackSlice(a)
-	for n > 0 {
-		uv := arena.AsSmall[Upvalue](a, ups[n-1])
+	for th.openUpval != arena.NullRef {
+		uv := arena.AsSmall[Upvalue](a, th.openUpval)
 		if int(uv.stackIdx) < level {
 			break
 		}
-		n--
-		ups[n] = arena.NullRef
-		if uv.ownerRef == th.self {
-			val := NilValue()
-			if int(uv.stackIdx) < len(stack) {
-				val = stack[uv.stackIdx]
-			}
-			closeUpvalObj(s, uv, val)
+		next := uv.openNext()
+		th.openUpval = next
+		if next != arena.NullRef {
+			arena.AsSmall[Upvalue](a, next).setOpenPrev(arena.NullRef)
 		}
+		val := NilValue()
+		if int(uv.stackIdx) < len(stack) {
+			val = stack[uv.stackIdx]
+		}
+		closeUpvalObj(s, uv, val)
 	}
-	th.openUpvalsLen = int32(n)
 }
 
 func (th *Thread) localSlotValue(s *State, slot int) Value {
@@ -1232,12 +1209,6 @@ func (th *Thread) clearDeadRefs(s *State) {
 	th.top = 0
 	th.highStack = 0
 	th.highFrames = 0
-	if th.openUpvalsRef != arena.NullRef {
-		a.Free(th.openUpvalsRef)
-		th.openUpvalsRef = arena.NullRef
-	}
-	th.openUpvalsLen = 0
-	th.openUpvalsCap = 0
 	if th.tbcRef != arena.NullRef {
 		a.Free(th.tbcRef)
 		th.tbcRef = arena.NullRef
@@ -1288,8 +1259,8 @@ func (th *Thread) clearUnusedRefs(s *State) {
 			liveTop = int(idx) + 1
 		}
 	}
-	if ups := th.openUpvalsSlice(a); len(ups) > 0 {
-		lastIdx := int(arena.AsSmall[Upvalue](a, ups[len(ups)-1]).stackIdx)
+	if th.openUpval != arena.NullRef {
+		lastIdx := int(arena.AsSmall[Upvalue](a, th.openUpval).stackIdx)
 		if lastIdx+1 > liveTop {
 			liveTop = lastIdx + 1
 		}
