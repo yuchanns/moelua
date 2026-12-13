@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
 )
@@ -604,10 +603,8 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	stack := th.stackSlice(a)
 	lim := th.top
 	inAtomic := c.State() == arena.GCSAtomic
-	if !inAtomic || s.preserveFramesInGC {
-		if maxFrameEnd > lim {
-			lim = maxFrameEnd
-		}
+	if s.preserveFramesInGC && maxFrameEnd > lim {
+		lim = maxFrameEnd
 	}
 	if lim > len(stack) {
 		lim = len(stack)
@@ -697,51 +694,7 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 			if tbc := th.tbcSlice(a); len(tbc) > 0 && int(tbc[len(tbc)-1])+1 > keepEnd {
 				keepEnd = int(tbc[len(tbc)-1]) + 1
 			}
-			needed := max(keepEnd+stackSlack, 128)
-			if th.stackLen > needed*3 && th.stackLen > 512 {
-				newLen := max(keepEnd*2+stackSlack, 128)
-				if newLen < needed {
-					newLen = needed
-				}
-				if newLen < th.stackLen {
-					if sref, err := a.Alloc(newLen * int(unsafe.Sizeof(Value{}))); err == nil {
-						shrunk := arena.SliceFast[Value](a, sref, 0, newLen)
-						copyLen := min(keepEnd, len(stack))
-						copy(shrunk, stack[:copyLen])
-						fillNil(shrunk[copyLen:])
-						oldRef, oldLen := th.stackRef, th.stackLen
-						th.stackRef = sref
-						th.stackLen = newLen
-						if th.highStack > newLen {
-							th.highStack = newLen
-						}
-						th.stackGen++
-						if th.nativeArgsDepth == 0 {
-							a.Free(oldRef)
-						} else {
-							s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
-						}
-					}
-				}
-			}
-			minFrames := max(defaultFrameCap, 16)
-			inuseFrames := max(th.nframe, 1)
-			if th.framesRef != arena.NullRef && th.framesCap > max(inuseFrames*3, minFrames*2) {
-				newCap := max(inuseFrames*2, minFrames)
-				if newCap < th.framesCap {
-					if fref, err := a.AllocZeroed(newCap * int(unsafe.Sizeof(callFrame{}))); err == nil {
-						shrunk := arena.SliceFast[callFrame](a, fref, 0, newCap)
-						copy(shrunk, frames[:th.nframe])
-						oldFRef := th.framesRef
-						th.framesRef = fref
-						th.framesCap = newCap
-						if th.highFrames > newCap {
-							th.highFrames = newCap
-						}
-						a.Free(oldFRef)
-					}
-				}
-			}
+			th.shrinkStackWithKeep(s, keepEnd)
 		}
 	}
 	return int64(1 + th.nframe + lim)
@@ -1178,9 +1131,6 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 		return
 	}
 	th := s.cur()
-	if th == nil {
-		return
-	}
 	savedSuppress := th.suppressHook
 	th.suppressHook = true
 	th.nny++
@@ -1194,6 +1144,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 			s.closeSelfPending = true
 			return
 		}
+		th.shrinkStack(s)
 		var le *LuaError
 		if errors.As(err, &le) {
 			if le.Val.IsString() {
@@ -1344,7 +1295,6 @@ func (s *State) collectEmergency() {
 	s.preserveFramesInGC = true
 	s.collector.Full(true)
 	s.preserveFramesInGC = prev
-	s.intern.checkSizesEmergency()
 }
 
 // Close closes the State: closes remaining mainThread <close> variables, runs ALL remaining
@@ -1360,7 +1310,7 @@ func (s *State) Close() {
 		if mt := s.mainThread(); mt != nil {
 			mt.nframe = 0
 			mt.nny++
-			_, _, _ = mt.closeAllSync(s, 0, NilValue(), false)
+			mt.closeAllSync(s, 0, closeOK, NilValue())
 			mt.nny--
 		}
 	}

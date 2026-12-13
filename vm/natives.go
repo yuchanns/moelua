@@ -1561,9 +1561,10 @@ func nativeTableUnpack(s *State, args []Value) ([]Value, error) {
 	if i > j {
 		return nil, nil
 	}
-	// Check unsigned range to guard against MaxInt64 - MinInt64 overflow!
+	// Check unsigned range to guard against MaxInt64 - MinInt64 overflow, then verify
+	// against the active thread's remaining stack space (third_party/lua/ltablib.c:213-216).
 	un := uint64(j) - uint64(i)
-	if un >= 1000000 {
+	if un >= math.MaxInt32 || !s.cur().checkStack(int(un+1)) {
 		return nil, fmt.Errorf("too many results to unpack")
 	}
 	n := int(un) + 1
@@ -1986,8 +1987,8 @@ func nativeStringByte(s *State, args []Value) ([]Value, error) {
 		return nil, nil
 	}
 	count := j - i + 1
-	if count > 1_000_000 {
-		return nil, fmt.Errorf("string slice too long")
+	if err := s.cur().checkStackErr(count, "string slice too long"); err != nil {
+		return nil, err
 	}
 	if s.memLimit > 0 {
 		if err := s.checkMem(count * 16); err != nil {

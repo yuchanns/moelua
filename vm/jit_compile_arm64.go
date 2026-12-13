@@ -1980,8 +1980,8 @@ func (c *a64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	}
 	c.a.ADDImm(arm64.X15, arm64.X14, 1) // newBase = funcIdx + 1
 	c.a.LDRB(arm64.X8, arm64.X10, jitBPMaxStack)
-	c.a.ADD(arm64.X9, arm64.X15, arm64.X8)      // frameEnd = newBase + maxStack
-	c.a.ADDImm(arm64.X11, arm64.X9, stackSlack) // need = frameEnd + stackSlack
+	c.a.ADD(arm64.X9, arm64.X15, arm64.X8)                    // frameEnd = newBase + maxStack
+	c.a.ADDImm(arm64.X11, arm64.X9, uint32(nargs+stackSlack)) // need = newBase + nargs + maxStack + stackSlack (ldo.c:734)
 	c.a.LDR(arm64.X2, arm64.X12, jitThStackLen)
 	c.a.CMP(arm64.X11, arm64.X2)
 	c.a.BCond(arm64.GT, c.cold(ipc))
@@ -2171,10 +2171,8 @@ func (c *a64Baseline) emitTailCall(ipc int, w bytecode.Instruction) {
 	c.a.ADDImm(arm64.X15, arm64.X14, 1) // newBase = funcIdx + 1
 	c.a.LDRB(arm64.X8, arm64.X10, jitBPMaxStack)
 	c.a.MOVZ(arm64.X3, uint16(nargs), 0)
-	c.a.CMP(arm64.X3, arm64.X8)
-	c.a.CSEL(arm64.X9, arm64.X3, arm64.X8, arm64.GT)
-	c.a.ADD(arm64.X9, arm64.X15, arm64.X9)
-	c.a.ADDImm(arm64.X11, arm64.X9, stackSlack)
+	c.a.ADD(arm64.X9, arm64.X15, arm64.X8)                        // newBase + maxStack
+	c.a.ADDImm(arm64.X11, arm64.X9, uint32(1+a+nargs+stackSlack)) // need = funcIdx + 2 + a + nargs + maxStack + stackSlack (ldo.c:682)
 	c.a.LDR(arm64.X12, a64Ctx, jitCtxTh)
 	c.a.LDR(arm64.X2, arm64.X12, jitThStackLen)
 	c.a.CMP(arm64.X11, arm64.X2)

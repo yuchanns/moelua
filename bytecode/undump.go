@@ -21,14 +21,13 @@ const (
 	maxShortLen  = 40
 
 	// Tag constants matching lobject.h makevariant(t, v).
-	luaVNil       = 0x00 // makevariant(0, 0)
-	luaVFalse     = 0x01 // makevariant(1, 0)
-	luaVTrue      = 0x11 // makevariant(1, 1)
-	luaVNumInt    = 0x03 // makevariant(3, 0)
-	luaVNumFlt    = 0x13 // makevariant(3, 1)
-	luaVShrStr    = 0x04 // makevariant(4, 0)
-	luaVLngStr    = 0x14 // makevariant(4, 1)
-	maxProtoDepth = 200  // cap nested function proto depth (LUAI_MAXCCALLS) to prevent Go stack overflow
+	luaVNil    = 0x00 // makevariant(0, 0)
+	luaVFalse  = 0x01 // makevariant(1, 0)
+	luaVTrue   = 0x11 // makevariant(1, 1)
+	luaVNumInt = 0x03 // makevariant(3, 0)
+	luaVNumFlt = 0x13 // makevariant(3, 1)
+	luaVShrStr = 0x04 // makevariant(4, 0)
+	luaVLngStr = 0x14 // makevariant(4, 1)
 )
 
 type loader struct {
@@ -80,7 +79,7 @@ func undumpWithLoader(l *loader) (*Proto, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, err := l.readFunction(0)
+	p, err := l.readFunction()
 	if err != nil {
 		return nil, err
 	}
@@ -389,10 +388,7 @@ func (l *loader) readString() (string, bool, error) {
 	return s, true, nil
 }
 
-func (l *loader) readFunction(depth int) (*Proto, error) {
-	if depth > maxProtoDepth {
-		return nil, fmt.Errorf("undump: function nesting depth exceeds limit (%d)", maxProtoDepth)
-	}
+func (l *loader) readFunction() (*Proto, error) {
 	if err := l.accountMem(192); err != nil {
 		return nil, err
 	}
@@ -587,7 +583,7 @@ func (l *loader) readFunction(depth int) (*Proto, error) {
 		p.Protos = make([]*Proto, 0, min(np, 64))
 	}
 	for i := range np {
-		sub, err := l.readFunction(depth + 1)
+		sub, err := l.readFunction()
 		if err != nil {
 			return nil, err
 		}

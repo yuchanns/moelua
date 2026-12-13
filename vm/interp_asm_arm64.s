@@ -2307,11 +2307,11 @@ op_TAILCALL:
 	ADD	$1, R14, R15                // newBase = funcIdx + 1
 	SUB	$1, R3, R3                  // nargs = B - 1
 	MOVBU	BP_MAXSTACK(R10), R8        // maxStack
-	// Compute need = newBase + max(nargs, maxStack) + STACK_SLACK
-	CMP	R8, R3
-	CSEL	GT, R3, R8, R9              // max(nargs, maxStack)
-	ADD	R15, R9, R9                 // newBase + max(nargs, maxStack)
-	ADD	$STACK_SLACK, R9, R11
+	// Compute need = funcIdx + 2 + a + nargs + maxStack + STACK_SLACK (ldo.c:682)
+	ADD	R3, R8, R9                  // nargs + maxStack
+	ADD	R2, R9, R9                  // a + nargs + maxStack
+	ADD	R15, R9, R9                 // funcIdx + 1 + a + nargs + maxStack
+	ADD	$(1+STACK_SLACK), R9, R11
 	MOVD	CTX_TH(R19), R12
 	MOVD	TH_STACKLEN(R12), R2
 	CMP	R2, R11
@@ -2411,7 +2411,8 @@ op_CALL:
 	ADD	$1, R14, R15                // newBase = funcIdx + 1
 	MOVBU	BP_MAXSTACK(R10), R8
 	ADD	R8, R15, R9                 // frameEnd = newBase + maxStack
-	ADD	$STACK_SLACK, R9, R11       // need = frameEnd + stackSlack
+	ADD	R3, R9, R11                 // frameEnd + B (= newBase + nargs + maxStack + 1)
+	ADD	$(STACK_SLACK-1), R11, R11  // need = newBase + nargs + maxStack + stackSlack (ldo.c:734)
 	MOVD	TH_STACKLEN(R12), R2
 	CMP	R2, R11
 	BGT	exit_cold                   // need > stackLen -> Go

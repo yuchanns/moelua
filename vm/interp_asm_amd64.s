@@ -2780,10 +2780,12 @@ op_TAILCALL:
 	MOVQ	DX, X1                      // save funcIdx
 	DECL	CX                          // nargs = B - 1
 	MOVBLZX	BP_MAXSTACK(DI), BX         // maxStack
-	MOVQ	BX, AX
-	CMPQ	CX, BX
-	CMOVQGT	CX, AX                      // max(nargs, maxStack)
-	LEAQ	(1+STACK_SLACK)(DX)(AX*1), AX // need = funcIdx + 1 + max(nargs, maxStack) + STACK_SLACK
+	MOVL	R11, AX
+	SHRL	$7, AX
+	MOVBLZX	AL, AX                      // a
+	ADDQ	CX, BX                      // nargs + maxStack
+	ADDQ	BX, AX                      // a + nargs + maxStack
+	LEAQ	(2+STACK_SLACK)(DX)(AX*1), AX // need = funcIdx + 2 + a + nargs + maxStack + STACK_SLACK (ldo.c:682)
 	MOVQ	CTX_TH(R15), BX
 	CMPQ	AX, TH_STACKLEN(BX)
 	JG	exit_cold                   // stack growth -> Go
@@ -2899,7 +2901,7 @@ op_CALL:
 	INCQ	AX                          // newBase = funcIdx + 1
 	MOVBLZX	BP_MAXSTACK(DI), DX
 	ADDQ	AX, DX                      // frameEnd = newBase + maxStack
-	LEAQ	STACK_SLACK(DX), SI
+	LEAQ	(STACK_SLACK-1)(DX)(CX*1), SI // need = newBase + nargs + maxStack + stackSlack (ldo.c:734; CX = B = nargs+1)
 	MOVQ	CTX_TH(R15), DX             // reload *Thread
 	CMPQ	SI, TH_STACKLEN(DX)
 	JG	exit_cold

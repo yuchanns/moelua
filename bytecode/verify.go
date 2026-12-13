@@ -5,7 +5,6 @@ import "fmt"
 // Verify validates a Proto tree before execution so unchecked VM fast paths
 // cannot dereference out-of-bounds constants, upvalues, prototypes, or code offsets.
 // It proves that:
-//   - proto nesting depth is bounded (<= maxProtoDepth, preventing Go stack overflow)
 //   - all opcodes are valid (< NumOpcodes) and EXTRAARG / MMBIN* pairings are well-formed
 //   - all control-flow successors (fallthrough, skip-1, jumps, loops) lie inside [0, len(Code))
 //     and never land on OP_EXTRAARG or an unpaired OP_MMBIN*
@@ -22,15 +21,12 @@ func Verify(p *Proto) error {
 // VerifyWithLimit validates a Proto tree with an optional memory budget check.
 func VerifyWithLimit(p *Proto, checkMem func(int64) error) error {
 	var memUsed int64
-	return verifyDepth(p, 0, checkMem, &memUsed)
+	return verifyProto(p, checkMem, &memUsed)
 }
 
-func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64) error {
+func verifyProto(p *Proto, checkMem func(int64) error, memUsed *int64) error {
 	if p == nil {
 		return fmt.Errorf("verify: nil proto")
-	}
-	if depth > maxProtoDepth {
-		return fmt.Errorf("verify: proto nesting depth exceeds limit (%d)", maxProtoDepth)
 	}
 	if len(p.Code) == 0 {
 		return fmt.Errorf("verify: empty code in proto %q", p.Source)
@@ -281,9 +277,6 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			}
 			if inst.VB() > 31 {
 				return fmt.Errorf("verify: pc %d NEWTABLE vB=%d too large", pc, inst.VB())
-			}
-			if inst.K() && p.Code[pc+1].Ax() > (1<<20)-1 {
-				return fmt.Errorf("verify: pc %d NEWTABLE Ax=%d too large", pc, p.Code[pc+1].Ax())
 			}
 			isExtraArg[pc+1] = true
 			pc++
@@ -627,7 +620,7 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 	}
 
 	for _, sub := range p.Protos {
-		if err := verifyDepth(sub, depth+1, checkMem, memUsed); err != nil {
+		if err := verifyProto(sub, checkMem, memUsed); err != nil {
 			return err
 		}
 	}
