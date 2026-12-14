@@ -1173,7 +1173,7 @@ func (t *Table) insertNewKey(s *State, key, val Value) bool {
 	return t.rehash(s, key, val)
 }
 
-func hashValue(s *State, v Value) uint32 {
+func (s *State) hashValue(v Value) uint32 {
 	switch {
 	case v.IsInt():
 		x := v.bits
@@ -1182,7 +1182,7 @@ func hashValue(s *State, v Value) uint32 {
 		x ^= x >> 33
 		return uint32(x)
 	case v.IsString():
-		return s.asString(v).hash()
+		return s.hashStr(s.asString(v))
 	case v.IsFloat():
 		f := v.Float()
 		if f == 0 {
@@ -1215,7 +1215,7 @@ func (t *Table) hashFindSlot(s *State, key Value) (int, bool) {
 	}
 	nodes := h.nodesSlice(s.arena)
 	mask := h.mask
-	idx := hashValue(s, key) & mask
+	idx := s.hashValue(key) & mask
 	for range len(nodes) {
 		nd := &nodes[idx]
 		if nd.state == nodeEmpty {
@@ -1239,7 +1239,7 @@ func (t *Table) hashFindStrSlot(s *State, k *LuaString) (int, bool) {
 	}
 	nodes := h.nodesSlice(s.arena)
 	mask := h.mask
-	idx := k.hash() & mask
+	idx := s.hashStr(k) & mask
 	isShort := k.IsShort()
 	hasRef := k.self != arena.NullRef
 	var kv Value
@@ -1275,7 +1275,7 @@ func (t *Table) hashPutNoGrow(s *State, key, val Value) int {
 	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 	nodes := h.nodesSlice(s.arena)
 	mask := h.mask
-	idx := hashValue(s, key) & mask
+	idx := s.hashValue(key) & mask
 	firstDead := -1
 	for range len(nodes) {
 		nd := &nodes[idx]
@@ -2197,7 +2197,7 @@ func (t *Table) hashFindSlotForNext(s *State, key Value) (int, bool) {
 	}
 	nodes := h.nodesSlice(s.arena)
 	mask := h.mask
-	idx := hashValue(s, key) & mask
+	idx := s.hashValue(key) & mask
 	for range len(nodes) {
 		nd := &nodes[idx]
 		if nd.state == nodeEmpty {

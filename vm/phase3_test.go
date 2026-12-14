@@ -667,6 +667,7 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 		parent.RawSetStr(s, str11, IntValue(1))
 		s.SetGlobal("parent_keep", TableValue(parent))
 		var rootChildRef, nestedChildRef arena.ObjRef
+		var rootChildID, nestedChildID uint64
 		for i := range 20 {
 			tmp, err := s.NewTable(0, 2)
 			if err != nil {
@@ -679,6 +680,9 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 			tmp.RawSetStr(s, k, IntValue(int64(i)))
 			if i == 0 {
 				rootChildRef = tmp.shapeRef
+				if sh := s.asShape(rootChildRef); sh != nil {
+					rootChildID = sh.id
+				}
 			}
 			tmp2, err := s.NewTable(0, 2)
 			if err != nil {
@@ -696,14 +700,23 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 			tmp2.RawSetStr(s, k2, IntValue(int64(i)))
 			if i == 0 {
 				nestedChildRef = tmp2.shapeRef
+				if sh := s.asShape(nestedChildRef); sh != nil {
+					nestedChildID = sh.id
+				}
 			}
 		}
 		s.CollectFull()
-		if s.arena.IsLive(rootChildRef) {
+		isSameShape := func(ref arena.ObjRef, id uint64) bool {
+			return ref != arena.NullRef && s.arena.IsLive(ref) && s.arena.Header(ref).Kind == gcKindShape && s.asShape(ref).id == id
+		}
+		if isSameShape(rootChildRef, rootChildID) {
 			t.Fatalf("root shape retained transient child shape")
 		}
-		if s.arena.IsLive(nestedChildRef) {
+		if isSameShape(nestedChildRef, nestedChildID) {
 			t.Fatalf("non-root shape retained transient child shape")
+		}
+		if psh := s.asShape(parent.shapeRef); psh != nil && (psh.nTrans() != 0 || psh.transLen != 0) {
+			t.Fatalf("non-root shape retained transient child transition")
 		}
 	})
 

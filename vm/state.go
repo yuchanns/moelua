@@ -607,7 +607,6 @@ func newBootstrapStateWithLibs(mask LibMask) *State {
 	s.mem.Init(
 		a.AllocBytes()+s.intern.bootArena.AllocBytes(),
 		a.MetadataBytes()+goRefs.MetadataBytes()+s.intern.bootArena.MetadataBytes(),
-		s.intern.bucketBytes(),
 	)
 	a.BindLedger(&s.mem)
 	goRefs.BindLedger(&s.mem)
@@ -636,19 +635,9 @@ func newBootstrapStateWithLibs(mask LibMask) *State {
 	return s
 }
 
-// newBootstrapState builds a fresh State with the full Lua 5.5.1 stdlib.
-func newBootstrapState() *State {
-	return newBootstrapStateWithLibs(LibAll)
-}
-
 //go:noinline
 func (s *State) memError() *LuaError {
-	return &LuaError{
-		Val:      StringValue(s.intern.fixedErrorString("not enough memory")),
-		msg:      "not enough memory",
-		hasMsg:   true,
-		isMemErr: true,
-	}
+	return s.intern.memError()
 }
 
 func isMemError(err error) bool {
@@ -1125,7 +1114,7 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaSt
 					} else {
 						str2, err := s.intern.internInTx(tx, c.Str)
 						if err != nil {
-							return nil, nil, s.memError()
+							return nil, nil, err
 						}
 						ls = str2
 						longStrs[c.Str] = ls
@@ -1133,7 +1122,7 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, longStrs map[string]*LuaSt
 				} else {
 					str3, err := s.intern.internInTx(tx, c.Str)
 					if err != nil {
-						return nil, nil, s.memError()
+						return nil, nil, err
 					}
 					ls = str3
 				}
@@ -1219,12 +1208,11 @@ func protoGoBytes(p *bytecode.Proto) int64 {
 	return n
 }
 
-func (s *State) loadPreflightPlan(p *bytecode.Proto, withIC bool) (sizes, strSizes []int, extraBytes int64) {
+func (s *State) loadPreflightPlan(p *bytecode.Proto, withIC bool) (sizes, strSizes []int, extraBytes int64, newShortCount int) {
 	if p == nil {
-		return nil, nil, 0
+		return nil, nil, 0, 0
 	}
 	var seen map[string]struct{}
-	newShortCount := 0
 	var walk func(cur *bytecode.Proto)
 	walk = func(cur *bytecode.Proto) {
 		extraBytes += protoGoBytes(cur)
@@ -1251,7 +1239,7 @@ func (s *State) loadPreflightPlan(p *bytecode.Proto, withIC bool) (sizes, strSiz
 			if len(c.Str) <= maxShortStringLen {
 				newShortCount++
 			}
-			if s.intern.bootstrapping {
+			if s.intern.isBootstrapping() {
 				strSizes = append(strSizes, luaStringHeaderSize+len(c.Str))
 			} else {
 				sizes = append(sizes, luaStringHeaderSize+len(c.Str))
@@ -1275,21 +1263,15 @@ func (s *State) loadPreflightPlan(p *bytecode.Proto, withIC bool) (sizes, strSiz
 			sizes = append(sizes, int(unsafe.Sizeof(Upvalue{})))
 		}
 	}
-	if newShortCount > 0 {
-		curCap := len(s.intern.buckets)
-		targetCap := curCap
-		if targetCap == 0 {
-			targetCap = minStrBuckets
-		}
-		finalUse := int(s.intern.nuse) + newShortCount
-		for finalUse > targetCap {
-			targetCap *= 2
-		}
-		if targetCap > curCap {
-			extraBytes += int64(targetCap-curCap) * int64(unsafe.Sizeof(arena.ObjRef(0)))
+	if newShortCount > 0 && s.intern.bucketsRef == arena.NullRef {
+		initBytes := minStrBuckets * int(unsafe.Sizeof(arena.ObjRef(0)))
+		if s.intern.isBootstrapping() {
+			strSizes = append(strSizes, initBytes)
+		} else {
+			sizes = append(sizes, initBytes)
 		}
 	}
-	return sizes, strSizes, extraBytes
+	return sizes, strSizes, extraBytes, newShortCount
 }
 
 func (s *State) allocClosedUpvalInTx(tx *arena.ReserveTx, val Value) (*Upvalue, error) {
@@ -1347,56 +1329,122 @@ func (s *State) allocClosureInTx(tx *arena.ReserveTx, ap *ArenaProto, bp *boundP
 }
 
 //go:noinline
-func (s *State) beginLoadTx(p *bytecode.Proto) (arena.ReserveTx, error) {
-	planCost := func() (need int64, ok bool) {
-		sizes, strSizes, extraBytes := s.loadPreflightPlan(p, OptimizeEnabled)
-		live, meta, ok := s.arena.AllocBatchCost(sizes...)
-		if !ok {
-			return 0, false
+func (s *State) beginLoadTx(p *bytecode.Proto) (tx arena.ReserveTx, pregrowBuckets int, needPostGrow bool, err error) {
+	batchNeed := func(sizes, strSizes []int, extraBytes int64) (live, need int64, ok bool) {
+		aLive, aMeta, aok := s.arena.AllocBatchCost(sizes...)
+		if !aok {
+			return 0, 0, false
 		}
+		live = aLive
+		meta := aMeta
 		if len(strSizes) > 0 {
 			sLive, sMeta, sok := s.intern.bootArena.AllocBatchCost(strSizes...)
 			if !sok {
-				return 0, false
+				return 0, 0, false
 			}
 			live = safeAddInt64(live, sLive)
 			meta = safeAddInt64(meta, sMeta)
 		}
-		return safeAddInt64(safeAddInt64(live, meta), extraBytes), true
+		return live, safeAddInt64(safeAddInt64(live, meta), extraBytes), true
 	}
-	need, ok := planCost()
+	sizes, strSizes, extraBytes, newShortCount := s.loadPreflightPlan(p, OptimizeEnabled)
+	baseLive, baseNeed, ok := batchNeed(sizes, strSizes, extraBytes)
 	if !ok {
-		return arena.ReserveTx{}, s.memError()
+		return arena.ReserveTx{}, 0, false, s.memError()
 	}
-	if tx, ok := s.mem.BeginReserveNoGC(need, 0); ok {
-		return tx, nil
+	if !s.mem.CanFit(baseNeed) {
+		if !s.mem.TryEmergencyGC() {
+			return arena.ReserveTx{}, 0, false, s.memError()
+		}
+		// Re-plan after emergency GC so dead weak short strings swept during collection
+		// are included in the post-GC reservation.
+		sizes, strSizes, extraBytes, newShortCount = s.loadPreflightPlan(p, OptimizeEnabled)
+		baseLive, baseNeed, ok = batchNeed(sizes, strSizes, extraBytes)
+		if !ok || !s.mem.CanFit(baseNeed) {
+			return arena.ReserveTx{}, 0, false, s.memError()
+		}
 	}
-	if !s.mem.TryEmergencyGC() {
-		return arena.ReserveTx{}, s.memError()
+	// If headroom permits, reserve the target short-string bucket table upfront inside the
+	// same ReserveTx (in bootArena during bootstrap or State.arena otherwise) so large
+	// limited Loads avoid O(N^2) probe chains while preserving byte-exact limit monotonicity.
+	if newShortCount > 0 {
+		curBuckets := len(s.intern.buckets)
+		baseBuckets := max(curBuckets, minStrBuckets)
+		finalNuse := int64(s.intern.nuse) + int64(newShortCount)
+		wantBuckets := baseBuckets
+		for int64(wantBuckets) < finalNuse && wantBuckets <= maxStrBuckets/2 {
+			wantBuckets *= 2
+		}
+		if wantBuckets > baseBuckets {
+			elemSize := int(unsafe.Sizeof(arena.ObjRef(0)))
+			bucketSizes := &sizes
+			if s.intern.isBootstrapping() {
+				bucketSizes = &strSizes
+			}
+			var slotIdx int
+			if curBuckets == 0 {
+				slotIdx = len(*bucketSizes) - 1
+			} else {
+				slotIdx = len(*bucketSizes)
+				*bucketSizes = append(*bucketSizes, 0)
+			}
+			for target := wantBuckets; target > baseBuckets; target /= 2 {
+				targetBytes := target * elemSize
+				var minNeed int64
+				if curBuckets == 0 {
+					minNeed = safeAddInt64(safeAddInt64(baseLive, extraBytes), int64(targetBytes-minStrBuckets*elemSize))
+				} else {
+					minNeed = safeAddInt64(baseNeed, int64(targetBytes))
+				}
+				if !s.mem.CanFit(minNeed) {
+					continue
+				}
+				(*bucketSizes)[slotIdx] = targetBytes
+				if _, tryNeed, tok := batchNeed(sizes, strSizes, extraBytes); tok {
+					if rtx, rok := s.mem.BeginReserveNoGC(tryNeed, 0); rok {
+						return rtx, target, finalNuse > int64(target), nil
+					}
+				}
+			}
+		}
+		needPostGrow = finalNuse > int64(baseBuckets)
 	}
-	// Re-plan after emergency GC so dead weak short strings swept during collection
-	// are included in the post-GC reservation.
-	need, ok = planCost()
-	if !ok {
-		return arena.ReserveTx{}, s.memError()
+	rtx, rok := s.mem.BeginReserveNoGC(baseNeed, 0)
+	if !rok {
+		return arena.ReserveTx{}, 0, false, s.memError()
 	}
-	tx, ok := s.mem.BeginReserveNoGC(need, 0)
-	if !ok {
-		return arena.ReserveTx{}, s.memError()
-	}
-	return tx, nil
+	return rtx, 0, needPostGrow, nil
 }
 
 // Load instantiates an immutable verified *bytecode.Proto as a top-level Closure with _ENV as upvalue 0.
 func (s *State) Load(p *bytecode.Proto) (*Closure, error) {
-	var tx arena.ReserveTx
+	var (
+		tx             arena.ReserveTx
+		pregrowBuckets int
+		needPostGrow   bool
+	)
 	if s.memLimit > 0 {
 		var err error
-		tx, err = s.beginLoadTx(p)
+		tx, pregrowBuckets, needPostGrow, err = s.beginLoadTx(p)
 		if err != nil {
 			return nil, err
 		}
 		defer tx.Release(&s.mem)
+	}
+	var oldBucketsRef arena.ObjRef
+	if pregrowBuckets > 0 {
+		var ok bool
+		oldBucketsRef, ok = s.intern.pregrowBucketsInTx(&tx, pregrowBuckets)
+		if !ok {
+			return nil, s.memError()
+		}
+		if oldBucketsRef != arena.NullRef {
+			defer func() {
+				if oldBucketsRef != arena.NullRef {
+					s.intern.arena.Free(oldBucketsRef)
+				}
+			}()
+		}
 	}
 	ap, bp, err := s.bindProtoWithCache(p, make(map[string]*LuaString), &tx)
 	if err != nil {
@@ -1420,6 +1468,14 @@ func (s *State) Load(p *bytecode.Proto) (*Closure, error) {
 			}
 			ups[i] = ui.self
 		}
+	}
+	if oldBucketsRef != arena.NullRef {
+		s.intern.arena.Free(oldBucketsRef)
+		oldBucketsRef = arena.NullRef
+	}
+	tx.Release(&s.mem)
+	if needPostGrow {
+		s.intern.growBucketsIfNeeded()
 	}
 	return cl, nil
 }
@@ -2277,11 +2333,7 @@ func (s *State) GetGlobalMM(name string) (Value, error) {
 // Intern interns or wraps str as a *LuaString after checking newly allocated string
 // storage (and any short-string bucket growth) against the State's memory limit.
 func (s *State) Intern(str string) (*LuaString, error) {
-	ls, err := s.intern.Intern(str)
-	if err != nil {
-		return nil, s.memError()
-	}
-	return ls, nil
+	return s.intern.internInTx(nil, str)
 }
 
 // NewNative returns an existing static builtin or allocates a native callback in this State.

@@ -46,7 +46,7 @@ func (s *State) addExtraMemInTx(tx *arena.ReserveTx, delta int64, adjustDebt boo
 		return nil
 	}
 	if tx != nil && tx.Active() {
-		if !s.mem.CommitTxDelta(tx, delta, 0, adjustDebt) {
+		if !s.mem.CommitTxDelta(tx, delta, adjustDebt) {
 			return s.memError()
 		}
 		s.extraMemBytes += delta

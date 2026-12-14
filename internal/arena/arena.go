@@ -649,9 +649,12 @@ func (a *Arena) ReallocCost(oldRef ObjRef, newSize int) (liveDelta, metaDelta in
 		return a.AllocCost(newSize)
 	}
 	oldSlot := a.SlotSize(oldRef)
-	_, newSlot := SizeClassFor(newSize)
+	newCls, newSlot := SizeClassFor(newSize)
 	if newSlot == oldSlot {
 		return 0, 0, true
+	}
+	if _, _, ok := a.canReclassifySolePage(oldRef, newCls, newSlot); ok {
+		return int64(newSlot) - int64(oldSlot), 0, true
 	}
 	allocLive, allocMeta, ok := a.AllocCost(newSize)
 	if !ok {
@@ -964,9 +967,70 @@ func (a *Arena) Realloc(oldRef ObjRef, oldUsed, newSize int, zeroTail bool) (Obj
 				}
 				return newRef, nil
 			}
+		} else if pid, oldWordOff, ok := a.canReclassifySolePage(oldRef, newCls, newSlot); ok {
+			netLive := int64(newSlot) - int64(oldSlot)
+			if netLive <= 0 || a.allocBytes <= math.MaxInt64-netLive {
+				newRef := a.reclassifySolePage(pid, oldWordOff, oldSlot, newCls, newSlot, copyN, zeroTail)
+				if a.ledger != nil {
+					a.ledger.adjustLiveFast(netLive)
+				}
+				return newRef, nil
+			}
 		}
 	}
 	return a.reallocSlow(oldRef, oldSlot, newCls, newSize, newSlot, copyN, zeroTail)
+}
+
+// canReclassifySolePage reports whether oldRef is the sole live slot on a standalone
+// slab page that can be reclassified in-place to newCls without allocating a new page
+// or changing bitmap metadata size (metaDelta == 0).
+func (a *Arena) canReclassifySolePage(oldRef ObjRef, newCls uint8, newSlot int) (uint32, uint16, bool) {
+	if oldRef.IsLarge() || newCls == LargeClass || a.classAvail[newCls] != 0 {
+		return 0, 0, false
+	}
+	pid, wordOff := splitPageRef(oldRef)
+	if pid == 0 || int(pid) >= len(a.pages) {
+		return 0, 0, false
+	}
+	meta := &a.pageMeta[pid]
+	if !meta.active || meta.sharedSlab || meta.liveCount != 1 {
+		return 0, 0, false
+	}
+	pageBytes := len(a.pages[pid])
+	if pageBytes < newSlot || pageBytes > nextPageBytes(newCls, a.classOpened[newCls]) {
+		return 0, 0, false
+	}
+	slots := pageBytes / newSlot
+	if (slots+63)>>6 != len(meta.liveBits) {
+		return 0, 0, false
+	}
+	return pid, wordOff, true
+}
+
+func (a *Arena) reclassifySolePage(pid uint32, oldWordOff uint16, oldSlot int, newCls uint8, newSlot, copyN int, zeroTail bool) ObjRef {
+	meta := &a.pageMeta[pid]
+	buf := a.pages[pid]
+	if oldWordOff != 0 && copyN > 0 {
+		oldOff := int(oldWordOff) << AlignShift
+		copy(buf[:copyN], buf[oldOff:oldOff+copyN])
+	}
+	if zeroTail && copyN < newSlot {
+		clear(buf[copyN:newSlot])
+	}
+	a.unlinkAvail(pid)
+	cw := classWords[newCls]
+	slots := len(buf) / newSlot
+	meta.class = newCls
+	meta.bumpOff = cw
+	meta.capWords = uint16(len(buf) >> AlignShift)
+	meta.freeHead = 0
+	clear(meta.liveBits)
+	meta.liveBits[0] = 1
+	if slots > 1 {
+		a.linkAvail(pid)
+	}
+	a.allocBytes += int64(newSlot) - int64(oldSlot)
+	return makePageRef(pid, 0)
 }
 
 //go:noinline
@@ -1005,6 +1069,17 @@ func (a *Arena) reallocSlow(oldRef ObjRef, oldSlot int, newCls uint8, newSize, n
 			}
 			resBytes = netDelta
 		}
+	}
+	if pid, oldWordOff, ok := a.canReclassifySolePage(oldRef, newCls, newSlot); ok {
+		newRef := a.reclassifySolePage(pid, oldWordOff, oldSlot, newCls, newSlot, copyN, zeroTail)
+		if l != nil {
+			if resBytes > 0 {
+				l.commitReserved(resBytes, netLive, 0)
+			} else {
+				l.applyDelta(netLive, 0, true)
+			}
+		}
+		return newRef, nil
 	}
 	beforeMeta := a.MetadataBytes()
 	newRef, newLive, err := a.allocRawClass(newCls, newSlot, false)

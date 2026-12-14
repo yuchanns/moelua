@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -67,31 +69,20 @@ var tokenStrings = [...]string{
 	"<number>", "<integer>", "<name>", "<string>",
 }
 
-var reservedWords = map[string]int{
-	"and":      tkAnd,
-	"break":    tkBreak,
-	"do":       tkDo,
-	"else":     tkElse,
-	"elseif":   tkElseif,
-	"end":      tkEnd,
-	"false":    tkFalse,
-	"for":      tkFor,
-	"function": tkFunction,
-	"global":   tkGlobal,
-	"goto":     tkGoto,
-	"if":       tkIf,
-	"in":       tkIn,
-	"local":    tkLocal,
-	"nil":      tkNil,
-	"not":      tkNot,
-	"or":       tkOr,
-	"repeat":   tkRepeat,
-	"return":   tkReturn,
-	"then":     tkThen,
-	"true":     tkTrue,
-	"until":    tkUntil,
-	"while":    tkWhile,
+// ReservedWords yields the 23 Lua 5.5.1 reserved words in llex.h ORDER RESERVED order
+// so VM bootstrap can permanently intern them (matching lstate.c:219 / llex.c:luaX_init).
+func ReservedWords() iter.Seq[string] {
+	return slices.Values(tokenStrings[:tkWhile-firstReserved+1])
 }
+
+var reservedWords = func() map[string]int {
+	kws := tokenStrings[:tkWhile-firstReserved+1]
+	m := make(map[string]int, len(kws))
+	for i, kw := range kws {
+		m[kw] = firstReserved + i
+	}
+	return m
+}()
 
 type token struct {
 	tok int

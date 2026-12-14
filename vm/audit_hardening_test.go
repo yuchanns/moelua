@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -212,11 +213,28 @@ func TestAuditP0_JIT_InlinedCallee_GCInvalidation(t *testing.T) {
 }
 
 func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
+	var bootSeed uint32
 	tmpl, err := BuildTemplate(LibAll, func(s *State) error {
+		bootSeed = s.intern.seed
 		p, err := compiler.Compile("=setup", `
 			K1 = string.rep("A", 50)
 			K2 = string.rep("A", 49) .. "A"
 			TBL = { [K1] = 1 }
+			ITER_TBL = {}
+			for i = 1, 16 do
+				ITER_TBL[string.rep("k", 44) .. string.format("_%02d", i)] = i
+			end
+			FIRST_KEY = next(ITER_TBL)
+			CO = coroutine.create(function()
+				local seen, n = {}, 0
+				for k, v in pairs(ITER_TBL) do
+					n = n + 1
+					seen[k] = (seen[k] or 0) + 1
+					if n == 8 then coroutine.yield() end
+				end
+				return seen, n
+			end)
+			assert(coroutine.resume(CO))
 		`)
 		if err != nil {
 			return err
@@ -225,25 +243,45 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		_, err = s.Call(ClosureValue(cl))
-		return err
+		if _, err = s.Call(ClosureValue(cl)); err != nil {
+			return err
+		}
+		// Verify bootstrap transient long lookup hashes with bootstrap State seed.
+		tbl := s.asTable(s.GetGlobal("TBL"))
+		tLong, ok := s.LookupString(strings.Repeat("A", 50))
+		bLong := s.asString(s.GetGlobal("K1"))
+		if tbl == nil || !ok || bLong == nil || s.hashStr(tLong) != s.hashStr(bLong) || tbl.RawGetStr(s, tLong).Int() != 1 {
+			return fmt.Errorf("bootstrap transient long lookup/hash mismatch: ok=%v", ok)
+		}
+		return nil
 	})
 	if err != nil {
 		t.Fatalf("BuildTemplate: %v", err)
 	}
 
-	for _, useJIT := range []bool{false, true} {
+	var firstSeed uint32
+	seedDiff := false
+	for round, useJIT := range []bool{false, true, false, false} {
 		if useJIT && !JITSupported() {
 			continue
 		}
 		s := tmpl.Clone(false)
+		if round == 0 {
+			firstSeed = s.intern.seed
+		} else if s.intern.seed != firstSeed {
+			seedDiff = true
+		}
+		if round >= 2 {
+			s.Close()
+			continue
+		}
 		s.SetJITEnabled(useJIT)
 
 		k1 := auditGlobal(s, "K1")
 		k2 := auditGlobal(s, "K2")
 		for _, key := range []Value{k1, k2} {
 			ls := s.asString(key)
-			if ls.Hash != hashString(ls.Str(), globalStrSeed) {
+			if ls.hdr.Flags&strFlagUnhashed != 0 || ls.Hash != luaSHash(ls.Str(), bootSeed) {
 				t.Fatal("frozen long string hash was not computed before cloning")
 			}
 		}
@@ -274,6 +312,25 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 			TBL[dyn] = 2
 			local cnt = 0
 			for k, v in pairs(TBL) do cnt = cnt + 1 end
+			-- Cross-clone in-progress pairs() coroutine and saved FIRST_KEY traversal must visit all 16 keys once.
+			local ok_co, seen, co_n = coroutine.resume(CO)
+			assert(ok_co and co_n == 16, "resumed pairs count mismatch")
+			local uniq_co = 0
+			for _, c in pairs(seen) do
+				assert(c == 1, "duplicate key in resumed pairs")
+				uniq_co = uniq_co + 1
+			end
+			assert(uniq_co == 16, "missing key in resumed pairs")
+			local rem, cur = 1, FIRST_KEY
+			while true do
+				cur = next(ITER_TBL, cur)
+				if cur == nil then break end
+				rem = rem + 1
+			end
+			assert(rem == 16, "FIRST_KEY next traversal count=" .. rem)
+			-- Verify frozen and equal-content dynamic long keys resolve identically in a fresh per-State table.
+			local fresh = { [K1] = 7 }
+			assert(fresh[K1] == 7 and fresh[dyn] == 7)
 			return eq_ff, eq_fd, ok_next, TBL[K1], TBL[dyn], cnt
 		`)
 		if !res[0].IsTrue() || !res[1].IsTrue() {
@@ -287,6 +344,9 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 				useJIT, res[3], res[4], res[5])
 		}
 		s.Close()
+	}
+	if !seedDiff {
+		t.Fatal("cloned States did not receive independent string seeds")
 	}
 }
 

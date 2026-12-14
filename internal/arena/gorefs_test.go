@@ -116,7 +116,7 @@ func TestGoRefsGetAs(t *testing.T) {
 func TestGoRefsAccountingShrinkAndGenerationOverflow(t *testing.T) {
 	g := NewGoRefs()
 	var l Ledger
-	l.Init(0, g.MetadataBytes(), 0)
+	l.Init(0, g.MetadataBytes())
 	g.BindLedger(&l)
 
 	allocN := func(n int, v any) []GoHandle {
