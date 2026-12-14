@@ -327,19 +327,13 @@ func (s *State) undumpBytes(data []byte) (*bytecode.Proto, error) {
 	return bytecode.Undump(data)
 }
 
-func (s *State) setChunkEnv(cl *Closure, env Value) error {
+// setChunkEnv updates a freshly loaded chunk's first upvalue (_ENV) in-place
+// without allocating a replacement Upvalue (matching PUC-Rio lbaselib.c:load_aux).
+func (s *State) setChunkEnv(cl *Closure, env Value) {
 	if cl.nUpvals == 0 {
-		return nil
+		return
 	}
-	uv, err := s.allocClosedUpval(env)
-	if err != nil {
-		return s.memError()
-	}
-	cl.upvalsSlice(s.arena)[0] = uv.self
-	if cl.hdr.IsBlack() {
-		s.collector.Barrier(&cl.hdr.GCHeader, uv.self)
-	}
-	return nil
+	s.setClosedUpvalVal(s.closureUpval(cl, 0), env)
 }
 
 func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (Value, error) {
@@ -358,9 +352,7 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 			return NilValue(), err
 		}
 		if hasEnv {
-			if err := s.setChunkEnv(cl, env); err != nil {
-				return NilValue(), err
-			}
+			s.setChunkEnv(cl, env)
 		}
 		return ClosureValue(cl), nil
 	}
@@ -394,9 +386,7 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 		return NilValue(), err
 	}
 	if hasEnv {
-		if err := s.setChunkEnv(cl, env); err != nil {
-			return NilValue(), err
-		}
+		s.setChunkEnv(cl, env)
 	}
 	return ClosureValue(cl), nil
 }
@@ -417,9 +407,7 @@ func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, h
 			return NilValue(), err
 		}
 		if hasEnv {
-			if err := s.setChunkEnv(cl, env); err != nil {
-				return NilValue(), err
-			}
+			s.setChunkEnv(cl, env)
 		}
 		return ClosureValue(cl), nil
 	}
@@ -491,7 +479,7 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	isBin := len(b0) == 1 && b0[0] == 0x1b
 	var streamTempBytes int64
 	defer func() {
-		s.tempBytes -= streamTempBytes
+		s.subTempMem(streamTempBytes)
 	}()
 	var checkMem func(int64) error
 	if s.memLimit > 0 {
@@ -500,11 +488,10 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 				return nil
 			}
 			delta := n - streamTempBytes
-			if merr := s.checkMem(delta); merr != nil {
+			if merr := s.addTempMem(delta); merr != nil {
 				return merr
 			}
 			streamTempBytes = n
-			s.tempBytes += delta
 			return nil
 		}
 	}
@@ -517,16 +504,14 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 		if uerr != nil {
 			return NilValue(), uerr
 		}
-		s.tempBytes -= streamTempBytes
+		s.subTempMem(streamTempBytes)
 		streamTempBytes = 0
 		cl, lerr := s.Load(p)
 		if lerr != nil {
 			return NilValue(), lerr
 		}
 		if hasEnv {
-			if err := s.setChunkEnv(cl, env); err != nil {
-				return NilValue(), err
-			}
+			s.setChunkEnv(cl, env)
 		}
 		return ClosureValue(cl), nil
 	}
@@ -558,16 +543,14 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 			return NilValue(), err
 		}
 	}
-	s.tempBytes -= streamTempBytes
+	s.subTempMem(streamTempBytes)
 	streamTempBytes = 0
 	cl, lerr := s.Load(p)
 	if lerr != nil {
 		return NilValue(), lerr
 	}
 	if hasEnv {
-		if err := s.setChunkEnv(cl, env); err != nil {
-			return NilValue(), err
-		}
+		s.setChunkEnv(cl, env)
 	}
 	return ClosureValue(cl), nil
 }
@@ -576,21 +559,20 @@ func (s *State) readBoundedStream(r io.Reader) ([]byte, error) {
 	var buf bytes.Buffer
 	var readBytes int64
 	defer func() {
-		s.tempBytes -= readBytes
+		s.subTempMem(readBytes)
 	}()
 	var tmp [4096]byte
 	for {
 		n, err := r.Read(tmp[:])
 		if n > 0 {
-			if merr := s.checkMem(int64(n)); merr != nil {
-				return nil, merr
-			}
 			if int64(n) > int64(maxLuaStringLen)-readBytes {
 				return nil, s.memError()
 			}
+			if merr := s.addTempMem(int64(n)); merr != nil {
+				return nil, merr
+			}
 			buf.Write(tmp[:n])
 			readBytes += int64(n)
-			s.tempBytes += int64(n)
 		}
 		if errors.Is(err, io.EOF) {
 			return buf.Bytes(), nil
@@ -674,7 +656,7 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 func (s *State) CompileString(name, src string) (*bytecode.Proto, error) {
 	var compileTempBytes int64
 	defer func() {
-		s.tempBytes -= compileTempBytes
+		s.subTempMem(compileTempBytes)
 	}()
 	var opts []compiler.Option
 	if s.memLimit > 0 {
@@ -683,11 +665,10 @@ func (s *State) CompileString(name, src string) (*bytecode.Proto, error) {
 				return nil
 			}
 			delta := n - compileTempBytes
-			if merr := s.checkMem(delta); merr != nil {
+			if merr := s.addTempMem(delta); merr != nil {
 				return merr
 			}
 			compileTempBytes = n
-			s.tempBytes += delta
 			return nil
 		}))
 	}
@@ -702,7 +683,7 @@ func (s *State) CompileReader(name string, r io.Reader) (*bytecode.Proto, error)
 	}
 	var compileTempBytes int64
 	defer func() {
-		s.tempBytes -= compileTempBytes
+		s.subTempMem(compileTempBytes)
 	}()
 	var opts []compiler.Option
 	if s.memLimit > 0 {
@@ -711,11 +692,10 @@ func (s *State) CompileReader(name string, r io.Reader) (*bytecode.Proto, error)
 				return nil
 			}
 			delta := n - compileTempBytes
-			if merr := s.checkMem(delta); merr != nil {
+			if merr := s.addTempMem(delta); merr != nil {
 				return merr
 			}
 			compileTempBytes = n
-			s.tempBytes += delta
 			return nil
 		}))
 	}
@@ -876,19 +856,11 @@ func (s *State) initIOLib() *Table {
 	if s.memExceeded {
 		return nil
 	}
-	str1, err := s.intern.Intern("__name")
-	if err != nil {
+	if err := s.rawSetStrStr(fileMT, "__name", "FILE*"); err != nil {
 		s.memExceeded = true
 		s.fileMetaRef = prevFileMeta
 		return nil
 	}
-	str2, err := s.intern.Intern("FILE*")
-	if err != nil {
-		s.memExceeded = true
-		s.fileMetaRef = prevFileMeta
-		return nil
-	}
-	fileMT.RawSetStr(s, str1, StringValue(str2))
 	s.registerFunc(fileMT, "__tostring", intrNone, nativeFileToString)
 	s.registerFunc(fileMT, "__close", intrNone, nativeFileGCClose)
 	s.registerFunc(fileMT, "__gc", intrNone, nativeFileGCClose)
@@ -931,7 +903,7 @@ func (s *State) initIOLib() *Table {
 		return nil
 	}
 	s.PinTemp(TableValue(ioTbl))
-	str3, err := s.intern.Intern("stdin")
+	str3, err := s.Intern("stdin")
 	if err != nil {
 		s.memExceeded = true
 		s.fileMetaRef = prevFileMeta
@@ -939,7 +911,7 @@ func (s *State) initIOLib() *Table {
 	}
 	ioTbl.RawSetStr(s, str3, stdinUD)
 	if !s.memExceeded {
-		str4, err := s.intern.Intern("stdout")
+		str4, err := s.Intern("stdout")
 		if err != nil {
 			s.memExceeded = true
 			s.fileMetaRef = prevFileMeta
@@ -948,7 +920,7 @@ func (s *State) initIOLib() *Table {
 		ioTbl.RawSetStr(s, str4, stdoutUD)
 	}
 	if !s.memExceeded {
-		str5, err := s.intern.Intern("stderr")
+		str5, err := s.Intern("stderr")
 		if err != nil {
 			s.memExceeded = true
 			s.fileMetaRef = prevFileMeta
@@ -980,8 +952,8 @@ func (s *State) initIOLib() *Table {
 	return ioTbl
 }
 
-func (s *State) allocFileUD(lf *luaFile) (Value, error) {
-	ref, err := s.collector.Alloc(int(unsafe.Sizeof(Userdata{})), gcKindUserdata)
+func (s *State) allocFileUDInTx(tx *arena.ReserveTx, lf *luaFile) (Value, error) {
+	ref, err := s.collector.AllocInTx(tx, int(unsafe.Sizeof(Userdata{})), gcKindUserdata)
 	if err != nil {
 		return NilValue(), s.memError()
 	}
@@ -990,6 +962,9 @@ func (s *State) allocFileUD(lf *luaFile) (Value, error) {
 	u.metaRef = s.fileMetaRef
 	u.dataRef = s.goRefs.Alloc(lf)
 	if !lf.isStd {
+		if err := s.addExtraMemInTx(tx, lf.memBytes(), true); err != nil {
+			return NilValue(), err
+		}
 		fi := &fileInner{f: lf.f, w: lf.w, cmd: lf.cmd, removePath: lf.removePath}
 		lf.inner = fi
 		runtime.AddCleanup(lf, cleanupFileInner, fi)
@@ -997,9 +972,6 @@ func (s *State) allocFileUD(lf *luaFile) (Value, error) {
 		if len(s.openFiles)&63 == 0 {
 			s.compactOpenFiles()
 		}
-		extra := lf.memBytes()
-		s.extraMemBytes += extra
-		s.collector.AddDebt(extra)
 	}
 	if mt := s.fileMeta(); mt != nil {
 		s.registerFinalizable(u.self, mt)
@@ -1027,13 +999,23 @@ func (s *State) newFileUD(lf *luaFile) (Value, error) {
 			lf.r = nil
 		}
 	}
+	var tx arena.ReserveTx
 	if s.memLimit > 0 {
-		if err := s.checkMem(int64(unsafe.Sizeof(Userdata{})) + lf.memBytes()); err != nil {
+		var sizes [1]int
+		sizes[0] = int(unsafe.Sizeof(Userdata{}))
+		var extra int64
+		if !lf.isStd {
+			extra = lf.memBytes()
+		}
+		var err error
+		tx, err = s.beginReplaceTxWithRoots(sizes[:], nil, extra, 0, NilValue(), NilValue(), NilValue())
+		if err != nil {
 			closeFailed()
 			return NilValue(), err
 		}
+		defer tx.Release(&s.mem)
 	}
-	v, err := s.allocFileUD(lf)
+	v, err := s.allocFileUDInTx(&tx, lf)
 	if err != nil {
 		closeFailed()
 		return NilValue(), err
@@ -1325,13 +1307,13 @@ func nativeIOType(s *State, args []Value) ([]Value, error) {
 		return []Value{NilValue()}, nil
 	}
 	if lf.closed {
-		str6, err := s.intern.Intern("closed file")
+		str6, err := s.Intern("closed file")
 		if err != nil {
 			return nil, err
 		}
 		return []Value{StringValue(str6)}, nil
 	}
-	str7, err := s.intern.Intern("file")
+	str7, err := s.Intern("file")
 	if err != nil {
 		return nil, err
 	}
@@ -1361,7 +1343,7 @@ func (s *State) inheritedStdStreams(cmd *exec.Cmd) {
 
 func execResult(s *State, err error) ([]Value, error) {
 	if err == nil {
-		str8, err := s.intern.Intern("exit")
+		str8, err := s.Intern("exit")
 		if err != nil {
 			return nil, err
 		}
@@ -1369,13 +1351,13 @@ func execResult(s *State, err error) ([]Value, error) {
 	}
 	if ee, ok := err.(*exec.ExitError); ok {
 		kind, code := execExitInfo(ee)
-		str9, err := s.intern.Intern(kind)
+		str9, err := s.Intern(kind)
 		if err != nil {
 			return nil, err
 		}
 		return []Value{NilValue(), StringValue(str9), IntValue(code)}, nil
 	}
-	str10, err := s.intern.Intern("exit")
+	str10, err := s.Intern("exit")
 	if err != nil {
 		return nil, err
 	}
@@ -1469,7 +1451,7 @@ func nativeFileToString(s *State, args []Value) ([]Value, error) {
 		return []Value{StringValue(ls)}, nil
 	}
 	if lf.closed {
-		str11, err := s.intern.Intern("file (closed)")
+		str11, err := s.Intern("file (closed)")
 		if err != nil {
 			return nil, err
 		}
@@ -1495,7 +1477,7 @@ func nativeFileClose(s *State, args []Value) ([]Value, error) {
 	}
 	if lf.isStd {
 		// Per Lua 5.5 liolib.c:io_noclose: returns exactly 2 values (fail, "cannot close standard file").
-		str12, err := s.intern.Intern("cannot close standard file")
+		str12, err := s.Intern("cannot close standard file")
 		if err != nil {
 			return nil, err
 		}
@@ -1634,8 +1616,7 @@ func nativeFileSetvbuf(s *State, args []Value) ([]Value, error) {
 		lf.w = nil
 		lf.w = bufio.NewWriterSize(lf.f, int(sz))
 		if delta > 0 {
-			s.extraMemBytes += delta
-			s.collector.AddDebt(delta)
+			s.addExtraMem(delta, true)
 		} else if delta < 0 {
 			s.subExtraMem(-delta)
 		}
@@ -1748,18 +1729,17 @@ func (s *State) ReadAllStdin() ([]byte, error) {
 		var buf bytes.Buffer
 		var readBytes int64
 		defer func() {
-			s.tempBytes -= readBytes
+			s.subTempMem(readBytes)
 		}()
 		var tmp [4096]byte
 		for {
 			n, err := r.Read(tmp[:])
 			if n > 0 {
-				if merr := s.checkMem(int64(n)); merr != nil {
+				if merr := s.addTempMem(int64(n)); merr != nil {
 					return nil, merr
 				}
 				buf.Write(tmp[:n])
 				readBytes += int64(n)
-				s.tempBytes += int64(n)
 			}
 			if err == io.EOF {
 				return buf.Bytes(), nil
@@ -1919,7 +1899,7 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 				}
 				return NilValue(), false, ioReadErr{err}
 			}
-			str13, err := s.intern.Intern("")
+			str13, err := s.Intern("")
 			if err != nil {
 				return NilValue(), false, err
 			}
@@ -2166,14 +2146,12 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 		}
 		lf.r = bufio.NewReader(lf.f)
 		if !lf.isStd {
-			rsz := int64(lf.r.Size())
-			s.extraMemBytes += rsz
-			s.collector.AddDebt(rsz)
+			s.addExtraMem(int64(lf.r.Size()), true)
 		}
 	}
 	fmts := args[1:]
 	if len(fmts) == 0 {
-		str14, err := s.intern.Intern("l")
+		str14, err := s.Intern("l")
 		if err != nil {
 			return nil, err
 		}
@@ -2432,7 +2410,7 @@ func nativeOSTime(s *State, args []Value) ([]Value, error) {
 	tblVal := args[0]
 	t := s.asTable(tblVal)
 	readField := func(name string) (Value, error) {
-		k, err := s.intern.Intern(name)
+		k, err := s.Intern(name)
 		if err != nil {
 			return NilValue(), err
 		}
@@ -2507,7 +2485,7 @@ func nativeOSTime(s *State, args []Value) ([]Value, error) {
 		{"isdst", BoolValue(tm.IsDST())},
 	}
 	for _, nf := range normFields {
-		str15, err := s.intern.Intern(nf.name)
+		str15, err := s.Intern(nf.name)
 		if err != nil {
 			return nil, err
 		}
@@ -2673,47 +2651,47 @@ func nativeOSDate(s *State, args []Value) ([]Value, error) {
 			return nil, err
 		}
 		s.PinTemp(TableValue(tbl))
-		str16, err := s.intern.Intern("year")
+		str16, err := s.Intern("year")
 		if err != nil {
 			return nil, err
 		}
 		tbl.RawSetStr(s, str16, IntValue(int64(tm.Year())))
-		str17, err := s.intern.Intern("month")
+		str17, err := s.Intern("month")
 		if err != nil {
 			return nil, err
 		}
 		tbl.RawSetStr(s, str17, IntValue(int64(tm.Month())))
-		str18, err := s.intern.Intern("day")
+		str18, err := s.Intern("day")
 		if err != nil {
 			return nil, err
 		}
 		tbl.RawSetStr(s, str18, IntValue(int64(tm.Day())))
-		str19, err := s.intern.Intern("hour")
+		str19, err := s.Intern("hour")
 		if err != nil {
 			return nil, err
 		}
 		tbl.RawSetStr(s, str19, IntValue(int64(tm.Hour())))
-		str20, err := s.intern.Intern("min")
+		str20, err := s.Intern("min")
 		if err != nil {
 			return nil, err
 		}
 		tbl.RawSetStr(s, str20, IntValue(int64(tm.Minute())))
-		str21, err := s.intern.Intern("sec")
+		str21, err := s.Intern("sec")
 		if err != nil {
 			return nil, err
 		}
 		tbl.RawSetStr(s, str21, IntValue(int64(tm.Second())))
-		str22, err := s.intern.Intern("wday")
+		str22, err := s.Intern("wday")
 		if err != nil {
 			return nil, err
 		}
 		tbl.RawSetStr(s, str22, IntValue(int64(tm.Weekday())+1))
-		str23, err := s.intern.Intern("yday")
+		str23, err := s.Intern("yday")
 		if err != nil {
 			return nil, err
 		}
 		tbl.RawSetStr(s, str23, IntValue(int64(tm.YearDay())))
-		str24, err := s.intern.Intern("isdst")
+		str24, err := s.Intern("isdst")
 		if err != nil {
 			return nil, err
 		}
@@ -2976,7 +2954,7 @@ func nativeOSSetLocale(s *State, args []Value) ([]Value, error) {
 	}
 	if hasLoc {
 		if loc == "C" || loc == "" || loc == "POSIX" {
-			str25, err := s.intern.Intern("C")
+			str25, err := s.Intern("C")
 			if err != nil {
 				return nil, err
 			}
@@ -2984,7 +2962,7 @@ func nativeOSSetLocale(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{NilValue()}, nil
 	}
-	str26, err := s.intern.Intern("C")
+	str26, err := s.Intern("C")
 	if err != nil {
 		return nil, err
 	}
@@ -3038,7 +3016,7 @@ func nativeOSExit(s *State, args []Value) ([]Value, error) {
 
 func (s *State) pkgField(name string) (Value, error) {
 	pkg := s.pkgTbl()
-	key, err := s.intern.Intern(name)
+	key, err := s.Intern(name)
 	if err != nil {
 		return NilValue(), err
 	}
@@ -3051,7 +3029,7 @@ func (s *State) pkgField(name string) (Value, error) {
 
 func (s *State) registryField(name string) (Value, error) {
 	reg := s.registry()
-	key, err := s.intern.Intern(name)
+	key, err := s.Intern(name)
 	if err != nil {
 		return NilValue(), err
 	}
@@ -3114,7 +3092,8 @@ func nativeSearcherPreload(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(ls)}, nil
 	}
-	str27, err := s.intern.Intern(":preload:")
+	s.PinTemp(v)
+	str27, err := s.Intern(":preload:")
 	if err != nil {
 		return nil, err
 	}
@@ -3584,11 +3563,20 @@ func nativePackageLoadLib(s *State, args []Value) ([]Value, error) {
 	if _, err := s.checkStringArg(args, 1, "loadlib"); err != nil {
 		return nil, err
 	}
-	str28, err := s.intern.Intern("dynamic libraries not enabled; check your Lua installation")
+	str28, err := s.Intern("dynamic libraries not enabled; check your Lua installation")
 	if err != nil {
 		return nil, err
 	}
-	str29, err := s.intern.Intern("absent")
+	pinned := s.memLimit > 0
+	var mark int
+	if pinned {
+		mark = s.PinTempMark()
+		s.PinTemp(StringValue(str28))
+	}
+	str29, err := s.Intern("absent")
+	if pinned {
+		s.UnpinTemp(mark)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -3663,7 +3651,7 @@ func (s *State) AddSearcher(fn *NativeFunc) error {
 	if fn == nil || pkg == nil {
 		return nil
 	}
-	str30, err := s.intern.Intern("searchers")
+	str30, err := s.Intern("searchers")
 	if err != nil {
 		return err
 	}
@@ -3690,7 +3678,7 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 	name := s.FormatValue(args[0])
 	pathStr := defaultLuaPath
 	if pkg := s.pkgTbl(); pkg != nil {
-		str31, err := s.intern.Intern("path")
+		str31, err := s.Intern("path")
 		if err != nil {
 			return nil, err
 		}
@@ -3774,7 +3762,7 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 				}
 				return false, errors.New(msg)
 			}
-			if strings.Contains(err.Error(), "not enough memory") {
+			if isMemError(err) {
 				return false, err
 			}
 			msg, jerr := s.joinStrings("error loading module '", name, "' from file '", cand, "':\n\t", err.Error())
@@ -3800,7 +3788,7 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 		return loadedRes, nil
 	}
 	if triedCount == 0 {
-		str32, err := s.intern.Intern("no file in fs.FS")
+		str32, err := s.Intern("no file in fs.FS")
 		if err != nil {
 			return nil, err
 		}

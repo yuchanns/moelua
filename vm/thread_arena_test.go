@@ -145,13 +145,14 @@ func TestOpenUpvalTwupsZeroAllocAndResurrection(t *testing.T) {
 	states := [2]*State{NewStateWithLibs(0, true), NewStateWithLibs(0, true)}
 	for _, s := range states {
 		t.Cleanup(s.Close)
-		seed, err := s.allocClosedUpval(NilValue())
+		seed, err := s.allocClosedUpvalInTx(nil, NilValue())
 		if err != nil {
 			t.Fatal(err)
 		}
 		s.tempRoots = append(s.tempRoots, seed.self)
 		s.mainThread().top = 12
-		s.SetMemoryLimit(s.MemoryUsage() + 16*arenaRoundedBytes(int(unsafe.Sizeof(Upvalue{}))))
+		_, uvSz := arena.SizeClassFor(int(unsafe.Sizeof(Upvalue{})))
+		s.SetMemoryLimit(s.MemoryUsage() + 16*int64(uvSz))
 	}
 	cur, batches := states[0], [2][]int{{6, 2, 10, 4, 6, 2}, {3}}
 	for _, runs := range []int{1, 3} {
@@ -195,7 +196,15 @@ func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
 	s.CollectFull()
 
 	base := s.MemoryUsage()
-	est := threadInitMemBytes(128, defaultFrameCap)
+	live, meta, ok := s.arena.AllocBatchCost(
+		int(unsafe.Sizeof(Thread{})),
+		128*int(unsafe.Sizeof(Value{})),
+		defaultFrameCap*int(unsafe.Sizeof(callFrame{})),
+	)
+	if !ok {
+		t.Fatal("AllocBatchCost failed")
+	}
+	est := live + meta
 
 	// Setting the limit 1 byte below the rounded Arena cost must reject NewThread without overshooting.
 	s.SetMemoryLimit(base + est - 1)
@@ -220,12 +229,14 @@ func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
 	coPin := s.Ref(ThreadValue(co))
 	defer s.Unref(coPin)
 
-	// Frame growth check must also use rounded Arena slot deltas.
+	// Frame growth check must also use exact rounded Arena slot + metadata deltas.
 	beforeGrow := s.MemoryUsage()
 	growNeed := defaultFrameCap + 1
-	oldFrameBytes := int64(s.arena.SlotSize(co.framesRef))
-	newFrameBytes := arenaRoundedBytes(defaultFrameCap * 2 * int(unsafe.Sizeof(callFrame{})))
-	growDelta := newFrameBytes - oldFrameBytes
+	liveDelta, metaDelta, ok := s.arena.ReallocCost(co.framesRef, defaultFrameCap*2*int(unsafe.Sizeof(callFrame{})))
+	if !ok {
+		t.Fatal("ReallocCost overflow")
+	}
+	growDelta := liveDelta + metaDelta
 	s.SetMemoryLimit(beforeGrow + growDelta - 1)
 	if err := co.ensureFrameCap(s, growNeed); err == nil {
 		t.Fatalf("ensureFrameCap unexpectedly succeeded under limit=%d (usage=%d)",

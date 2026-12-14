@@ -423,6 +423,10 @@ func TestRegisterFuncReportsFailures(t *testing.T) {
 					if err := register.call(s, "recovered"); err != nil {
 						t.Fatalf("registration after failure: %v", err)
 					}
+					st := s.MemoryStats()
+					if st.Live <= 0 || st.Metadata <= 0 || st.Reserved != 0 || st.Temporary != 0 || st.Used() != s.MemoryUsage() || st.Budget() != st.Used() {
+						t.Fatalf("MemoryStats invariant failed: %+v usage=%d", st, s.MemoryUsage())
+					}
 				})
 			}
 		})

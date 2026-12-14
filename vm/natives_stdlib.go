@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/bytecode"
+	"github.com/yuchanns/moelua/internal/arena"
 	"github.com/yuchanns/moelua/internal/luastdlib"
 )
 
@@ -47,7 +49,7 @@ func (s *State) capturesToValuesRooted(caps []luastdlib.CaptureVal, srcLen int, 
 		return nil, nil
 	}
 	if s.memLimit > 0 {
-		if err := s.checkMemWithRootSlice(int64(total)*16, NilValue(), NilValue(), prefix); err != nil {
+		if err := s.checkMemWithRoots(int64(total)*16, prefix); err != nil {
 			return nil, err
 		}
 	}
@@ -212,19 +214,31 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 			s.PinTemp(patVal)
 		}
 	}
-	if err := s.checkPreallocMem(s.gmatchPreallocBytes()); err != nil {
-		return nil, err
+	var tx arena.ReserveTx
+	if s.memLimit > 0 {
+		sizes := [4]int{
+			int(unsafe.Sizeof(Userdata{})),
+			2 * int(unsafe.Sizeof(Value{})),
+			int(unsafe.Sizeof(ArenaNative{})),
+			3 * int(unsafe.Sizeof(Value{})),
+		}
+		var err error
+		tx, err = s.beginReplaceTxWithRoots(sizes[:], nil, 0, 0, strVal, patVal, NilValue())
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Release(&s.mem)
 	}
 	it := luastdlib.GMatch(str, pat, initPos)
 	// Trace subject and pattern through immutable internal gcRefs so extracting upvalue #3
 	// via debug.getupvalue(iter, 3) still accounts for both retained strings under memLimit
 	// without exposing or allowing mutation via debug.getuservalue/setuservalue.
-	stateUD, uerr := s.NewUserdata(&gmatchState{it: it, srcLen: len(str)}, 0)
+	stateUD, uerr := s.newUserdataInTx(&tx, &gmatchState{it: it, srcLen: len(str)}, 0)
 	if uerr != nil {
 		return nil, uerr
 	}
-	if err := s.SetUserdataGCRefs(s.asUserdata(stateUD), []Value{strVal, patVal}); err != nil {
-		return nil, s.memError()
+	if err := s.setUserdataGCRefsInTx(&tx, s.asUserdata(stateUD), []Value{strVal, patVal}); err != nil {
+		return nil, err
 	}
 	var selfVal Value
 	fn := &NativeFunc{
@@ -250,9 +264,9 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 			return s.capturesToValuesRooted(caps, gs.srcLen)
 		},
 	}
-	val, nerr := s.NewNative(fn)
+	val, nerr := s.allocArenaNativeInTx(&tx, fn)
 	if nerr != nil {
-		return nil, s.memError()
+		return nil, nerr
 	}
 	selfVal = val
 	return []Value{val}, nil
@@ -765,6 +779,8 @@ func nativeUTF8Codes(s *State, args []Value) ([]Value, error) {
 	}
 	lax := len(args) >= 2 && !args[1].IsFalsy()
 	var strVal Value
+	pinned := false
+	var mark int
 	if args[0].IsString() {
 		strVal = args[0]
 	} else {
@@ -773,12 +789,20 @@ func nativeUTF8Codes(s *State, args []Value) ([]Value, error) {
 			return nil, ierr
 		}
 		strVal = StringValue(ls)
+		if s.memLimit > 0 {
+			mark = s.PinTempMark()
+			s.PinTemp(strVal)
+			pinned = true
+		}
 	}
 	iter := utf8CodesStrictIter
 	if lax {
 		iter = utf8CodesLaxIter
 	}
 	native1, err := s.NewNative(iter)
+	if pinned {
+		s.UnpinTemp(mark)
+	}
 	if err != nil {
 		return nil, err
 	}

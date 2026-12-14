@@ -361,7 +361,7 @@ func (s *State) PreloadLibs(mask LibMask) {
 		return
 	}
 	set := func(name string, nf *NativeFunc) {
-		str1, err := s.intern.Intern(name)
+		str1, err := s.Intern(name)
 		if err != nil {
 			s.memExceeded = true
 			return
@@ -424,16 +424,22 @@ func (s *State) isNoEnv() bool {
 // matching luaL_requiref) so module identity survives even before LibPackage is opened or
 // if globals are later cleared.
 func (s *State) syncLoadedLib(name string, v Value) {
+	pinned := s.memLimit > 0 && v.IsGCObject()
+	var mark int
+	if pinned {
+		mark = s.PinTempMark()
+		s.PinTemp(v)
+	}
 	loaded := s.LoadedTable()
+	if pinned {
+		s.UnpinTemp(mark)
+	}
 	if loaded == nil || s.memExceeded {
 		return
 	}
-	str2, err := s.intern.Intern(name)
-	if err != nil {
+	if err := s.rawSetStrVal(loaded, name, v); err != nil {
 		s.memExceeded = true
-		return
 	}
-	loaded.RawSetStr(s, str2, v)
 }
 
 // LoadedTable returns registry._LOADED (creating it on demand, matching luaL_getsubtable).
@@ -442,7 +448,7 @@ func (s *State) LoadedTable() *Table {
 	if reg == nil {
 		return nil
 	}
-	key, err := s.intern.Intern("_LOADED")
+	key, err := s.Intern("_LOADED")
 	if err != nil {
 		s.memExceeded = true
 		return nil
@@ -450,13 +456,14 @@ func (s *State) LoadedTable() *Table {
 	if v := reg.RawGetStr(s, key); v.IsTable() {
 		return s.asTable(v)
 	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	s.PinTemp(StringValue(key))
 	t, err := s.NewTable(0, 16)
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
 	s.PinTemp(TableValue(t))
 	reg.RawSetStr(s, key, TableValue(t))
 	if s.memExceeded {
@@ -536,7 +543,7 @@ func (s *State) RequireLib(name string, loader *NativeFunc, global bool) (Value,
 func (s *State) initBaseLib() {
 	env := s.GlobalEnv()
 	s.SetGlobal("_G", TableValue(env))
-	str3, err := s.intern.Intern("Lua 5.5")
+	str3, err := s.Intern("Lua 5.5")
 	if err != nil {
 		s.memExceeded = true
 		return
@@ -584,25 +591,25 @@ func (s *State) initMathLib() *Table {
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	s.PinTemp(TableValue(mathTbl))
-	str4, err := s.intern.Intern("pi")
+	str4, err := s.Intern("pi")
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
 	mathTbl.RawSetStr(s, str4, FloatValue(math.Pi))
-	str5, err := s.intern.Intern("huge")
+	str5, err := s.Intern("huge")
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
 	mathTbl.RawSetStr(s, str5, FloatValue(math.Inf(1)))
-	str6, err := s.intern.Intern("maxinteger")
+	str6, err := s.Intern("maxinteger")
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
 	mathTbl.RawSetStr(s, str6, IntValue(math.MaxInt64))
-	str7, err := s.intern.Intern("mininteger")
+	str7, err := s.Intern("mininteger")
 	if err != nil {
 		s.memExceeded = true
 		return nil
@@ -715,17 +722,10 @@ func (s *State) initUTF8Lib() *Table {
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	s.PinTemp(TableValue(utf8Tbl))
-	str8, err := s.intern.Intern("charpattern")
-	if err != nil {
+	if err := s.rawSetStrStr(utf8Tbl, "charpattern", luastdlib.CharPattern); err != nil {
 		s.memExceeded = true
 		return nil
 	}
-	str9, err := s.intern.Intern(luastdlib.CharPattern)
-	if err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	utf8Tbl.RawSetStr(s, str8, StringValue(str9))
 	s.registerFunc(utf8Tbl, "char", intrNone, nativeUTF8Char)
 	s.registerFunc(utf8Tbl, "codepoint", intrNone, nativeUTF8Codepoint)
 	s.registerFunc(utf8Tbl, "len", intrNone, nativeUTF8Len)
@@ -739,7 +739,7 @@ func (s *State) initUTF8Lib() *Table {
 func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 	reg := s.registry()
 	var loaded, preload *Table
-	str10, err := s.intern.Intern("_LOADED")
+	str10, err := s.Intern("_LOADED")
 	if err != nil {
 		s.memExceeded = true
 		return nil
@@ -758,7 +758,7 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 	defer s.UnpinTemp(mark)
 	s.PinTemp(TableValue(loaded))
 
-	str11, err := s.intern.Intern("_PRELOAD")
+	str11, err := s.Intern("_PRELOAD")
 	if err != nil {
 		s.memExceeded = true
 		return nil
@@ -792,18 +792,13 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 
 	for _, name := range []string{"_G", "math", "table", "string", "os", "io", "coroutine", "debug", "utf8"} {
 		if v := s.GetGlobal(name); !v.IsNil() {
-			str12, err := s.intern.Intern(name)
+			str12, err := s.Intern(name)
 			if err != nil {
 				s.memExceeded = true
 				return nil
 			}
 			if loaded.RawGetStr(s, str12).IsNil() {
-				str13, err := s.intern.Intern(name)
-				if err != nil {
-					s.memExceeded = true
-					return nil
-				}
-				loaded.RawSetStr(s, str13, v)
+				loaded.RawSetStr(s, str12, v)
 				if s.memExceeded {
 					return nil
 				}
@@ -811,57 +806,43 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 		}
 	}
 
-	str14, err := s.intern.Intern("loaded")
+	str14, err := s.Intern("loaded")
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
 	pkg.RawSetStr(s, str14, TableValue(loaded))
 	if !s.memExceeded {
-		str15, err := s.intern.Intern("preload")
+		str15, err := s.Intern("preload")
 		if err != nil {
 			s.memExceeded = true
 			return nil
 		}
 		pkg.RawSetStr(s, str15, TableValue(preload))
 	}
-	str16, err := s.intern.Intern("path")
+	str16, err := s.Intern("path")
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
 	if !s.memExceeded && pkg.RawGetStr(s, str16).IsNil() {
-		str17, err := s.intern.Intern("path")
-		if err != nil {
+		if err := s.rawSetStrStr(pkg, "path", defaultLuaPath); err != nil {
 			s.memExceeded = true
 			return nil
 		}
-		str18, err := s.intern.Intern(defaultLuaPath)
-		if err != nil {
-			s.memExceeded = true
-			return nil
-		}
-		pkg.RawSetStr(s, str17, StringValue(str18))
 	}
 	if !s.memExceeded {
-		str19, err := s.intern.Intern("config")
-		if err != nil {
+		if err := s.rawSetStrStr(pkg, "config", string(filepath.Separator)+"\n;\n?\n!\n-\n"); err != nil {
 			s.memExceeded = true
 			return nil
 		}
-		str20, err := s.intern.Intern(string(filepath.Separator) + "\n;\n?\n!\n-\n")
-		if err != nil {
-			s.memExceeded = true
-			return nil
-		}
-		pkg.RawSetStr(s, str19, StringValue(str20))
 	}
 	if s.memExceeded {
 		return nil
 	}
 
 	var searchers *Table
-	str21, err := s.intern.Intern("searchers")
+	str21, err := s.Intern("searchers")
 	if err != nil {
 		s.memExceeded = true
 		return nil
@@ -878,7 +859,7 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 		s.PinTemp(TableValue(searchers))
 		searchers.RawSetInt(s, 1, s.allocStaticNative(&NativeFunc{Name: "searcher_preload", Fn: nativeSearcherPreload}))
 		if !s.memExceeded {
-			str22, err := s.intern.Intern("searchers")
+			str22, err := s.Intern("searchers")
 			if err != nil {
 				s.memExceeded = true
 				return nil
@@ -891,17 +872,10 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 	}
 
 	if allowOS {
-		str23, err := s.intern.Intern("cpath")
-		if err != nil {
+		if err := s.rawSetStrStr(pkg, "cpath", defaultLuaCPath); err != nil {
 			s.memExceeded = true
 			return nil
 		}
-		str24, err := s.intern.Intern(defaultLuaCPath)
-		if err != nil {
-			s.memExceeded = true
-			return nil
-		}
-		pkg.RawSetStr(s, str23, StringValue(str24))
 		addedOS := false
 		var osStartIdx int64
 		if !s.pkgAllowOS {
@@ -925,19 +899,19 @@ func (s *State) initPackageLibWithMode(allowOS, setGlobal bool) *Table {
 		s.pkgAllowOS = true
 	}
 
-	str25, err := s.intern.Intern("package")
+	str25, err := s.Intern("package")
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
 	loaded.RawSetStr(s, str25, TableValue(pkg))
-	str26, err := s.intern.Intern("_LOADED")
+	str26, err := s.Intern("_LOADED")
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
 	reg.RawSetStr(s, str26, TableValue(loaded))
-	str27, err := s.intern.Intern("_PRELOAD")
+	str27, err := s.Intern("_PRELOAD")
 	if err != nil {
 		s.memExceeded = true
 		return nil

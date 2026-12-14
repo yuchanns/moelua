@@ -285,6 +285,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		}
 	}
 	b.arena.CompactSnapshot()
+	b.arena.UnbindLedger()
 	b.closeJIT()
 	b.SetHost(nil)
 
@@ -416,7 +417,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 			frozenArena:   tmpl.strArena,
 			frozenBuckets: tmpl.frozenBuckets,
 			frozenMask:    tmpl.frozenMask,
-			tms:           tmpl.tms,
+			tms:           &tmpl.tms,
 		},
 		shapes: shapeRegistry{
 			nextID:      tmpl.nextShapeID,
@@ -472,6 +473,9 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 	}
 	s.goRefs = goRefs
 
+	s.mem.Init(a.AllocBytes()+tmpl.extraMemBytes, a.MetadataBytes(), s.intern.bucketBytes())
+	a.BindLedger(&s.mem)
+	s.mem.BindEmergencyGC(s)
 	s.initCollector()
 	s.collector.RestoreSnapshot(tmpl.gcSnap)
 	s.seedRNG(makeRandomSeed(s), 0)
@@ -496,20 +500,21 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 			s.applyPackageEnv()
 		}
 	} else {
-		str1, err := s.intern.Intern("LUA_NOENV")
+		str1, err := s.Intern("LUA_NOENV")
 		if err != nil {
 			s.memExceeded = true
 			return s
 		}
 		s.registry().RawSetStr(s, str1, TrueValue())
 	}
+	s.mem.SetReady(true)
 	return s
 }
 
 // SetNoEnv marks this State to ignore LUA_PATH/LUA_CPATH environment variables (LUA_NOENV).
 func (s *State) SetNoEnv() {
 	if reg := s.registry(); reg != nil {
-		str2, err := s.intern.Intern("LUA_NOENV")
+		str2, err := s.Intern("LUA_NOENV")
 		if err != nil {
 			s.memExceeded = true
 			return
@@ -560,54 +565,26 @@ func (s *State) applyPackageEnv() {
 		return
 	}
 	if v, ok := os.LookupEnv("LUA_PATH_5_5"); ok {
-		str3, err := s.intern.Intern("path")
-		if err != nil {
+		if err := s.rawSetStrStr(pkg, "path", expandDefaultPath(v, defaultLuaPath)); err != nil {
 			s.memExceeded = true
 			return
 		}
-		str4, err := s.intern.Intern(expandDefaultPath(v, defaultLuaPath))
-		if err != nil {
-			s.memExceeded = true
-			return
-		}
-		pkg.RawSetStr(s, str3, StringValue(str4))
 	} else if v, ok := os.LookupEnv("LUA_PATH"); ok {
-		str5, err := s.intern.Intern("path")
-		if err != nil {
+		if err := s.rawSetStrStr(pkg, "path", expandDefaultPath(v, defaultLuaPath)); err != nil {
 			s.memExceeded = true
 			return
 		}
-		str6, err := s.intern.Intern(expandDefaultPath(v, defaultLuaPath))
-		if err != nil {
-			s.memExceeded = true
-			return
-		}
-		pkg.RawSetStr(s, str5, StringValue(str6))
 	}
 	if v, ok := os.LookupEnv("LUA_CPATH_5_5"); ok {
-		str7, err := s.intern.Intern("cpath")
-		if err != nil {
+		if err := s.rawSetStrStr(pkg, "cpath", expandDefaultPath(v, defaultLuaCPath)); err != nil {
 			s.memExceeded = true
 			return
 		}
-		str8, err := s.intern.Intern(expandDefaultPath(v, defaultLuaCPath))
-		if err != nil {
-			s.memExceeded = true
-			return
-		}
-		pkg.RawSetStr(s, str7, StringValue(str8))
 	} else if v, ok := os.LookupEnv("LUA_CPATH"); ok {
-		str9, err := s.intern.Intern("cpath")
-		if err != nil {
+		if err := s.rawSetStrStr(pkg, "cpath", expandDefaultPath(v, defaultLuaCPath)); err != nil {
 			s.memExceeded = true
 			return
 		}
-		str10, err := s.intern.Intern(expandDefaultPath(v, defaultLuaCPath))
-		if err != nil {
-			s.memExceeded = true
-			return
-		}
-		pkg.RawSetStr(s, str9, StringValue(str10))
 	}
 }
 

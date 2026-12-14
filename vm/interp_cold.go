@@ -947,14 +947,11 @@ func (s *State) setFieldSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 					return s.catchSlow(th, ev, false, serr)
 				}
 				if next != nil {
-					if err := s.checkShapeSlotMem(t, next, key, val); err != nil {
-						return s.catchSlow(th, ev, false, err)
+					if !t.appendSlotFor(s, next, key, val) {
+						return s.catchSlow(th, ev, false, s.ConsumeMemErr())
 					}
 					if t.isProto() {
 						s.onProtoMutate(t)
-					}
-					if !t.appendSlotFor(s, val) {
-						return s.catchSlow(th, ev, false, s.ConsumeMemErr())
 					}
 					t.setShape(s, next)
 					s.barrierBackTable(t)
@@ -2611,10 +2608,6 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			nseq += ev.insns.at(pc).Ax() * (bytecode.MaxArgvC + 1)
 		}
 		pc++
-		estBytes := tablePreallocBytes(int64(nseq), int64(nrec))
-		if err := s.checkMem(estBytes); err != nil {
-			return coldContinue, pc, err
-		}
 		t, err := s.NewTable(nseq, nrec)
 		if err != nil {
 			return coldContinue, pc, err
@@ -2623,7 +2616,6 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, err
 		}
 		regs[a] = TableValue(t)
-		s.recordNewTableAlloc(estBytes, ev.base+int(a)+1)
 		if s.closeSelfPending {
 			return coldContinue, pc, errCoroCloseSelf
 		}
@@ -3747,12 +3739,11 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 
 	case bytecode.OP_CLOSURE:
 		bx := w.Bx()
-		cl, estBytes, err := s.newSubClosure(th, ev.bp, ev.cl, ev.base, bx)
+		cl, err := s.newSubClosure(th, ev.bp, ev.cl, ev.base, bx)
 		if err != nil {
 			return coldContinue, pc, err
 		}
 		regs[a] = ClosureValue(cl)
-		s.recordNewTableAlloc(estBytes, ev.base+int(a)+1)
 		if s.closeSelfPending {
 			return coldContinue, pc, errCoroCloseSelf
 		}
@@ -3778,9 +3769,6 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		nextra := nactual - nparams
 		if p.Flag&bytecode.PFVarargTable != 0 {
-			if err := s.checkPreallocMem(tablePreallocBytes(int64(nextra), 1)); err != nil {
-				return coldContinue, pc, err
-			}
 			vt, err := s.NewTable(nextra, 1)
 			if err != nil {
 				return coldContinue, pc, err
@@ -3794,12 +3782,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 					return coldContinue, pc, err
 				}
 			}
-			str1, err := s.intern.Intern("n")
-			if err != nil {
-				return coldContinue, pc, err
-			}
-			vt.RawSetStr(s, str1, IntValue(int64(nextra)))
-			if err := s.ConsumeMemErr(); err != nil {
+			if err := s.rawSetStrVal(vt, "n", IntValue(int64(nextra))); err != nil {
 				return coldContinue, pc, err
 			}
 			if err := s.ensureStackWithRoots(th, cf.base+int(p.MaxStackSize), TableValue(vt), nil); err != nil {
@@ -3904,7 +3887,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				return coldContinue, pc, fmt.Errorf("vararg table expected")
 			}
 			vt := s.asTable(vtv)
-			str2, err := s.intern.Intern("n")
+			str2, err := s.Intern("n")
 			if err != nil {
 				return coldContinue, pc, err
 			}
@@ -4142,7 +4125,7 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n int) (bool, 
 	}
 	if allSimple {
 		need := int64(totalLen) + int64(luaStringHeaderSize)
-		if s.memLimit > 0 && (need > s.memLimit || s.MemoryUsage() > s.memLimit-need) {
+		if s.memLimit > 0 && !s.mem.CanFit(need) {
 			if err := s.checkMem(need); err != nil {
 				return false, err
 			}

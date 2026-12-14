@@ -3,6 +3,7 @@ package arena
 import (
 	"math"
 	"math/bits"
+	"unsafe"
 )
 
 // GCState identifies the current phase of the incremental Lua 5.5.1 GC state machine
@@ -177,8 +178,9 @@ type Callbacks struct {
 // Collector implements PUC-Rio Lua 5.5.1's per-State incremental tri-color mark-sweep
 // and generational minor/major garbage collector directly over a noscan Arena.
 type Collector struct {
-	arena *Arena
-	cb    Callbacks
+	arena  *Arena
+	ledger *Ledger
+	cb     Callbacks
 
 	state        GCState
 	mode         GCMode
@@ -270,6 +272,9 @@ func (c *Collector) Stop() { c.running = false }
 // Restart resumes automatic GC steps.
 func (c *Collector) Restart() { c.running = true }
 
+// InGC reports whether the collector is currently inside a GC step or full cycle.
+func (c *Collector) InGC() bool { return c.inGC }
+
 // IsEmergency reports whether the collector is currently inside an emergency GC cycle.
 func (c *Collector) IsEmergency() bool { return c.emergency }
 
@@ -319,9 +324,23 @@ func (c *Collector) RestoreSnapshot(snap CollectorSnapshot) {
 	c.sweepList = sweepListNone
 	c.sweepPrev = NullRef
 	c.clearGrayLists()
-	c.gcMarked = c.arena.AllocBytes()
+	c.gcMarked = c.liveBytes()
 	c.gcMajorMinor = c.gcMarked
 	c.setPause()
+}
+
+func (c *Collector) totalBytes() int64 {
+	if c.ledger != nil {
+		return c.ledger.LuaBytes()
+	}
+	return c.arena.AllocBytes()
+}
+
+func (c *Collector) liveBytes() int64 {
+	if c.ledger != nil {
+		return c.ledger.Live()
+	}
+	return c.arena.AllocBytes()
 }
 
 // IsWhite reports whether ref is currently white (unmarked / dead during atomic weak clearing & PreSweep).
@@ -354,7 +373,25 @@ func (c *Collector) SetParam(idx int, val uint64, update bool) uint64 {
 // AddDebt records bytes of allocation/growth debt toward the next automatic GC step.
 func (c *Collector) AddDebt(bytes int64) {
 	if bytes > 0 {
-		c.debt += bytes
+		if c.debt <= math.MaxInt64-bytes {
+			c.debt += bytes
+		} else {
+			c.debt = math.MaxInt64
+		}
+	}
+}
+
+// AdjustDebt applies a signed allocation/reallocation/free byte delta to GC pacing debt
+// (matching third_party/lua/lmem.c:154,187,212). Positive deltas advance toward the next
+// automatic GC step; negative deltas credit freed bytes back.
+func (c *Collector) AdjustDebt(delta int64) {
+	next := c.debt + delta
+	if (delta >= 0) == (next >= c.debt) {
+		c.debt = next
+	} else if delta > 0 {
+		c.debt = math.MaxInt64
+	} else {
+		c.debt = math.MinInt64
 	}
 }
 
@@ -383,15 +420,43 @@ func (c *Collector) isSweepPhase() bool {
 // initializes its GCHeader with currentWhite and AgeNew, links it onto allgc, and records debt.
 // Objects not handled by MarkLeaf must start with WorkHeader.
 func (c *Collector) Alloc(size int, kind uint8) (ObjRef, error) {
-	ref, err := c.arena.AllocGC(size, kind, c.currentWhite)
+	if size < int(unsafe.Sizeof(GCHeader{})) || size > MaxAllocSize {
+		return NullRef, ErrOutOfMemory
+	}
+	cls, need := SizeClassFor(size)
+	ref, err := c.arena.allocClass(size, cls, need, true)
 	if err != nil {
 		return NullRef, err
 	}
-	hdr := c.arena.Header(ref)
+	// Read c.currentWhite AFTER allocClass so an emergency GC triggered inside
+	// allocation cannot leave a stale white bit on the newly allocated object.
+	return c.linkNewGCObject(ref, AsFast[GCHeader](c.arena, ref), cls, need, kind), nil
+}
+
+// AllocInTx allocates a zeroed GC-managed object inside an active ReserveTx,
+// linking it onto allgc with the fresh post-allocation currentWhite.
+func (c *Collector) AllocInTx(tx *ReserveTx, size int, kind uint8) (ObjRef, error) {
+	if size < int(unsafe.Sizeof(GCHeader{})) || size > MaxAllocSize {
+		return NullRef, ErrOutOfMemory
+	}
+	cls, need := SizeClassFor(size)
+	ref, err := c.arena.AllocInTx(tx, size, true)
+	if err != nil {
+		return NullRef, err
+	}
+	return c.linkNewGCObject(ref, AsFast[GCHeader](c.arena, ref), cls, need, kind), nil
+}
+
+func (c *Collector) linkNewGCObject(ref ObjRef, hdr *GCHeader, cls uint8, need int, kind uint8) ObjRef {
+	hdr.Kind = kind
+	hdr.Class = cls
+	hdr.Mark = (c.currentWhite & MarkWhiteBits) | (AgeNew << AgeShift)
 	hdr.Next = c.allgc
 	c.allgc = ref
-	c.debt += int64(c.arena.SlotSize(ref))
-	return ref, nil
+	if c.arena.ledger == nil {
+		c.AddDebt(int64(need))
+	}
+	return ref
 }
 
 // Fix moves the most recently allocated object (must be at the head of allgc) onto fixedgc
@@ -1095,7 +1160,7 @@ func (c *Collector) checkMinorMajor() bool {
 
 func (c *Collector) checkMajorMinor() bool {
 	if c.mode == ModeGenMajor {
-		numBytes := c.arena.AllocBytes()
+		numBytes := c.totalBytes()
 		addedBytes := numBytes - c.gcMajorMinor
 		limit := ApplyGCParam(c.params[ParamMajorMinor], addedBytes)
 		toBeCollected := numBytes - c.gcMarked
@@ -1119,7 +1184,7 @@ func (c *Collector) setMinorDebt() {
 
 func (c *Collector) setPause() {
 	threshold := ApplyGCParam(c.params[ParamPause], c.gcMarked)
-	wait := threshold - c.arena.AllocBytes()
+	wait := threshold - c.totalBytes()
 	if wait < 0 {
 		wait = 0
 	}
@@ -1445,10 +1510,22 @@ func (c *Collector) FreeAll() {
 			c.freeObj(cur)
 		}
 	}
+	a := c.arena
+	savedLedger := a.ledger
+	var beforeLive, beforeMeta int64
+	if savedLedger != nil {
+		beforeLive = a.allocBytes
+		beforeMeta = a.MetadataBytes()
+		a.ledger = nil
+	}
 	freeList(&c.allgc)
 	freeList(&c.finobj)
 	freeList(&c.tobefnz)
 	freeList(&c.fixedgc)
+	if savedLedger != nil {
+		a.ledger = savedLedger
+		savedLedger.applyDelta(a.allocBytes-beforeLive, a.MetadataBytes()-beforeMeta, false)
+	}
 	c.clearGrayLists()
 	c.sweepList = sweepListNone
 	c.sweepPrev = NullRef

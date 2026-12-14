@@ -99,18 +99,9 @@ func (sh *Shape) buildIndexLazy(s *State) {
 		sz <<= 1
 	}
 	byteLen := sz * int(unsafe.Sizeof(shapeIndexEntry{}))
-	if s.memLimit > 0 {
-		_, slotBytes := arena.SizeClassFor(byteLen)
-		if s.MemoryUsage()+int64(slotBytes) > s.memLimit {
-			return
-		}
-	}
-	idxRef, err := s.arena.Alloc(byteLen)
-	if err != nil {
+	idxRef, ok := s.tryAllocArenaNoGC(byteLen, false)
+	if !ok {
 		return
-	}
-	if s.collector != nil {
-		s.collector.AddDebt(int64(s.arena.SlotSize(idxRef)))
 	}
 	mask := uint32(sz - 1)
 	entries := arena.SliceFast[shapeIndexEntry](s.arena, idxRef, 0, sz)
@@ -374,8 +365,8 @@ func (sr *shapeRegistry) poisonProxyProto(a *arena.Arena, protoRef arena.ObjRef)
 	sr.proxyShapes = sr.proxyShapes[:kept]
 }
 
-func (sr *shapeRegistry) allocShape(s *State, parentRef, metaRef arena.ObjRef, proxyFlags uint8, keyVal Value, slot, length int8) (*Shape, error) {
-	ref, err := s.collector.Alloc(int(unsafe.Sizeof(Shape{})), gcKindShape)
+func (sr *shapeRegistry) allocShapeWithRoots(s *State, parentRef, metaRef arena.ObjRef, proxyFlags uint8, keyVal Value, slot, length int8, r1, r2, r3 Value) (*Shape, error) {
+	ref, err := s.allocGCWithRoots(int(unsafe.Sizeof(Shape{})), gcKindShape, r1, r2, r3)
 	if err != nil {
 		return nil, err
 	}
@@ -405,17 +396,11 @@ func (sr *shapeRegistry) Root(s *State, metaRef arena.ObjRef, metaProxy bool, ro
 	} else if shRef, ok := sr.metaRoots[rk]; ok {
 		return arena.AsSmall[Shape](s.arena, shRef)
 	}
-	if s.memLimit > 0 {
-		if err := s.checkMemWithRoots(128, rootObj, metaRoot, NilValue()); err != nil {
-			s.memExceeded = true
-			return nil
-		}
-	}
 	var proxyFlags uint8
 	if metaProxy {
 		proxyFlags = shapeFlagMetaProxy
 	}
-	sh, err := sr.allocShape(s, arena.NullRef, metaRef, proxyFlags, NilValue(), -1, 0)
+	sh, err := sr.allocShapeWithRoots(s, arena.NullRef, metaRef, proxyFlags, NilValue(), -1, 0, rootObj, metaRoot, NilValue())
 	if err != nil {
 		s.memExceeded = true
 		return nil
@@ -451,30 +436,13 @@ func (sr *shapeRegistry) Transition(s *State, shRef arena.ObjRef, k *LuaString, 
 			}
 		}
 	}
-	if s.memLimit > 0 {
-		est := arenaAllocSize(int64(unsafe.Sizeof(Shape{})))
-		if n >= 4 && int(sh.transLen) >= int(sh.transCap) && int(sh.transCap) < maxShapeTransCap {
-			newCap := min(max(int(sh.transCap)*2, 8), maxShapeTransCap)
-			_, newSlot := arena.SizeClassFor(newCap * int(unsafe.Sizeof(shapeTrans{})))
-			var oldSlot int
-			if sh.transRef != arena.NullRef {
-				oldSlot = s.arena.SlotSize(sh.transRef)
-			}
-			if newSlot > oldSlot {
-				est += int64(newSlot - oldSlot)
-			}
-		}
-		if err := s.checkMemWithRoots(est, r1, StringValue(k), r2); err != nil {
-			return nil, err
-		}
+	child, err := sr.allocShapeWithRoots(s, sh.self, sh.metaRef, sh.hdr.Flags&(shapeFlagMetaProxy|shapeFlagMetaProxyPoisoned), StringValue(k), sh.length, sh.length+1, r1, StringValue(k), r2)
+	if err != nil {
+		return nil, err
 	}
 	// Reload sh pointer after potential emergency GC (Arena is non-moving, sh stays valid).
 	sh = arena.AsSmall[Shape](s.arena, shRef)
 	n = sh.nTrans()
-	child, err := sr.allocShape(s, sh.self, sh.metaRef, sh.hdr.Flags&(shapeFlagMetaProxy|shapeFlagMetaProxyPoisoned), StringValue(k), sh.length, sh.length+1)
-	if err != nil {
-		return nil, err
-	}
 	if n < 4 {
 		sh.transSmall[n] = shapeTrans{keyID: kid, childRef: child.self}
 		sh.setNTrans(n + 1)
@@ -485,26 +453,9 @@ func (sr *shapeRegistry) Transition(s *State, shRef arena.ObjRef, k *LuaString, 
 			}
 			newCap := min(max(int(sh.transCap)*2, 8), maxShapeTransCap)
 			byteLen := newCap * int(unsafe.Sizeof(shapeTrans{}))
-			if s.memLimit > 0 {
-				_, newSlot := arena.SizeClassFor(byteLen)
-				var oldSlot int
-				if sh.transRef != arena.NullRef {
-					oldSlot = s.arena.SlotSize(sh.transRef)
-				}
-				if newSlot > oldSlot && s.MemoryUsage()+int64(newSlot-oldSlot) > s.memLimit {
-					return child, nil // child shape is still valid even without caching transition
-				}
-			}
-			newRef, aerr := s.arena.Alloc(byteLen)
-			if aerr != nil {
+			newRef, ok := s.tryReallocArenaNoGC(sh.transRef, int(sh.transLen)*int(unsafe.Sizeof(shapeTrans{})), byteLen, false)
+			if !ok {
 				return child, nil // child shape is still valid even without caching transition
-			}
-			s.collector.AddDebt(int64(s.arena.SlotSize(newRef)))
-			dst := arena.SliceFast[shapeTrans](s.arena, newRef, 0, newCap)
-			if sh.transRef != arena.NullRef {
-				src := arena.SliceFast[shapeTrans](s.arena, sh.transRef, 0, int(sh.transLen))
-				copy(dst, src)
-				s.arena.Free(sh.transRef)
 			}
 			sh.transRef = newRef
 			sh.transCap = uint16(newCap)
@@ -834,18 +785,9 @@ func (ic *ICEntry) polySavePrimary(s *State) {
 	a := s.arena
 	if ic.polyRef == arena.NullRef {
 		byteLen := 4 * int(unsafe.Sizeof(polyEntry{}))
-		if s.memLimit > 0 {
-			_, slotBytes := arena.SizeClassFor(byteLen)
-			if s.MemoryUsage()+int64(slotBytes) > s.memLimit {
-				return
-			}
-		}
-		ref, err := a.AllocZeroed(byteLen)
-		if err != nil {
+		ref, ok := s.tryAllocArenaNoGC(byteLen, true)
+		if !ok {
 			return
-		}
-		if s.collector != nil {
-			s.collector.AddDebt(int64(a.SlotSize(ref)))
 		}
 		ic.polyRef = ref
 	}

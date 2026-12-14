@@ -104,9 +104,9 @@ func TestPR01NoArtificial1GiBCapAndOverflowSafety(t *testing.T) {
 		t.Fatalf("NewTable(0, maxHashSize+1) = %v, want table overflow", err)
 	}
 
-	// allocArrBuf rejects multiplication overflow cleanly.
-	if _, err := s.allocArrBuf(16, arena.MaxAllocSize/16+1); err == nil {
-		t.Fatal("allocArrBuf overflow should fail")
+	// allocArrBufInTx rejects multiplication overflow cleanly.
+	if _, err := s.allocArrBufInTx(nil, 16, arena.MaxAllocSize/16+1); err == nil {
+		t.Fatal("allocArrBufInTx overflow should fail")
 	}
 
 	// string.rep and string.pack overflow/limit checks via Lua.
@@ -155,7 +155,7 @@ func TestFullHashProbeTerminates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !tbl.initHashCap(s, 4) {
+	if !tbl.initHashCapInTx(s, nil, 4) {
 		t.Fatal("initialize hash")
 	}
 	for i := int64(-4); i < 0; i++ {

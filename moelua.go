@@ -405,12 +405,23 @@ func (s *State) SetMemoryLimit(bytes int64) {
 	}
 }
 
+// MemoryStats reports a State's O(1) incremental memory accounting breakdown.
+type MemoryStats = vm.MemoryStats
+
 // MemoryUsage returns the current VM-accounted memory usage in bytes.
 func (s *State) MemoryUsage() int64 {
 	if !s.ready() {
 		return 0
 	}
 	return s.vm.MemoryUsage()
+}
+
+// MemoryStats returns the O(1) four-category memory accounting breakdown for this State.
+func (s *State) MemoryStats() MemoryStats {
+	if !s.ready() {
+		return MemoryStats{}
+	}
+	return s.vm.MemoryStats()
 }
 
 // AddFS registers an io/fs.FS module searcher into package.searchers.

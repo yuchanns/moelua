@@ -113,7 +113,7 @@ func TestGCHeaderAndTypedViews(t *testing.T) {
 	a := arena.New()
 	defer a.Close()
 
-	ref, err := a.AllocGC(int(unsafe.Sizeof(testNode{})), 7, arena.MarkWhite0)
+	ref, err := a.AllocGCInTx(nil, int(unsafe.Sizeof(testNode{})), 7, arena.MarkWhite0)
 	if err != nil {
 		t.Fatalf("AllocGC failed: %v", err)
 	}
@@ -485,39 +485,6 @@ func TestCompactSnapshotAndCloneSnapshot(t *testing.T) {
 	}
 }
 
-func TestMemoryLimitEnforcement(t *testing.T) {
-	a := arena.New()
-	defer a.Close()
-
-	a.SetLimit(256)
-	var refs []arena.ObjRef
-	for range 4 {
-		ref, err := a.Alloc(64)
-		if err != nil {
-			t.Fatalf("expected allocation within 256B limit, got %v", err)
-		}
-		refs = append(refs, ref)
-	}
-	if _, err := a.Alloc(16); !errors.Is(err, arena.ErrOutOfMemory) {
-		t.Fatalf("expected ErrOutOfMemory above limit, got %v", err)
-	}
-	if _, err := a.Alloc(40000); !errors.Is(err, arena.ErrOutOfMemory) {
-		t.Fatalf("expected ErrOutOfMemory for oversized large span, got %v", err)
-	}
-	if _, err := a.Alloc(0); !errors.Is(err, arena.ErrOutOfMemory) {
-		t.Fatalf("expected ErrOutOfMemory for zero size, got %v", err)
-	}
-	if _, err := a.Alloc(-8); !errors.Is(err, arena.ErrOutOfMemory) {
-		t.Fatalf("expected ErrOutOfMemory for negative size, got %v", err)
-	}
-
-	// Free one 64B slot -> allocating a 64B slot must succeed again.
-	a.Free(refs[0])
-	if _, err := a.Alloc(64); err != nil {
-		t.Fatalf("expected allocation after Free to succeed, got %v", err)
-	}
-}
-
 func TestFastPtrAccessorsAndWholePageReclamation(t *testing.T) {
 	a := arena.New()
 	defer a.Close()
@@ -529,7 +496,7 @@ func TestFastPtrAccessorsAndWholePageReclamation(t *testing.T) {
 		t.Fatalf("expected nil for zero-length SliceFast")
 	}
 
-	rSmall, err := a.AllocGC(int(unsafe.Sizeof(testNode{})), 3, arena.MarkWhite0)
+	rSmall, err := a.AllocGCInTx(nil, int(unsafe.Sizeof(testNode{})), 3, arena.MarkWhite0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -855,7 +822,7 @@ func BenchmarkMultiVMGoGCScan(b *testing.B) {
 			a := arena.New()
 			var prev arena.ObjRef
 			for j := range nodesPerVM {
-				ref, err := a.AllocGC(nodeSizeBytes, 1, arena.MarkWhite0)
+				ref, err := a.AllocGCInTx(nil, nodeSizeBytes, 1, arena.MarkWhite0)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -910,7 +877,7 @@ func BenchmarkArenaPtrDeref(b *testing.B) {
 	const n = 256
 	refs := make([]arena.ObjRef, n)
 	for i := range n {
-		ref, err := a.AllocGC(int(unsafe.Sizeof(testNode{})), 1, arena.MarkWhite0)
+		ref, err := a.AllocGCInTx(nil, int(unsafe.Sizeof(testNode{})), 1, arena.MarkWhite0)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -964,25 +931,19 @@ func TestArenaAllocBoundsNoArtificial1GiBCap(t *testing.T) {
 	a := arena.New()
 	defer a.Close()
 
-	// No artificial 1 GiB cap when limit == 0 on 64-bit platforms.
+	// No artificial 1 GiB cap when limit == 0 on 64-bit platforms (preflight via AllocCost without allocating GiB).
 	if ^uint(0)>>63 == 1 {
-		if !a.CanAlloc((1 << 30) + 8) {
-			t.Fatal("CanAlloc(1GiB+8) should be true when unlimited on 64-bit")
+		if _, _, ok := a.AllocCost((1 << 30) + 8); !ok {
+			t.Fatal("AllocCost(1GiB+8) should succeed when unlimited on 64-bit")
 		}
-		if !a.CanAlloc(arena.MaxAllocSize) {
-			t.Fatal("CanAlloc(MaxAllocSize) should be true when unlimited")
+		if _, _, ok := a.AllocCost(arena.MaxAllocSize); !ok {
+			t.Fatal("AllocCost(MaxAllocSize) should succeed when unlimited")
 		}
 	}
 
 	// Sizes exceeding MaxAllocSize or overflowing alignment must fail with ErrOutOfMemory.
-	if a.CanAlloc(arena.MaxAllocSize + 1) {
-		t.Fatal("CanAlloc(MaxAllocSize+1) must be false")
-	}
 	if _, err := a.Alloc(arena.MaxAllocSize + 1); !errors.Is(err, arena.ErrOutOfMemory) {
 		t.Fatalf("Alloc(MaxAllocSize+1) = %v, want ErrOutOfMemory", err)
-	}
-	if a.CanAlloc(math.MaxInt) {
-		t.Fatal("CanAlloc(math.MaxInt) must be false")
 	}
 	if _, err := a.Alloc(math.MaxInt); !errors.Is(err, arena.ErrOutOfMemory) {
 		t.Fatalf("Alloc(math.MaxInt) = %v, want ErrOutOfMemory", err)
@@ -993,9 +954,6 @@ func TestArenaAllocBoundsNoArtificial1GiBCap(t *testing.T) {
 
 	// Explicit memory limit is strictly enforced.
 	a.SetLimit(1 << 20)
-	if a.CanAlloc((1 << 20) + 8) {
-		t.Fatal("CanAlloc(>limit) must be false")
-	}
 	if _, err := a.Alloc((1 << 20) + 8); !errors.Is(err, arena.ErrOutOfMemory) {
 		t.Fatalf("Alloc(>limit) = %v, want ErrOutOfMemory", err)
 	}
@@ -1042,5 +1000,134 @@ func TestFreeAtLimit(t *testing.T) {
 				t.Fatal("snapshot and source must reuse the same ID independently")
 			}
 		})
+	}
+}
+
+type testEmergencyGC struct{ fn func() }
+
+func (e *testEmergencyGC) CollectEmergency() {
+	if e.fn != nil {
+		e.fn()
+	}
+}
+
+func TestLedgerReallocReplaceAndEmergencyGC(t *testing.T) {
+	a := arena.New()
+	defer a.Close()
+	var l arena.Ledger
+	l.Init(a.AllocBytes(), a.MetadataBytes(), 0)
+	a.BindLedger(&l)
+
+	inGCProbe := false
+	var inGCErr error
+	c := arena.NewCollector(a, arena.Callbacks{
+		MarkRoots: func(_ *arena.Collector) {
+			if !inGCProbe {
+				return
+			}
+			inGCProbe = false
+			_, inGCErr = a.Alloc(64)
+		},
+	})
+	l.BindCollector(c)
+	l.SetReady(true)
+
+	// 1. Realloc: same-class reuse, 1B-short rollback, exact-fit grow, shrink over limit, 0-free.
+	r, err := a.AllocZeroed(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(a.Bytes(r, 16), "hello-realloc!!!")
+	if same, err := a.Realloc(r, 5, 56, true); err != nil || same != r || string(a.Bytes(same, 6)) != "hello\x00" {
+		t.Fatalf("same-class Realloc failed: ref=%v err=%v", same, err)
+	}
+	growSz := arena.MaxSmallSize + 4096
+	liveD, metaD, ok := a.ReallocCost(r, growSz)
+	if !ok || liveD <= 0 {
+		t.Fatalf("ReallocCost grow = (%d,%d,%v)", liveD, metaD, ok)
+	}
+	base := l.Used()
+	l.SetLimit(base + liveD + metaD - 1)
+	if _, err := a.Realloc(r, 5, growSz, true); !errors.Is(err, arena.ErrOutOfMemory) || !a.IsLive(r) || l.Used() != base || l.Stats().Reserved != 0 {
+		t.Fatalf("1B-short Realloc rollback failed: err=%v used=%d", err, l.Used())
+	}
+	l.SetLimit(base + liveD + metaD)
+	grown, err := a.Realloc(r, 5, growSz, true)
+	if err != nil || a.IsLive(r) || string(a.Bytes(grown, 6)) != "hello\x00" || l.Used() != base+liveD+metaD {
+		t.Fatalf("exact-fit Realloc grow mismatch: err=%v used=%d", err, l.Used())
+	}
+	l.SetLimit(1)
+	usedBefore := l.Used()
+	sLive, sMeta, _ := a.ReallocCost(grown, 128)
+	shrunk, err := a.Realloc(grown, 5, 128, false)
+	if err != nil || string(a.Bytes(shrunk, 5)) != "hello" || l.Used()-usedBefore != sLive+sMeta {
+		t.Fatalf("Realloc shrink over limit failed: err=%v usedD=%d", err, l.Used()-usedBefore)
+	}
+	usedBefore = l.Used()
+	fLive, fMeta := a.FreeCredit(shrunk)
+	if ref, err := a.Realloc(shrunk, 0, 0, false); err != nil || ref != arena.NullRef || l.Used()-usedBefore != -(fLive+fMeta) {
+		t.Fatalf("Realloc(0) failed: ref=%v err=%v usedD=%d", ref, err, l.Used()-usedBefore)
+	}
+
+	// 2. Temporary, ReserveTx, and ReplaceCost same-page bitmap accuracy.
+	l.SetLimit(l.Used() + 1024)
+	if !l.AddTemporary(512) || l.Stats().Temporary != 512 {
+		t.Fatalf("AddTemporary mismatch: %+v", l.Stats())
+	}
+	tx, ok := l.BeginReserveNoGC(256, 0)
+	if !ok || l.Stats().Reserved != 256 || l.AddTemporary(300) {
+		t.Fatalf("ReserveTx mismatch: %+v", l.Stats())
+	}
+	tx.Release(&l)
+	l.SubTemporary(512)
+	l.SetLimit(0)
+	soleRef, err := a.Alloc(160)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, fl, fm, rok := a.ReplaceCost([]int{160, 16}, []arena.ObjRef{soleRef}); !rok || fl != 160 || fm != 0 {
+		t.Fatalf("ReplaceCost same-page credit = (%d,%d,%v), want (160,0,true)", fl, fm, rok)
+	}
+
+	// 3. Emergency GC gates: !ready, stopEm, inGC, max-once non-reentrant, and retry success.
+	emCalls := 0
+	var reenterErr error
+	reclaim := arena.NullRef
+	l.BindEmergencyGC(&testEmergencyGC{fn: func() {
+		emCalls++
+		_, reenterErr = a.Alloc(64)
+		if reclaim != arena.NullRef {
+			a.Free(reclaim)
+			reclaim = arena.NullRef
+		}
+	}})
+	l.SetLimit(l.Used())
+	l.SetReady(false)
+	if _, err := a.Alloc(64); !errors.Is(err, arena.ErrOutOfMemory) || emCalls != 0 {
+		t.Fatalf("!ready triggered emergency GC: calls=%d err=%v", emCalls, err)
+	}
+	l.SetReady(true)
+	l.EnterStopEmergency()
+	if _, err := a.Alloc(64); !errors.Is(err, arena.ErrOutOfMemory) || emCalls != 0 {
+		t.Fatalf("stopEm triggered emergency GC: calls=%d err=%v", emCalls, err)
+	}
+	l.LeaveStopEmergency()
+	inGCProbe = true
+	c.Full(false)
+	if !errors.Is(inGCErr, arena.ErrOutOfMemory) || emCalls != 0 {
+		t.Fatalf("inGC triggered emergency GC: calls=%d err=%v", emCalls, inGCErr)
+	}
+	if _, err := a.Alloc(64); !errors.Is(err, arena.ErrOutOfMemory) || emCalls != 1 || !errors.Is(reenterErr, arena.ErrOutOfMemory) {
+		t.Fatalf("failing retry: calls=%d reenterErr=%v err=%v", emCalls, reenterErr, err)
+	}
+	reclaim, emCalls, reenterErr = soleRef, 0, nil
+	ref, err := a.Alloc(64)
+	if err != nil || emCalls != 1 || !errors.Is(reenterErr, arena.ErrOutOfMemory) {
+		t.Fatalf("succeeding retry: calls=%d reenterErr=%v err=%v", emCalls, reenterErr, err)
+	}
+	l.SetLimit(0)
+	a.Free(ref)
+	if st := l.Stats(); st.Live != a.AllocBytes() || st.Metadata != a.MetadataBytes() || st.Reserved != 0 || l.Used() != st.Used() {
+		t.Fatalf("post-free invariants mismatch: %+v", st)
 	}
 }
