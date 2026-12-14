@@ -994,8 +994,8 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 		if peakMem < 16384 {
 			t.Fatalf("expected peak MemoryUsage during load(reader) to include compiler memory, got %d", peakMem)
 		}
-		if s.tempBytes != 0 {
-			t.Fatalf("expected tempBytes == 0 after load(reader) returns, got %d", s.tempBytes)
+		if st := s.MemoryStats(); st.Temporary != 0 {
+			t.Fatalf("expected Temporary == 0 after load(reader) returns, got %d", st.Temporary)
 		}
 	})
 

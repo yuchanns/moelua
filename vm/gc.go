@@ -36,6 +36,8 @@ func (s *State) initCollector() {
 	})
 	s.intern.arena = s.arena
 	s.intern.collector = s.collector
+	s.intern.ledger = &s.mem
+	s.mem.BindCollector(s.collector)
 }
 
 func (s *State) markValue(c *arena.Collector, v Value) {
@@ -635,9 +637,8 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 		if th.self != s.curRef && th.self != s.mainThreadRef &&
 			th.status == ThreadDead && th.nframe == 0 && th.top == 0 && th.openUpval == arena.NullRef && th.tbcLen == 0 {
 			if th.stackLen > 8 && th.stackRef != arena.NullRef {
-				if sref, err := a.Alloc(16); err == nil {
+				if sref, ok := s.tryReallocArenaNoGC(th.stackRef, 0, 16, false); ok {
 					arena.SliceFast[Value](a, sref, 0, 1)[0] = NilValue()
-					a.Free(th.stackRef)
 					th.stackRef = sref
 					th.stackLen = 1
 					th.highStack = 1
@@ -1128,17 +1129,6 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 	}
 }
 
-func (s *State) subExtraMem(delta int64) {
-	if delta <= 0 {
-		return
-	}
-	if s.extraMemBytes > delta {
-		s.extraMemBytes -= delta
-	} else {
-		s.extraMemBytes = 0
-	}
-}
-
 // gcNeedsCheck reports whether an automatic GC step is due at the next safepoint.
 func (s *State) gcNeedsCheck() bool {
 	return s.collector != nil && s.collector.NeedsStep()
@@ -1330,6 +1320,8 @@ func (s *State) Close() {
 		if s.arena != nil {
 			s.arena.Close()
 		}
+		s.mem.Reset()
+		s.extraMemBytes = 0
 		s.collector = nil
 	}
 }
@@ -1378,7 +1370,9 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		if inFin {
 			return []Value{NilValue()}, nil
 		}
-		kb := float64(s.MemoryUsage()) / 1024.0
+		// Mirror PUC-Rio LUA_GCCOUNT/LUA_GCCOUNTB (gettotalbytes(g)): report Lua-allocated
+		// bytes (Live + Temporary + string-table buckets) without internal Arena slab metadata.
+		kb := float64(s.mem.LuaBytes()) / 1024.0
 		return []Value{FloatValue(kb)}, nil
 	case "step":
 		var stepBytes int64
@@ -1417,7 +1411,7 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			prev = "generational"
 		}
 		s.collector.SetMode(arena.ModeIncremental)
-		str1, err := s.intern.Intern(prev)
+		str1, err := s.Intern(prev)
 		if err != nil {
 			return nil, err
 		}
@@ -1431,7 +1425,7 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			prev = "generational"
 		}
 		s.collector.SetMode(arena.ModeGenMinor)
-		str2, err := s.intern.Intern(prev)
+		str2, err := s.Intern(prev)
 		if err != nil {
 			return nil, err
 		}

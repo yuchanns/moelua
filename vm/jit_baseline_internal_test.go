@@ -36,7 +36,7 @@ func TestJITCompilesAllBenchScripts(t *testing.T) {
 		}
 		var walk func(p *bytecode.Proto)
 		walk = func(p *bytecode.Proto) {
-			_, bp, err := s.bindProto(p)
+			_, bp, err := s.bindProtoWithCache(p, nil, nil)
 			if err != nil {
 				t.Errorf("%s proto bindProto failed: %v", entry.Name(), err)
 				return

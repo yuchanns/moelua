@@ -186,26 +186,26 @@ const (
 )
 
 type stringInterner struct {
-	seed   uint32
-	nextID uint64
-
 	// Immutable process-wide frozen stdlib short strings (shared read-only across States).
 	frozenArena   *arena.Arena
 	frozenBuckets []arena.ObjRef
-	frozenMask    uint32
+	tms           *[tmCount]*LuaString
 
 	// Per-State unified noscan Arena + Collector and PUC-Rio lstring.c short-string hash table.
 	// During bootstrap (bootstrapping == true), strings are allocated into bootstrapArena and
 	// frozen into stdTemplate.strArena so cloned States share all stdlib strings read-only.
-	arena         *arena.Arena
-	collector     *arena.Collector
-	bootstrapping bool
-	bootArena     *arena.Arena
-	bootAll       arena.ObjRef
-	buckets       []arena.ObjRef // noscan []uint32; power-of-2 length
-	nuse          int32          // count of live dynamic short strings in buckets
+	arena     *arena.Arena
+	collector *arena.Collector
+	ledger    *arena.Ledger
+	bootArena *arena.Arena
+	buckets   []arena.ObjRef // noscan []uint32; power-of-2 length
 
-	tms [tmCount]*LuaString
+	nextID        uint64
+	seed          uint32
+	frozenMask    uint32
+	bootAll       arena.ObjRef
+	nuse          int32 // count of live dynamic short strings in buckets
+	bootstrapping bool
 }
 
 var fixedErrMsgs = [...]string{
@@ -225,6 +225,7 @@ func newBootstrapStringInterner() stringInterner {
 		frozenArena:   boot,
 		bootstrapping: true,
 		bootArena:     boot,
+		tms:           new([tmCount]*LuaString),
 	}
 	for i := range tmCount {
 		ls, err := si.Intern(tmNames[i])
@@ -249,8 +250,24 @@ func (si *stringInterner) activeArena() *arena.Arena {
 }
 
 func (si *stringInterner) resizeBuckets(newSize int) {
+	si.resizeBucketsInTx(nil, newSize)
+}
+
+func (si *stringInterner) resizeBucketsInTx(tx *arena.ReserveTx, newSize int) bool {
 	if newSize < minStrBuckets {
 		newSize = minStrBuckets
+	}
+	oldBytes := si.bucketBytes()
+	newBytes := int64(newSize) * int64(unsafe.Sizeof(arena.ObjRef(0)))
+	delta := newBytes - oldBytes
+	if si.ledger != nil && delta != 0 {
+		if tx != nil && tx.Active() && delta > 0 {
+			if !si.ledger.CommitTxDelta(tx, 0, delta, true) {
+				return false
+			}
+		} else {
+			si.ledger.AdjustMetadata(delta)
+		}
 	}
 	nb := make([]arena.ObjRef, newSize)
 	mask := uint32(newSize - 1)
@@ -266,6 +283,7 @@ func (si *stringInterner) resizeBuckets(newSize int) {
 		}
 	}
 	si.buckets = nb
+	return true
 }
 
 // FreezeBootstrap marks all strings allocated during bootstrap as immutable fixed
@@ -290,6 +308,7 @@ func (si *stringInterner) FreezeBootstrap() (*arena.Arena, []arena.ObjRef, uint3
 	if want > len(si.buckets) {
 		si.resizeBuckets(want)
 	}
+	si.bootArena.UnbindLedger()
 	return si.bootArena, si.buckets, uint32(len(si.buckets) - 1)
 }
 
@@ -339,21 +358,6 @@ func (si *stringInterner) nextBucketGrowDelta() int64 {
 	return 0
 }
 
-func (si *stringInterner) lookupFrozenShort(s string) (*LuaString, bool) {
-	if len(s) > maxShortStringLen || len(si.frozenBuckets) == 0 {
-		return nil, false
-	}
-	h := hashString(s, si.seed)
-	for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
-		ls := arena.AsSmall[LuaString](si.frozenArena, ref)
-		if ls.Hash == h && ls.Len == uint64(len(s)) && ls.Str() == s {
-			return ls, true
-		}
-		ref = ls.HNext
-	}
-	return nil, false
-}
-
 // LiveDynamicShort returns the number of live dynamic short strings in this State.
 func (si *stringInterner) LiveDynamicShort() int {
 	return int(si.nuse)
@@ -361,10 +365,16 @@ func (si *stringInterner) LiveDynamicShort() int {
 
 // Close releases per-State dynamic string table metadata (State.Close frees the Arena).
 func (si *stringInterner) Close() {
+	if !si.bootstrapping && si.ledger != nil {
+		if b := si.bucketBytes(); b > 0 {
+			si.ledger.AdjustMetadata(-b)
+		}
+	}
 	si.buckets = nil
 	si.nuse = 0
 	si.arena = nil
 	si.collector = nil
+	si.ledger = nil
 }
 
 // hash computes State-private hashes lazily. Frozen strings are prehashed before sharing.
@@ -375,12 +385,16 @@ func (ls *LuaString) hash() uint32 {
 	return ls.Hash
 }
 
-// lookupExistingShort returns an already-interned short *LuaString if present (without allocating).
+// lookupExistingShort returns an already-interned short *LuaString if present
+// without allocating or mutating GC headers.
 func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 	if len(s) > maxShortStringLen {
 		return nil, false
 	}
-	h := hashString(s, si.seed)
+	return si.lookupShortHashed(s, hashString(s, si.seed), false)
+}
+
+func (si *stringInterner) lookupShortHashed(s string, h uint32, resurrect bool) (*LuaString, bool) {
 	if len(si.frozenBuckets) > 0 {
 		for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
 			ls := arena.AsSmall[LuaString](si.frozenArena, ref)
@@ -396,7 +410,7 @@ func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 		for ref := si.buckets[h&mask]; ref != arena.NullRef; {
 			ls := arena.AsSmall[LuaString](a, ref)
 			if ls.Hash == h && ls.Len == uint64(len(s)) && ls.Str() == s {
-				if !si.bootstrapping && si.collector != nil && ls.hdr.IsDead(si.collector.OtherWhite()) {
+				if resurrect && !si.bootstrapping && si.collector != nil && ls.hdr.IsDead(si.collector.OtherWhite()) {
 					// Resurrect dead-but-unswept short string during incremental sweep (lstring.c:internshrstr).
 					ls.hdr.SetWhite(si.collector.CurrentWhite())
 					ls.hdr.SetAge(arena.AgeNew)
@@ -409,44 +423,84 @@ func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 	return nil, false
 }
 
+// maybeCloneOnPressure clones s onto the Go heap before an allocation that may trigger
+// emergency GC, only when s aliases an Arena slot and the retry can plausibly fit within
+// the memory limit (so Go-heap strings and inevitably over-limit strings incur zero copy).
+func (si *stringInterner) maybeCloneOnPressure(a *arena.Arena, total int, s string) (string, error) {
+	if len(s) == 0 || a.CanAllocFast(total) {
+		return s, nil
+	}
+	liveDelta, metaDelta, ok := a.AllocCost(total)
+	if !ok {
+		return "", arena.ErrOutOfMemory
+	}
+	if !si.ledger.CanFit(liveDelta+metaDelta) && liveDelta <= si.ledger.Limit() && a.OwnsStringData(s) {
+		return strings.Clone(s), nil
+	}
+	return s, nil
+}
+
 // Intern returns a canonical *LuaString for short strings (<= 40 bytes) or allocates a long
 // string inside the per-State noscan Arena, returning an error instead of panicking or falling
 // back to a NullRef transient string when Arena allocation fails.
 func (si *stringInterner) Intern(s string) (*LuaString, error) {
+	return si.internInTx(nil, s)
+}
+
+func (si *stringInterner) internInTx(tx *arena.ReserveTx, s string) (*LuaString, error) {
 	if len(s) <= maxShortStringLen {
 		h := hashString(s, si.seed)
-		if len(si.frozenBuckets) > 0 {
-			for ref := si.frozenBuckets[h&si.frozenMask]; ref != arena.NullRef; {
-				ls := arena.AsSmall[LuaString](si.frozenArena, ref)
-				if ls.Hash == h && ls.Len == uint64(len(s)) && ls.Str() == s {
-					return ls, nil
-				}
-				ref = ls.HNext
-			}
+		if ls, ok := si.lookupShortHashed(s, h, true); ok {
+			return ls, nil
 		}
 		a := si.activeArena()
-		if len(si.buckets) > 0 && a != nil {
-			mask := uint32(len(si.buckets) - 1)
-			for ref := si.buckets[h&mask]; ref != arena.NullRef; {
-				ls := arena.AsSmall[LuaString](a, ref)
-				if ls.Hash == h && ls.Len == uint64(len(s)) && ls.Str() == s {
-					if !si.bootstrapping && si.collector != nil && ls.hdr.IsDead(si.collector.OtherWhite()) {
-						// Resurrect dead-but-unswept short string during incremental sweep (lstring.c:internshrstr).
-						ls.hdr.SetWhite(si.collector.CurrentWhite())
-						ls.hdr.SetAge(arena.AgeNew)
-					}
-					return ls, nil
+		total := luaStringHeaderSize + len(s)
+		var localTx arena.ReserveTx
+		if tx == nil && si.ledger != nil && si.ledger.Limit() > 0 {
+			if bucketDelta := si.nextBucketGrowDelta(); bucketDelta > 0 {
+				liveDelta, metaDelta, ok := a.AllocCost(total)
+				if !ok {
+					return nil, arena.ErrOutOfMemory
 				}
-				ref = ls.HNext
+				need := liveDelta + metaDelta + bucketDelta
+				if !si.ledger.CanFit(need) {
+					if len(s) > 0 && liveDelta <= si.ledger.Limit() && a.OwnsStringData(s) {
+						s = strings.Clone(s)
+					}
+					if !si.ledger.TryEmergencyGC() {
+						return nil, arena.ErrOutOfMemory
+					}
+					if ls, ok := si.lookupShortHashed(s, h, true); ok {
+						return ls, nil
+					}
+					bucketDelta = si.nextBucketGrowDelta()
+					liveDelta, metaDelta, ok = a.AllocCost(total)
+					if !ok {
+						return nil, arena.ErrOutOfMemory
+					}
+					need = liveDelta + metaDelta + bucketDelta
+				}
+				localTx, ok = si.ledger.BeginReserveNoGC(need, 0)
+				if !ok {
+					return nil, arena.ErrOutOfMemory
+				}
+				defer localTx.Release(si.ledger)
+				tx = &localTx
+			} else {
+				var err error
+				if s, err = si.maybeCloneOnPressure(a, total, s); err != nil {
+					return nil, err
+				}
 			}
 		}
-		total := luaStringHeaderSize + len(s)
 		var (
 			ref arena.ObjRef
 			err error
 		)
 		if si.bootstrapping {
-			ref, err = si.bootArena.AllocGC(total, gcKindShortStr, arena.MarkWhite0)
+			ref, err = si.bootArena.AllocGCInTx(tx, total, gcKindShortStr, arena.MarkWhite0)
+		} else if tx != nil {
+			ref, err = si.collector.AllocInTx(tx, total, gcKindShortStr)
 		} else {
 			ref, err = si.collector.Alloc(total, gcKindShortStr)
 		}
@@ -468,9 +522,13 @@ func (si *stringInterner) Intern(s string) (*LuaString, error) {
 			copy(a.Bytes(ref, total)[luaStringHeaderSize:], s)
 		}
 		if len(si.buckets) == 0 {
-			si.buckets = make([]arena.ObjRef, minStrBuckets)
+			if !si.resizeBucketsInTx(tx, minStrBuckets) {
+				return nil, arena.ErrOutOfMemory
+			}
 		} else if int(si.nuse) >= len(si.buckets) {
-			si.resizeBuckets(len(si.buckets) * 2)
+			if !si.resizeBucketsInTx(tx, len(si.buckets)*2) && tx != nil && tx.Active() {
+				return nil, arena.ErrOutOfMemory
+			}
 		}
 		idx := h & uint32(len(si.buckets)-1)
 		ls.HNext = si.buckets[idx]
@@ -483,12 +541,20 @@ func (si *stringInterner) Intern(s string) (*LuaString, error) {
 	}
 	total := luaStringHeaderSize + len(s)
 	a := si.activeArena()
+	if tx == nil && si.ledger != nil && si.ledger.Limit() > 0 {
+		var err error
+		if s, err = si.maybeCloneOnPressure(a, total, s); err != nil {
+			return nil, err
+		}
+	}
 	var (
 		ref arena.ObjRef
 		err error
 	)
 	if si.bootstrapping {
-		ref, err = si.bootArena.AllocGC(total, gcKindLongStr, arena.MarkWhite0)
+		ref, err = si.bootArena.AllocGCInTx(tx, total, gcKindLongStr, arena.MarkWhite0)
+	} else if tx != nil {
+		ref, err = si.collector.AllocInTx(tx, total, gcKindLongStr)
 	} else {
 		ref, err = si.collector.Alloc(total, gcKindLongStr)
 	}

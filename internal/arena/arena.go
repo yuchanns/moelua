@@ -1,7 +1,6 @@
 package arena
 
 import (
-	"encoding/binary"
 	"errors"
 	"math"
 	"unsafe"
@@ -160,6 +159,23 @@ func (span largeSpan) bytes() []byte {
 	return unsafe.Slice(span.base, span.size)
 }
 
+const (
+	initPageIndexCap    = 8
+	initLargeSpanCap    = 4
+	pageIndexEntryBytes = int64(unsafe.Sizeof([]byte(nil)) + unsafe.Sizeof(unsafe.Pointer(nil)) + unsafe.Sizeof(pageMeta{}))
+	largeSpanEntryBytes = int64(unsafe.Sizeof(largeSpan{}))
+)
+
+func nextIndexCap(cur, initCap, maxCap int) int {
+	if cur < initCap {
+		return initCap
+	}
+	if cur >= maxCap/2 {
+		return maxCap
+	}
+	return cur * 2
+}
+
 // Arena is a per-State noscan []byte memory allocator designed to keep Lua VM heaps
 // invisible to Go's GC pointer scanner while returning empty pages and large spans to Go.
 //
@@ -169,37 +185,46 @@ type Arena struct {
 	// 1-based slab page table (pages[0] == nil sentinel so page ObjRefs are always != NullRef).
 	// Every element is a noscan []byte of length <= PageSize (64 KiB), aligned to 8 bytes.
 	// pagePtrs mirrors pages with cached base pointers for hot-path slab dereferencing.
-	pages       [][]byte
-	pagePtrs    []unsafe.Pointer
-	pageMeta    []pageMeta
-	freePage    uint32
-	classAvail  [NumClasses]uint32 // head pid of pages with >= 1 free slot per class
-	classOpened [NumClasses]uint8  // saturating page-open count per class for progressive sizing
-	sparePage   []byte             // 1-page hysteresis cache (always PageSize) to avoid thrashing
+	pages      [][]byte
+	pagePtrs   []unsafe.Pointer
+	pageMeta   []pageMeta
+	sparePage  []byte      // 1-page hysteresis cache (always PageSize) to avoid thrashing
+	largeSpans []largeSpan // 1-based directory of dedicated noscan spans (> MaxSmallSize)
+	ledger     *Ledger     // optional per-State accounting & limit ledger
 
-	// 1-based directory of dedicated noscan spans (> MaxSmallSize).
-	largeSpans []largeSpan
-	freeLarge  uint32
+	// --- Scalar / noscan tail (no Go pointers beyond this point) ---
+	allocBytes        int64 // exact live bytes currently allocated across slabs and large spans
+	backingSlabBytes  int64 // exact bytes currently backed by standalone active slab pages
+	sharedSlabBytes   int64 // exact bytes of the shared compacted/cloned flat slab while >= 1 sub-page lives
+	bitmapBytes       int64 // exact liveBits bytes of active standalone slab pages
+	sharedBitmapBytes int64 // exact flatBits bytes of shared compacted/cloned slab while sharedSlabPages > 0
+	limit             int64 // optional standalone hard byte limit (<= 0 disables limit; unused when ledger != nil)
+	liveObjects       int64 // exact count of live allocations
 
-	allocBytes       int64 // exact live bytes currently allocated across slabs and large spans
-	backingSlabBytes int64 // exact bytes currently backed by standalone active slab pages
-	sharedSlabBytes  int64 // exact bytes of the shared compacted/cloned flat slab while >= 1 sub-page lives
-	sharedSlabPages  int   // number of active pages currently referencing the shared flat slab
-	limit            int64 // optional hard byte limit (<= 0 disables limit)
-	liveObjects      int64 // exact count of live allocations
-	activePages      int   // number of non-nil slab pages
-	activeLarge      int   // number of non-nil large spans
+	classAvail      [NumClasses]uint32 // head pid of pages with >= 1 free slot per class
+	freePage        uint32
+	freeLarge       uint32
+	sharedSlabPages int32 // number of active pages currently referencing the shared flat slab
+	activePages     int32 // number of non-nil slab pages
+	activeLarge     int32 // number of non-nil large spans
+	classOpened     [NumClasses]uint8
 }
 
 // New creates an empty noscan Arena with no memory limit (limit <= 0).
 func New() *Arena {
 	return &Arena{
-		pages:      make([][]byte, 1, 8),
-		pagePtrs:   make([]unsafe.Pointer, 1, 8),
-		pageMeta:   make([]pageMeta, 1, 8),
-		largeSpans: make([]largeSpan, 1, 4),
+		pages:      make([][]byte, 1, initPageIndexCap),
+		pagePtrs:   make([]unsafe.Pointer, 1, initPageIndexCap),
+		pageMeta:   make([]pageMeta, 1, initPageIndexCap),
+		largeSpans: make([]largeSpan, 1, initLargeSpanCap),
 	}
 }
+
+// BindLedger attaches the owning State's accounting ledger to this Arena.
+func (a *Arena) BindLedger(l *Ledger) { a.ledger = l }
+
+// UnbindLedger detaches any owning ledger without releasing Arena memory.
+func (a *Arena) UnbindLedger() { a.ledger = nil }
 
 // SetLimit configures a hard byte cap for subsequent allocations (<= 0 disables the cap).
 func (a *Arena) SetLimit(limit int64) {
@@ -215,14 +240,19 @@ func (a *Arena) Limit() int64 { return a.limit }
 // AllocBytes returns the exact number of live bytes currently allocated in the Arena.
 func (a *Arena) AllocBytes() int64 { return a.allocBytes }
 
+// MetadataBytes returns the exact Arena index and bitmap metadata bytes in O(1).
+func (a *Arena) MetadataBytes() int64 {
+	return int64(cap(a.pages))*pageIndexEntryBytes + int64(cap(a.largeSpans))*largeSpanEntryBytes + a.bitmapBytes + a.sharedBitmapBytes
+}
+
 // LiveObjects returns the exact number of live allocations currently held in the Arena.
 func (a *Arena) LiveObjects() int64 { return a.liveObjects }
 
 // ActivePages returns the number of currently backed 64 KiB slab pages.
-func (a *Arena) ActivePages() int { return a.activePages }
+func (a *Arena) ActivePages() int { return int(a.activePages) }
 
 // ActiveLargeSpans returns the number of currently backed large-object spans.
-func (a *Arena) ActiveLargeSpans() int { return a.activeLarge }
+func (a *Arena) ActiveLargeSpans() int { return int(a.activeLarge) }
 
 // BackingBytes returns the total []byte memory currently backed by Go for this Arena
 // (standalone active slab pages + retained shared flat slab + cached spare page + active large spans).
@@ -237,71 +267,668 @@ func (a *Arena) BackingBytes() int64 {
 	return total
 }
 
-// CanAlloc reports whether allocating size bytes would stay within the configured limit
-// and single-allocation bounds without mutating Arena state.
-func (a *Arena) CanAlloc(size int) bool {
+// AllocCost returns the exact (liveDelta, metaDelta) bytes that Alloc(size) will add
+// given the Arena's current free slots, page tables, and large-span directory.
+// Returns ok=false if size is invalid, exceeds MaxAllocSize, or would overflow addressable IDs.
+func (a *Arena) AllocCost(size int) (liveDelta, metaDelta int64, ok bool) {
 	if size <= 0 || size > MaxAllocSize {
+		return 0, 0, false
+	}
+	cls, need := SizeClassFor(size)
+	liveDelta = int64(need)
+	if a.allocBytes > math.MaxInt64-liveDelta {
+		return 0, 0, false
+	}
+	if len(a.pages) == 0 {
+		metaDelta += int64(initPageIndexCap) * pageIndexEntryBytes
+	}
+	if len(a.largeSpans) == 0 {
+		metaDelta += int64(initLargeSpanCap) * largeSpanEntryBytes
+	}
+	if cls == LargeClass {
+		if a.freeLarge == 0 && len(a.largeSpans) > 0 {
+			if uint64(len(a.largeSpans)) > uint64(largeMask) {
+				return 0, 0, false
+			}
+			if len(a.largeSpans) == cap(a.largeSpans) {
+				newCap := nextIndexCap(cap(a.largeSpans), initLargeSpanCap, int(largeMask)+1)
+				metaDelta += int64(newCap-cap(a.largeSpans)) * largeSpanEntryBytes
+			}
+		}
+		return liveDelta, metaDelta, true
+	}
+	if a.classAvail[cls] == 0 {
+		if a.freePage == 0 && len(a.pages) > 0 {
+			if len(a.pages) > maxPageID {
+				return 0, 0, false
+			}
+			if len(a.pages) == cap(a.pages) {
+				newCap := nextIndexCap(cap(a.pages), initPageIndexCap, maxPageID+1)
+				metaDelta += int64(newCap-cap(a.pages)) * pageIndexEntryBytes
+			}
+		}
+		pageBytes := nextPageBytes(cls, a.classOpened[cls])
+		slots := pageBytes / int(classSizes[cls])
+		bitWords := (slots + 63) >> 6
+		metaDelta += int64(bitWords) * 8
+	}
+	return liveDelta, metaDelta, true
+}
+
+// AllocBatchCost returns the exact combined (liveDelta, metaDelta) for allocating all
+// sizes sequentially without mutating Arena state (zero heap allocations).
+func (a *Arena) AllocBatchCost(sizes ...int) (liveDelta, metaDelta int64, ok bool) {
+	liveDelta, metaDelta, _, _, ok = a.ReplaceCost(sizes, nil)
+	return liveDelta, metaDelta, ok
+}
+
+// ReplaceCost returns the exact (allocLive, allocMeta, freeLive, freeMeta) for allocating
+// all newSizes sequentially and then freeing all distinct non-null oldRefs without mutating
+// Arena state. Batches touching up to 8 distinct old slab pages stay stack-allocated (zero
+// heap allocations); larger batches spill cleanly to the heap without truncation. Any new
+// allocation that lands on an oldRef's slab page keeps that page alive so its liveBits
+// metadata is not erroneously credited as freed.
+func (a *Arena) ReplaceCost(newSizes []int, oldRefs []ObjRef) (allocLive, allocMeta, freeLive, freeMeta int64, ok bool) {
+	if len(oldRefs) == 0 {
+		if len(newSizes) == 0 {
+			return 0, 0, 0, 0, true
+		}
+		if len(newSizes) == 1 {
+			l, m, good := a.AllocCost(newSizes[0])
+			return l, m, 0, 0, good
+		}
+	}
+
+	// Deduplicate active slab page IDs owned by oldRefs (stack-backed for <= 8 distinct pages,
+	// spilling cleanly to heap for larger batches without silent truncation).
+	type oldPageEntry struct {
+		pid   uint32
+		count uint16
+		added int
+	}
+	var oldPagesBuf [8]oldPageEntry
+	oldPages := oldPagesBuf[:0]
+	for _, ref := range oldRefs {
+		if ref == NullRef {
+			continue
+		}
+		freeLive += int64(a.SlotSize(ref))
+		if ref.IsLarge() {
+			continue
+		}
+		pid, _ := splitPageRef(ref)
+		if pid == 0 || int(pid) >= len(a.pages) || !a.pageMeta[pid].active {
+			continue
+		}
+		found := false
+		for i := range oldPages {
+			if oldPages[i].pid == pid {
+				oldPages[i].count++
+				found = true
+				break
+			}
+		}
+		if !found {
+			oldPages = append(oldPages, oldPageEntry{pid: pid, count: 1})
+		}
+	}
+
+	if len(newSizes) > 0 {
+		pageLen := len(a.pages)
+		pageCap := cap(a.pages)
+		largeLen := len(a.largeSpans)
+		largeCap := cap(a.largeSpans)
+		if pageLen == 0 {
+			pageLen = 1
+			pageCap = initPageIndexCap
+			allocMeta += int64(initPageIndexCap) * pageIndexEntryBytes
+		}
+		if largeLen == 0 {
+			largeLen = 1
+			largeCap = initLargeSpanCap
+			allocMeta += int64(initLargeSpanCap) * largeSpanEntryBytes
+		}
+		freePage := a.freePage
+		freeLarge := a.freeLarge
+		var classInit [NumClasses]bool
+		var curAvailPid [NumClasses]uint32
+		var curAvailRem [NumClasses]int
+		var newPageRem [NumClasses]int
+		var classOpened [NumClasses]uint8
+
+		for _, size := range newSizes {
+			if size <= 0 || size > MaxAllocSize {
+				return 0, 0, 0, 0, false
+			}
+			cls, need := SizeClassFor(size)
+			if allocLive > math.MaxInt64-int64(need) {
+				return 0, 0, 0, 0, false
+			}
+			allocLive += int64(need)
+			if cls == LargeClass {
+				if freeLarge != 0 {
+					freeLarge = a.largeSpans[freeLarge].nextFree
+				} else {
+					if uint64(largeLen) > uint64(largeMask) {
+						return 0, 0, 0, 0, false
+					}
+					if largeLen == largeCap {
+						newCap := nextIndexCap(largeCap, initLargeSpanCap, int(largeMask)+1)
+						allocMeta += int64(newCap-largeCap) * largeSpanEntryBytes
+						largeCap = newCap
+					}
+					largeLen++
+				}
+				continue
+			}
+			if !classInit[cls] {
+				classInit[cls] = true
+				classOpened[cls] = a.classOpened[cls]
+				pid := a.classAvail[cls]
+				curAvailPid[cls] = pid
+				if pid != 0 {
+					m := &a.pageMeta[pid]
+					curAvailRem[cls] = int(m.capWords/classWords[cls]) - int(m.liveCount)
+				}
+			}
+			if pid := curAvailPid[cls]; pid != 0 {
+				for i := range oldPages {
+					if oldPages[i].pid == pid {
+						oldPages[i].added++
+						break
+					}
+				}
+				curAvailRem[cls]--
+				if curAvailRem[cls] == 0 {
+					next := a.pageMeta[pid].nextAvail
+					curAvailPid[cls] = next
+					if next != 0 {
+						m := &a.pageMeta[next]
+						curAvailRem[cls] = int(m.capWords/classWords[cls]) - int(m.liveCount)
+					}
+				}
+				continue
+			}
+			if newPageRem[cls] > 0 {
+				newPageRem[cls]--
+				continue
+			}
+			if freePage != 0 {
+				freePage = a.pageMeta[freePage].nextAvail
+			} else {
+				if pageLen > maxPageID {
+					return 0, 0, 0, 0, false
+				}
+				if pageLen == pageCap {
+					newCap := nextIndexCap(pageCap, initPageIndexCap, maxPageID+1)
+					allocMeta += int64(newCap-pageCap) * pageIndexEntryBytes
+					pageCap = newCap
+				}
+				pageLen++
+			}
+			pageBytes := nextPageBytes(cls, classOpened[cls])
+			if classOpened[cls] < maxClassOpened {
+				classOpened[cls]++
+			}
+			slots := pageBytes / int(classSizes[cls])
+			bitWords := (slots + 63) >> 6
+			allocMeta += int64(bitWords) * 8
+			newPageRem[cls] = slots - 1
+		}
+		if a.allocBytes > math.MaxInt64-allocLive {
+			return 0, 0, 0, 0, false
+		}
+	}
+
+	sharedEmptied := 0
+	for i := range oldPages {
+		meta := &a.pageMeta[oldPages[i].pid]
+		if int(meta.liveCount)+oldPages[i].added == int(oldPages[i].count) {
+			if meta.sharedSlab {
+				sharedEmptied++
+			} else {
+				freeMeta += int64(len(meta.liveBits)) * 8
+			}
+		}
+	}
+	if sharedEmptied > 0 && int32(sharedEmptied) == a.sharedSlabPages {
+		freeMeta += a.sharedBitmapBytes
+	}
+	return allocLive, allocMeta, freeLive, freeMeta, true
+}
+
+func (a *Arena) freeMetaDelta(ref ObjRef) int64 {
+	if ref == NullRef || ref.IsLarge() {
+		return 0
+	}
+	pid, _ := splitPageRef(ref)
+	if pid == 0 || int(pid) >= len(a.pages) {
+		return 0
+	}
+	meta := &a.pageMeta[pid]
+	if !meta.active || meta.liveCount != 1 {
+		return 0
+	}
+	if meta.sharedSlab {
+		if a.sharedSlabPages == 1 {
+			return a.sharedBitmapBytes
+		}
+		return 0
+	}
+	return int64(len(meta.liveBits)) * 8
+}
+
+// FreeCredit returns the exact (liveFreed, metaFreed) bytes released by Free(ref).
+func (a *Arena) FreeCredit(ref ObjRef) (liveFreed, metaFreed int64) {
+	if ref == NullRef {
+		return 0, 0
+	}
+	return int64(a.SlotSize(ref)), a.freeMetaDelta(ref)
+}
+
+// ReallocCost returns the exact net (liveDelta, metaDelta) bytes of replacing oldRef
+// with a block of newSize bytes (or freeing oldRef when newSize == 0).
+func (a *Arena) ReallocCost(oldRef ObjRef, newSize int) (liveDelta, metaDelta int64, ok bool) {
+	if newSize < 0 || newSize > MaxAllocSize {
+		return 0, 0, false
+	}
+	if newSize == 0 {
+		if oldRef == NullRef {
+			return 0, 0, true
+		}
+		liveFreed, metaFreed := a.FreeCredit(oldRef)
+		return -liveFreed, -metaFreed, true
+	}
+	if oldRef == NullRef {
+		return a.AllocCost(newSize)
+	}
+	oldSlot := a.SlotSize(oldRef)
+	_, newSlot := SizeClassFor(newSize)
+	if newSlot == oldSlot {
+		return 0, 0, true
+	}
+	allocLive, allocMeta, ok := a.AllocCost(newSize)
+	if !ok {
+		return 0, 0, false
+	}
+	freeMeta := a.freeMetaDelta(oldRef)
+	return allocLive - int64(oldSlot), allocMeta - freeMeta, true
+}
+
+// CanAllocFast reports in O(1) whether size can be satisfied immediately from an
+// existing active slab page within the configured limit without metadata growth or GC.
+// Returning false does not mean allocation will fail; callers fall back to AllocCost.
+func (a *Arena) CanAllocFast(size int) bool {
+	if size <= 0 || size > MaxSmallSize || a.limit > 0 {
 		return false
 	}
-	_, need := SizeClassFor(size)
-	if a.allocBytes > math.MaxInt64-int64(need) {
+	cls, need := SizeClassFor(size)
+	if a.classAvail[cls] == 0 {
 		return false
 	}
-	if a.limit > 0 && (int64(need) > a.limit || a.allocBytes > a.limit-int64(need)) {
-		return false
+	if l := a.ledger; l != nil && l.limit > 0 {
+		return int64(need) <= l.limit && l.used+l.reserved <= l.limit-int64(need)
 	}
 	return true
 }
 
 func (a *Arena) ensureInit() {
 	if len(a.pages) == 0 {
-		a.pages = make([][]byte, 1, 8)
-		a.pagePtrs = make([]unsafe.Pointer, 1, 8)
-		a.pageMeta = make([]pageMeta, 1, 8)
+		a.pages = make([][]byte, 1, initPageIndexCap)
+		a.pagePtrs = make([]unsafe.Pointer, 1, initPageIndexCap)
+		a.pageMeta = make([]pageMeta, 1, initPageIndexCap)
 	}
 	if len(a.largeSpans) == 0 {
-		a.largeSpans = make([]largeSpan, 1, 4)
+		a.largeSpans = make([]largeSpan, 1, initLargeSpanCap)
 	}
 }
 
-// Alloc allocates at least size bytes (8-byte aligned) in noscan []byte storage.
-// Returned memory may contain stale bytes from prior freed allocations; use AllocZeroed
-// or AllocGC when zero-initialized memory is required.
-func (a *Arena) Alloc(size int) (ObjRef, error) {
+func (a *Arena) growPageTables() {
+	newCap := nextIndexCap(cap(a.pages), initPageIndexCap, maxPageID+1)
+	newPages := make([][]byte, len(a.pages), newCap)
+	copy(newPages, a.pages)
+	newPtrs := make([]unsafe.Pointer, len(a.pagePtrs), newCap)
+	copy(newPtrs, a.pagePtrs)
+	newMeta := make([]pageMeta, len(a.pageMeta), newCap)
+	copy(newMeta, a.pageMeta)
+	a.pages = newPages
+	a.pagePtrs = newPtrs
+	a.pageMeta = newMeta
+}
+
+func (a *Arena) growLargeSpans() {
+	newCap := nextIndexCap(cap(a.largeSpans), initLargeSpanCap, int(largeMask)+1)
+	newSpans := make([]largeSpan, len(a.largeSpans), newCap)
+	copy(newSpans, a.largeSpans)
+	a.largeSpans = newSpans
+}
+
+func (a *Arena) allocRaw(size int, zero bool) (ObjRef, int64, error) {
+	cls, need := SizeClassFor(size)
+	return a.allocRawClass(cls, need, zero)
+}
+
+func (a *Arena) allocRawClass(cls uint8, need int, zero bool) (ObjRef, int64, error) {
+	a.ensureInit()
+	if a.allocBytes > math.MaxInt64-int64(need) {
+		return NullRef, 0, ErrOutOfMemory
+	}
+	if cls == LargeClass {
+		ref, err := a.allocLarge(need)
+		if err != nil {
+			return NullRef, 0, err
+		}
+		if zero {
+			clear(a.slotBytes(ref))
+		}
+		return ref, int64(need), nil
+	}
+	pid := a.classAvail[cls]
+	if pid == 0 {
+		var err error
+		pid, err = a.allocPage(cls)
+		if err != nil {
+			return NullRef, 0, err
+		}
+	}
+	return a.allocSmallFromPage(pid, cls, need, zero), int64(need), nil
+}
+
+func (a *Arena) allocInternal(size int, zero bool) (ObjRef, error) {
 	if size <= 0 || size > MaxAllocSize {
 		return NullRef, ErrOutOfMemory
 	}
-	a.ensureInit()
 	cls, need := SizeClassFor(size)
+	return a.allocClass(size, cls, need, zero)
+}
+
+func (a *Arena) allocClass(size int, cls uint8, need int, zero bool) (ObjRef, error) {
+	// Fast slab-slot path: an active page for cls already exists, so metadata cannot change
+	// and allocation cannot fail.
+	if cls != LargeClass && a.limit == 0 {
+		if pid := a.classAvail[cls]; pid != 0 && a.allocBytes <= math.MaxInt64-int64(need) {
+			if l := a.ledger; l == nil {
+				return a.allocSmallFromPage(pid, cls, need, zero), nil
+			} else if l.limit <= 0 || (int64(need) <= l.limit && l.used+l.reserved <= l.limit-int64(need)) {
+				ref := a.allocSmallFromPage(pid, cls, need, zero)
+				l.addLiveFast(int64(need))
+				return ref, nil
+			}
+		}
+	}
+	return a.allocInternalSlow(size, cls, need, zero)
+}
+
+//go:noinline
+func (a *Arena) allocInternalSlow(size int, cls uint8, need int, zero bool) (ObjRef, error) {
 	if a.allocBytes > math.MaxInt64-int64(need) {
 		return NullRef, ErrOutOfMemory
 	}
 	if a.limit > 0 && (int64(need) > a.limit || a.allocBytes > a.limit-int64(need)) {
 		return NullRef, ErrOutOfMemory
 	}
-	if cls == LargeClass {
-		return a.allocLarge(need)
+	if a.ledger != nil {
+		if a.ledger.limit <= 0 {
+			beforeMeta := a.MetadataBytes()
+			ref, liveDelta, err := a.allocRawClass(cls, need, zero)
+			if err != nil {
+				return NullRef, err
+			}
+			a.ledger.applyDelta(liveDelta, a.MetadataBytes()-beforeMeta, true)
+			return ref, nil
+		}
+		liveDelta, metaDelta, ok := a.AllocCost(size)
+		if !ok {
+			return NullRef, ErrOutOfMemory
+		}
+		totalDelta := liveDelta + metaDelta
+		if !a.ledger.reserveNoGC(totalDelta) {
+			if !a.ledger.TryEmergencyGC() {
+				return NullRef, ErrOutOfMemory
+			}
+			liveDelta, metaDelta, ok = a.AllocCost(size)
+			if !ok {
+				return NullRef, ErrOutOfMemory
+			}
+			totalDelta = liveDelta + metaDelta
+			if !a.ledger.reserveNoGC(totalDelta) {
+				return NullRef, ErrOutOfMemory
+			}
+		}
+		beforeMeta := a.MetadataBytes()
+		ref, actualLive, err := a.allocRawClass(cls, need, zero)
+		if err != nil {
+			a.ledger.cancelReserved(totalDelta)
+			return NullRef, err
+		}
+		a.ledger.commitReserved(totalDelta, actualLive, a.MetadataBytes()-beforeMeta)
+		return ref, nil
 	}
-	return a.allocSmall(cls, need)
+	ref, _, err := a.allocRawClass(cls, need, zero)
+	return ref, err
+}
+
+// Alloc allocates at least size bytes (8-byte aligned) in noscan []byte storage.
+// Returned memory may contain stale bytes from prior freed allocations; use AllocZeroed
+// or AllocGC when zero-initialized memory is required.
+func (a *Arena) Alloc(size int) (ObjRef, error) {
+	return a.allocInternal(size, false)
 }
 
 // AllocZeroed allocates at least size bytes (8-byte aligned) and zeroes all allocated class bytes.
 func (a *Arena) AllocZeroed(size int) (ObjRef, error) {
-	ref, err := a.Alloc(size)
+	return a.allocInternal(size, true)
+}
+
+// AllocInTx allocates at least size bytes inside an active ReserveTx, drawing budget
+// from the transaction's reservation and replacement credit.
+func (a *Arena) AllocInTx(tx *ReserveTx, size int, zero bool) (ObjRef, error) {
+	if tx == nil || !tx.active || a.ledger == nil {
+		return a.allocInternal(size, zero)
+	}
+	if size <= 0 || size > MaxAllocSize {
+		return NullRef, ErrOutOfMemory
+	}
+	_, need := SizeClassFor(size)
+	if a.limit > 0 && (int64(need) > a.limit || a.allocBytes > a.limit-int64(need)) {
+		return NullRef, ErrOutOfMemory
+	}
+	if a.ledger.limit <= 0 {
+		beforeMeta := a.MetadataBytes()
+		ref, liveDelta, err := a.allocRaw(size, zero)
+		if err != nil {
+			return NullRef, err
+		}
+		a.ledger.applyDelta(liveDelta, a.MetadataBytes()-beforeMeta, true)
+		return ref, nil
+	}
+	liveDelta, metaDelta, ok := a.AllocCost(size)
+	if !ok {
+		return NullRef, ErrOutOfMemory
+	}
+	totalDelta := liveDelta + metaDelta
+	_, fromExtra, ok := a.ledger.consumeTxForAlloc(tx, totalDelta)
+	if !ok {
+		return NullRef, ErrOutOfMemory
+	}
+	beforeMeta := a.MetadataBytes()
+	ref, actualLive, err := a.allocRaw(size, zero)
 	if err != nil {
+		a.ledger.cancelReserved(fromExtra)
 		return NullRef, err
 	}
-	clear(a.slotBytes(ref))
+	a.ledger.commitReserved(fromExtra, actualLive, a.MetadataBytes()-beforeMeta)
 	return ref, nil
 }
 
-// AllocGC allocates a zeroed GC-managed arena object of at least size bytes (>= 8),
-// initializes its GCHeader (Kind, Class, Mark=white|AgeNew), and returns its ObjRef.
-func (a *Arena) AllocGC(size int, kind uint8, currentWhite uint8) (ObjRef, error) {
+// OwnsStringData reports whether s's backing bytes reside within an active slab page or
+// large span of this Arena. Called only on the rare allocation-pressure slow path before
+// emergency GC so Go-heap strings are never unnecessarily copied.
+func (a *Arena) OwnsStringData(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	for pid := 1; pid < len(a.pages); pid++ {
+		buf := a.pages[pid]
+		if len(buf) == 0 {
+			continue
+		}
+		base := uintptr(a.pagePtrs[pid])
+		if p >= base && p-base < uintptr(len(buf)) {
+			return true
+		}
+	}
+	for idx := 1; idx < len(a.largeSpans); idx++ {
+		span := &a.largeSpans[idx]
+		if span.base == nil {
+			continue
+		}
+		base := uintptr(unsafe.Pointer(span.base))
+		if p >= base && p-base < uintptr(span.size) {
+			return true
+		}
+	}
+	return false
+}
+
+// Realloc replaces oldRef with a block of at least newSize bytes (matching luaM_realloc_).
+// Up to oldUsed bytes (or the full old slot if oldUsed < 0) are copied into the new block;
+// when zeroTail is true, bytes past the copied prefix are zeroed.
+// On failure, oldRef is untouched, no reservation or metadata is leaked, and ErrOutOfMemory is returned.
+// When newSize == 0, oldRef is freed and (NullRef, nil) is returned.
+func (a *Arena) Realloc(oldRef ObjRef, oldUsed, newSize int, zeroTail bool) (ObjRef, error) {
+	if newSize < 0 || newSize > MaxAllocSize {
+		return NullRef, ErrOutOfMemory
+	}
+	if newSize == 0 {
+		if oldRef != NullRef {
+			a.Free(oldRef)
+		}
+		return NullRef, nil
+	}
+	if oldRef == NullRef {
+		return a.allocInternal(newSize, zeroTail)
+	}
+	oldSlot := a.SlotSize(oldRef)
+	newCls, newSlot := SizeClassFor(newSize)
+	if newSlot == oldSlot {
+		if zeroTail {
+			keep := oldSlot
+			if oldUsed >= 0 && oldUsed < keep {
+				keep = oldUsed
+			}
+			if keep < oldSlot {
+				clear(a.slotBytes(oldRef)[keep:])
+			}
+		}
+		return oldRef, nil
+	}
+	copyN := min(oldSlot, newSlot)
+	if oldUsed >= 0 && oldUsed < copyN {
+		copyN = oldUsed
+	}
+	// Fast slab-to-slab unlimited path: newCls already has an active page and freeing oldRef
+	// leaves its page non-empty, so metadata cannot change and no GC/limit check is needed.
+	if !oldRef.IsLarge() && newCls != LargeClass && a.limit == 0 && (a.ledger == nil || a.ledger.limit <= 0) {
+		if newPid := a.classAvail[newCls]; newPid != 0 {
+			oldPid, oldWordOff := splitPageRef(oldRef)
+			oldMeta := &a.pageMeta[oldPid]
+			netLive := int64(newSlot) - int64(oldSlot)
+			if oldMeta.liveCount > 1 && (netLive <= 0 || a.allocBytes <= math.MaxInt64-netLive) {
+				newRef := a.allocSmallFromPage(newPid, newCls, newSlot, false)
+				_, newWordOff := splitPageRef(newRef)
+				newOff := int(newWordOff) << AlignShift
+				dst := a.pages[newPid][newOff : newOff+newSlot]
+				if copyN > 0 {
+					oldOff := int(oldWordOff) << AlignShift
+					copy(dst[:copyN], a.pages[oldPid][oldOff:oldOff+copyN])
+				}
+				if zeroTail && copyN < newSlot {
+					clear(dst[copyN:])
+				}
+				a.clearSlabSlot(oldWordOff, oldMeta)
+				a.pushFreeSlabSlot(oldRef, oldPid, oldWordOff, oldMeta)
+				if a.ledger != nil {
+					a.ledger.adjustLiveFast(netLive)
+				}
+				return newRef, nil
+			}
+		}
+	}
+	return a.reallocSlow(oldRef, oldSlot, newCls, newSize, newSlot, copyN, zeroTail)
+}
+
+//go:noinline
+func (a *Arena) reallocSlow(oldRef ObjRef, oldSlot int, newCls uint8, newSize, newSlot, copyN int, zeroTail bool) (ObjRef, error) {
+	netLive := int64(newSlot) - int64(oldSlot)
+	if netLive > 0 && a.allocBytes > math.MaxInt64-netLive {
+		return NullRef, ErrOutOfMemory
+	}
+	if a.limit > 0 && netLive > 0 && (netLive > a.limit || a.allocBytes > a.limit-netLive) {
+		return NullRef, ErrOutOfMemory
+	}
+	l := a.ledger
+	var resBytes int64
+	if l != nil && l.limit > 0 {
+		liveDelta, metaDelta, ok := a.ReallocCost(oldRef, newSize)
+		if !ok {
+			return NullRef, ErrOutOfMemory
+		}
+		netDelta := liveDelta + metaDelta
+		if !l.CanFitRealloc(netDelta) {
+			if !l.TryEmergencyGC() {
+				return NullRef, ErrOutOfMemory
+			}
+			liveDelta, metaDelta, ok = a.ReallocCost(oldRef, newSize)
+			if !ok {
+				return NullRef, ErrOutOfMemory
+			}
+			netDelta = liveDelta + metaDelta
+			if !l.CanFitRealloc(netDelta) {
+				return NullRef, ErrOutOfMemory
+			}
+		}
+		if netDelta > 0 {
+			if !l.reserveNoGC(netDelta) {
+				return NullRef, ErrOutOfMemory
+			}
+			resBytes = netDelta
+		}
+	}
+	beforeMeta := a.MetadataBytes()
+	newRef, newLive, err := a.allocRawClass(newCls, newSlot, false)
+	if err != nil {
+		if l != nil && resBytes > 0 {
+			l.cancelReserved(resBytes)
+		}
+		return NullRef, err
+	}
+	dst := a.slotBytes(newRef)
+	if copyN > 0 {
+		copy(dst[:copyN], a.slotBytes(oldRef)[:copyN])
+	}
+	if zeroTail && copyN < len(dst) {
+		clear(dst[copyN:])
+	}
+	oldLive, _ := a.freeRaw(oldRef)
+	if l != nil {
+		if resBytes > 0 {
+			l.commitReserved(resBytes, newLive-oldLive, a.MetadataBytes()-beforeMeta)
+		} else {
+			l.applyDelta(newLive-oldLive, a.MetadataBytes()-beforeMeta, true)
+		}
+	}
+	return newRef, nil
+}
+
+// AllocGCInTx allocates a zeroed GC-managed arena object inside an active ReserveTx
+// (falling back to AllocZeroed when tx is nil or inactive) and initializes its GCHeader.
+func (a *Arena) AllocGCInTx(tx *ReserveTx, size int, kind uint8, currentWhite uint8) (ObjRef, error) {
 	if size < int(unsafe.Sizeof(GCHeader{})) {
 		return NullRef, ErrOutOfMemory
 	}
-	ref, err := a.AllocZeroed(size)
+	ref, err := a.AllocInTx(tx, size, true)
 	if err != nil {
 		return NullRef, err
 	}
@@ -325,6 +952,9 @@ func (a *Arena) allocLarge(alignedSize int) (ObjRef, error) {
 		if uint64(len(a.largeSpans)) > uint64(largeMask) {
 			return NullRef, ErrOutOfMemory
 		}
+		if len(a.largeSpans) == cap(a.largeSpans) {
+			a.growLargeSpans()
+		}
 		idx = uint32(len(a.largeSpans))
 		a.largeSpans = append(a.largeSpans, largeSpan{})
 	}
@@ -339,28 +969,25 @@ func (a *Arena) allocLarge(alignedSize int) (ObjRef, error) {
 	return makeLargeRef(idx), nil
 }
 
-func (a *Arena) allocSmall(cls uint8, need int) (ObjRef, error) {
-	pid := a.classAvail[cls]
-	if pid == 0 {
-		var err error
-		pid, err = a.allocPage(cls)
-		if err != nil {
-			return NullRef, err
-		}
-	}
+func (a *Arena) allocSmallFromPage(pid uint32, cls uint8, need int, zero bool) ObjRef {
 	meta := &a.pageMeta[pid]
 	page := a.pages[pid]
 	var ref ObjRef
 	var wordOff uint16
+	var byteOff int
 	if meta.freeHead != NullRef {
 		ref = meta.freeHead
 		_, wordOff = splitPageRef(ref)
-		byteOff := int(wordOff) << AlignShift
-		meta.freeHead = ObjRef(binary.LittleEndian.Uint32(page[byteOff : byteOff+4]))
+		byteOff = int(wordOff) << AlignShift
+		meta.freeHead = *(*ObjRef)(unsafe.Add(a.pagePtrs[pid], uintptr(byteOff)))
 	} else {
 		wordOff = meta.bumpOff
 		meta.bumpOff += classWords[cls]
+		byteOff = int(wordOff) << AlignShift
 		ref = makePageRef(pid, wordOff)
+	}
+	if zero {
+		clear(page[byteOff : byteOff+need])
 	}
 	slotIdx := uint(wordOff / classWords[cls])
 	meta.liveBits[slotIdx>>6] |= 1 << (slotIdx & 63)
@@ -372,7 +999,7 @@ func (a *Arena) allocSmall(cls uint8, need int) (ObjRef, error) {
 	if meta.freeHead == NullRef && uint32(meta.bumpOff)+uint32(classWords[cls]) > uint32(meta.capWords) {
 		a.unlinkAvail(pid)
 	}
-	return ref, nil
+	return ref
 }
 
 func (a *Arena) allocPage(cls uint8) (uint32, error) {
@@ -409,6 +1036,9 @@ func (a *Arena) allocPage(cls uint8) (uint32, error) {
 		a.pagePtrs[pid] = basePtr
 		a.pageMeta[pid] = pm
 	} else {
+		if len(a.pages) == cap(a.pages) {
+			a.growPageTables()
+		}
 		pid = uint32(len(a.pages))
 		a.pages = append(a.pages, buf)
 		a.pagePtrs = append(a.pagePtrs, basePtr)
@@ -416,6 +1046,7 @@ func (a *Arena) allocPage(cls uint8) (uint32, error) {
 	}
 	a.activePages++
 	a.backingSlabBytes += int64(len(buf))
+	a.bitmapBytes += int64(bitWords) * 8
 	a.linkAvail(pid)
 	return pid, nil
 }
@@ -463,6 +1094,20 @@ func (a *Arena) Free(ref ObjRef) {
 	if ref == NullRef {
 		return
 	}
+	liveFreed, metaFreed := a.freeRaw(ref)
+	if l := a.ledger; l != nil {
+		if metaFreed == 0 {
+			l.subLiveFast(liveFreed)
+		} else {
+			l.applyDelta(-liveFreed, -metaFreed, true)
+		}
+	}
+}
+
+func (a *Arena) freeRaw(ref ObjRef) (liveFreed, metaFreed int64) {
+	if ref == NullRef {
+		return 0, 0
+	}
 	if ref.IsLarge() {
 		idx := largeRefIndex(ref)
 		if idx == 0 || int(idx) >= len(a.largeSpans) {
@@ -472,12 +1117,13 @@ func (a *Arena) Free(ref ObjRef) {
 		if span.base == nil {
 			panic("arena: double-free of large span")
 		}
-		a.allocBytes -= int64(span.size)
+		liveFreed = int64(span.size)
+		a.allocBytes -= liveFreed
 		*span = largeSpan{nextFree: a.freeLarge}
 		a.freeLarge = idx
 		a.liveObjects--
 		a.activeLarge--
-		return
+		return liveFreed, 0
 	}
 	pid, wordOff := splitPageRef(ref)
 	if pid == 0 || int(pid) >= len(a.pages) {
@@ -487,46 +1133,56 @@ func (a *Arena) Free(ref ObjRef) {
 	if !meta.active || meta.liveCount == 0 {
 		panic("arena: Free on inactive or empty page")
 	}
-	cls := meta.class
-	if wordOff >= meta.bumpOff || wordOff%classWords[cls] != 0 {
-		panic("arena: Free misaligned or unallocated slot")
+	liveFreed = a.clearSlabSlot(wordOff, meta)
+	if meta.liveCount > 0 {
+		a.pushFreeSlabSlot(ref, pid, wordOff, meta)
+		return liveFreed, 0
 	}
-	slotIdx := uint(wordOff / classWords[cls])
+
+	a.unlinkAvail(pid)
+	buf := a.pages[pid]
+	shared := meta.sharedSlab
+	freedBits := int64(len(meta.liveBits)) * 8
+	a.pages[pid] = nil
+	a.pagePtrs[pid] = nil
+	*meta = pageMeta{nextAvail: a.freePage}
+	a.freePage = pid
+	a.activePages--
+	if shared {
+		a.sharedSlabPages--
+		if a.sharedSlabPages == 0 {
+			metaFreed = a.sharedBitmapBytes
+			a.sharedSlabBytes = 0
+			a.sharedBitmapBytes = 0
+		}
+	} else {
+		metaFreed = freedBits
+		a.bitmapBytes -= freedBits
+		a.backingSlabBytes -= int64(len(buf))
+		if a.sparePage == nil && len(buf) == PageSize {
+			a.sparePage = buf
+		}
+	}
+	return liveFreed, metaFreed
+}
+
+func (a *Arena) clearSlabSlot(wordOff uint16, meta *pageMeta) int64 {
+	cw := classWords[meta.class]
+	slotIdx := wordOff / cw
 	bitMask := uint64(1) << (slotIdx & 63)
-	if meta.liveBits[slotIdx>>6]&bitMask == 0 {
-		panic("arena: double-free of slab slot")
+	if wordOff >= meta.bumpOff || wordOff%cw != 0 || meta.liveBits[slotIdx>>6]&bitMask == 0 {
+		panic("arena: invalid or double-free slab slot")
 	}
 	meta.liveBits[slotIdx>>6] &^= bitMask
 	meta.liveCount--
-	a.allocBytes -= int64(classSizes[cls])
+	liveFreed := int64(cw) << AlignShift
+	a.allocBytes -= liveFreed
 	a.liveObjects--
+	return liveFreed
+}
 
-	if meta.liveCount == 0 {
-		a.unlinkAvail(pid)
-		buf := a.pages[pid]
-		shared := meta.sharedSlab
-		a.pages[pid] = nil
-		a.pagePtrs[pid] = nil
-		*meta = pageMeta{nextAvail: a.freePage}
-		a.freePage = pid
-		a.activePages--
-		if shared {
-			a.sharedSlabPages--
-			if a.sharedSlabPages == 0 {
-				a.sharedSlabBytes = 0
-			}
-		} else {
-			a.backingSlabBytes -= int64(len(buf))
-			if a.sparePage == nil && len(buf) == PageSize {
-				a.sparePage = buf
-			}
-		}
-		return
-	}
-
-	page := a.pages[pid]
-	byteOff := int(wordOff) << AlignShift
-	binary.LittleEndian.PutUint32(page[byteOff:byteOff+4], uint32(meta.freeHead))
+func (a *Arena) pushFreeSlabSlot(ref ObjRef, pid uint32, wordOff uint16, meta *pageMeta) {
+	*(*ObjRef)(unsafe.Add(a.pagePtrs[pid], uintptr(wordOff)<<AlignShift)) = meta.freeHead
 	meta.freeHead = ref
 	if !meta.inAvail {
 		a.linkAvail(pid)
@@ -758,6 +1414,10 @@ func (a *Arena) TrimIdle() {
 // Close releases all backing slab pages, large spans, and metadata immediately back to Go.
 // After Close, the Arena is empty and ready for reuse or garbage collection.
 func (a *Arena) Close() {
+	if a.ledger != nil {
+		a.ledger.applyDelta(-a.allocBytes, -a.MetadataBytes(), false)
+		a.ledger = nil
+	}
 	clear(a.pages)
 	clear(a.pagePtrs)
 	clear(a.pageMeta)
@@ -775,6 +1435,8 @@ func (a *Arena) Close() {
 	a.backingSlabBytes = 0
 	a.sharedSlabBytes = 0
 	a.sharedSlabPages = 0
+	a.bitmapBytes = 0
+	a.sharedBitmapBytes = 0
 	a.liveObjects = 0
 	a.activePages = 0
 	a.activeLarge = 0
@@ -808,10 +1470,16 @@ func (a *Arena) CompactSnapshot() {
 		totalBitWords += (slots + 63) >> 6
 		packedPages++
 	}
+	beforeMeta := a.MetadataBytes()
 	if totalBytes == 0 {
 		a.backingSlabBytes = 0
 		a.sharedSlabBytes = 0
 		a.sharedSlabPages = 0
+		a.bitmapBytes = 0
+		a.sharedBitmapBytes = 0
+		if a.ledger != nil {
+			a.ledger.applyDelta(0, a.MetadataBytes()-beforeMeta, false)
+		}
 		return
 	}
 	flatSlab := make([]byte, totalBytes)
@@ -856,11 +1524,18 @@ func (a *Arena) CompactSnapshot() {
 	if shared {
 		a.backingSlabBytes = 0
 		a.sharedSlabBytes = int64(totalBytes)
-		a.sharedSlabPages = packedPages
+		a.sharedSlabPages = int32(packedPages)
+		a.bitmapBytes = 0
+		a.sharedBitmapBytes = int64(len(flatBits)) * 8
 	} else {
 		a.backingSlabBytes = int64(totalBytes)
 		a.sharedSlabBytes = 0
 		a.sharedSlabPages = 0
+		a.bitmapBytes = int64(len(flatBits)) * 8
+		a.sharedBitmapBytes = 0
+	}
+	if a.ledger != nil {
+		a.ledger.applyDelta(0, a.MetadataBytes()-beforeMeta, false)
 	}
 }
 
@@ -875,6 +1550,7 @@ func (a *Arena) CloneSnapshot() *Arena {
 		return cp
 	}
 	pageLen := max(len(a.pages), 1)
+	largeLen := max(len(a.largeSpans), 1)
 	cp := &Arena{
 		pages:       make([][]byte, pageLen),
 		pagePtrs:    make([]unsafe.Pointer, pageLen),
@@ -882,7 +1558,7 @@ func (a *Arena) CloneSnapshot() *Arena {
 		classAvail:  a.classAvail,
 		classOpened: a.classOpened,
 		freePage:    a.freePage,
-		largeSpans:  make([]largeSpan, max(len(a.largeSpans), 1)),
+		largeSpans:  make([]largeSpan, largeLen),
 		freeLarge:   a.freeLarge,
 		allocBytes:  a.allocBytes,
 		limit:       a.limit,
@@ -938,9 +1614,11 @@ func (a *Arena) CloneSnapshot() *Arena {
 	}
 	if shared {
 		cp.sharedSlabBytes = int64(totalSlabBytes)
-		cp.sharedSlabPages = packedPages
+		cp.sharedSlabPages = int32(packedPages)
+		cp.sharedBitmapBytes = int64(len(flatBits)) * 8
 	} else {
 		cp.backingSlabBytes = int64(totalSlabBytes)
+		cp.bitmapBytes = int64(len(flatBits)) * 8
 	}
 
 	for idx := 1; idx < len(a.largeSpans); idx++ {

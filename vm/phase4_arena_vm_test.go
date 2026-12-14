@@ -379,16 +379,24 @@ func TestPhase4LoadChunkICMemoryPreflightAccountsArenaRounding(t *testing.T) {
 
 	s.CollectFull()
 	base := s.MemoryUsage()
+	baseStats := s.MemoryStats()
+	baseArena := s.ArenaStats().AllocBytes
 
 	// Unrounded logical IC size (4,512B for 94 entries) is strictly smaller than its 6,144B Arena slot;
 	// loading under a limit equal to the unrounded estimate must fail rather than overshooting the limit.
 	unroundedICBytes := int64(p.ICCount) * int64(unsafe.Sizeof(ICEntry{}))
-	roundedICBytes := arenaAllocSize(unroundedICBytes)
+	_, roundedIC := arena.SizeClassFor(int(unroundedICBytes))
+	roundedICBytes := int64(roundedIC)
 	if roundedICBytes <= unroundedICBytes {
 		t.Fatalf("expected Arena rounding gap for ICCount=%d: unrounded=%d rounded=%d",
 			p.ICCount, unroundedICBytes, roundedICBytes)
 	}
-	preflight := loadPreflightBytes(p, true)
+	sizes, _, extraBytes := s.loadPreflightPlan(p, true)
+	pLive, pMeta, ok := s.arena.AllocBatchCost(sizes...)
+	if !ok {
+		t.Fatal("AllocBatchCost failed")
+	}
+	preflight := pLive + pMeta + extraBytes
 	unroundedLimit := base + preflight - (roundedICBytes - unroundedICBytes)
 	s.SetMemoryLimit(unroundedLimit)
 	if _, err := s.Load(p); err == nil {
@@ -413,8 +421,10 @@ func TestPhase4LoadChunkICMemoryPreflightAccountsArenaRounding(t *testing.T) {
 	}
 	cl = nil
 	s.CollectFull()
-	if usage := s.MemoryUsage(); usage != base {
-		t.Fatalf("IC/proto memory leaked after unpinning and CollectFull: usage=%d want=%d", usage, base)
+	afterStats := s.MemoryStats()
+	if afterStats.Live != baseStats.Live || s.ArenaStats().AllocBytes != baseArena || afterStats.Reserved != 0 {
+		t.Fatalf("IC/proto memory leaked after unpinning and CollectFull: live=%d want=%d alloc=%d want=%d reserved=%d",
+			afterStats.Live, baseStats.Live, s.ArenaStats().AllocBytes, baseArena, afterStats.Reserved)
 	}
 }
 

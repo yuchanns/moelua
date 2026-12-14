@@ -170,7 +170,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 		}
 		if errors.Is(err, ErrHookYield) {
 			if event != HookLine && event != HookCount {
-				str1, err := s.intern.Intern("attempt to yield across a C-call boundary")
+				str1, err := s.Intern("attempt to yield across a C-call boundary")
 				if err != nil {
 					return err
 				}
@@ -178,13 +178,13 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 			}
 			if !th.IsYieldable() {
 				if s.isMainThread(th) {
-					str2, err := s.intern.Intern("attempt to yield from outside a coroutine")
+					str2, err := s.Intern("attempt to yield from outside a coroutine")
 					if err != nil {
 						return err
 					}
 					return &LuaError{Val: StringValue(str2)}
 				}
-				str3, err := s.intern.Intern("attempt to yield across a C-call boundary")
+				str3, err := s.Intern("attempt to yield across a C-call boundary")
 				if err != nil {
 					return err
 				}
@@ -234,7 +234,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 		}
 		stack := th.stackSlice(s.arena)
 		stack[funcIdx] = hookFn
-		str4, err := s.intern.Intern(eventName)
+		str4, err := s.Intern(eventName)
 		if err != nil {
 			th.top = savedTop
 			return err
@@ -292,7 +292,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 		th.top = savedTop
 		return nil
 	}
-	str5, err := s.intern.Intern(eventName)
+	str5, err := s.Intern(eventName)
 	if err != nil {
 		return err
 	}

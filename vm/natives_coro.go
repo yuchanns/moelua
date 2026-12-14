@@ -3,6 +3,9 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"unsafe"
+
+	"github.com/yuchanns/moelua/internal/arena"
 )
 
 func (s *State) initCoroLib() *Table {
@@ -34,12 +37,9 @@ func (s *State) NewThread(fn Value) (*Thread, error) {
 	if !fn.IsFunction() {
 		return nil, fmt.Errorf("bad argument #1 to 'NewThread' (function expected)")
 	}
-	if err := s.checkPreallocMemWithRoots(threadInitMemBytes(128, defaultFrameCap), fn, NilValue(), NilValue()); err != nil {
-		return nil, err
-	}
-	co, err := s.newThread(128, defaultFrameCap)
+	co, err := s.newThreadWithRoot(128, defaultFrameCap, fn)
 	if err != nil {
-		return nil, s.memError()
+		return nil, err
 	}
 	co.stackSlice(s.arena)[0] = fn
 	co.top = 1
@@ -143,12 +143,9 @@ func nativeCoroCreate(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'create' (function expected, got %s)", got)
 	}
-	if err := s.checkPreallocMemWithRoots(threadInitMemBytes(128, defaultFrameCap), args[0], NilValue(), NilValue()); err != nil {
-		return nil, err
-	}
-	co, err := s.newThread(128, defaultFrameCap)
+	co, err := s.newThreadWithRoot(128, defaultFrameCap, args[0])
 	if err != nil {
-		return nil, s.memError()
+		return nil, err
 	}
 	co.stackSlice(s.arena)[0] = args[0]
 	co.top = 1
@@ -170,21 +167,21 @@ func (s *State) takeYieldVals(co *Thread) []Value {
 func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 	s.lastResumeErrIsMem = false
 	if co == s.cur() || co.closing {
-		str1, err := s.intern.Intern("cannot resume non-suspended coroutine")
+		str1, err := s.Intern("cannot resume non-suspended coroutine")
 		if err != nil {
 			return false, nil, err
 		}
 		return false, []Value{StringValue(str1)}, nil
 	}
 	if co.status == ThreadDead {
-		str2, err := s.intern.Intern("cannot resume dead coroutine")
+		str2, err := s.Intern("cannot resume dead coroutine")
 		if err != nil {
 			return false, nil, err
 		}
 		return false, []Value{StringValue(str2)}, nil
 	}
 	if co.status == ThreadNormal || (co.status == ThreadOK && co.nframe > 0) {
-		str3, err := s.intern.Intern("cannot resume non-suspended coroutine")
+		str3, err := s.Intern("cannot resume non-suspended coroutine")
 		if err != nil {
 			return false, nil, err
 		}
@@ -195,7 +192,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		if len(stack) == 0 || stack[0].IsNil() {
 			co.status = ThreadDead
 			co.clearDeadRefs(s)
-			str4, err := s.intern.Intern("cannot resume dead coroutine")
+			str4, err := s.Intern("cannot resume dead coroutine")
 			if err != nil {
 				return false, nil, err
 			}
@@ -208,7 +205,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 	// Match PUC-Rio lcorolib.c:35-38: check target coroutine stack headroom before
 	// moving arguments or changing coroutine status so co remains suspended on overflow.
 	if !co.checkStack(len(args)) {
-		str, err := s.intern.Intern("too many arguments to resume")
+		str, err := s.Intern("too many arguments to resume")
 		if err != nil {
 			return false, nil, err
 		}
@@ -237,7 +234,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		if fn.IsNil() {
 			co.status = ThreadDead
 			co.clearDeadRefs(s)
-			str4, err := s.intern.Intern("cannot resume dead coroutine")
+			str4, err := s.Intern("cannot resume dead coroutine")
 			if err != nil {
 				return false, nil, err
 			}
@@ -297,7 +294,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 					} else if len(loaded) > 1 {
 						ev = loaded[1]
 					} else {
-						str5, err := s.intern.Intern("dofile failed")
+						str5, err := s.Intern("dofile failed")
 						if err != nil {
 							return false, nil, err
 						}
@@ -399,7 +396,7 @@ func (s *State) resumeThread(co *Thread, args []Value) (bool, []Value, error) {
 		if !fn.IsClosure() {
 			co.status = ThreadDead
 			co.clearDeadRefs(s)
-			str6, err := s.intern.Intern("cannot resume non-function coroutine")
+			str6, err := s.Intern("cannot resume non-function coroutine")
 			if err != nil {
 				return false, nil, err
 			}
@@ -634,7 +631,7 @@ func nativeCoroResume(s *State, args []Value) ([]Value, error) {
 	}
 	// Match lcorolib.c:39-42: lua_xmove popped resumeArgs from the caller before checking nres+1.
 	if ok && !s.cur().checkStackAt(s.cur().top-len(resumeArgs), len(res)+1) {
-		str, err := s.intern.Intern("too many results to resume")
+		str, err := s.Intern("too many results to resume")
 		if err != nil {
 			return nil, err
 		}
@@ -650,13 +647,13 @@ func nativeCoroYield(s *State, args []Value) ([]Value, error) {
 	th := s.cur()
 	if !th.IsYieldable() {
 		if s.isMainThread(th) {
-			str7, err := s.intern.Intern("attempt to yield from outside a coroutine")
+			str7, err := s.Intern("attempt to yield from outside a coroutine")
 			if err != nil {
 				return nil, err
 			}
 			return nil, &LuaError{Val: StringValue(str7)}
 		}
-		str8, err := s.intern.Intern("attempt to yield across a C-call boundary")
+		str8, err := s.Intern("attempt to yield across a C-call boundary")
 		if err != nil {
 			return nil, err
 		}
@@ -676,7 +673,7 @@ func nativeCoroStatus(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'status' (thread expected, got %s)", got)
 	}
-	str9, err := s.intern.Intern(s.asThread(args[0]).StatusString(s))
+	str9, err := s.Intern(s.asThread(args[0]).StatusString(s))
 	if err != nil {
 		return nil, err
 	}
@@ -708,12 +705,25 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'wrap' (function expected, got %s)", got)
 	}
-	if err := s.checkPreallocMemWithRoots(s.coroWrapPreallocBytes(), args[0], NilValue(), NilValue()); err != nil {
-		return nil, err
+	var tx arena.ReserveTx
+	if s.memLimit > 0 {
+		sizes := [5]int{
+			int(unsafe.Sizeof(Thread{})),
+			128 * int(unsafe.Sizeof(Value{})),
+			defaultFrameCap * int(unsafe.Sizeof(callFrame{})),
+			int(unsafe.Sizeof(ArenaNative{})),
+			int(unsafe.Sizeof(Value{})),
+		}
+		var err error
+		tx, err = s.beginReplaceTxWithRoots(sizes[:], nil, 0, 0, args[0], NilValue(), NilValue())
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Release(&s.mem)
 	}
-	co, err := s.newThread(128, defaultFrameCap)
+	co, err := s.newThreadInTx(&tx, 128, defaultFrameCap)
 	if err != nil {
-		return nil, s.memError()
+		return nil, err
 	}
 	co.stackSlice(s.arena)[0] = args[0]
 	co.top = 1
@@ -748,7 +758,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				if len(res) > 0 {
 					errVal = res[0]
 				} else {
-					str10, err := s.intern.Intern("error in wrapped coroutine")
+					str10, err := s.Intern("error in wrapped coroutine")
 					if err != nil {
 						return nil, err
 					}
@@ -790,9 +800,9 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 			return res, nil
 		},
 	}
-	val, err := s.NewNative(wrapper)
+	val, err := s.allocArenaNativeInTx(&tx, wrapper)
 	if err != nil {
-		return nil, s.memError()
+		return nil, err
 	}
 	selfVal = val
 	return []Value{val}, nil

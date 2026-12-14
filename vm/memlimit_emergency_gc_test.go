@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/yuchanns/moelua/compiler"
+	"github.com/yuchanns/moelua/internal/arena"
 )
 
 func runMemLimitLua(t *testing.T, s *State, name, src string) []Value {
@@ -67,150 +68,79 @@ func TestMemLimitFindOrCreateUpvalAndOPClosure(t *testing.T) {
 	`)
 }
 
-// TestMemLimitOPTBCPreservesMemError verifies that markTBC growing tbcRef enforces
-// SetMemoryLimit via checkMem and that OP_TBC surfaces "not enough memory" instead
-// of overwriting it with "variable '...' got a non-closable value".
+// TestMemLimitOPTBCPreservesMemError verifies that markTBC growing tbcRef and
+// pushSyncCloseErr enforce SetMemoryLimit and preserve "not enough memory"
+// without overwriting it or creating pinnedRefs on fallback.
 func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
+	bindLimitHelpers := func(st *State) {
+		st.SetGlobal("tighten", st.allocStaticNative(&NativeFunc{
+			Name: "tighten",
+			Fn: func(s *State, _ []Value) ([]Value, error) {
+				s.CollectFull()
+				s.SetMemoryLimit(s.MemoryUsage() + 8)
+				return nil, nil
+			},
+		}))
+		st.SetGlobal("relax", st.allocStaticNative(&NativeFunc{
+			Name: "relax",
+			Fn: func(s *State, _ []Value) ([]Value, error) {
+				s.SetMemoryLimit(0)
+				return nil, nil
+			},
+		}))
+	}
+
 	s := NewState()
 	defer s.Close()
-	s.CollectFull()
-	s.SetMemoryLimit(s.MemoryUsage() + 64*1024)
-
-	runMemLimitLua(t, s, "tbc_memlimit", `
-		local mt = { __close = function() end }
-		local closer = setmetatable({}, mt)
+	bindLimitHelpers(s)
+	runMemLimitLua(t, s, "direct_op_tbc_oom", `
+		local closer = setmetatable({}, { __close = function() end })
 		local ok, err = pcall(function()
-			local function deep(n)
-				local mycloser <close> = closer
-				if n < 5000 then
-					deep(n + 1)
-				end
-			end
-			deep(1)
+			local c1 <close> = closer
+			local c2 <close> = closer
+			local c3 <close> = closer
+			local c4 <close> = closer
+			tighten()
+			local c5 <close> = closer
+			return c5
 		end)
-		collectgarbage("collect")
-		assert(not ok, "expected OOM on deep <close> nesting")
-		local msg = tostring(err)
-		assert(msg:find("not enough memory", 1, true),
-			"expected 'not enough memory' (not overwritten by non-closable error), got: " .. msg)
-		assert(not msg:find("non-closable", 1, true),
-			"OP_TBC overwrote memory error with non-closable error: " .. msg)
+		relax()
+		assert(not ok and err == "not enough memory", "OP_TBC must preserve 'not enough memory', got: " .. tostring(err))
 	`)
 
-	// Direct OP_TBC tbcRef growth OOM (zero frame/stack growth; only markTBC allocates).
-	t.Run("direct_op_tbc_growth_oom", func(t *testing.T) {
-		s2 := NewState()
-		defer s2.Close()
-		s2.SetGlobal("tighten", s2.allocStaticNative(&NativeFunc{
-			Name: "tighten",
-			Fn: func(st *State, _ []Value) ([]Value, error) {
-				st.CollectFull()
-				st.SetMemoryLimit(st.MemoryUsage() + 8)
-				return nil, nil
-			},
-		}))
-		s2.SetGlobal("relax", s2.allocStaticNative(&NativeFunc{
-			Name: "relax",
-			Fn: func(st *State, _ []Value) ([]Value, error) {
-				st.SetMemoryLimit(0)
-				return nil, nil
-			},
-		}))
-		runMemLimitLua(t, s2, "direct_op_tbc_oom", `
-			local closer = setmetatable({}, { __close = function() end })
-			local ok, err = pcall(function()
-				local c1 <close> = closer
-				local c2 <close> = closer
-				local c3 <close> = closer
-				local c4 <close> = closer
-				tighten()
-				-- 5th <close> grows tbcRef (cap 4 -> 8, +16B > 8B limit) right inside OP_TBC.
-				local c5 <close> = closer
-				return c5
-			end)
-			relax()
-			assert(not ok, "expected OOM on 5th <close> in OP_TBC")
-			assert(err == "not enough memory", "OP_TBC must preserve 'not enough memory', got: " .. tostring(err))
-		`)
-	})
+	th := s.mainThread()
+	s.CollectFull()
+	for range 4 {
+		if slot := th.pushSyncCloseErr(s, NilValue()); slot < 0 {
+			t.Fatalf("expected initial 4 syncCloseErr slots to succeed")
+		}
+	}
+	defer th.popSyncCloseErr(s, 0)
+	s.SetMemoryLimit(s.MemoryUsage() + 8)
+	if slot := th.pushSyncCloseErr(s, NilValue()); slot >= 0 || !s.memExceeded {
+		t.Fatalf("expected pushSyncCloseErr OOM, got slot=%d memExceeded=%v", slot, s.memExceeded)
+	}
+	s.SetMemoryLimit(0)
+	s.memExceeded = false
 
-	// Direct pushSyncCloseErr memory-limit enforcement.
-	t.Run("push_sync_close_err_memlimit", func(t *testing.T) {
-		s2 := NewState()
-		defer s2.Close()
-		s2.CollectFull()
-		th := s2.mainThread()
-		for range 4 {
-			if slot := th.pushSyncCloseErr(s2, NilValue()); slot < 0 {
-				t.Fatalf("expected initial 4 syncCloseErr slots to succeed")
-			}
-		}
-		s2.SetMemoryLimit(s2.MemoryUsage() + 8)
-		if slot := th.pushSyncCloseErr(s2, NilValue()); slot >= 0 {
-			t.Fatalf("expected pushSyncCloseErr growth (4 -> 8) to fail under tight memLimit, got slot=%d", slot)
-		}
-		if !s2.memExceeded {
-			t.Fatalf("expected s.memExceeded=true after pushSyncCloseErr OOM")
-		}
-		s2.SetMemoryLimit(0)
-		s2.memExceeded = false
-		th.popSyncCloseErr(s2, 0)
-	})
-
-	// Fallback pin refresh when pushSyncCloseErr fails OOM and an inner __close raises a GC error table.
-	t.Run("close_all_sync_fallback_err_pin_refresh", func(t *testing.T) {
-		s2 := NewState()
-		defer s2.Close()
-		s2.CollectFull()
-		th := s2.mainThread()
-		// Pre-fill initial 4 syncCloseErr slots so the next closeAllSyncWithKind fails pushSyncCloseErr under tight limit.
-		for range 4 {
-			if slot := th.pushSyncCloseErr(s2, NilValue()); slot < 0 {
-				t.Fatalf("pre-fill pushSyncCloseErr failed")
-			}
-		}
-		defer th.popSyncCloseErr(s2, 0)
-		s2.SetGlobal("tighten_sync", s2.allocStaticNative(&NativeFunc{
-			Name: "tighten_sync",
-			Fn: func(st *State, _ []Value) ([]Value, error) {
-				st.CollectFull()
-				st.SetMemoryLimit(st.MemoryUsage() + 8)
-				return nil, nil
-			},
-		}))
-		s2.SetGlobal("relax_sync", s2.allocStaticNative(&NativeFunc{
-			Name: "relax_sync",
-			Fn: func(st *State, _ []Value) ([]Value, error) {
-				st.SetMemoryLimit(0)
-				return nil, nil
-			},
-		}))
-		runMemLimitLua(t, s2, "fallback_err_pin", `
-			local sawTag
-			local ok, err = pcall(function()
-				local outer <close> = setmetatable({}, {
-					__close = function(_, e)
-						collectgarbage("collect")
-						if type(e) == "table" then sawTag = e.tag end
-					end,
-				})
-				local inner <close> = setmetatable({}, {
-					__close = function()
-						relax_sync()
-						error({ tag = "replaced_gc_err" })
-					end,
-				})
-				tighten_sync()
-				error("trigger")
-			end)
-			relax_sync()
-			assert(not ok and type(err) == "table" and err.tag == "replaced_gc_err")
-			assert(sawTag == "replaced_gc_err", "outer __close lost replaced GC error table: " .. tostring(sawTag))
-		`)
-		if s2.pinnedRefs != nil {
-			t.Fatalf("closeAllSync fallback created pinnedRefs map")
-		}
-	})
+	runMemLimitLua(t, s, "fallback_err_pin", `
+		local sawTag
+		local ok, err = pcall(function()
+			local outer <close> = setmetatable({}, {
+				__close = function(_, e) collectgarbage("collect"); if type(e) == "table" then sawTag = e.tag end end,
+			})
+			local inner <close> = setmetatable({}, {
+				__close = function() relax(); error({ tag = "replaced_gc_err" }) end,
+			})
+			tighten()
+			error("trigger")
+		end)
+		relax()
+		assert(not ok and type(err) == "table" and err.tag == "replaced_gc_err" and sawTag == "replaced_gc_err")
+	`)
+	if s.pinnedRefs != nil {
+		t.Fatalf("closeAllSync fallback created pinnedRefs map")
+	}
 }
 
 // TestMemLimitNativeUpvalIDAndUserdataGCRefs verifies that ArenaNative.upvalID
@@ -327,31 +257,6 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 		}
 	})
 
-	t.Run("intern_arena_limit_no_panic_no_nullref", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		s.CollectFull()
-
-		// Lock Arena at current bytes so both short and long Alloc fail.
-		s.arena.SetLimit(s.arena.AllocBytes())
-		defer s.arena.SetLimit(0)
-
-		if ls, err := s.Intern("brand_new_short_str_1"); err == nil || ls != nil || !isMemError(err) {
-			t.Fatalf("short Intern under Arena limit: ls=%v err=%v", ls, err)
-		}
-		if ls, err := s.Intern(strings.Repeat("x", 128)); err == nil || ls != nil || !isMemError(err) {
-			t.Fatalf("long Intern under Arena limit: ls=%v err=%v", ls, err)
-		}
-		// The interner itself reports allocation failure instead of substituting an error string.
-		for _, input := range []string{"brand_new_short_str_2", strings.Repeat("y", 128)} {
-			ls, err := s.intern.Intern(input)
-			if err == nil || ls != nil {
-				t.Fatalf("Intern under Arena limit: ls=%v err=%v", ls, err)
-			}
-		}
-
-	})
-
 	t.Run("io_fail_honors_memlimit", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
@@ -375,92 +280,52 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 	})
 }
 
-// TestDeadCoroStackReclaimedImmediatelyAndUnderEmergencyGC verifies that completed
-// and closed coroutines immediately shrink their stackRef and free framesRef
-// (aligned with luaE_resetthread -> luaD_reallocstack), so memory is reclaimed
-// even when GC is stopped or under emergency GC.
+// TestDeadCoroStackReclaimedImmediatelyAndUnderEmergencyGC verifies that completed,
+// errored, and closed coroutines immediately shrink stackRef and free framesRef
+// (aligned with luaE_resetthread -> luaD_reallocstack).
 func TestDeadCoroStackReclaimedImmediatelyAndUnderEmergencyGC(t *testing.T) {
-	t.Run("completed_coroutine_reclaims_stack_immediately", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		s.CollectFull()
-		baseline := s.MemoryUsage()
+	s := NewState()
+	defer s.Close()
+	s.CollectFull()
+	baseline := s.MemoryUsage()
 
-		// Even with GC stopped, completing a deep coroutine must immediately release its stack/frames.
-		runMemLimitLua(t, s, "dead_coro_complete", `
-			collectgarbage("stop")
-			local function deep(n)
-				local a, b, c, d = n, n+1, n+2, n+3
-				if n == 0 then return a + b + c + d end
-				return deep(n - 1)
+	runMemLimitLua(t, s, "dead_coro_reclaim", `
+		collectgarbage("stop")
+		function _G._deep(n, mode)
+			local a, b, c, d = n, n+1, n+2, n+3
+			if n == 0 then
+				if mode == "yield" then coroutine.yield(a + b + c + d) return end
+				if mode == "err" then error("boom") end
+				return a + b + c + d
 			end
-			local co = coroutine.create(deep)
-			local ok, res = coroutine.resume(co, 2000)
-			assert(ok and res == 6)
-			assert(coroutine.status(co) == "dead")
-			_G._kept_dead_co = co
-		`)
-		// 2000 frames of stack (~160 KiB+) + frames (~192 KiB+) would keep delta > 350 KiB if unshrunk.
-		if delta := s.MemoryUsage() - baseline; delta > 64*1024 {
-			t.Fatalf("completed dead coroutine retained oversized stack/frames: delta=%d bytes", delta)
-		}
-	})
+			local r = _G._deep(n - 1, mode)
+			return r
+		end
+		local co1 = coroutine.create(_G._deep)
+		local ok1, r1 = coroutine.resume(co1, 1500, "ok")
+		assert(ok1 and r1 == 6 and coroutine.status(co1) == "dead")
+		local co2 = coroutine.create(_G._deep)
+		assert(not coroutine.resume(co2, 1500, "err"))
+		local cok2, cerr2 = coroutine.close(co2)
+		assert(not cok2 and tostring(cerr2):find("boom", 1, true))
+		_G._kept = { co1, co2 }
+	`)
+	if delta := s.MemoryUsage() - baseline; delta > 64*1024 {
+		t.Fatalf("dead/closed coroutines retained oversized stacks: delta=%d bytes", delta)
+	}
 
-	t.Run("closed_coroutine_reclaims_stack_under_tight_memlimit", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		s.CollectFull()
-		// Tight limit: 1 deep coroutine fits (~400 KiB), 10 sequential coroutines would OOM if stacks aren't reclaimed.
-		s.SetMemoryLimit(s.MemoryUsage() + 1024*1024)
-
-		runMemLimitLua(t, s, "dead_coro_close_memlimit", `
-			local function deepYield(n)
-				local a, b, c, d, e, f = n, n, n, n, n, n
-				if n == 0 then
-					coroutine.yield(a + b + c + d + e + f)
-					return
-				end
-				deepYield(n - 1)
-			end
-			local kept = {}
-			for i = 1, 15 do
-				local co = coroutine.create(deepYield)
-				local ok, v = coroutine.resume(co, 1500)
-				assert(ok and v == 0)
-				local cok = coroutine.close(co)
-				assert(cok == true)
-				kept[i] = co -- keep dead coroutine objects strongly referenced!
-			end
-			-- Allocation near limit must succeed via emergency GC because closed stacks were freed.
-			local big = string.rep("a", 512 * 1024)
-			assert(#big == 512 * 1024)
-		`)
-	})
-
-	t.Run("errored_then_closed_coroutine_reclaims_stack", func(t *testing.T) {
-		s := NewState()
-		defer s.Close()
-		s.CollectFull()
-		baseline := s.MemoryUsage()
-
-		runMemLimitLua(t, s, "dead_coro_err_close", `
-			local function deepErr(n)
-				local a, b, c, d = n, n, n, n
-				if n == 0 then error("boom") end
-				deepErr(n - 1)
-			end
-			local co = coroutine.create(deepErr)
-			local ok = coroutine.resume(co, 2000)
-			assert(not ok)
-			local cok, cerr = coroutine.close(co)
-			assert(not cok and tostring(cerr):find("boom", 1, true))
-			_G._kept_err_co = co
-		`)
-		s.CollectFull()
-		if delta := s.MemoryUsage() - baseline; delta > 64*1024 {
-			t.Fatalf("errored+closed coroutine retained oversized stack/frames: delta=%d bytes", delta)
-		}
-	})
+	s.CollectFull()
+	s.SetMemoryLimit(s.MemoryUsage() + 1024*1024)
+	runMemLimitLua(t, s, "dead_coro_close_memlimit", `
+		local kept = {}
+		for i = 1, 15 do
+			local co = coroutine.create(_G._deep)
+			local ok, v = coroutine.resume(co, 1500, "yield")
+			assert(ok and v == 6 and coroutine.close(co) == true)
+			kept[i] = co
+		end
+		assert(#string.rep("a", 512 * 1024) == 512 * 1024)
+	`)
 }
 
 // TestEmergencyRootPinNoRefTable verifies emergency-GC root pinning invariants:
@@ -492,7 +357,7 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 	tbl, valTbl := newTagged(1), newTagged(4242)
 	keyLS, _ := s.Intern(strings.Repeat("k", 96))
 	armPressure(32)
-	if err := s.checkMemWithRoots(512, TableValue(tbl), StringValue(keyLS), TableValue(valTbl)); err != nil {
+	if err := s.checkMemWithRoots(512, []Value{TableValue(tbl), StringValue(keyLS), TableValue(valTbl)}); err != nil {
 		t.Fatalf("first-trigger checkMemWithRoots retry failed: %v", err)
 	}
 	if s.pinnedRefs != nil || len(s.tempRoots) != 0 || cap(s.tempRoots) != len(s.tempRootsBuf) {
@@ -564,4 +429,92 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 		t.Fatalf("NewNative(dynamic) under 1B limit = (%v, %v), want (nil, memerr)", got, err)
 	}
 	s.SetMemoryLimit(0)
+}
+
+// TestStateAllocLedgerLongStringsAndStats verifies PR 06 State-level ledger accounting:
+// exact-fit vs 1B-short rollback, free-credit, and 4-category MemoryStats
+// across slab/large long strings (including largeSpans growth) and table array Realloc.
+func TestStateAllocLedgerLongStringsAndStats(t *testing.T) {
+	s := NewState()
+	defer s.Close()
+	s.CollectFull()
+
+	checkStats := func(label string) {
+		t.Helper()
+		st := s.MemoryStats()
+		if s.MemoryUsage() != st.Used() || st.Reserved != 0 ||
+			st.Metadata != s.arena.MetadataBytes()+s.intern.bucketBytes() ||
+			st.Live != s.arena.AllocBytes()+s.extraMemBytes {
+			t.Fatalf("%s: stats mismatch: usage=%d stats=%+v", label, s.MemoryUsage(), st)
+		}
+	}
+
+	var pins []int
+	lengths := []int{4000, arena.MaxSmallSize + 1, arena.MaxSmallSize + 2, arena.MaxSmallSize + 3, arena.MaxSmallSize + 4}
+	sawLargeMeta := false
+	for i, n := range lengths {
+		str := strings.Repeat("L", n)
+		base, baseMeta := s.MemoryUsage(), s.MemoryStats().Metadata
+		liveD, metaD, ok := s.arena.AllocCost(luaStringHeaderSize + n)
+		if !ok {
+			t.Fatalf("case %d AllocCost failed", i)
+		}
+		if i > 0 && metaD > 0 {
+			sawLargeMeta = true
+		}
+		s.SetMemoryLimit(base + liveD + metaD - 1)
+		if ls, err := s.Intern(str); !isMemError(err) || ls != nil || s.MemoryUsage() != base || s.MemoryStats().Metadata != baseMeta {
+			t.Fatalf("case %d 1B-short failed rollback: ls=%v err=%v used=%d", i, ls, err, s.MemoryUsage())
+		}
+		s.SetMemoryLimit(base + liveD + metaD)
+		ls, err := s.Intern(str)
+		if err != nil || s.MemoryUsage() != base+liveD+metaD {
+			t.Fatalf("case %d exact-fit mismatch: err=%v used=%d", i, err, s.MemoryUsage())
+		}
+		pins = append(pins, s.Ref(StringValue(ls)))
+		checkStats("longstr")
+	}
+	if !sawLargeMeta {
+		t.Fatal("expected largeSpans index growth metadata delta")
+	}
+	s.SetMemoryLimit(0)
+	liveBefore, metaBefore := s.MemoryStats().Live, s.MemoryStats().Metadata
+	for _, p := range pins {
+		s.Unref(p)
+	}
+	s.CollectFull()
+	if s.MemoryStats().Live >= liveBefore || s.MemoryStats().Metadata >= metaBefore {
+		t.Fatalf("free-credit missing: live %d->%d meta %d->%d", liveBefore, s.MemoryStats().Live, metaBefore, s.MemoryStats().Metadata)
+	}
+	checkStats("after-free")
+
+	tbl, err := s.NewTable(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tblPin := s.Ref(TableValue(tbl))
+	defer s.Unref(tblPin)
+	for i := int64(1); i <= 8; i++ {
+		tbl.RawSetInt(s, i, IntValue(i*10))
+	}
+	oldRef, elemSize := tbl.arrRef, 8
+	if !OptimizeEnabled {
+		elemSize = 16
+	}
+	base := s.MemoryUsage()
+	liveD, metaD, ok := s.arena.ReallocCost(oldRef, 16*elemSize)
+	if !ok {
+		t.Fatal("ReallocCost table growth failed")
+	}
+	s.SetMemoryLimit(base + liveD + metaD - 1)
+	tbl.RawSetInt(s, 9, IntValue(90))
+	if err := s.ConsumeMemErr(); !isMemError(err) || tbl.arrRef != oldRef || tbl.arrLen != 8 || s.MemoryUsage() != base {
+		t.Fatalf("1B-short table Realloc corrupted state: err=%v ref=%v used=%d", err, tbl.arrRef, s.MemoryUsage())
+	}
+	s.SetMemoryLimit(base + liveD + metaD)
+	tbl.RawSetInt(s, 9, IntValue(90))
+	if err := s.ConsumeMemErr(); err != nil || tbl.RawGetInt(s, 9).Int() != 90 || s.MemoryUsage() != base+liveD+metaD {
+		t.Fatalf("exact-fit table Realloc failed: err=%v v9=%v used=%d", err, tbl.RawGetInt(s, 9), s.MemoryUsage())
+	}
+	checkStats("final")
 }
