@@ -5127,7 +5127,7 @@ func TestCodexReviewRound29VMRegressions(t *testing.T) {
 
 func TestCodexReviewRound30VMRegressions(t *testing.T) {
 	t.Run("gmatch_state_comes_from_live_upvalue", func(t *testing.T) {
-		s := NewState()
+		s := NewStateNoEnv()
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 		cl, err := s.LoadChunk([]byte(`

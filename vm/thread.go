@@ -146,15 +146,14 @@ type callFrame struct {
 // Thread is a zero-pointer (noscan, ptrdata == 0) Lua 5.5 coroutine / execution thread
 // stored in State.arena (ZERO Go goroutines, ZERO Go GC pointer scanning!).
 type Thread struct {
-	hdr            arena.WorkHeader // 12B: Kind=gcKindThread
-	self           arena.ObjRef     // 4B: own ObjRef inside State.arena
-	stackRef       arena.ObjRef     // 4B: raw Arena []Value
-	framesRef      arena.ObjRef     // 4B: raw Arena []callFrame
-	openUpval      arena.ObjRef     // 4B: intrusive head of open upvalues (descending stackIdx, lstate.h:openupval)
-	tbcRef         arena.ObjRef     // 4B: raw Arena []int32 (ascending stackIdx)
-	yieldValsRef   arena.ObjRef     // 4B: raw Arena []Value
-	syncCloseRef   arena.ObjRef     // 4B: raw Arena []Value
-	uncaughtErrRef arena.GoHandle   // 8B: GoRefs handle for replacement error escaping protected call
+	hdr          arena.WorkHeader // 12B: Kind=gcKindThread
+	self         arena.ObjRef     // 4B: own ObjRef inside State.arena
+	stackRef     arena.ObjRef     // 4B: raw Arena []Value
+	framesRef    arena.ObjRef     // 4B: raw Arena []callFrame
+	openUpval    arena.ObjRef     // 4B: intrusive head of open upvalues (descending stackIdx, lstate.h:openupval)
+	tbcRef       arena.ObjRef     // 4B: raw Arena []int32 (ascending stackIdx)
+	yieldValsRef arena.ObjRef     // 4B: raw Arena []Value
+	syncCloseRef arena.ObjRef     // 4B: raw Arena []Value
 
 	stackLen     int
 	top          int
@@ -371,21 +370,22 @@ func (th *Thread) popSyncCloseErr(s *State, idx int) {
 }
 
 func (th *Thread) uncaughtErr(s *State) error {
-	if th.uncaughtErrRef == arena.NullGoHandle {
-		return nil
+	if s.uncaughtErrThread == th.self {
+		return s.uncaughtErr
 	}
-	err, _ := s.goRefs.GetAs[error](th.uncaughtErrRef)
-	return err
+	return nil
 }
 
 func (th *Thread) setUncaughtErr(s *State, err error) {
-	if th.uncaughtErrRef != arena.NullGoHandle {
-		s.goRefs.Free(th.uncaughtErrRef)
-		th.uncaughtErrRef = arena.NullGoHandle
+	if err == nil {
+		if s.uncaughtErrThread == th.self {
+			s.uncaughtErr = nil
+			s.uncaughtErrThread = arena.NullRef
+		}
+		return
 	}
-	if err != nil {
-		th.uncaughtErrRef = s.goRefs.Alloc(err)
-	}
+	s.uncaughtErr = err
+	s.uncaughtErrThread = th.self
 }
 
 func (th *Thread) caller(s *State) *Thread {

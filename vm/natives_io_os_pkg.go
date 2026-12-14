@@ -953,16 +953,23 @@ func (s *State) initIOLib() *Table {
 }
 
 func (s *State) allocFileUDInTx(tx *arena.ReserveTx, lf *luaFile) (Value, error) {
+	h, herr := s.goRefs.AllocInTx(tx, lf)
+	if herr != nil {
+		return NilValue(), s.memError()
+	}
 	ref, err := s.collector.AllocInTx(tx, int(unsafe.Sizeof(Userdata{})), gcKindUserdata)
 	if err != nil {
+		s.goRefs.Free(h)
 		return NilValue(), s.memError()
 	}
 	u := arena.AsSmall[Userdata](s.arena, ref)
 	u.self = ref
 	u.metaRef = s.fileMetaRef
-	u.dataRef = s.goRefs.Alloc(lf)
+	u.dataRef = h
 	if !lf.isStd {
 		if err := s.addExtraMemInTx(tx, lf.memBytes(), true); err != nil {
+			u.dataRef = arena.NullGoHandle
+			s.goRefs.Free(h)
 			return NilValue(), err
 		}
 		fi := &fileInner{f: lf.f, w: lf.w, cmd: lf.cmd, removePath: lf.removePath}
@@ -1008,7 +1015,7 @@ func (s *State) newFileUD(lf *luaFile) (Value, error) {
 			extra = lf.memBytes()
 		}
 		var err error
-		tx, err = s.beginReplaceTxWithRoots(sizes[:], nil, extra, 0, NilValue(), NilValue(), NilValue())
+		tx, err = s.beginReplaceTx(sizes[:], nil, extra, 0, 1, NilValue(), NilValue(), NilValue(), nil)
 		if err != nil {
 			closeFailed()
 			return NilValue(), err

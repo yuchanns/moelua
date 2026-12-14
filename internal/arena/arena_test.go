@@ -706,7 +706,10 @@ func TestGoRefsGenerationalSafetyAndGCReclamation(t *testing.T) {
 	p1 := &payload{id: 101}
 	wp1 := weak.Make(p1)
 
-	h1 := g.Alloc(p1)
+	h1, err := g.Alloc(p1)
+	if err != nil {
+		t.Fatalf("Alloc(p1): %v", err)
+	}
 	p1 = nil // only GoRefs keeps payload alive now
 	if h1.IsNull() || g.LiveCount() != 1 {
 		t.Fatalf("unexpected handle %v live=%d", h1, g.LiveCount())
@@ -739,7 +742,10 @@ func TestGoRefsGenerationalSafetyAndGCReclamation(t *testing.T) {
 	}
 
 	// Allocate into the recycled slot: new handle must have a different generation so h1 stays invalid!
-	h2 := g.Alloc("reused")
+	h2, err := g.Alloc("reused")
+	if err != nil {
+		t.Fatalf("Alloc(reused): %v", err)
+	}
 	if h2 == h1 {
 		t.Fatalf("ABA violation: reused handle %v equals freed handle %v", h2, h1)
 	}
@@ -765,7 +771,10 @@ func TestGoRefsGenerationalSafetyAndGCReclamation(t *testing.T) {
 	}
 
 	// Nil interface payload is valid and distinguishable from freed handle.
-	hNil := g.Alloc(nil)
+	hNil, err := g.Alloc(nil)
+	if err != nil {
+		t.Fatalf("Alloc(nil): %v", err)
+	}
 	if v, ok := g.Get(hNil); !ok || v != nil {
 		t.Fatalf("Get(hNil) = (%v, %v), want (nil, true)", v, ok)
 	}
@@ -779,7 +788,10 @@ func TestGoRefsGenerationalSafetyAndGCReclamation(t *testing.T) {
 	// ClearAll releases all handles and invalidates them.
 	p2 := &payload{id: 202}
 	wp2 := weak.Make(p2)
-	h3 := g.Alloc(p2)
+	h3, err := g.Alloc(p2)
+	if err != nil {
+		t.Fatalf("Alloc(p2): %v", err)
+	}
 	p2 = nil
 	g.ClearAll()
 	if g.LiveCount() != 0 {
@@ -1129,5 +1141,76 @@ func TestLedgerReallocReplaceAndEmergencyGC(t *testing.T) {
 	a.Free(ref)
 	if st := l.Stats(); st.Live != a.AllocBytes() || st.Metadata != a.MetadataBytes() || st.Reserved != 0 || l.Used() != st.Used() {
 		t.Fatalf("post-free invariants mismatch: %+v", st)
+	}
+}
+
+func TestArenaIndexShrinkAndPreservation(t *testing.T) {
+	a := arena.New()
+	defer a.Close()
+	var l arena.Ledger
+	l.Init(a.AllocBytes(), a.MetadataBytes(), 0)
+	a.BindLedger(&l)
+
+	allocN := func(n, sz int, base byte) []arena.ObjRef {
+		refs := make([]arena.ObjRef, n)
+		for i := range refs {
+			ref, err := a.AllocZeroed(sz)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.Bytes(ref, 8)[0] = base + byte(i)
+			refs[i] = ref
+		}
+		return refs
+	}
+	slabs := allocN(36, arena.MaxSmallSize, 1)
+	larges := allocN(20, arena.MaxSmallSize+64, 100)
+	peakPageCap, peakLargeCap := cap(a.PagePtrs()), cap(a.LargeSpans())
+	if peakPageCap <= 8 || peakLargeCap <= 4 || l.Stats().Metadata != a.MetadataBytes() {
+		t.Fatalf("expected index growth: pages=%d large=%d meta=%d ledger=%d", peakPageCap, peakLargeCap, a.MetadataBytes(), l.Stats().Metadata)
+	}
+
+	// Keep low/high anchors with freed middle holes to exercise freePage and freeLarge rebuild.
+	keepSlab0, keepSlab3, keepLarge0, keepLarge2 := slabs[0], slabs[3], larges[0], larges[2]
+	a.Free(slabs[1])
+	a.Free(slabs[2])
+	for _, ref := range slabs[4:] {
+		a.Free(ref)
+	}
+	a.Free(larges[1])
+	for _, ref := range larges[3:] {
+		a.Free(ref)
+	}
+
+	usedBefore, metaBefore := l.Used(), a.MetadataBytes()
+	l.SetLimit(usedBefore)
+	if a.ShrinkIndex() || a.ShrinkIndex() || a.MetadataBytes() != metaBefore || l.Used() != usedBefore {
+		t.Fatalf("arm/0-headroom ShrinkIndex mutated state: meta %d->%d used %d->%d", metaBefore, a.MetadataBytes(), usedBefore, l.Used())
+	}
+	l.SetLimit(usedBefore + 4096)
+	if !a.ShrinkIndex() || cap(a.PagePtrs()) >= peakPageCap || cap(a.LargeSpans()) >= peakLargeCap ||
+		a.MetadataBytes() >= metaBefore || l.Stats().Metadata != a.MetadataBytes() || l.Used() != a.AllocBytes()+a.MetadataBytes() {
+		t.Fatalf("post-shrink mismatch: pages %d->%d large %d->%d meta %d->%d ledger=%+v",
+			peakPageCap, cap(a.PagePtrs()), peakLargeCap, cap(a.LargeSpans()), metaBefore, a.MetadataBytes(), l.Stats())
+	}
+	if !a.IsLive(keepSlab0) || a.Bytes(keepSlab0, 8)[0] != 1 || !a.IsLive(keepSlab3) || a.Bytes(keepSlab3, 8)[0] != 4 ||
+		!a.IsLive(keepLarge0) || a.Bytes(keepLarge0, 8)[0] != 100 || !a.IsLive(keepLarge2) || a.Bytes(keepLarge2, 8)[0] != 102 ||
+		a.IsLive(slabs[len(slabs)-1]) || a.IsLive(larges[len(larges)-1]) {
+		t.Fatal("live/dead ObjRef invariants violated after ShrinkIndex")
+	}
+
+	l.SetLimit(0)
+	if reused, err := a.AllocZeroed(arena.MaxSmallSize + 64); err != nil || reused != larges[1] {
+		t.Fatalf("freeLarge hole reuse = (%v, %v), want %v", reused, err, larges[1])
+	} else {
+		a.Free(reused)
+	}
+	if reused, err := a.AllocZeroed(arena.MaxSmallSize); err != nil || reused != slabs[1] {
+		t.Fatalf("freePage hole reuse = (%v, %v), want %v", reused, err, slabs[1])
+	}
+	a.Free(keepLarge2)
+	a.CompactSnapshot()
+	if len(a.LargeSpans()) != 2 || l.Stats().Metadata != a.MetadataBytes() {
+		t.Fatalf("CompactSnapshot largeSpans len=%d meta=%d ledger=%d", len(a.LargeSpans()), a.MetadataBytes(), l.Stats().Metadata)
 	}
 }

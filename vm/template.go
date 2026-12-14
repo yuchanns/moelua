@@ -180,6 +180,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		b.closeJIT()
 		b.collector.SetMode(arena.ModeIncremental)
 		b.CollectFull()
+		b.goRefs.Shrink()
 		b.compactOpenFiles()
 		if len(b.openFiles) > 0 {
 			b.Close()
@@ -195,8 +196,9 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		}
 	}
 
-	// Clear template GoRefs handles on std file Userdatas so each cloned State binds fresh
-	// os.Stdin/os.Stdout/os.Stderr handles without retaining template-owned *luaFile wrappers.
+	// Clear template GoRefs payloads on std file Userdatas (keeping their live slots)
+	// so each cloned State binds fresh os.Stdin/os.Stdout/os.Stderr wrappers without
+	// allocating new slots or retaining template-owned *luaFile instances.
 	clearStdFileRef := func(ref arena.ObjRef) arena.ObjRef {
 		if ref == arena.NullRef || !b.arena.IsLive(ref) || b.arena.Header(ref).Kind != gcKindUserdata {
 			return arena.NullRef
@@ -213,8 +215,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			_ = lf.flushWriter()
 			b.subExtraMem(int64(lf.w.Size()))
 		}
-		b.goRefs.Free(u.dataRef)
-		u.dataRef = arena.NullGoHandle
+		b.goRefs.Set(u.dataRef, nil)
 		return ref
 	}
 	stdinRef := clearStdFileRef(b.stdinRef)
@@ -286,6 +287,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 	}
 	b.arena.CompactSnapshot()
 	b.arena.UnbindLedger()
+	b.goRefs.UnbindLedger()
 	b.closeJIT()
 	b.SetHost(nil)
 
@@ -473,24 +475,30 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 	}
 	s.goRefs = goRefs
 
-	s.mem.Init(a.AllocBytes()+tmpl.extraMemBytes, a.MetadataBytes(), s.intern.bucketBytes())
+	s.mem.Init(a.AllocBytes()+tmpl.extraMemBytes, a.MetadataBytes()+goRefs.MetadataBytes(), s.intern.bucketBytes())
 	a.BindLedger(&s.mem)
+	goRefs.BindLedger(&s.mem)
 	s.mem.BindEmergencyGC(s)
 	s.initCollector()
 	s.collector.RestoreSnapshot(tmpl.gcSnap)
 	s.seedRNG(makeRandomSeed(s), 0)
 
-	// Bind fresh GoRefs handles for stdin, stdout, stderr when LibIO is present in tmpl,
-	// and preserve whichever default input/output streams setup configured (e.g. io.output(io.stderr)).
+	// Rebind fresh *luaFile wrappers into the pre-allocated std stream GoRefs slots
+	// when LibIO is present in tmpl, preserving setup's default input/output streams.
+	for _, std := range [3]struct {
+		ref arena.ObjRef
+		f   *os.File
+	}{
+		{tmpl.stdinRef, os.Stdin},
+		{tmpl.stdoutRef, os.Stdout},
+		{tmpl.stderrRef, os.Stderr},
+	} {
+		if std.ref != arena.NullRef {
+			goRefs.Set(arena.AsSmall[Userdata](a, std.ref).dataRef, &luaFile{f: std.f, isStd: true})
+		}
+	}
 	if tmpl.stdinRef != arena.NullRef {
-		arena.AsSmall[Userdata](a, tmpl.stdinRef).dataRef = goRefs.Alloc(&luaFile{f: os.Stdin, isStd: true})
 		s.stdinInput = userdataRefValue(tmpl.stdinRef)
-	}
-	if tmpl.stdoutRef != arena.NullRef {
-		arena.AsSmall[Userdata](a, tmpl.stdoutRef).dataRef = goRefs.Alloc(&luaFile{f: os.Stdout, isStd: true})
-	}
-	if tmpl.stderrRef != arena.NullRef {
-		arena.AsSmall[Userdata](a, tmpl.stderrRef).dataRef = goRefs.Alloc(&luaFile{f: os.Stderr, isStd: true})
 	}
 	s.defaultInput = tmpl.defaultInput
 	s.defaultOutput = tmpl.defaultOutput

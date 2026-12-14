@@ -319,44 +319,49 @@ type State struct {
 	// Optional native JIT state (nil unless opted in via SetJITEnabled / WithJIT).
 	jit *jitState
 
+	// Transient replacement error escaping a protected call on uncaughtErrThread
+	// (consumed synchronously by the unwinding caller without allocating a GoRefs slot).
+	uncaughtErr error
+
 	// --- Scalar / noscan tail (no Go pointers beyond this point) ---
-	stdinInput       Value
-	defaultInput     Value
-	defaultOutput    Value
-	protoEpoch       uint64
-	lastUpvalTokenID uint64
-	extraMemBytes    int64
-	memLimit         int64
-	gcSavedTop       int
-	nextRefID        int
-	nCcalls          int
-	fsSearchers      int
-	rng              [4]uint64 // Lua 5.5 xoshiro256** PRNG state
-
-	tempRootsBuf   [8]arena.ObjRef
-	typeMetaRefs   [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
-	mainThreadRef  arena.ObjRef
-	curRef         arena.ObjRef // currently executing Thread (mainThread or resumed coroutine)
-	registryRef    arena.ObjRef
-	twups          arena.ObjRef // intrusive head of threads with open upvalues (lstate.h:global_State.twups)
-	pinnedShapeRef arena.ObjRef
-	stringMetaRef  arena.ObjRef
-	fileMetaRef    arena.ObjRef
-	pkgRef         arena.ObjRef
-	stdinRef       arena.ObjRef
-	stdoutRef      arena.ObjRef
-	stderrRef      arena.ObjRef
-	openedLibs     LibMask
-	childExecDepth atomic.Int32 // >0 while os.execute child process is running (ignores CLI SIGINT)
-
+	// Hot per-write/call/GC scalar fields kept adjacent in one 64-byte cache line.
+	memLimit           int64
+	nCcalls            int
+	curRef             arena.ObjRef // currently executing Thread (mainThread or resumed coroutine)
+	mainThreadRef      arena.ObjRef
+	registryRef        arena.ObjRef
+	twups              arena.ObjRef // intrusive head of threads with open upvalues (lstate.h:global_State.twups)
+	uncaughtErrThread  arena.ObjRef
+	memExceeded        bool
+	closeSelfPending   bool // coroutine.close on the running thread can unwind through a callback
 	hasDeadHashKeys    bool
 	preserveFramesInGC bool
 	lastResumeErrIsMem bool
 	warnOn             bool
 	pkgAllowOS         bool
-	memExceeded        bool
-	closeSelfPending   bool // coroutine.close on the running thread can unwind through a callback
 	applyEnvInSetup    bool
+	openedLibs         LibMask
+	extraMemBytes      int64
+
+	tempRootsBuf     [8]arena.ObjRef
+	typeMetaRefs     [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
+	pinnedShapeRef   arena.ObjRef
+	stringMetaRef    arena.ObjRef
+	fileMetaRef      arena.ObjRef
+	pkgRef           arena.ObjRef
+	stdinRef         arena.ObjRef
+	stdoutRef        arena.ObjRef
+	stderrRef        arena.ObjRef
+	protoEpoch       uint64
+	stdinInput       Value
+	defaultInput     Value
+	defaultOutput    Value
+	lastUpvalTokenID uint64
+	gcSavedTop       int
+	nextRefID        int
+	fsSearchers      int
+	rng              [4]uint64    // Lua 5.5 xoshiro256** PRNG state
+	childExecDepth   atomic.Int32 // >0 while os.execute child process is running (ignores CLI SIGINT)
 }
 
 func defaultCompileFunc(name, src string) (*bytecode.Proto, error) {
@@ -587,9 +592,10 @@ func (s *State) IsLive(v Value) bool {
 // used once to construct a reusable Template snapshot.
 func newBootstrapStateWithLibs(mask LibMask) *State {
 	a := arena.New()
+	goRefs := arena.NewGoRefs()
 	s := &State{
 		arena:            a,
-		goRefs:           arena.NewGoRefs(),
+		goRefs:           goRefs,
 		intern:           newBootstrapStringInterner(),
 		nextRefID:        1,
 		out:              os.Stdout,
@@ -600,10 +606,11 @@ func newBootstrapStateWithLibs(mask LibMask) *State {
 	}
 	s.mem.Init(
 		a.AllocBytes()+s.intern.bootArena.AllocBytes(),
-		a.MetadataBytes()+s.intern.bootArena.MetadataBytes(),
+		a.MetadataBytes()+goRefs.MetadataBytes()+s.intern.bootArena.MetadataBytes(),
 		s.intern.bucketBytes(),
 	)
 	a.BindLedger(&s.mem)
+	goRefs.BindLedger(&s.mem)
 	s.intern.bootArena.BindLedger(&s.mem)
 	s.mem.BindEmergencyGC(s)
 	s.initCollector()
@@ -788,17 +795,26 @@ func (s *State) UserdataData[T any](u *Userdata) (T, bool) {
 }
 
 // SetUserdataData updates the Go host payload stored on userdata u via State.goRefs.
-func (s *State) SetUserdataData(u *Userdata, data any) {
+func (s *State) SetUserdataData(u *Userdata, data any) error {
 	if u == nil || s.goRefs == nil {
-		return
+		return nil
 	}
-	if u.dataRef != arena.NullGoHandle {
-		s.goRefs.Free(u.dataRef)
-		u.dataRef = arena.NullGoHandle
+	if data == nil {
+		if u.dataRef != arena.NullGoHandle {
+			s.goRefs.Free(u.dataRef)
+			u.dataRef = arena.NullGoHandle
+		}
+		return nil
 	}
-	if data != nil {
-		u.dataRef = s.goRefs.Alloc(data)
+	if u.dataRef != arena.NullGoHandle && s.goRefs.Set(u.dataRef, data) {
+		return nil
 	}
+	h, err := s.allocGoRefWithRoot(data, UserdataValue(u))
+	if err != nil {
+		return err
+	}
+	u.dataRef = h
+	return nil
 }
 
 // UserdataMeta returns the metatable Table of userdata u, or nil.
@@ -891,7 +907,7 @@ func (s *State) allocArenaNative(nf *NativeFunc) (Value, error) {
 	if len(nf.upvals) > 0 {
 		sizes = append(sizes, len(nf.upvals)*int(unsafe.Sizeof(Value{})))
 	}
-	tx, err := s.beginReplaceTxWithRootSlice(sizes, nil, 0, 0, NilValue(), NilValue(), nf.upvals)
+	tx, err := s.beginReplaceTx(sizes, nil, 0, 0, 1, NilValue(), NilValue(), NilValue(), nf.upvals)
 	if err != nil {
 		return NilValue(), err
 	}
@@ -900,12 +916,17 @@ func (s *State) allocArenaNative(nf *NativeFunc) (Value, error) {
 }
 
 func (s *State) allocArenaNativeInTx(tx *arena.ReserveTx, nf *NativeFunc) (Value, error) {
+	h, herr := s.goRefs.AllocInTx(tx, nf)
+	if herr != nil {
+		return NilValue(), s.memError()
+	}
 	ref, err := s.collector.AllocInTx(tx, int(unsafe.Sizeof(ArenaNative{})), gcKindNative)
 	if err != nil {
+		s.goRefs.Free(h)
 		return NilValue(), s.memError()
 	}
 	an := arena.AsSmall[ArenaNative](s.arena, ref)
-	an.goRef = s.goRefs.Alloc(nf)
+	an.goRef = h
 	an.numUpvals = nf.NumUpvals
 	if nf.Collectable {
 		an.hdr.Flags |= natFlagCollectable
@@ -2285,13 +2306,25 @@ func (s *State) NewUserdata(data any, nUValues int) (Value, error) {
 	if uint64(nUValues) > math.MaxUint32 || nUValues > arena.MaxAllocSize/int(unsafe.Sizeof(Value{})) {
 		return NilValue(), s.memError()
 	}
+	if s.memLimit > 0 && (nUValues > 0 || (data != nil && !s.goRefs.CanAllocFast())) {
+		return s.newUserdataLimited(data, nUValues)
+	}
+	return s.newUserdataInTx(nil, data, nUValues)
+}
+
+//go:noinline
+func (s *State) newUserdataLimited(data any, nUValues int) (Value, error) {
 	var sizesBuf [2]int
 	sizes := sizesBuf[:1]
 	sizes[0] = int(unsafe.Sizeof(Userdata{}))
 	if nUValues > 0 {
 		sizes = append(sizes, nUValues*int(unsafe.Sizeof(Value{})))
 	}
-	tx, err := s.beginReplaceTxWithRoots(sizes, nil, 0, 0, NilValue(), NilValue(), NilValue())
+	goRefsCount := 0
+	if data != nil {
+		goRefsCount = 1
+	}
+	tx, err := s.beginReplaceTx(sizes, nil, 0, 0, goRefsCount, NilValue(), NilValue(), NilValue(), nil)
 	if err != nil {
 		return NilValue(), err
 	}
@@ -2300,17 +2333,37 @@ func (s *State) NewUserdata(data any, nUValues int) (Value, error) {
 }
 
 func (s *State) newUserdataInTx(tx *arena.ReserveTx, data any, nUValues int) (Value, error) {
-	ref, err := s.collector.AllocInTx(tx, int(unsafe.Sizeof(Userdata{})), gcKindUserdata)
+	var (
+		ref arena.ObjRef
+		err error
+	)
+	if tx != nil {
+		ref, err = s.collector.AllocInTx(tx, int(unsafe.Sizeof(Userdata{})), gcKindUserdata)
+	} else {
+		ref, err = s.collector.Alloc(int(unsafe.Sizeof(Userdata{})), gcKindUserdata)
+	}
 	if err != nil {
 		return NilValue(), s.memError()
 	}
 	u := arena.AsSmall[Userdata](s.arena, ref)
 	u.self = ref
 	if data != nil {
-		u.dataRef = s.goRefs.Alloc(data)
+		h, herr := s.goRefs.AllocInTx(tx, data)
+		if herr != nil {
+			return NilValue(), s.memError()
+		}
+		u.dataRef = h
 	}
 	if nUValues > 0 {
-		uref, uerr := s.arena.AllocInTx(tx, nUValues*int(unsafe.Sizeof(Value{})), false)
+		var (
+			uref arena.ObjRef
+			uerr error
+		)
+		if tx != nil {
+			uref, uerr = s.arena.AllocInTx(tx, nUValues*int(unsafe.Sizeof(Value{})), false)
+		} else {
+			uref, uerr = s.arena.Alloc(nUValues * int(unsafe.Sizeof(Value{})))
+		}
 		if uerr != nil {
 			return NilValue(), s.memError()
 		}

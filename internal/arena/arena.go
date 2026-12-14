@@ -3,6 +3,7 @@ package arena
 import (
 	"errors"
 	"math"
+	"math/bits"
 	"unsafe"
 )
 
@@ -176,6 +177,107 @@ func nextIndexCap(cur, initCap, maxCap int) int {
 	return cur * 2
 }
 
+type shrinkState uint8
+
+const (
+	shrinkInactive   shrinkState = 0 // cap <= initCap or live/active+1 > cap/4
+	shrinkWaitIndex  shrinkState = 1 // blocked by cached high anchor > cap/4 (wakes when anchor freed)
+	shrinkWaitBudget shrinkState = 2 // blocked by ledger budget for cached target capacity
+	shrinkEligible   shrinkState = 3 // low-usage, needs 1 idle confirmation cycle
+	shrinkArmed      shrinkState = 4 // idle confirmed, ready to scan/shrink
+)
+
+// shrinkHint caches the blocking index and budget target for an index table.
+// Its 1-byte shrinkState lives separately on Arena/GoRefs to keep struct padding flat.
+type shrinkHint struct {
+	block   uint32 // cached blocking index (kept across free-then-reuse as an O(1) candidate)
+	needCap uint32 // cached minimum target capacity while state == shrinkWaitBudget
+}
+
+type shrinkSpec struct {
+	initCap    int
+	curCap     int
+	minCap     int // minimum transient capacity (> 0 unless an empty table can drop to nil)
+	entryBytes int64
+	ledger     *Ledger
+}
+
+// shrinkIndexCap computes in O(1) the smallest power-of-two capacity >= initCap and >= 2*needLen.
+// Callers guarantee curCap > initCap and 1 <= needLen <= curCap/4, so the result is strictly < curCap.
+func shrinkIndexCap(needLen, initCap int) int {
+	return max(initCap, 1<<bits.Len(uint(2*needLen-1)))
+}
+
+// targetCap computes in O(1) the target capacity for sp when the highest live/retired
+// entry is at index high, returning:
+//   - (0, false) if high+1 > curCap/4 (blocked by high anchor)
+//   - (targetCap, false) if ledger cannot fit the transient target slice (blocked by budget)
+//   - (targetCap, true) if shrinking to targetCap is permitted
+func (sp shrinkSpec) targetCap(high int) (targetCap int, ok bool) {
+	needLen := high + 1
+	if needLen > sp.curCap/4 {
+		return 0, false
+	}
+	targetCap = shrinkIndexCap(needLen, sp.initCap)
+	if sp.ledger != nil && !sp.ledger.CanFit(int64(targetCap)*sp.entryBytes) {
+		return targetCap, false
+	}
+	return targetCap, true
+}
+
+// onFree updates state when entry idx is freed. When freeing the cached blocking
+// index, h.block is kept as an O(1) candidate hint while waking to shrinkArmed so
+// immediate same-index reuse re-blocks without a reverse scan.
+func (h *shrinkHint) onFree(state shrinkState, idx uint32, live, curCap, initCap int) shrinkState {
+	if state > shrinkWaitBudget {
+		return state
+	}
+	if state == shrinkInactive {
+		if curCap > initCap && live+1 <= curCap>>2 {
+			return shrinkEligible
+		}
+		return state
+	}
+	if idx == h.block {
+		h.needCap = 0
+		return shrinkArmed
+	}
+	return state
+}
+
+// recordBlock stores the blocking index and budget target returned by shrinkSpec.targetCap.
+func (h *shrinkHint) recordBlock(high, needCap int) shrinkState {
+	h.block = uint32(high)
+	if needCap == 0 {
+		h.needCap = 0
+		return shrinkWaitIndex
+	}
+	h.needCap = uint32(needCap)
+	return shrinkWaitBudget
+}
+
+// checkBlocked validates any cached blocking candidate in O(1) before entering a
+// minimum-budget wait or performing a full reverse scan. If the cached candidate is
+// no longer occupied, h.block is cleared before checking sp.minCap so a subsequent
+// budget wait never retains a stale blocker index.
+func (h *shrinkHint) checkBlocked(sp shrinkSpec, blockOccupied bool) (shrinkState, bool) {
+	if idx := int(h.block); idx > 0 {
+		if blockOccupied {
+			if needCap, ok := sp.targetCap(idx); !ok {
+				return h.recordBlock(idx, needCap), true
+			}
+		} else {
+			h.block = 0
+		}
+	}
+	if sp.minCap > 0 && sp.ledger != nil && !sp.ledger.CanFit(int64(sp.minCap)*sp.entryBytes) {
+		h.block = 0
+		h.needCap = uint32(sp.minCap)
+		return shrinkWaitBudget, true
+	}
+	return 0, false
+}
+
 // Arena is a per-State noscan []byte memory allocator designed to keep Lua VM heaps
 // invisible to Go's GC pointer scanner while returning empty pages and large spans to Go.
 //
@@ -201,13 +303,17 @@ type Arena struct {
 	limit             int64 // optional standalone hard byte limit (<= 0 disables limit; unused when ledger != nil)
 	liveObjects       int64 // exact count of live allocations
 
-	classAvail      [NumClasses]uint32 // head pid of pages with >= 1 free slot per class
-	freePage        uint32
-	freeLarge       uint32
-	sharedSlabPages int32 // number of active pages currently referencing the shared flat slab
-	activePages     int32 // number of non-nil slab pages
-	activeLarge     int32 // number of non-nil large spans
-	classOpened     [NumClasses]uint8
+	classAvail       [NumClasses]uint32 // head pid of pages with >= 1 free slot per class
+	freePage         uint32
+	freeLarge        uint32
+	sharedSlabPages  int32 // number of active pages currently referencing the shared flat slab
+	activePages      int32 // number of non-nil slab pages
+	activeLarge      int32 // number of non-nil large spans
+	classOpened      [NumClasses]uint8
+	pageShrinkState  shrinkState // shrinkInactive..shrinkArmed state machine for high-water page tables
+	largeShrinkState shrinkState // shrinkInactive..shrinkArmed state machine for high-water largeSpans
+	pageShrink       shrinkHint  // cached blocking pid & budget target for page tables
+	largeShrink      shrinkHint  // cached blocking idx & budget target for large spans
 }
 
 // New creates an empty noscan Arena with no memory limit (limit <= 0).
@@ -594,6 +700,8 @@ func (a *Arena) growPageTables() {
 	a.pages = newPages
 	a.pagePtrs = newPtrs
 	a.pageMeta = newMeta
+	a.pageShrink = shrinkHint{}
+	a.pageShrinkState = shrinkInactive
 }
 
 func (a *Arena) growLargeSpans() {
@@ -601,6 +709,8 @@ func (a *Arena) growLargeSpans() {
 	newSpans := make([]largeSpan, len(a.largeSpans), newCap)
 	copy(newSpans, a.largeSpans)
 	a.largeSpans = newSpans
+	a.largeShrink = shrinkHint{}
+	a.largeShrinkState = shrinkInactive
 }
 
 func (a *Arena) allocRaw(size int, zero bool) (ObjRef, int64, error) {
@@ -966,6 +1076,9 @@ func (a *Arena) allocLarge(alignedSize int) (ObjRef, error) {
 	a.allocBytes += int64(alignedSize)
 	a.liveObjects++
 	a.activeLarge++
+	if int(a.activeLarge) == cap(a.largeSpans)>>2 {
+		a.largeShrinkState = shrinkInactive
+	}
 	return makeLargeRef(idx), nil
 }
 
@@ -1045,6 +1158,9 @@ func (a *Arena) allocPage(cls uint8) (uint32, error) {
 		a.pageMeta = append(a.pageMeta, pm)
 	}
 	a.activePages++
+	if int(a.activePages) == cap(a.pages)>>2 {
+		a.pageShrinkState = shrinkInactive
+	}
 	a.backingSlabBytes += int64(len(buf))
 	a.bitmapBytes += int64(bitWords) * 8
 	a.linkAvail(pid)
@@ -1123,6 +1239,7 @@ func (a *Arena) freeRaw(ref ObjRef) (liveFreed, metaFreed int64) {
 		a.freeLarge = idx
 		a.liveObjects--
 		a.activeLarge--
+		a.largeShrinkState = a.largeShrink.onFree(a.largeShrinkState, idx, int(a.activeLarge), cap(a.largeSpans), initLargeSpanCap)
 		return liveFreed, 0
 	}
 	pid, wordOff := splitPageRef(ref)
@@ -1148,6 +1265,7 @@ func (a *Arena) freeRaw(ref ObjRef) (liveFreed, metaFreed int64) {
 	*meta = pageMeta{nextAvail: a.freePage}
 	a.freePage = pid
 	a.activePages--
+	a.pageShrinkState = a.pageShrink.onFree(a.pageShrinkState, pid, int(a.activePages), cap(a.pages), initPageIndexCap)
 	if shared {
 		a.sharedSlabPages--
 		if a.sharedSlabPages == 0 {
@@ -1291,14 +1409,14 @@ func (a *Arena) Ptr(ref ObjRef) unsafe.Pointer {
 
 // PagePtrs returns the backing slab page base pointer table for hot-loop caching.
 // Callers caching the returned slice header must reload it after any allocation that may
-// append a new slab page or after Close.
+// append a new slab page, after ShrinkIndex/CompactSnapshot, or after Close.
 func (a *Arena) PagePtrs() []unsafe.Pointer {
 	return a.pagePtrs
 }
 
 // LargeSpans returns the backing large-span table for hot-loop dereferencing.
 // Callers caching the returned slice header must reload it after any allocation that may
-// append a new large span or after Close.
+// append a new large span, after ShrinkIndex/CompactSnapshot, or after Close.
 func (a *Arena) LargeSpans() []largeSpan {
 	return a.largeSpans
 }
@@ -1391,6 +1509,192 @@ func (a *Arena) ReleaseSpare() {
 	a.sparePage = nil
 }
 
+// NeedsShrinkIndex reports in O(1) whether ShrinkIndex may currently advance idle
+// state or reclaim page/large-span index capacity.
+func (a *Arena) NeedsShrinkIndex() bool {
+	m := max(a.pageShrinkState, a.largeShrinkState)
+	if m <= shrinkWaitIndex {
+		return false
+	}
+	if m > shrinkWaitBudget {
+		return true
+	}
+	l := a.ledger
+	if l == nil || l.limit <= 0 {
+		return true
+	}
+	free := l.limit - l.used - l.reserved
+	return (a.pageShrinkState == shrinkWaitBudget && int64(a.pageShrink.needCap)*pageIndexEntryBytes <= free) ||
+		(a.largeShrinkState == shrinkWaitBudget && int64(a.largeShrink.needCap)*largeSpanEntryBytes <= free)
+}
+
+// ShrinkIndex reclaims high-water capacity from trailing inactive slab page index
+// entries (pages/pagePtrs/pageMeta) and large-span directory entries (largeSpans)
+// after a second consecutive low-usage cycle, rebuilding intrusive free-ID chains
+// over the retained prefix without renumbering any live ObjRef.
+//
+// Hot GC paths guard calls with NeedsShrinkIndex; calling ShrinkIndex directly remains
+// safe and always evaluates largeSpans before pages so reclaimed large-span metadata
+// headroom is immediately visible to page-table shrinking.
+//
+// When a Ledger memory limit is active and cannot accommodate the transient smaller
+// backing slice, shrinking is skipped without error and existing index slices remain
+// intact and usable. Call only in allowed non-emergency GC / idle phases.
+//
+//go:noinline
+func (a *Arena) ShrinkIndex() bool {
+	var shrunkLarge, shrunkPages bool
+	if a.largeShrinkState > shrinkWaitIndex &&
+		(a.largeShrinkState != shrinkWaitBudget || a.ledger == nil || a.ledger.CanFit(int64(a.largeShrink.needCap)*largeSpanEntryBytes)) {
+		shrunkLarge = a.shrinkLargeSpans()
+	}
+	if a.pageShrinkState > shrinkWaitIndex &&
+		(a.pageShrinkState != shrinkWaitBudget || a.ledger == nil || a.ledger.CanFit(int64(a.pageShrink.needCap)*pageIndexEntryBytes)) {
+		shrunkPages = a.shrinkPageTables()
+	}
+	return shrunkLarge || shrunkPages
+}
+
+func (a *Arena) activePageHighWater() int {
+	for pid := len(a.pages) - 1; pid >= 1; pid-- {
+		if a.pageMeta[pid].active && a.pages[pid] != nil {
+			return pid
+		}
+	}
+	return 0
+}
+
+func (a *Arena) activeLargeHighWater() int {
+	for idx := len(a.largeSpans) - 1; idx >= 1; idx-- {
+		if a.largeSpans[idx].base != nil {
+			return idx
+		}
+	}
+	return 0
+}
+
+func (a *Arena) reallocPageTables(newLen, targetCap int) {
+	newPages := make([][]byte, newLen, targetCap)
+	copy(newPages, a.pages[:newLen])
+	newPtrs := make([]unsafe.Pointer, newLen, targetCap)
+	copy(newPtrs, a.pagePtrs[:newLen])
+	newMeta := make([]pageMeta, newLen, targetCap)
+	copy(newMeta, a.pageMeta[:newLen])
+	var freePage uint32
+	for pid := newLen - 1; pid >= 1; pid-- {
+		if !newMeta[pid].active {
+			newMeta[pid] = pageMeta{nextAvail: freePage}
+			freePage = uint32(pid)
+		}
+	}
+	a.pages = newPages
+	a.pagePtrs = newPtrs
+	a.pageMeta = newMeta
+	a.freePage = freePage
+	a.pageShrink = shrinkHint{}
+	a.pageShrinkState = shrinkInactive
+}
+
+func (a *Arena) reallocLargeSpans(newLen, targetCap int) {
+	newSpans := make([]largeSpan, newLen, targetCap)
+	copy(newSpans, a.largeSpans[:newLen])
+	var freeLarge uint32
+	for idx := newLen - 1; idx >= 1; idx-- {
+		if newSpans[idx].base == nil {
+			newSpans[idx] = largeSpan{nextFree: freeLarge}
+			freeLarge = uint32(idx)
+		}
+	}
+	a.largeSpans = newSpans
+	a.freeLarge = freeLarge
+	a.largeShrink = shrinkHint{}
+	a.largeShrinkState = shrinkInactive
+}
+
+func (a *Arena) shrinkPageTables() bool {
+	curCap := cap(a.pages)
+	if curCap <= initPageIndexCap || len(a.pages) <= 1 || int(a.activePages)+1 > curCap/4 {
+		a.pageShrinkState = shrinkInactive
+		a.pageShrink = shrinkHint{}
+		return false
+	}
+	if a.pageShrinkState == shrinkEligible {
+		a.pageShrinkState = shrinkArmed
+		a.pageShrink = shrinkHint{}
+		return false
+	}
+	sp := shrinkSpec{
+		initCap:    initPageIndexCap,
+		curCap:     curCap,
+		minCap:     initPageIndexCap,
+		entryBytes: pageIndexEntryBytes,
+		ledger:     a.ledger,
+	}
+	idx := int(a.pageShrink.block)
+	occupied := idx > 0 && idx < len(a.pages) && a.pageMeta[idx].active && a.pages[idx] != nil
+	if state, blocked := a.pageShrink.checkBlocked(sp, occupied); blocked {
+		a.pageShrinkState = state
+		return false
+	}
+	high := 0
+	if a.activePages > 0 {
+		high = a.activePageHighWater()
+	}
+	targetCap, ok := sp.targetCap(high)
+	if !ok {
+		a.pageShrinkState = a.pageShrink.recordBlock(high, targetCap)
+		return false
+	}
+	oldMeta := a.MetadataBytes()
+	a.reallocPageTables(high+1, targetCap)
+	if a.ledger != nil {
+		a.ledger.applyDelta(0, a.MetadataBytes()-oldMeta, false)
+	}
+	return true
+}
+
+func (a *Arena) shrinkLargeSpans() bool {
+	curCap := cap(a.largeSpans)
+	if curCap <= initLargeSpanCap || len(a.largeSpans) <= 1 || int(a.activeLarge)+1 > curCap/4 {
+		a.largeShrinkState = shrinkInactive
+		a.largeShrink = shrinkHint{}
+		return false
+	}
+	if a.largeShrinkState == shrinkEligible {
+		a.largeShrinkState = shrinkArmed
+		a.largeShrink = shrinkHint{}
+		return false
+	}
+	sp := shrinkSpec{
+		initCap:    initLargeSpanCap,
+		curCap:     curCap,
+		minCap:     initLargeSpanCap,
+		entryBytes: largeSpanEntryBytes,
+		ledger:     a.ledger,
+	}
+	idx := int(a.largeShrink.block)
+	occupied := idx > 0 && idx < len(a.largeSpans) && a.largeSpans[idx].base != nil
+	if state, blocked := a.largeShrink.checkBlocked(sp, occupied); blocked {
+		a.largeShrinkState = state
+		return false
+	}
+	high := 0
+	if a.activeLarge > 0 {
+		high = a.activeLargeHighWater()
+	}
+	targetCap, ok := sp.targetCap(high)
+	if !ok {
+		a.largeShrinkState = a.largeShrink.recordBlock(high, targetCap)
+		return false
+	}
+	oldMeta := a.MetadataBytes()
+	a.reallocLargeSpans(high+1, targetCap)
+	if a.ledger != nil {
+		a.ledger.applyDelta(0, a.MetadataBytes()-oldMeta, false)
+	}
+	return true
+}
+
 // TrimIdle drops the cached empty spare page back to Go and recalibrates each size
 // class's progressive slab ramp to its currently active standalone pages. Invoked
 // at the end of an explicit full GC cycle so post-startup or idle VMs return spare
@@ -1428,6 +1732,10 @@ func (a *Arena) Close() {
 	a.freePage = 0
 	a.classAvail = [NumClasses]uint32{}
 	a.classOpened = [NumClasses]uint8{}
+	a.pageShrink = shrinkHint{}
+	a.largeShrink = shrinkHint{}
+	a.pageShrinkState = shrinkInactive
+	a.largeShrinkState = shrinkInactive
 	a.sparePage = nil
 	a.largeSpans = nil
 	a.freeLarge = 0
@@ -1451,11 +1759,28 @@ func (a *Arena) Close() {
 // Calling CompactSnapshot once on a frozen read-only template Arena minimizes both idle
 // per-State memory footprint and CloneSnapshot allocation count/latency.
 func (a *Arena) CompactSnapshot() {
+	beforeMeta := a.MetadataBytes()
 	a.ReleaseSpare()
 	a.classOpened = [NumClasses]uint8{}
-	if len(a.pages) <= 1 {
-		return
+	a.pageShrink = shrinkHint{}
+	a.largeShrink = shrinkHint{}
+	a.pageShrinkState = shrinkInactive
+	a.largeShrinkState = shrinkInactive
+
+	// Trim trailing inactive page and large-span index slots without renumbering live ObjRefs.
+	if len(a.pages) > 1 {
+		newLen := a.activePageHighWater() + 1
+		if newLen < len(a.pages) || cap(a.pages) > newLen {
+			a.reallocPageTables(newLen, newLen)
+		}
 	}
+	if len(a.largeSpans) > 1 {
+		newLen := a.activeLargeHighWater() + 1
+		if newLen < len(a.largeSpans) || cap(a.largeSpans) > newLen {
+			a.reallocLargeSpans(newLen, newLen)
+		}
+	}
+
 	var totalBytes int
 	var totalBitWords int
 	var packedPages int
@@ -1470,7 +1795,6 @@ func (a *Arena) CompactSnapshot() {
 		totalBitWords += (slots + 63) >> 6
 		packedPages++
 	}
-	beforeMeta := a.MetadataBytes()
 	if totalBytes == 0 {
 		a.backingSlabBytes = 0
 		a.sharedSlabBytes = 0
@@ -1565,6 +1889,12 @@ func (a *Arena) CloneSnapshot() *Arena {
 		liveObjects: a.liveObjects,
 		activePages: a.activePages,
 		activeLarge: a.activeLarge,
+	}
+	if cap(cp.pages) > initPageIndexCap && int(cp.activePages)+1 <= cap(cp.pages)>>2 {
+		cp.pageShrinkState = shrinkEligible
+	}
+	if cap(cp.largeSpans) > initLargeSpanCap && int(cp.activeLarge)+1 <= cap(cp.largeSpans)>>2 {
+		cp.largeShrinkState = shrinkEligible
 	}
 	copy(cp.pageMeta, a.pageMeta)
 

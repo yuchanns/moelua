@@ -1459,35 +1459,33 @@ func (th *Thread) Close() error {
 	return th.state.vm.CloseThread(th.raw)
 }
 
-// SetHostHook installs or clears a Go-level debug hook on the currently executing thread
-// (analogous to PUC-Rio lua_sethook). Passing fn == nil or mask == 0 (with count <= 0)
-// disables hooks on that thread.
-func (s *State) SetHostHook(fn HostHookFunc, mask HookMask, count int) {
-	if !s.ready() {
-		return
-	}
+func (s *State) setHostHook(th *vm.Thread, fn HostHookFunc, mask HookMask, count int) error {
 	var rawFn vm.HostHookFunc
 	if fn != nil {
 		rawFn = func(raw *vm.State, _ *vm.Thread, event vm.HookEvent, line int) error {
 			return fn(wrapVMState(raw), event, line)
 		}
 	}
-	_ = s.vm.SetHostHook(nil, rawFn, mask, count)
+	return s.vm.SetHostHook(th, rawFn, mask, count)
+}
+
+// SetHostHook installs or clears a Go-level debug hook on the currently executing thread
+// (analogous to PUC-Rio lua_sethook). Passing fn == nil or mask == 0 (with count <= 0)
+// disables hooks on that thread.
+func (s *State) SetHostHook(fn HostHookFunc, mask HookMask, count int) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.setHostHook(nil, fn, mask, count)
 }
 
 // SetHostHook installs or clears a Go-level debug hook on th (analogous to PUC-Rio lua_sethook).
 // Passing fn == nil or mask == 0 (with count <= 0) disables hooks on th.
-func (th *Thread) SetHostHook(fn HostHookFunc, mask HookMask, count int) {
+func (th *Thread) SetHostHook(fn HostHookFunc, mask HookMask, count int) error {
 	if !th.ready() {
-		return
+		return ErrStateClosed
 	}
-	var rawFn vm.HostHookFunc
-	if fn != nil {
-		rawFn = func(raw *vm.State, _ *vm.Thread, event vm.HookEvent, line int) error {
-			return fn(wrapVMState(raw), event, line)
-		}
-	}
-	_ = th.state.vm.SetHostHook(th.raw, rawFn, mask, count)
+	return th.state.setHostHook(th.raw, fn, mask, count)
 }
 
 // FormatValue formats any Lua Value owned by s as a Go string (matching tostring without metamethods).

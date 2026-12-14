@@ -715,7 +715,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 			int(unsafe.Sizeof(Value{})),
 		}
 		var err error
-		tx, err = s.beginReplaceTxWithRoots(sizes[:], nil, 0, 0, args[0], NilValue(), NilValue())
+		tx, err = s.beginReplaceTx(sizes[:], nil, 0, 0, 1, args[0], NilValue(), NilValue(), nil)
 		if err != nil {
 			return nil, err
 		}
