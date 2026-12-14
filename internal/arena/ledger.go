@@ -8,7 +8,7 @@ type MemoryStats struct {
 	// plus retained VM-owned external live storage).
 	Live int64
 	// Metadata is the byte total of VM/Arena internal bookkeeping structures
-	// (Arena page/span indices, live bitmaps, and string-interner bucket tables).
+	// (Arena page/span indices, live bitmaps, GoRefs handle slots, and string-interner bucket tables).
 	Metadata int64
 	// Reserved is the byte total currently reserved for in-flight or deferred allocations
 	// that have been budgeted against the limit but not yet materialized in Live/Metadata.
@@ -46,7 +46,7 @@ type Ledger struct {
 	emGC      EmergencyCollector
 
 	live      int64
-	arenaMeta int64 // internal Arena slab/span index & live-bitmap metadata
+	arenaMeta int64 // internal Arena slab/span index, live-bitmap & GoRefs metadata
 	vmMeta    int64 // Lua-visible VM metadata (string-interner bucket array)
 	reserved  int64
 	temporary int64

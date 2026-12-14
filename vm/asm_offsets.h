@@ -178,12 +178,12 @@
 
 // Thread layout
 #define TH_SELF       12
-#define TH_STACKLEN   48
-#define TH_TOP        56
-#define TH_HIGHSTACK  64
-#define TH_FRAMESCAP  72
-#define TH_NFRAME     80
-#define TH_HIGHFRAMES 88
+#define TH_STACKLEN   40
+#define TH_TOP        48
+#define TH_HIGHSTACK  56
+#define TH_FRAMESCAP  64
+#define TH_NFRAME     72
+#define TH_HIGHFRAMES 80
 
 // LuaString layout (sizeof == 40)
 #define STR_KIND        4

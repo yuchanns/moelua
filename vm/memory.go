@@ -281,14 +281,10 @@ func (s *State) allocGCWithRoots(size int, kind uint8, r1, r2, r3 Value) (arena.
 // multi-block allocation or block replacement. On the unlimited fast path (s.memLimit <= 0),
 // returns an inactive zero-cost ReserveTx immediately. Always pair with defer tx.Release(&s.mem).
 func (s *State) beginReplaceTxWithRoots(newSizes []int, oldRefs []arena.ObjRef, extraNeed, extraCredit int64, r1, r2, r3 Value) (arena.ReserveTx, error) {
-	return s.beginReplaceTx(newSizes, oldRefs, extraNeed, extraCredit, r1, r2, r3, nil)
+	return s.beginReplaceTx(newSizes, oldRefs, extraNeed, extraCredit, 0, r1, r2, r3, nil)
 }
 
-func (s *State) beginReplaceTxWithRootSlice(newSizes []int, oldRefs []arena.ObjRef, extraNeed, extraCredit int64, r1, r2 Value, extra []Value) (arena.ReserveTx, error) {
-	return s.beginReplaceTx(newSizes, oldRefs, extraNeed, extraCredit, r1, r2, NilValue(), extra)
-}
-
-func (s *State) beginReplaceTx(newSizes []int, oldRefs []arena.ObjRef, extraNeed, extraCredit int64, r1, r2, r3 Value, extra []Value) (arena.ReserveTx, error) {
+func (s *State) beginReplaceTx(newSizes []int, oldRefs []arena.ObjRef, extraNeed, extraCredit int64, goRefsCount int, r1, r2, r3 Value, extra []Value) (arena.ReserveTx, error) {
 	if s.memLimit <= 0 {
 		return arena.ReserveTx{}, nil
 	}
@@ -296,6 +292,13 @@ func (s *State) beginReplaceTx(newSizes []int, oldRefs []arena.ObjRef, extraNeed
 		allocLive, allocMeta, freeLive, freeMeta, ok := s.arena.ReplaceCost(newSizes, oldRefs)
 		if !ok {
 			return arena.ReserveTx{}, false, false
+		}
+		if goRefsCount > 0 && (goRefsCount > 1 || !s.goRefs.CanAllocFast()) {
+			goRefsMeta, gok := s.goRefs.AllocBatchCost(goRefsCount)
+			if !gok {
+				return arena.ReserveTx{}, false, false
+			}
+			allocMeta = safeAddInt64(allocMeta, goRefsMeta)
 		}
 		credit := safeAddInt64(safeAddInt64(freeLive, freeMeta), extraCredit)
 		totalNeed := safeAddInt64(safeAddInt64(allocLive, allocMeta), extraNeed)
@@ -335,6 +338,30 @@ func (s *State) beginReplaceTx(newSizes []int, oldRefs []arena.ObjRef, extraNeed
 		return arena.ReserveTx{}, s.memError()
 	}
 	return tx, nil
+}
+
+func (s *State) allocGoRefWithRoot(v any, root Value) (arena.GoHandle, error) {
+	if s.memLimit > 0 && !s.goRefs.CanAllocFast() {
+		metaDelta, ok := s.goRefs.AllocCost()
+		if !ok {
+			return arena.NullGoHandle, s.memError()
+		}
+		if metaDelta > 0 && !s.mem.CanFit(metaDelta) {
+			mark := s.PinTempMark()
+			s.PinTemp(root)
+			h, err := s.goRefs.Alloc(v)
+			s.UnpinTemp(mark)
+			if err != nil {
+				return arena.NullGoHandle, s.memError()
+			}
+			return h, nil
+		}
+	}
+	h, err := s.goRefs.Alloc(v)
+	if err != nil {
+		return arena.NullGoHandle, s.memError()
+	}
+	return h, nil
 }
 
 // rawSetStrVal interns key and stores val on t, pinning t and val across the

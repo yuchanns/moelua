@@ -253,7 +253,11 @@ func (vm *toyVM) newUD(goVal any) (arena.ObjRef, uint32) {
 	u := arena.As[toyUserdata](vm.a, ref)
 	u.id = vm.nextID
 	if goVal != nil {
-		u.goRef = vm.goRefs.Alloc(goVal)
+		h, herr := vm.goRefs.Alloc(goVal)
+		if herr != nil {
+			panic(herr)
+		}
+		u.goRef = h
 	}
 	return ref, vm.nextID
 }

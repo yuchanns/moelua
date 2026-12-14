@@ -223,7 +223,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 			3 * int(unsafe.Sizeof(Value{})),
 		}
 		var err error
-		tx, err = s.beginReplaceTxWithRoots(sizes[:], nil, 0, 0, strVal, patVal, NilValue())
+		tx, err = s.beginReplaceTx(sizes[:], nil, 0, 0, 2, strVal, patVal, NilValue(), nil)
 		if err != nil {
 			return nil, err
 		}

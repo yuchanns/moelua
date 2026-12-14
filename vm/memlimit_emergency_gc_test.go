@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/internal/arena"
@@ -443,7 +444,7 @@ func TestStateAllocLedgerLongStringsAndStats(t *testing.T) {
 		t.Helper()
 		st := s.MemoryStats()
 		if s.MemoryUsage() != st.Used() || st.Reserved != 0 ||
-			st.Metadata != s.arena.MetadataBytes()+s.intern.bucketBytes() ||
+			st.Metadata != s.arena.MetadataBytes()+s.goRefs.MetadataBytes()+s.intern.bucketBytes() ||
 			st.Live != s.arena.AllocBytes()+s.extraMemBytes {
 			t.Fatalf("%s: stats mismatch: usage=%d stats=%+v", label, s.MemoryUsage(), st)
 		}
@@ -517,4 +518,162 @@ func TestStateAllocLedgerLongStringsAndStats(t *testing.T) {
 		t.Fatalf("exact-fit table Realloc failed: err=%v v9=%v used=%d", err, tbl.RawGetInt(s, 9), s.MemoryUsage())
 	}
 	checkStats("final")
+}
+
+// TestPR07ArenaIndexAndGoRefsLifecycle verifies VM-specific PR 07 invariants:
+// joint ReserveTx budget for NewUserdata, emergency GC GoRef slot reuse, nil->non-nil
+// SetUserdataData OOM rollback, and shrink phase gates (emergency GC & __gc finalizers
+// vs normal CollectFull).
+func TestPR07ArenaIndexAndGoRefsLifecycle(t *testing.T) {
+	s := NewStateWithLibs(0, true)
+	defer s.Close()
+	s.CollectFull()
+
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var udPins []int
+	fillToGoRefBoundary := func() {
+		for {
+			if d, ok := s.goRefs.AllocCost(); ok && d > 0 {
+				return
+			}
+			v, err := s.NewUserdata("fill", 0)
+			must(err)
+			udPins = append(udPins, s.Ref(v))
+		}
+	}
+
+	// 1. Real SetUserdataData(nil->non-nil) OOM + joint ReserveTx NewUserdata 1B-short/exact-fit.
+	nilUD, err := s.NewUserdata(nil, 0)
+	must(err)
+	udPins = append(udPins, s.Ref(nilUD))
+	fillToGoRefBoundary()
+
+	goMetaD, ok := s.goRefs.AllocCost()
+	udLiveD, udMetaD, aok := s.arena.AllocCost(int(unsafe.Sizeof(Userdata{})))
+	if !ok || !aok || goMetaD <= 0 {
+		t.Fatalf("expected GoRefs growth cost: goMeta=%d/%v arena=%d/%d/%v", goMetaD, ok, udLiveD, udMetaD, aok)
+	}
+	base, baseGoMeta := s.MemoryUsage(), s.goRefs.MetadataBytes()
+	s.SetMemoryLimit(base + goMetaD - 1)
+	if err := s.SetUserdataData(s.asUserdata(nilUD), "oom"); !isMemError(err) ||
+		!s.asUserdata(nilUD).dataRef.IsNull() || s.goRefs.MetadataBytes() != baseGoMeta || s.MemoryUsage() != base {
+		t.Fatalf("SetUserdataData(nil->non-nil) 1B-short: err=%v ref=%v goMeta=%d used=%d", err, s.asUserdata(nilUD).dataRef, s.goRefs.MetadataBytes(), s.MemoryUsage())
+	}
+	s.SetMemoryLimit(base + udLiveD + udMetaD + goMetaD - 1)
+	if v, err := s.NewUserdata("oom", 0); !isMemError(err) || !v.IsNil() || s.goRefs.MetadataBytes() != baseGoMeta || s.MemoryUsage() != base {
+		t.Fatalf("1B-short NewUserdata: v=%v err=%v goMeta=%d used=%d", v, err, s.goRefs.MetadataBytes(), s.MemoryUsage())
+	}
+	s.SetMemoryLimit(base + udLiveD + udMetaD + goMetaD)
+	vExact, err := s.NewUserdata("exact", 0)
+	if err != nil || s.goRefs.MetadataBytes() != baseGoMeta+goMetaD || s.MemoryUsage() != base+udLiveD+udMetaD+goMetaD {
+		t.Fatalf("exact-fit NewUserdata: err=%v goMeta=%d used=%d", err, s.goRefs.MetadataBytes(), s.MemoryUsage())
+	}
+	udPins = append(udPins, s.Ref(vExact))
+
+	// Emergency GC must reclaim a dead userdata's GoRef slot without growing GoRefs.
+	s.SetMemoryLimit(0)
+	fillToGoRefBoundary()
+	goMetaBeforeReuse := s.goRefs.MetadataBytes()
+	s.Unref(udPins[len(udPins)-1])
+	udPins = udPins[:len(udPins)-1]
+	s.SetMemoryLimit(s.MemoryUsage() + udLiveD)
+	if v, err := s.NewUserdata("reused", 0); err != nil || s.goRefs.MetadataBytes() != goMetaBeforeReuse {
+		t.Fatalf("emergency GC slot reuse: err=%v goMeta %d->%d", err, goMetaBeforeReuse, s.goRefs.MetadataBytes())
+	} else {
+		udPins = append(udPins, s.Ref(v))
+	}
+	s.SetMemoryLimit(0)
+	for _, p := range udPins {
+		s.Unref(p)
+	}
+	s.CollectFull()
+
+	// 2. Phase gates: emergency GC must not shrink; idle-confirmed CollectFull shrinks & keeps anchors.
+	anchorStr, err := s.Intern(strings.Repeat("A", arena.MaxSmallSize+64))
+	must(err)
+	anchorUD, err := s.NewUserdata("anchor", 0)
+	must(err)
+	anchorStrRef, anchorUDRef := anchorStr.self, anchorUD.Ref()
+	anchorPin1, anchorPin2 := s.Ref(StringValue(anchorStr)), s.Ref(anchorUD)
+	defer s.Unref(anchorPin1)
+	defer s.Unref(anchorPin2)
+
+	var spikePins []int
+	for i := range 80 {
+		u, err := s.NewUserdata(i, 0)
+		must(err)
+		spikePins = append(spikePins, s.Ref(u))
+	}
+	for i := range 24 {
+		ls, err := s.Intern(strings.Repeat(string(rune('a'+i%26)), arena.MaxSmallSize+128+i))
+		must(err)
+		spikePins = append(spikePins, s.Ref(StringValue(ls)))
+	}
+	for _, p := range spikePins {
+		s.Unref(p)
+	}
+	peakGoMeta := s.goRefs.MetadataBytes()
+	peakPageCap, peakLargeCap := cap(s.arena.PagePtrs()), cap(s.arena.LargeSpans())
+
+	s.collectEmergency()
+	if cap(s.arena.PagePtrs()) != peakPageCap || cap(s.arena.LargeSpans()) != peakLargeCap || s.goRefs.MetadataBytes() != peakGoMeta {
+		t.Fatalf("emergency GC shrunk: pages %d->%d large %d->%d goMeta %d->%d",
+			peakPageCap, cap(s.arena.PagePtrs()), peakLargeCap, cap(s.arena.LargeSpans()), peakGoMeta, s.goRefs.MetadataBytes())
+	}
+	s.CollectFull() // arms 1-cycle idle
+	usageBeforeShrink := s.MemoryUsage()
+	s.CollectFull() // reclaims high-water capacity
+	if cap(s.arena.LargeSpans()) >= peakLargeCap || s.goRefs.MetadataBytes() >= peakGoMeta || s.MemoryUsage() >= usageBeforeShrink {
+		t.Fatalf("CollectFull did not shrink: large %d->%d goRefs %d->%d usage %d->%d",
+			peakLargeCap, cap(s.arena.LargeSpans()), peakGoMeta, s.goRefs.MetadataBytes(), usageBeforeShrink, s.MemoryUsage())
+	}
+	if s.asString(s.pinnedRefs[anchorPin1]).self != anchorStrRef || s.asUserdata(s.pinnedRefs[anchorPin2]).self != anchorUDRef {
+		t.Fatal("live ObjRef identity changed across shrink")
+	}
+	if payload, ok := s.UserdataData[string](s.asUserdata(s.pinnedRefs[anchorPin2])); !ok || payload != "anchor" {
+		t.Fatalf("anchor payload corrupted: (%q, %v)", payload, ok)
+	}
+
+	// 3. Re-entrant CollectFull inside __gc finalizer (normal GC and Close) must not trim idle sparePage.
+	for _, closing := range []bool{false, true} {
+		fs := NewStateWithLibs(0, true)
+		called := 0
+		finFn, err := fs.NewNative(&NativeFunc{Name: "fin", Collectable: true, Fn: func(st *State, _ []Value) ([]Value, error) {
+			called++
+			var refs [7]arena.ObjRef
+			for i := range refs {
+				r, err := st.arena.AllocZeroed(arena.MaxSmallSize)
+				must(err)
+				refs[i] = r
+			}
+			for _, r := range refs {
+				st.arena.Free(r)
+			}
+			before := st.arena.BackingBytes()
+			st.CollectFull()
+			if after := st.arena.BackingBytes(); after != before {
+				t.Errorf("closing=%v: CollectFull inside __gc trimmed backing %d->%d", closing, before, after)
+			}
+			return nil, nil
+		}})
+		must(err)
+		mt, err := fs.NewTable(0, 1)
+		must(err)
+		must(fs.rawSetStrVal(mt, "__gc", finFn))
+		ud, err := fs.NewUserdata(nil, 0)
+		must(err)
+		fs.setMetatableOf(ud, mt)
+		if !closing {
+			fs.CollectFull()
+		}
+		fs.Close()
+		if called != 1 {
+			t.Fatalf("closing=%v: finalizer called %d times, want 1", closing, called)
+		}
+	}
 }

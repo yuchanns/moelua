@@ -1,6 +1,7 @@
 package moelua_test
 
 import (
+	"errors"
 	"runtime"
 	"strings"
 	"testing"
@@ -9,6 +10,13 @@ import (
 
 	"github.com/yuchanns/moelua"
 )
+
+func mustOK(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 // TestHostHookYieldCountInterleavedCoroutines mirrors PUC-Rio third_party/lua/testes/coroutine.lua:597-627.
 func TestHostHookYieldCountInterleavedCoroutines(t *testing.T) {
@@ -27,10 +35,9 @@ func TestHostHookYieldCountInterleavedCoroutines(t *testing.T) {
 
 			if err := s.RegisterFunc("set_yield_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 				count := int(args[0].Int())
-				st.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
+				return nil, st.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
 					return moelua.ErrHookYield
 				}, moelua.HookMaskCount, count)
-				return nil, nil
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -98,7 +105,7 @@ func TestHostHookYieldMultretAndPerturbedStack(t *testing.T) {
 	defer perturbPin.Release()
 
 	if err := s.RegisterFunc("set_step1_hook", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-		st.SetHostHook(func(hs *moelua.State, _ moelua.HookEvent, _ int) error {
+		return nil, st.SetHostHook(func(hs *moelua.State, _ moelua.HookEvent, _ int) error {
 			// Call a Lua function from inside the host hook to actively perturb the stack
 			// and verify th.top is preserved across MULTRET instructions like {table.unpack(a)}.
 			if _, cerr := hs.Call(perturbPin.Value(), moelua.Int(10)); cerr != nil {
@@ -106,7 +113,6 @@ func TestHostHookYieldMultretAndPerturbedStack(t *testing.T) {
 			}
 			return moelua.ErrHookYield
 		}, moelua.HookMaskCount, 1)
-		return nil, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +147,7 @@ func TestHostHookYieldLineByLineAndCount(t *testing.T) {
 	defer s.Close()
 
 	if err := s.RegisterFunc("set_line_hook", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-		st.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
+		return nil, st.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
 			if ev == moelua.HookLine {
 				if err := hs.SetGlobal("X", moelua.Int(int64(line))); err != nil {
 					return err
@@ -150,19 +156,17 @@ func TestHostHookYieldLineByLineAndCount(t *testing.T) {
 			}
 			return nil
 		}, moelua.HookMaskLine, 0)
-		return nil, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.RegisterFunc("set_count_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		n := int(args[0].Int())
-		st.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
+		return nil, st.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
 			if ev == moelua.HookCount {
 				return moelua.ErrHookYield
 			}
 			return nil
 		}, moelua.HookMaskCount, n)
-		return nil, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -215,13 +219,12 @@ func TestHostHookYieldDebugInspectSuspendedCoroutine(t *testing.T) {
 	defer s.Close()
 
 	if err := s.RegisterFunc("set_line_yield", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-		st.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
+		return nil, st.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
 			if ev == moelua.HookLine {
 				return moelua.ErrHookYield
 			}
 			return nil
 		}, moelua.HookMaskLine, 0)
-		return nil, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -288,11 +291,10 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 					cbHandle = nil
 				}
 				if len(args) == 0 || args[0].IsNil() {
-					st.SetHostHook(nil, 0, 0)
-					return nil, nil
+					return nil, st.SetHostHook(nil, 0, 0)
 				}
 				cbHandle = st.Pin(args[0])
-				st.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
+				return nil, st.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
 					eventValue, err := hs.NewString(ev.String())
 					if err != nil {
 						return err
@@ -306,7 +308,6 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 					}
 					return nil
 				}, moelua.HookMaskLine, 0)
-				return nil, nil
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -363,7 +364,7 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			cbPin := s.Pin(cb[0])
 			defer cbPin.Release()
 
-			co.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
+			mustOK(t, co.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
 				seenLines = append(seenLines, line)
 				eventValue, err := hs.NewString(ev.String())
 				if err != nil {
@@ -378,7 +379,7 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 					return moelua.ErrHookYield
 				}
 				return nil
-			}, moelua.HookMaskLine, 0)
+			}, moelua.HookMaskLine, 0))
 
 			// First resume must pause inside __add (inside pcall) with 0 yielded values.
 			res, yielded, err := co.Resume()
@@ -400,7 +401,7 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			}
 
 			// Disable hook while suspended, then resume to completion (must NOT stall or re-fire).
-			co.SetHostHook(nil, 0, 0)
+			mustOK(t, co.SetHostHook(nil, 0, 0))
 			res, yielded, err = co.Resume(moelua.Int(999)) // extra arg must be discarded
 			if err != nil {
 				t.Fatalf("second resume error: %v", err)
@@ -434,12 +435,12 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			co2.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
+			mustOK(t, co2.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
 				if ev == moelua.HookLine {
 					return moelua.ErrHookYield
 				}
 				return nil
-			}, moelua.HookMaskLine, 0)
+			}, moelua.HookMaskLine, 0))
 
 			// Step line-by-line until `<close>` has been initialized (INITED == true), then close while hook-suspended.
 			for range 10 {
@@ -463,7 +464,7 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 				t.Fatalf("coroutine did not reach INITED=true before closing")
 			}
 			// Clear the debugger hook before closing so __close runs cleanly without yielding.
-			co2.SetHostHook(nil, 0, 0)
+			mustOK(t, co2.SetHostHook(nil, 0, 0))
 			if err := co2.Close(); err != nil {
 				t.Fatalf("co2.Close failed: %v", err)
 			}
@@ -485,12 +486,12 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if err := s.SetGlobal("INITED", moelua.Bool(false)); err != nil {
 				t.Fatal(err)
 			}
-			co3.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
+			mustOK(t, co3.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
 				if ev == moelua.HookLine {
 					return moelua.ErrHookYield
 				}
 				return nil
-			}, moelua.HookMaskLine, 0)
+			}, moelua.HookMaskLine, 0))
 			for range 10 {
 				_, y, rerr := co3.Resume()
 				if rerr != nil || !y {
@@ -537,8 +538,8 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 	}
 
 	// 2. debug.gethook() returns "external hook", mask, count; mutual replacement with debug.sethook.
-	s.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error { return nil },
-		moelua.HookMaskCall|moelua.HookMaskLine, 5)
+	mustOK(t, s.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error { return nil },
+		moelua.HookMaskCall|moelua.HookMaskLine, 5))
 	res, err := s.DoString(`
 		local f, m, c = debug.gethook()
 		assert(f == "external hook", "got " .. tostring(f))
@@ -554,11 +555,11 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 	}
 
 	// 3. ErrHookYield on main thread raises "attempt to yield from outside a coroutine".
-	s.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
+	mustOK(t, s.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
 		return moelua.ErrHookYield
-	}, moelua.HookMaskLine, 0)
+	}, moelua.HookMaskLine, 0))
 	_, err = s.DoString(`local x = 1; return x`)
-	s.SetHostHook(nil, 0, 0)
+	mustOK(t, s.SetHostHook(nil, 0, 0))
 	if err == nil || !strings.Contains(err.Error(), "outside a coroutine") {
 		t.Fatalf("expected outside-coroutine error on main thread, got: %v", err)
 	}
@@ -581,7 +582,7 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		co.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
+		mustOK(t, co.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
 			if tc.name == "tailcall" {
 				if ev == moelua.HookTailCall {
 					return moelua.ErrHookYield
@@ -592,7 +593,7 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 				return moelua.ErrHookYield
 			}
 			return nil
-		}, tc.mask, 0)
+		}, tc.mask, 0))
 		r, yielded, err := co.Resume()
 		if yielded {
 			t.Fatalf("%s must not yield from call/return/tailcall hook", tc.name)
@@ -631,12 +632,12 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	coNY.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
+	mustOK(t, coNY.SetHostHook(func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
 		if ev == moelua.HookLine && inInner {
 			return moelua.ErrHookYield
 		}
 		return nil
-	}, moelua.HookMaskLine, 0)
+	}, moelua.HookMaskLine, 0))
 	_, yielded, err := coNY.Resume()
 	if yielded || err == nil || !strings.Contains(err.Error(), "C-call boundary") {
 		t.Fatalf("expected C-call boundary error across Go call, got yielded=%v err=%v", yielded, err)
@@ -656,10 +657,10 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 		}
 		p := &hookPayload{}
 		wp = weak.Make(p)
-		coGC.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
+		mustOK(t, coGC.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
 			_ = p.data[0]
 			return nil
-		}, moelua.HookMaskLine, 0)
+		}, moelua.HookMaskLine, 0))
 	}()
 	s.CollectGarbage()
 	reclaimed := false
@@ -684,15 +685,15 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 		}
 		return nil
 	}
-	s.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
+	mustOK(t, s.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
 		if ev == moelua.HookLine {
 			rehookLines = append(rehookLines, line)
-			hs.SetHostHook(hookB, moelua.HookMaskLine, 0)
+			return hs.SetHostHook(hookB, moelua.HookMaskLine, 0)
 		}
 		return nil
-	}, moelua.HookMaskLine, 0)
+	}, moelua.HookMaskLine, 0))
 	_, err = s.DoString("local a = 1 + 2 + 3\nlocal b = a * 2\nreturn b")
-	s.SetHostHook(nil, 0, 0)
+	mustOK(t, s.SetHostHook(nil, 0, 0))
 	if err != nil {
 		t.Fatalf("rehook inside line hook failed: %v", err)
 	}
@@ -702,8 +703,7 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 
 	// 8. NewTemplate must reject setup that leaves an active host hook (main thread or coroutine).
 	if _, err := moelua.NewTemplate(func(ts *moelua.State) error {
-		ts.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error { return nil }, moelua.HookMaskLine, 0)
-		return nil
+		return ts.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error { return nil }, moelua.HookMaskLine, 0)
 	}); err == nil {
 		t.Fatalf("expected NewTemplate to reject active host hook on main thread")
 	}
@@ -716,11 +716,42 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 		if cerr != nil {
 			return cerr
 		}
-		c.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error { return nil }, moelua.HookMaskLine, 0)
-		ts.SetGlobal("CO", c.Value())
-		return nil
+		if err := c.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error { return nil }, moelua.HookMaskLine, 0); err != nil {
+			return err
+		}
+		return ts.SetGlobal("CO", c.Value())
 	}); err == nil {
 		t.Fatalf("expected NewTemplate to reject active host hook on coroutine")
+	}
+
+	// 9. State.SetHostHook and Thread.SetHostHook propagate OOM (preserving existing hook) and ErrStateClosed.
+	ls := moelua.New(moelua.WithLibs(moelua.LibDebug))
+	fn, err := ls.DoString(`HITS = 0; debug.sethook(function() HITS = HITS + 1 end, "", 1); return function() local a = 1; return a + 41 end`)
+	mustOK(t, err)
+	defer ls.Pin(fn[0]).Release()
+	th, err := ls.NewThread(fn[0])
+	mustOK(t, err)
+	defer ls.Pin(th.Value()).Release()
+	ls.CollectGarbage()
+	ls.SetMemoryLimit(ls.MemoryUsage())
+	noop := func(*moelua.State, moelua.HookEvent, int) error { return nil }
+	if err := ls.SetHostHook(noop, moelua.HookMaskCount, 1); err == nil || !strings.Contains(err.Error(), "not enough memory") {
+		t.Fatalf("State.SetHostHook OOM = %v", err)
+	}
+	if err := th.SetHostHook(noop, moelua.HookMaskCount, 1); err == nil || !strings.Contains(err.Error(), "not enough memory") {
+		t.Fatalf("Thread.SetHostHook OOM = %v", err)
+	}
+	ls.SetMemoryLimit(0)
+	mustOK(t, ls.SetGlobal("HITS", moelua.Int(0)))
+	_, err = ls.Call1(fn[0])
+	mustOK(t, err)
+	if hits, err := ls.GetGlobal("HITS"); err != nil || hits.Int() == 0 {
+		t.Fatalf("prior Lua hook lost: hits=%v err=%v", hits, err)
+	}
+	ls.Close()
+	if !errors.Is(ls.SetHostHook(noop, moelua.HookMaskCount, 1), moelua.ErrStateClosed) ||
+		!errors.Is(th.SetHostHook(noop, moelua.HookMaskCount, 1), moelua.ErrStateClosed) {
+		t.Fatal("closed State/Thread SetHostHook did not return ErrStateClosed")
 	}
 }
 
@@ -747,11 +778,11 @@ func TestHostHookZeroAllocPerInvocation(t *testing.T) {
 	defer fnPin.Release()
 
 	var hits int
-	s.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
+	mustOK(t, s.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error {
 		hits++
 		return nil
-	}, moelua.HookMaskLine|moelua.HookMaskCount, 10)
-	defer s.SetHostHook(nil, 0, 0)
+	}, moelua.HookMaskLine|moelua.HookMaskCount, 10))
+	defer func() { _ = s.SetHostHook(nil, 0, 0) }()
 
 	// Warm up once.
 	if _, err := s.Call1(fnPin.Value()); err != nil {

@@ -1437,13 +1437,14 @@ func (c *Collector) StepBytes(stepBytes int64) bool {
 	return c.state == GCSPause
 }
 
-// Full executes a complete garbage collection cycle (matching luaC_fullgc).
-// Non-emergency collections are ignored while a __gc finalizer is executing
-// (matching Lua 5.5 GCSTPGC). When emergency is true, finalizers and cache
-// shrinking are suppressed so allocation recovery never re-enters Lua code.
-func (c *Collector) Full(emergency bool) {
+// Full executes a complete garbage collection cycle (matching luaC_fullgc) and reports
+// whether the collection ran. Non-emergency collections are ignored (returning false)
+// while already inside GC, closing, or executing a __gc finalizer (matching Lua 5.5
+// GCSTPGC/GCSTPCLS). When emergency is true, finalizers and cache shrinking are
+// suppressed so allocation recovery never re-enters Lua code.
+func (c *Collector) Full(emergency bool) bool {
 	if c.inGC || c.closing || (c.inFinalizer && !emergency) {
-		return
+		return false
 	}
 	c.inGC = true
 	prevEmergency := c.emergency
@@ -1464,6 +1465,7 @@ func (c *Collector) Full(emergency bool) {
 		c.fullInc()
 		c.mode = ModeGenMajor
 	}
+	return true
 }
 
 func (c *Collector) fullInc() {

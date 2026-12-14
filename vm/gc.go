@@ -1014,8 +1014,9 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		if th.syncCloseRef != arena.NullRef {
 			a.Free(th.syncCloseRef)
 		}
-		if th.uncaughtErrRef != arena.NullGoHandle && s.goRefs != nil {
-			s.goRefs.Free(th.uncaughtErrRef)
+		if s.uncaughtErrThread == ref {
+			s.uncaughtErr = nil
+			s.uncaughtErrThread = arena.NullRef
 		}
 		if th.hostHookRef != arena.NullGoHandle && s.goRefs != nil {
 			s.goRefs.Free(th.hostHookRef)
@@ -1071,6 +1072,12 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 func (s *State) gcCheckSizes(_ *arena.Collector) {
 	s.intern.checkSizes()
 	s.compactOpenFiles()
+	if s.arena != nil && s.arena.NeedsShrinkIndex() {
+		s.arena.ShrinkIndex()
+	}
+	if s.goRefs.NeedsShrink() {
+		s.goRefs.ShrinkSlow()
+	}
 }
 
 func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
@@ -1263,10 +1270,9 @@ func (s *State) UnpinTemp(mark int) {
 // CollectFull executes a complete PUC-Rio Lua 5.5.1 GC cycle (exact lgc.c atomic() 6-step order)
 // and drains all newly separated __gc finalizers synchronously on the VM thread.
 func (s *State) CollectFull() {
-	if s.collector == nil {
+	if s.collector == nil || !s.collector.Full(false) {
 		return
 	}
-	s.collector.Full(false)
 	s.compactOpenFiles()
 	if s.arena != nil {
 		s.arena.TrimIdle()
@@ -1313,8 +1319,11 @@ func (s *State) Close() {
 		s.deferredStackFrees = nil
 		s.protos = nil
 		s.freeProtoIDs = nil
+		s.uncaughtErr = nil
+		s.uncaughtErrThread = arena.NullRef
 		if s.goRefs != nil {
 			s.goRefs.ClearAll()
+			s.goRefs.UnbindLedger()
 		}
 		s.intern.Close()
 		if s.arena != nil {

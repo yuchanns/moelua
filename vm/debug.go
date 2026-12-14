@@ -1585,15 +1585,22 @@ func (s *State) SetHostHook(th *Thread, fn HostHookFunc, mask HookMask, count in
 		mask &^= HookMaskCount
 		count = 0
 	}
-	th.hook = NilValue()
-	s.clearHostHook(th)
 	if fn == nil || mask == 0 {
+		th.hook = NilValue()
+		s.clearHostHook(th)
 		th.hookMask = 0
 		th.baseHookCount = 0
 		th.hookCount = 0
 		return nil
 	}
-	th.hostHookRef = s.goRefs.Alloc(fn)
+	if th.hostHookRef == arena.NullGoHandle || !s.goRefs.Set(th.hostHookRef, fn) {
+		h, err := s.allocGoRefWithRoot(fn, ThreadValue(th))
+		if err != nil {
+			return err
+		}
+		th.hostHookRef = h
+	}
+	th.hook = NilValue()
 	th.hookMask = mask
 	th.baseHookCount = count
 	th.hookCount = count
