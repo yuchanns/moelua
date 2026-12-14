@@ -34,10 +34,12 @@ type officialTestOpts struct {
 	hookCount    int
 	jit          bool
 	generational bool
+	soft         bool
 }
 
 // runOfficialTestSource executes Lua source of one official testes file inside MoeLua
-// with the official portable _U=true globals (_soft=true, _port=true, _nomsg=true, T=nil).
+// with _U=true and _nomsg=true, enabling _soft only when opts.soft is set (or under a
+// debug hook) and _port only for attrib.lua/files.lua.
 // When hookCount > 0, installs a no-op debug count hook before executing the chunk so the
 // entire file executes inside (*State).runHooked.
 func runOfficialTestSource(t *testing.T, dir, file, src string, opts officialTestOpts) (bool, string, string) {
@@ -72,10 +74,17 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, opts officialTes
 	s.SetOutput(&out)
 	s.SetErrOutput(&out)
 
-	// Set official Lua 5.5.1 portable test profile (_U = true)
+	// Set official Lua 5.5.1 test profile (_U = true); gate _soft only on secondary
+	// matrix suites (Generational/JIT/Hooked) and constructs.lua (level=4 covers 0 extra
+	// compiler blocks over level=3 while taking >100s under -race), and _port only on
+	// attrib.lua/files.lua.
 	s.SetGlobal("_U", vm.TrueValue())
-	s.SetGlobal("_soft", vm.TrueValue())
-	s.SetGlobal("_port", vm.TrueValue())
+	if opts.soft || opts.hookCount > 0 || file == "constructs.lua" {
+		s.SetGlobal("_soft", vm.TrueValue())
+	}
+	if file == "attrib.lua" || file == "files.lua" {
+		s.SetGlobal("_port", vm.TrueValue())
+	}
 	s.SetGlobal("_nomsg", vm.TrueValue())
 	pkg := s.AsTable(s.GetGlobal("package"))
 	str1, err := s.Intern("path")
@@ -254,7 +263,7 @@ func TestOfficialLua55Testes(t *testing.T) {
 }
 
 func TestOfficialLua55TestesGenerational(t *testing.T) {
-	runOfficialTestSuite(t, officialTestOpts{generational: true})
+	runOfficialTestSuite(t, officialTestOpts{generational: true, soft: true})
 }
 
 // TestOfficialLua55TestesHooked verifies the generated (*State).runHooked dispatch loop

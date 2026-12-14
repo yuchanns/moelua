@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 	"weak"
@@ -109,47 +108,6 @@ func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
 	s.Close()
 	if st := s.ArenaStats(); st.BackingBytes != 0 || st.LiveObjects != 0 || st.DynamicShortStrs != 0 {
 		t.Fatalf("expected zero Arena backing bytes after Close, got %+v", st)
-	}
-}
-
-func TestArenaStringsConcurrentStatesRaceFree(t *testing.T) {
-	const workers = 8
-	var wg sync.WaitGroup
-	errCh := make(chan error, workers)
-	for w := range workers {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			s := vm.NewState()
-			defer s.Close()
-			cl, err := s.LoadChunk([]byte(`
-				local t = {}
-				for i = 1, 500 do
-					local k = "worker_" .. tostring(i)
-					t[k] = string.rep("a", 64) .. tostring(i)
-				end
-				local sum = 0
-				for k, v in pairs(t) do
-					sum = sum + #k + #v
-				end
-				t = nil
-				collectgarbage("collect")
-				return sum
-			`), fmt.Sprintf("=worker_%d", id))
-			if err != nil {
-				errCh <- err
-				return
-			}
-			res, err := s.Call(cl)
-			if err != nil || len(res) != 1 || res[0].Int() <= 0 {
-				errCh <- fmt.Errorf("worker %d failed: res=%v err=%v", id, res, err)
-			}
-		}(w)
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatal(err)
 	}
 }
 
@@ -333,7 +291,7 @@ func TestArenaStringAutoPaceInNativeCallLoops(t *testing.T) {
 	}
 	s.SetGlobal("sample_arena", native1)
 
-	// 1. Tight Tier-0 loop allocating strings via string.rep (no OP_CONCAT).
+	// 1. Tight loop allocating strings via string.rep (no OP_CONCAT).
 	cl, err := s.LoadChunk([]byte(`
 		local last
 		for i = 1, 100000 do

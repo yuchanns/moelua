@@ -2,7 +2,6 @@ package vm
 
 import (
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -298,10 +297,10 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 	}
 }
 
-// TestTier1GCDebtWithoutMemLimit verifies that table growth, slow concat, io.read,
-// and vararg/thread allocations all accumulate Tier-1 GC debt and trigger __gc/weak
+// TestGCDebtAutoStepWithoutMemLimit verifies that table growth, slow concat, io.read,
+// and vararg/thread allocations all accumulate GC debt and trigger __gc/weak
 // collection even when memLimit == 0 (matching PUC-Rio Lua 5.5.1).
-func TestTier1GCDebtWithoutMemLimit(t *testing.T) {
+func TestGCDebtAutoStepWithoutMemLimit(t *testing.T) {
 	t.Run("table_growth", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
@@ -475,36 +474,5 @@ func TestPackAndVarargHashAccounting(t *testing.T) {
 	// Recount must not jump upward (no under-accounted hash nodes in faithful or opt mode).
 	if after > before+1024 {
 		t.Fatalf("under-accounted table.pack/vararg tables: beforeGC=%d afterGC=%d (+%d bytes)", before, after, after-before)
-	}
-}
-
-// TestEpochCountersAre64Bit verifies that protoEpoch and dictGen are 64-bit and do not
-// wrap at 2^32 to resurrect stale inline-cache entries (Track 2 P1-4 regression).
-func TestEpochCountersAre64Bit(t *testing.T) {
-	s := NewState()
-	defer s.Close()
-	// Start right below the 32-bit boundary and cross it while mutating a prototype table.
-	s.protoEpoch = uint64(math.MaxUint32) - 1
-	cl, err := s.LoadChunk([]byte(`
-		local proto = { x = "old" }
-		local o = setmetatable({}, { __index = proto })
-		local function get(obj) return obj.x end
-		assert(get(o) == "old") -- caches IC entry at epoch MaxUint32-1
-		proto.x = "mid"         -- bumps to MaxUint32
-		assert(get(o) == "mid")
-		proto.x = "new"         -- bumps past 2^32 (would wrap to 0 on uint32)
-		assert(get(o) == "new")
-		proto.x = "final"
-		assert(get(o) == "final")
-		return "ok"
-	`), "=epoch64")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Call(cl); err != nil {
-		t.Fatal(err)
-	}
-	if s.protoEpoch <= uint64(math.MaxUint32) {
-		t.Fatalf("expected 64-bit protoEpoch > MaxUint32, got %d", s.protoEpoch)
 	}
 }

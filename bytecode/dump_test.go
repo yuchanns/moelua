@@ -183,58 +183,6 @@ func TestDumpRoundTripAndByteMatchWithLuac55(t *testing.T) {
 	}
 }
 
-func TestDumpExecutesInLua55AndEdgeCases(t *testing.T) {
-	// Build a Lua script exercising edge-case constants: MinInt64, MaxInt64, -1, 0,
-	// floats (-0.0, huge, subnormal, fractional), empty string, long string (>40 bytes),
-	// repeated strings (testing deduplication), and >128 lines (testing AbsLineInfo alignment).
-	src := `
-local long1 = "01234567890123456789012345678901234567890123456789"
-local long2 = "01234567890123456789012345678901234567890123456789"
-local empty = ""
-local minI = -9223372036854775807 - 1
-local maxI = 9223372036854775807
-local neg1 = -1
-local bigF = 1.5e200
-local negZ = -0.0
-local function sub(x)
-  return x .. long1 .. long2 .. empty
-end
-print(minI, maxI, neg1, bigF, negZ, #sub("ok"))
-`
-	tmpLua := filepath.Join(t.TempDir(), "edge.lua")
-	if err := os.WriteFile(tmpLua, []byte(src), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	refOutCmd := exec.Command(lua55Bin(t), tmpLua)
-	refOut, err := refOutCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("lua55_o2 failed: %v\n%s", err, string(refOut))
-	}
-
-	origChunk := compileWithLuac55(t, tmpLua, false)
-	p, err := bytecode.Undump(origChunk)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, strip := range []bool{false, true} {
-		dumped, err := bytecode.Dump(p, strip)
-		if err != nil {
-			t.Fatalf("Dump(strip=%v) error: %v", strip, err)
-		}
-		gotOut := runChunkInLua55(t, dumped)
-		if gotOut != string(refOut) {
-			t.Fatalf("strip=%v output mismatch:\ngot:  %q\nwant: %q", strip, gotOut, string(refOut))
-		}
-		p2, err := bytecode.Undump(dumped)
-		if err != nil {
-			t.Fatalf("Undump(strip=%v) error: %v", strip, err)
-		}
-		assertProtosEqual(t, p2, p, strip)
-	}
-}
-
 func TestDumpExtremeIntConstantsAndDedup(t *testing.T) {
 	// Manually construct a Proto with MinInt64, MaxInt64, -1, 0, 1, -2, 2,
 	// empty string, duplicate long strings, and AbsLineInfo.

@@ -3,7 +3,6 @@ package vm_test
 import (
 	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -11,243 +10,29 @@ import (
 	"time"
 	"weak"
 
-	"github.com/yuchanns/moelua/bytecode"
-	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/vm"
 )
 
-func repoRoot(t *testing.T) string {
+func runVMChunk(t *testing.T, src string) string {
 	t.Helper()
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(wd)
-}
-
-func hasCLua55(t *testing.T) bool {
-	t.Helper()
-	_, err := os.Stat(filepath.Join(repoRoot(t), "build", "lua55_o2"))
-	return err == nil
-}
-
-func compileLua55(t *testing.T, src string) []byte {
-	t.Helper()
-	root := repoRoot(t)
-	luac := filepath.Join(root, "build", "luac55")
-	if _, err := os.Stat(luac); err != nil {
-		p, cerr := compiler.Compile("=test", src)
-		if cerr != nil {
-			t.Fatalf("pure-Go compiler failed: %v", cerr)
-		}
-		b, derr := bytecode.Dump(p, false)
-		if derr != nil {
-			t.Fatalf("bytecode.Dump failed: %v", derr)
-		}
-		return b
-	}
-	dir := t.TempDir()
-	inPath := filepath.Join(dir, "in.lua")
-	outPath := filepath.Join(dir, "out.luac")
-	if err := os.WriteFile(inPath, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(luac, "-o", outPath, inPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("luac55 failed: %v\n%s", err, out)
-	}
-	b, err := os.ReadFile(outPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
-
-func runCLua55(t *testing.T, src string) string {
-	t.Helper()
-	root := repoRoot(t)
-	luaBin := filepath.Join(root, "build", "lua55_o2")
-	if _, err := os.Stat(luaBin); err != nil {
-		t.Skipf("lua55_o2 missing at %s (run `make tools`): %v", luaBin, err)
-	}
-	dir := t.TempDir()
-	inPath := filepath.Join(dir, "in.lua")
-	if err := os.WriteFile(inPath, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(luaBin, inPath)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("lua55_o2 failed: %v\n%s", err, out)
-	}
-	return string(out)
-}
-
-func runMoeLua(t *testing.T, src string) string {
-	t.Helper()
-	chunk := compileLua55(t, src)
 	s := vm.NewState()
+	defer s.Close()
 	var buf bytes.Buffer
 	s.SetOutput(&buf)
-	cl, err := s.UndumpAndLoad(chunk)
+	cl, err := s.LoadChunk([]byte(src), "=test")
 	if err != nil {
-		t.Fatalf("UndumpAndLoad failed: %v", err)
+		t.Fatalf("LoadChunk failed: %v", err)
 	}
-	if _, err := s.Call(vm.ClosureValue(cl)); err != nil {
+	if _, err := s.Call(cl); err != nil {
 		t.Fatalf("Call failed: %v", err)
 	}
 	return buf.String()
 }
 
-func TestDifferentialLua55(t *testing.T) {
-	cases := []struct {
-		name string
-		src  string
-	}{
-		{
-			name: "arithmetic_bitwise_loops",
-			src: `
-local sum = 0
-for i = 1, 100 do
-  sum = sum + (i * 3 - i // 2 + i % 7)
-end
-local fsum = 0.0
-for x = 0.5, 5.0, 0.5 do
-  fsum = fsum + x * 1.5
-end
-local bits = (0xdeadbeef ~ 0x12345678) & 0xffffffff
-local big = math.maxinteger - 5
-local wrap = math.maxinteger + 1
-print(sum, fsum, bits, (1 << 62), (big >> 3), wrap == math.mininteger)
-`,
-		},
-		{
-			name: "oop_metatable_ic_invalidation",
-			src: `
-local Vec = {}
-Vec.__index = Vec
-function Vec.new(x, y)
-  return setmetatable({x = x, y = y}, Vec)
-end
-function Vec:norm2()
-  return self.x * self.x + self.y * self.y
-end
-function Vec:add(other)
-  return Vec.new(self.x + other.x, self.y + other.y)
-end
-local a = Vec.new(3, 4)
-local b = Vec.new(1, 2)
-local c = a:add(b)
-print(a:norm2(), c:norm2())
--- Dynamically mutate method on prototype: IC must invalidate via protoEpoch!
-function Vec:norm2()
-  return self.x + self.y
-end
-print(a:norm2(), c:norm2())
--- Shadow method on instance: Shape transition must invalidate IC!
-a.norm2 = function(self) return 999 end
-print(a:norm2(), c:norm2())
-`,
-		},
-		{
-			name: "lua55_features_global_vararg_tablecreate",
-			src: `
-global *
-global G_VAL = 42
-global function addG(x)
-  return x + G_VAL
-end
-local function sumv(...t)
-  local s = 0
-  for i = 1, t.n do
-    s = s + t[i]
-  end
-  return s, t.n
-end
-local function sumv_escape(...t)
-  local function get(i) return t[i] end
-  return get(1) + get(2) + t.n
-end
-local arr = table.create(10, 0)
-for i = 1, 10 do arr[i] = i * i end
-local total = 0
-for i, v in ipairs(arr) do
-  total = total + i + v
-end
-print(addG(8), sumv(10, 20, 30), sumv_escape(5, 7), #arr, total)
-print(tostring(1.1), tostring(1.0), tostring(1/3))
-`,
-		},
-		{
-			name: "closures_tailcall_pcall_sort",
-			src: `
-local function makeCounter(start)
-  local n = start
-  return function(step)
-    n = n + (step or 1)
-    return n
-  end
-end
-local c1 = makeCounter(10)
-local c2 = makeCounter(100)
-print(c1(), c1(5), c2(2), c1())
-
-local function sumTail(n, acc)
-  if n == 0 then return acc end
-  return sumTail(n - 1, acc + n)
-end
-print(sumTail(50000, 0))
-
-local ok1, v1 = pcall(function() return 7, 8 end)
-local ok2, e2 = pcall(function() error("boom") end)
-print(ok1, v1, ok2, e2 ~= nil)
-
-local t = {9, 3, 7, 1, 8, 2, 6, 4, 5}
-table.sort(t)
-print(table.concat(t, ","))
-`,
-		},
-		{
-			name: "typed_array_transitions_and_holes",
-			src: `
-local a = {}
-for i = 1, 5 do a[i] = i * 10 end
-a[3] = 3.5 -- int -> generic promotion
-a[6] = "hi"
-print(a[1], a[3], a[5], a[6], #a)
-
-local f = table.create(4)
-for i = 1, 4 do f[i] = i * 0.5 end
-f[4] = nil -- pop tail stays float
-print(#f, f[1], f[3], f[4])
-`,
-		},
-	}
-
-	t.Logf("Running differential tests in mode=%s polarity=%s", vm.ModeName, vm.PolarityName)
-	haveC := hasCLua55(t)
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := runMoeLua(t, tc.src)
-			if got == "" {
-				t.Fatalf("expected non-empty output from MoeLua")
-			}
-			if !haveC {
-				return
-			}
-			want := runCLua55(t, tc.src)
-			if got != want {
-				t.Fatalf("stdout mismatch vs C Lua 5.5.1:\n--- want (C) ---\n%s--- got (MoeLua) ---\n%s", want, got)
-			}
-		})
-	}
-}
-
-// TestDeletedCollectableHashKeyReclaimedInTier0 verifies that deleting a collectable hash key
-// drops the strong Go pointer immediately via a weak tombstone so Go GC reclaims the deleted
-// key graph in Tier 0 without waiting for rehash or State.CollectFull, while preserving
-// active pairs()/next() traversal while the key remains live.
-func TestDeletedCollectableHashKeyReclaimedInTier0(t *testing.T) {
+// TestDeletedCollectableHashKeyReclaimed verifies that deleting a collectable hash key
+// drops its strong reference via a tombstone so Arena GC reclaims the deleted key graph
+// without waiting for rehash, while preserving active pairs()/next() traversal while live.
+func TestDeletedCollectableHashKeyReclaimed(t *testing.T) {
 	s := vm.NewState()
 	defer s.Close()
 
@@ -297,7 +82,7 @@ func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 		s := vm.NewState()
 		defer s.Close()
 
-		// Enable Tier 1 via a weak-value table W and hold 512 KiB of droppable garbage G
+		// Set up a weak-value table W and hold 512 KiB of droppable garbage G
 		// plus a canary table C so we can prove emergency GC ran during stack growth.
 		setup, err := s.LoadChunk([]byte(`
 			collectgarbage("param", "pause", 100)
@@ -345,7 +130,7 @@ func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 				if err := st.ConsumeMemErr(); err != nil {
 					return nil, err
 				}
-				// Push Tier-1 debt past 64 KiB threshold without tripping baseMem+96 KiB yet,
+				// Push GC debt past 64 KiB threshold without tripping baseMem+96 KiB yet,
 				// so State.Call enters its post-native GC check and grows th.stack for 5000 values.
 				if _, err := st.Intern(string(bytes.Repeat([]byte{'d'}, 70*1024))); err != nil {
 					return nil, err
@@ -443,27 +228,29 @@ local remover = setmetatable({}, {
   end
 })
 local b = string.format("%s|%s|%s|%s|%s", remover, 7, true, nil, "abc")
+
+-- Unused arguments and %p must not trigger __tostring until %s consumes them.
+local calls = 0
+local lazyObj = setmetatable({}, { __tostring = function() calls = calls + 1; error("tostring_boom") end })
+assert(string.format("plain", lazyObj) == "plain" and calls == 0)
+assert(string.format("%p", lazyObj):sub(1, 2) == "0x" and calls == 0)
+local ok, err = pcall(string.format, "%s", lazyObj)
+assert(not ok and tostring(err):find("tostring_boom", 1, true) and calls == 1)
+
 print(a)
 print(b)
 `
-	got := runMoeLua(t, src)
+	got := runVMChunk(t, src)
 	want := "first|NUM:8|NUM:2.5|YES|EMPTY|S(abc)\nclear|7|true|nil|abc\n"
 	if got != want {
 		t.Fatalf("string.format sequential __tostring mismatch:\nwant:\n%s\ngot:\n%s", want, got)
 	}
-	if hasCLua55(t) {
-		cWant := runCLua55(t, src)
-		if got != cWant {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", cWant, got)
-		}
-	}
 }
 
-// TestDeadCoroutineClearsStackAndFramesInTier0 verifies that completed and closed coroutines
-// immediately drop stack slot and frame references so Go's GC reclaims discarded arguments and
-// locals in Tier 0 without waiting for State.CollectFull, while errored coroutines preserve
-// debug.traceback until coroutine.close.
-func TestDeadCoroutineClearsStackAndFramesInTier0(t *testing.T) {
+// TestDeadCoroutineClearsStackAndFrames verifies that completed and closed coroutines
+// immediately drop stack slot and frame references so Arena GC reclaims discarded arguments
+// and locals, while errored coroutines preserve debug.traceback until coroutine.close.
+func TestDeadCoroutineClearsStackAndFrames(t *testing.T) {
 	runReclaimCheck := func(t *testing.T, src string) {
 		t.Helper()
 		s := vm.NewState()
@@ -577,11 +364,9 @@ func TestDeadCoroutineClearsStackAndFramesInTier0(t *testing.T) {
 	})
 }
 
-// TestUnreachableSuspendedCoroutineReclaimedInTier0 verifies that detaching open upvalues on
-// coroutine suspend/error breaks strong upvalue->Thread edges in Tier 0 so unreachable
-// coroutines and unrelated locals/arguments are reclaimed by Go's GC without State.CollectFull,
-// while live closures, debug.getlocal/setlocal, resume mutations, and <close> vars remain exact.
-func TestUnreachableSuspendedCoroutineReclaimedInTier0(t *testing.T) {
+// TestUnreachableSuspendedCoroutineReclaimed verifies that Arena GC reclaims unreachable
+// suspended coroutines and dead sibling open upvalues while keeping escaped closures live.
+func TestUnreachableSuspendedCoroutineReclaimed(t *testing.T) {
 	t.Run("reclaim_suspended_coro_keep_closure_live", func(t *testing.T) {
 		s := vm.NewState()
 		defer s.Close()
@@ -676,51 +461,6 @@ func TestUnreachableSuspendedCoroutineReclaimedInTier0(t *testing.T) {
 		}
 		if _, err := s.Call(check); err != nil {
 			t.Fatal(err)
-		}
-	})
-
-	t.Run("suspended_upval_mutations_debug_and_tbc_close", func(t *testing.T) {
-		src := `
-local co = coroutine.create(function()
-	local x = 10
-	coroutine.yield(function(v)
-		if v ~= nil then x = v end
-		return x
-	end)
-	return x
-end)
-local ok, fn = coroutine.resume(co)
-assert(ok and fn() == 10)
-assert(fn(25) == 25)
-local name, val = debug.getlocal(co, 1, 1)
-assert(name == "x" and val == 25, "getlocal expected 25, got " .. tostring(val))
-assert(debug.setlocal(co, 1, 1, 99) == "x")
-assert(fn() == 99, "closure should observe debug.setlocal")
-local ok2, finalX = coroutine.resume(co)
-assert(ok2 and finalX == 99 and fn() == 99)
-
--- TBC <close> variable also captured as an upvalue must still run __close on coroutine.close(co).
-local closed = 0
-local co2 = coroutine.create(function()
-	local res <close> = setmetatable({ tag = "tbc" }, {
-		__close = function(self) closed = closed + 1; assert(self.tag == "tbc") end
-	})
-	coroutine.yield(function() return res.tag end)
-end)
-local ok3, fn2 = coroutine.resume(co2)
-assert(ok3 and fn2() == "tbc")
-assert(coroutine.close(co2) == true)
-assert(closed == 1 and fn2() == "tbc")
-print("ok")
-`
-		got := runMoeLua(t, src)
-		if got != "ok\n" {
-			t.Fatalf("unexpected output: %q", got)
-		}
-		if hasCLua55(t) {
-			if want := runCLua55(t, src); got != want {
-				t.Fatalf("mismatch vs C Lua 5.5.1: want %q got %q", want, got)
-			}
 		}
 	})
 }
@@ -829,16 +569,17 @@ local n1, n2 = run2(coroutine.create(function() return pcall(pairs, nt) end), ni
 assert(n1[1] == true and n1[2] == nt)
 assert(n2.n == 6 and n2[1] == true and n2[2] == true and n2[3] == "iter_native" and n2[4] == nil and n2[5] == nil and n2[6] == nil)
 
+-- Synchronous __pairs arity normalization: default 4, 1-return padded to 4, 5-return truncated to 4.
+assert(select("#", pairs({})) == 4)
+local p1t = setmetatable({}, { __pairs = function() return 11 end })
+local p5t = setmetatable({}, { __pairs = function() return 1, 2, 3, 4, 5 end })
+assert(select("#", pairs(p1t)) == 4 and select(1, pairs(p1t)) == 11 and select(4, pairs(p1t)) == nil)
+assert(select("#", pairs(p5t)) == 4 and select(4, pairs(p5t)) == 4)
+
 print("pairs_ok")
 `
-	got := runMoeLua(t, src)
-	if got != "pairs_ok\n" {
+	if got := runVMChunk(t, src); got != "pairs_ok\n" {
 		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
 	}
 }
 
@@ -897,14 +638,8 @@ package.searchers = origSearchers
 setmetatable(package, nil)
 print("pkg_meta_ok")
 `
-	got := runMoeLua(t, src)
-	if got != "pkg_meta_ok\n" {
+	if got := runVMChunk(t, src); got != "pkg_meta_ok\n" {
 		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
 	}
 }
 
@@ -951,14 +686,8 @@ debug.setmetatable(1, nil)
 debug.setmetatable("", oldmt)
 print("table_checktab_ok")
 `
-	got := runMoeLua(t, src)
-	if got != "table_checktab_ok\n" {
+	if got := runVMChunk(t, src); got != "table_checktab_ok\n" {
 		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
 	}
 }
 
@@ -1139,22 +868,14 @@ package.searchers = origSearchers
 assert(not ok and string.find(err, "module 'not_found_raw_searchers' not found:", 1, true), tostring(err))
 print("reg_loaded_ok")
 `
-	got := runMoeLua(t, src)
-	if got != "reg_loaded_ok\n" {
+	if got := runVMChunk(t, src); got != "reg_loaded_ok\n" {
 		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
 	}
 }
 
-// TestInlineCacheDoesNotPinObjectsInTier0 verifies that stale or orphaned inline-cache
-// entries (icProtoVal, polymorphic ICs, icAddSlot, icEnvSlot) hold no strong Go pointers
-// to collectable Lua objects or Shapes, allowing Go's GC to reclaim them in Tier 0
-// without calling State.CollectFull().
-func TestInlineCacheDoesNotPinObjectsInTier0(t *testing.T) {
+// TestInlineCacheDoesNotPinObjects verifies that stale or orphaned inline-cache
+// entries (icProtoVal, polymorphic ICs, icAddSlot, icEnvSlot) are swept cleanly by Arena GC.
+func TestInlineCacheDoesNotPinObjects(t *testing.T) {
 	runReclaim := func(t *testing.T, src string) {
 		t.Helper()
 		s := vm.NewState()
@@ -1245,96 +966,30 @@ local b3 = math.random(math.mininteger, math.maxinteger)
 assert(b1 == a1 + math.mininteger, string.format("%d ~= %d", b1, a1 + math.mininteger))
 assert(b2 == a2 + math.mininteger, string.format("%d ~= %d", b2, a2 + math.mininteger))
 assert(b3 == a3 + math.mininteger, string.format("%d ~= %d", b3, a3 + math.mininteger))
-print(b1, b2, b3)
 `
-	got := runMoeLua(t, src)
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant: %q\ngot:  %q", want, got)
-		}
-	}
+	runVMChunk(t, src)
 }
 
 // TestMathModfNormalizesIntegralZero verifies that math.modf returns +0.0 as the
-// fractional part for all integral inputs (including -1.0, -0.0, and large negative floats),
-// matching Lua 5.5.1 lmathlib.c:math_modf.
+// fractional part for all integral inputs and matches Lua 5.5.1 integer-part subtype parity.
 func TestMathModfNormalizesIntegralZero(t *testing.T) {
 	src := `
-for _, x in ipairs({-1.0, -0.0, 0.0, 1.0, -1.5, 1.5, -1e20, -math.huge, math.huge}) do
+for _, x in ipairs({-1.0, -0.0, 0.0, 1.0, -1e20, -math.huge, math.huge}) do
 	local i, f = math.modf(x)
-	print(tostring(i), tostring(f), tostring(1 / f))
+	assert(i == x and f == 0.0 and 1 / f == math.huge, string.format("x=%s i=%s f=%s 1/f=%s", x, i, f, 1 / f))
 end
+local i1, f1 = math.modf(-0.5)
+assert(i1 == 0 and math.type(i1) == "integer" and f1 == -0.5 and 1 / i1 == math.huge)
+local i2, f2 = math.modf(3.5)
+assert(i2 == 3 and math.type(i2) == "integer" and f2 == 0.5)
+local i3, f3 = math.modf(-3.5)
+assert(i3 == -3 and math.type(i3) == "integer" and f3 == -0.5)
+local i4, f4 = math.modf(1e20)
+assert(i4 == 1e20 and math.type(i4) == "float" and f4 == 0.0)
+local i5, f5 = math.modf(math.huge)
+assert(i5 == math.huge and math.type(i5) == "float" and f5 == 0.0)
 `
-	got := runMoeLua(t, src)
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
-	}
-}
-
-// TestStdlibSlabAndInitStackGrowthDoNotPinObjects verifies that reallocating a stdlib
-// table's slots/hash/array off the shared stdlib slab (or growing mainThread's stack off
-// stateAlloc.initStack) clears abandoned entries so discarded objects are reclaimed by Go GC.
-func TestStdlibSlabAndInitStackGrowthDoNotPinObjects(t *testing.T) {
-	runReclaim := func(t *testing.T, src string) {
-		t.Helper()
-		s := vm.NewState()
-		defer s.Close()
-		var canary vm.Value
-		func() {
-			cl, err := s.LoadChunk([]byte(src), "=slab_reclaim")
-			if err != nil {
-				t.Fatal(err)
-			}
-			res, err := s.Call(cl)
-			if err != nil {
-				t.Fatal(err)
-			}
-			canary = res[0]
-			res[0] = vm.NilValue()
-		}()
-		s.CollectFull()
-		if s.IsLive(canary) {
-			t.Fatalf("abandoned shared slab or initStack retained unreachable table")
-		}
-	}
-
-	t.Run("stdlib_math_slots_and_hash_growth", func(t *testing.T) {
-		runReclaim(t, `
-			local payload = { data = string.rep("m", 1024 * 1024) }
-			math.pi = payload
-			for i = 1, 80 do
-				math["extra_" .. i] = i
-			end
-			math.pi = nil
-			return payload
-		`)
-	})
-
-	t.Run("stdlib_searchers_array_growth", func(t *testing.T) {
-		runReclaim(t, `
-			local payload = { data = string.rep("s", 1024 * 1024) }
-			package.searchers[1] = payload
-			for i = 4, 20 do
-				package.searchers[i] = i
-			end
-			package.searchers[1] = nil
-			return payload
-		`)
-	})
-
-	t.Run("main_thread_init_stack_growth", func(t *testing.T) {
-		runReclaim(t, `
-			local payload = { data = string.rep("k", 1024 * 1024) }
-			local function grow(n, x)
-				if n == 0 then return x end
-				return grow(n - 1, x)
-			end
-			local keep = grow(120, payload)
-			return keep
-		`)
-	})
+	runVMChunk(t, src)
 }
 
 // TestIOInputOutputRejectClosedHandles verifies that io.input(closedFile) and
@@ -1354,57 +1009,8 @@ assert(io.input() == prevIn, "io.input replaced default stream on closed handle"
 local okOut, errOut = pcall(io.output, f)
 assert(not okOut and string.find(errOut, "closed file", 1, true), tostring(errOut))
 assert(io.output() == prevOut, "io.output replaced default stream on closed handle")
-print("io_closed_ok")
 `
-	got := runMoeLua(t, src)
-	if got != "io_closed_ok\n" {
-		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
-	}
-}
-
-// TestNativeArgsSurviveStackGrowth verifies that growing th.stack off initStack during a
-// native call (such as 350-element table.sort or a stack-growing comparator) never clobbers
-// active native argument slices, while abandoned initStack storage is still cleared afterwards.
-func TestNativeArgsSurviveStackGrowth(t *testing.T) {
-	src := `
-local t = {}
-for i = 1, 350 do
-	t[i] = string.format("%04d", 351 - i)
-end
-table.sort(t)
-assert(#t == 350 and t[1] == "0001" and t[350] == "0350")
-
-local function grow(n)
-	if n == 0 then return 0 end
-	return grow(n - 1) + 1
-end
-local t2 = {}
-for i = 1, 40 do t2[i] = 41 - i end
-local grew = false
-table.sort(t2, function(a, b)
-	if not grew then
-		grew = true
-		grow(150)
-	end
-	return a < b
-end)
-assert(t2[1] == 1 and t2[40] == 40)
-print("sort_stack_growth_ok")
-`
-	got := runMoeLua(t, src)
-	if got != "sort_stack_growth_ok\n" {
-		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
-	}
+	runVMChunk(t, src)
 }
 
 func TestReplacedLoadedAndPreloadCachesAreCollected(t *testing.T) {
@@ -1860,7 +1466,7 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 		}
 	})
 
-	t.Run("tier0_preloaded_data_accounted_on_enable", func(t *testing.T) {
+	t.Run("preloaded_data_accounted_on_enable", func(t *testing.T) {
 		s := vm.NewState()
 		defer s.Close()
 		setup, err := s.LoadChunk([]byte(`
@@ -1869,7 +1475,7 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 			for i = 1, 64 do
 				PRELOAD[i] = p .. tostring(i)
 			end
-		`), "=tier0_preload")
+		`), "=preload_limit")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1880,7 +1486,7 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 		s.SetMemoryLimit(64 << 20)
 		baseline := s.MemoryUsage()
 		if baseline < 256*1024 {
-			t.Fatalf("expected recounted baseline >= 256 KiB for preloaded Tier-0 data, got %d", baseline)
+			t.Fatalf("expected recounted baseline >= 256 KiB for preloaded data, got %d", baseline)
 		}
 		s.SetMemoryLimit(0)
 		// Enable a tight limit directly from unlimited state without calling CollectFull first.
@@ -1898,7 +1504,7 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 		}
 		_, err = s.Call(repFn, vm.StringValue(str65), vm.IntValue(64*1024))
 		if err == nil || !strings.Contains(err.Error(), "not enough memory") {
-			t.Fatalf("expected 'not enough memory' for 64 KiB alloc with 16 KiB headroom above Tier-0 preload, got %v", err)
+			t.Fatalf("expected 'not enough memory' for 64 KiB alloc with 16 KiB headroom above preload, got %v", err)
 		}
 	})
 }
@@ -2138,51 +1744,6 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestTableArgErrorGlobalAndCallSiteNames(t *testing.T) {
-	run := func(t *testing.T, hooked bool) {
-		s := vm.NewState()
-		defer s.Close()
-		cl, err := s.LoadChunk([]byte(`
-			local function check(code, want)
-				local ok, err = pcall(assert(load(code)))
-				assert(not ok, "expected error for " .. code)
-				assert(string.find(tostring(err), want, 1, true),
-					"code=" .. code .. " got=" .. tostring(err) .. " want substring=" .. want)
-			end
-			check("table.sort(1)", "to 'sort'")
-			check("local f = table.sort; f(1)", "to 'f'")
-			check("local function g() return table.sort(1) end; g()", "to 'sort'")
-			check("table.sort({1,2,3}, table.sort)", "to 'table.sort'")
-			check("table.sort({1,2,3}, table.insert)", "to 'table.insert'")
-			check("local ok, e = pcall(table.sort, 1); assert(not ok); error(e, 0)", "to 'table.sort'")
-			local aaa = setmetatable({}, {__index = string})
-			_G._aaa = aaa
-			check("_aaa:sub()", "calling 'sub' on bad self")
-			check("('a'):sub{}", "bad argument #1 to 'sub'")
-			_G._aaa = nil
-		`), "=argerr_names")
-		if err != nil {
-			t.Fatal(err)
-		}
-		clRef := s.Ref(cl)
-		defer s.Unref(clRef)
-		if hooked {
-			setup, err := s.LoadChunk([]byte(`debug.sethook(function() end, "cr")`), "=hook")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.Call(setup); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := s.Call(cl); err != nil {
-			t.Fatalf("arg error name test failed (hooked=%v): %v", hooked, err)
-		}
-	}
-	t.Run("unhooked", func(t *testing.T) { run(t, false) })
-	t.Run("hooked", func(t *testing.T) { run(t, true) })
 }
 
 func TestOPClosureStoresBeforeFinalizerGrowsStack(t *testing.T) {

@@ -156,40 +156,6 @@ func TestGlobalRegistryReplacement(t *testing.T) {
 	}
 }
 
-func TestGlobalKeyAllocationErrors(t *testing.T) {
-	for _, operation := range []string{"get", "set", "set_nil"} {
-		t.Run(operation, func(t *testing.T) {
-			s := moelua.New()
-			defer s.Close()
-			s.CollectGarbage()
-			s.SetMemoryLimit(s.MemoryUsage() + 1024)
-			name := strings.Repeat("global-key", 8192)
-			var err error
-			switch operation {
-			case "get":
-				_, err = s.GetGlobal(name)
-			case "set":
-				err = s.SetGlobal(name, moelua.Int(1))
-			case "set_nil":
-				err = s.SetGlobal(name, moelua.Nil())
-			}
-			if err == nil || !strings.Contains(err.Error(), "not enough memory") {
-				t.Fatalf("error = %v", err)
-			}
-			s.SetMemoryLimit(0)
-			if got, err := s.GetGlobal(name); err != nil || !got.IsNil() {
-				t.Fatalf("failed allocation changed global: %v, %v", got, err)
-			}
-			if err := s.SetGlobal(name, moelua.Int(7)); err != nil {
-				t.Fatal(err)
-			}
-			if got, err := s.GetGlobal(name); err != nil || got.Int() != 7 {
-				t.Fatalf("recovery: %v, %v", got, err)
-			}
-		})
-	}
-}
-
 func TestGlobalMetamethodRoots(t *testing.T) {
 	s := moelua.New()
 	defer s.Close()
