@@ -199,8 +199,9 @@ func asmLayoutSpec() []asmLayoutGroup {
 			comment: fmt.Sprintf("tableHash layout (sizeof == %d)", unsafe.Sizeof(tableHash{})),
 			entries: []asmLayoutEntry{
 				{"THASH_NODESREF", int64(unsafe.Offsetof(tableHash{}.nodesRef)), "unsafe.Offsetof(tableHash{}.nodesRef)", false},
-				{"THASH_MASK", int64(unsafe.Offsetof(tableHash{}.mask)), "unsafe.Offsetof(tableHash{}.mask)", false},
+				{"THASH_LASTFREE", int64(unsafe.Offsetof(tableHash{}.lastfree)), "unsafe.Offsetof(tableHash{}.lastfree)", false},
 				{"THASH_DICTGEN", int64(unsafe.Offsetof(tableHash{}.dictGen)), "unsafe.Offsetof(tableHash{}.dictGen)", false},
+				{"THASH_LSIZE", int64(unsafe.Offsetof(tableHash{}.lsize)), "unsafe.Offsetof(tableHash{}.lsize)", false},
 			},
 		},
 		{
@@ -209,7 +210,7 @@ func asmLayoutSpec() []asmLayoutGroup {
 				{"HNODE_SIZE", int64(unsafe.Sizeof(hashNode{})), "unsafe.Sizeof(hashNode{})", false},
 				{"HNODE_KEY", int64(unsafe.Offsetof(hashNode{}.key)), "unsafe.Offsetof(hashNode{}.key)", false},
 				{"HNODE_VAL", int64(unsafe.Offsetof(hashNode{}.val)), "unsafe.Offsetof(hashNode{}.val)", false},
-				{"HNODE_STATE", int64(unsafe.Offsetof(hashNode{}.state)), "unsafe.Offsetof(hashNode{}.state)", false},
+				{"HNODE_NEXT", int64(unsafe.Offsetof(hashNode{}.next)), "unsafe.Offsetof(hashNode{}.next)", false},
 			},
 		},
 		{

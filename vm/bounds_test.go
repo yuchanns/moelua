@@ -46,26 +46,26 @@ func TestPR01StringAndTableBounds(t *testing.T) {
 		t.Fatalf("computeSizes() = %d, want %d", opt, maxArrSize)
 	}
 
-	// 4. nextCap clamps at maxArrSize instead of overflowing uint32.
-	if got := nextCap(1<<30, (1<<30)+1); got != maxArrSize {
-		t.Fatalf("nextCap(1<<30, 1<<30+1) = %d, want %d", got, maxArrSize)
+	// 4. nextPow2ArrCap scales up to maxArrSize without overflowing uint32.
+	if got := nextPow2ArrCap((1 << 30) + 1); got != maxArrSize {
+		t.Fatalf("nextPow2ArrCap(1<<30+1) = %d, want %d", got, maxArrSize)
 	}
-	if got := nextCap(maxArrSize, maxArrSize); got != maxArrSize {
-		t.Fatalf("nextCap(maxArrSize, maxArrSize) = %d, want %d", got, maxArrSize)
+	if got := nextPow2ArrCap(maxArrSize); got != maxArrSize {
+		t.Fatalf("nextPow2ArrCap(maxArrSize) = %d, want %d", got, maxArrSize)
 	}
 
-	// 5. hashCapFor and hashCapForLive scale up to maxHashSize (2^30) without overflow.
-	if got := hashCapFor(1 << 27); got != 1<<28 {
-		t.Fatalf("hashCapFor(1<<27) = %d, want %d", got, 1<<28)
+	// 5. hashSizeFor follows ltable.c:setnodevector (0 or 1<<ceilLog2) up to maxHashSize (2^30).
+	if got := hashSizeFor(0); got != 0 {
+		t.Fatalf("hashSizeFor(0) = %d, want 0", got)
 	}
-	if got := hashCapFor(maxHashSize); got != maxHashSize {
-		t.Fatalf("hashCapFor(maxHashSize) = %d, want %d", got, maxHashSize)
+	if got := hashSizeFor(1); got != 1 {
+		t.Fatalf("hashSizeFor(1) = %d, want 1", got)
 	}
-	if got := hashCapForLive(1<<28, false); got != 1<<29 {
-		t.Fatalf("hashCapForLive(1<<28, false) = %d, want %d", got, 1<<29)
+	if got := hashSizeFor((1 << 27) + 1); got != 1<<28 {
+		t.Fatalf("hashSizeFor(1<<27+1) = %d, want %d", got, 1<<28)
 	}
-	if got := hashCapForLive(maxHashSize, true); got != maxHashSize {
-		t.Fatalf("hashCapForLive(maxHashSize, true) = %d, want %d", got, maxHashSize)
+	if got := hashSizeFor(maxHashSize); got != maxHashSize {
+		t.Fatalf("hashSizeFor(maxHashSize) = %d, want %d", got, maxHashSize)
 	}
 }
 
@@ -141,7 +141,7 @@ func TestArrayHighWaterAtMaxSize(t *testing.T) {
 	// No payload is read at this boundary, so a small backing buffer suffices.
 	tbl.RawSetInt(s, 1, IntValue(1))
 	tbl.RawSetInt(s, 1, NilValue())
-	tbl.arrHint = math.MinInt32
+	tbl.arrCap = maxArrSize
 	key, _, err := tbl.Next(s, IntValue(maxArrSize))
 	if err != nil || !key.IsNil() {
 		t.Fatalf("Next at deleted maximum array key: key=%v err=%v", key, err)
@@ -155,13 +155,15 @@ func TestFullHashProbeTerminates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !tbl.initHashCapInTx(s, nil, 4) {
+	if !tbl.setNodeVectorInTx(s, nil, 4) {
 		t.Fatal("initialize hash")
 	}
 	for i := int64(-4); i < 0; i++ {
-		tbl.hashPutNoGrow(s, IntValue(i), IntValue(i))
+		if _, ok := tbl.insertKey(s, IntValue(i), IntValue(i)); !ok {
+			t.Fatalf("insertKey(%d) failed in 4-slot hash", i)
+		}
 	}
-	if _, found := tbl.hashFindSlot(s, IntValue(-5)); found {
+	if _, found := tbl.hashFindSlot(s, IntValue(-5), false); found {
 		t.Fatal("missing integer key found")
 	}
 	str, err := s.Intern("missing")
@@ -171,18 +173,34 @@ func TestFullHashProbeTerminates(t *testing.T) {
 	if _, found := tbl.hashFindStrSlot(s, str); found {
 		t.Fatal("missing string key found")
 	}
-	if _, found := tbl.hashFindSlotForNext(s, IntValue(-5)); found {
+	if _, found := tbl.hashFindSlot(s, IntValue(-5), true); found {
 		t.Fatal("missing iteration key found")
 	}
-	slot, found := tbl.hashFindSlot(s, IntValue(-1))
-	if !found {
-		t.Fatal("existing key not found")
-	}
+	// Delete a key that sits at its own main position so insertKey reuses its slot in place
+	// even when no virgin key.IsNil() free slot remains.
 	h := arena.AsSmall[tableHash](s.arena, tbl.storageRef)
-	h.markDead(s.arena, slot)
-	tbl.hashPutNoGrow(s, IntValue(-5), IntValue(5))
-	if slot, found := tbl.hashFindSlot(s, IntValue(-5)); !found || h.nodesSlice(s.arena)[slot].val != IntValue(5) {
-		t.Fatal("tombstone was not reused")
+	var reusedKey int64
+	reusedSlot := -1
+	for i := int64(-4); i < 0; i++ {
+		mp := s.mainPosition(h, IntValue(i))
+		if h.nodesSlice(s.arena)[mp].key == IntValue(i) {
+			reusedKey = i
+			reusedSlot = mp
+			break
+		}
+	}
+	if reusedSlot < 0 {
+		t.Fatal("expected at least one key at its main position")
+	}
+	nodes := h.nodesSlice(s.arena)
+	nodes[reusedSlot].val = NilValue()
+	// Insert a new key with the same main position (key + 3 == key (mod 3)).
+	replKey := reusedKey - 3
+	if slot, ok := tbl.insertKey(s, IntValue(replKey), IntValue(5)); !ok || slot != reusedSlot {
+		t.Fatalf("expected in-place main-position slot reuse at %d, got slot=%d ok=%v", reusedSlot, slot, ok)
+	}
+	if slot, found := tbl.hashFindSlot(s, IntValue(replKey), false); !found || nodes[slot].val != IntValue(5) {
+		t.Fatal("reused slot value mismatch")
 	}
 }
 

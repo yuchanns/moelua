@@ -742,8 +742,14 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 			local ok3, err3 = pcall(next, t2, 1.0)
 			assert(not ok2 and tostring(err2):find("invalid key to 'next'", 1, true), tostring(err2))
 			assert(not ok3 and tostring(err3):find("invalid key to 'next'", 1, true), tostring(err3))
-			local nk2, nv2 = next(t2, 1)
-			assert(nk2 == 0 and nv2 == "z", tostring(nk2) .. "," .. tostring(nv2))
+			local ok4, nk2, nv2 = pcall(next, t2, 1)
+			assert(ok4 and (nk2 == nil or (nk2 == 0 and nv2 == "z")), tostring(ok4) .. "," .. tostring(nk2) .. "," .. tostring(nv2))
+			local seen2, count2 = {}, 0
+			for k, v in pairs(t2) do
+				seen2[k] = v
+				count2 = count2 + 1
+			end
+			assert(count2 == 2 and seen2[0] == "z" and seen2[1] == "one")
 			return "ok"
 		`), "=next_float_key")
 		if err != nil {

@@ -78,8 +78,6 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		var total int64
 		if t.arrRef != arena.NullRef {
 			total += int64(a.SlotSize(t.arrRef))
-		} else if t.arrHint > 0 {
-			total += int64(t.arrHint) * 8
 		}
 		if t.storageRef != arena.NullRef {
 			total += int64(a.SlotSize(t.storageRef))
@@ -329,6 +327,16 @@ func (s *State) gcTraverse(c *arena.Collector, ref arena.ObjRef) int64 {
 	}
 }
 
+// clearDeadKey mirrors PUC-Rio Lua 5.5.1 lgc.c:clearkey (209-213) and lobject.h:setdeadkey:
+// on an empty-valued hash node, marks a collectable GC key as tagDeadKey in place while
+// preserving key.bits (the original ObjRef) and node.next so chains and next() stay valid
+// across GC without retaining dead objects.
+func clearDeadKey(nd *hashNode) {
+	if nd.key.IsGCObject() {
+		nd.key.tag = tagDeadKey
+	}
+}
+
 func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 	a := s.arena
 	if t.shapeRef != arena.NullRef {
@@ -357,7 +365,9 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 			nodes := arena.AsSmall[tableHash](a, t.storageRef).nodesSlice(a)
 			for i := range nodes {
 				nd := &nodes[i]
-				if nd.state == nodeLive && !nd.val.IsNil() {
+				if nd.val.IsNil() {
+					clearDeadKey(nd)
+				} else {
 					s.markValue(c, nd.key)
 					s.markValue(c, nd.val)
 				}
@@ -384,7 +394,9 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 			nodes := arena.AsSmall[tableHash](a, t.storageRef).nodesSlice(a)
 			for i := range nodes {
 				nd := &nodes[i]
-				if nd.state == nodeLive && !nd.val.IsNil() {
+				if nd.val.IsNil() {
+					clearDeadKey(nd)
+				} else {
 					if !s.isWeakCollectable(nd.key) {
 						s.markValue(c, nd.key)
 					}
@@ -429,7 +441,9 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 			nodes := arena.AsSmall[tableHash](a, t.storageRef).nodesSlice(a)
 			for i := range nodes {
 				nd := &nodes[i]
-				if nd.state == nodeLive && !nd.val.IsNil() {
+				if nd.val.IsNil() {
+					clearDeadKey(nd)
+				} else {
 					s.markValue(c, nd.key)
 					if !s.isWeakCollectable(nd.val) {
 						s.markValue(c, nd.val)
@@ -459,7 +473,7 @@ func (s *State) gcTraverseTable(c *arena.Collector, t *Table) int64 {
 	}
 	s.gcTraverseEphemeron(c, t.self, 0)
 	if t.hasHash() {
-		work += int64(arena.AsSmall[tableHash](a, t.storageRef).mask) + 1
+		work += int64(arena.AsSmall[tableHash](a, t.storageRef).size())
 	}
 	return work
 }
@@ -479,10 +493,9 @@ func (s *State) gcTraverseEphemeron(c *arena.Collector, ref arena.ObjRef, dir in
 				i = n - 1 - step
 			}
 			nd := &nodes[i]
-			if nd.state != nodeLive || nd.val.IsNil() {
-				continue
-			}
-			if s.isClearedWeak(c, nd.key) {
+			if nd.val.IsNil() {
+				clearDeadKey(nd)
+			} else if s.isClearedWeak(c, nd.key) {
 				hasClears = true
 				// A white key delays marking any collectable value (lgc.c:valiswhite).
 				if !hasWW && nd.val.IsGCObject() && c.IsWhite(nd.val.Ref()) {
@@ -523,13 +536,13 @@ func (s *State) gcClearByValues(c *arena.Collector, ref arena.ObjRef) {
 		nodes := h.nodesSlice(a)
 		for i := range nodes {
 			nd := &nodes[i]
-			if nd.state == nodeLive && !nd.val.IsNil() && s.isClearedWeak(c, nd.val) {
-				h.markDead(a, i)
-				if nd.key.IsGCObject() {
-					t.hdr.Flags |= tblFlagHasDeadKeys
-					s.hasDeadHashKeys = true
-				}
+			if !nd.val.IsNil() && s.isClearedWeak(c, nd.val) {
+				nd.val = NilValue()
+				s.bumpDictGen(h)
 				cleared = true
+			}
+			if nd.val.IsNil() {
+				clearDeadKey(nd)
 			}
 		}
 	}
@@ -549,13 +562,13 @@ func (s *State) gcClearByKeys(c *arena.Collector, ref arena.ObjRef) {
 	cleared := false
 	for i := range nodes {
 		nd := &nodes[i]
-		if nd.state == nodeLive && !nd.val.IsNil() && s.isClearedWeak(c, nd.key) {
-			nd.key = deadKeyValue()
+		if !nd.val.IsNil() && s.isClearedWeak(c, nd.key) {
 			nd.val = NilValue()
-			nd.state = nodeDead
-			h.live--
-			h.dictGen++
+			s.bumpDictGen(h)
 			cleared = true
+		}
+		if nd.val.IsNil() {
+			clearDeadKey(nd)
 		}
 	}
 	if cleared {
@@ -735,10 +748,8 @@ func (s *State) gcRemarkUpvals(c *arena.Collector) {
 // before flipping currentWhite and sweeping. Every surviving object is non-White and every
 // soon-to-be-freed object is White.
 func (s *State) gcPreSweep(c *arena.Collector) {
-	a := s.arena
-
 	// 1. Prune dead weak shape transitions and metatable shape caches.
-	s.shapes.pruneDead(a, c)
+	s.shapes.pruneDead(s.arena, c)
 
 	// 2. Sweep inline caches on all surviving ArenaProtos so no IC entry outlives a White shape/table/val.
 	s.gcSweepInlineCaches(c)
@@ -747,40 +758,6 @@ func (s *State) gcPreSweep(c *arena.Collector) {
 	if s.jit != nil {
 		s.jit.invalidateTier2Deps(s, c)
 	}
-
-	// 3. Sweep dead collectable tombstoned hash keys (replacing dead keys with deadKeyValue)
-	// and compact dead tables out of s.hashedTables.
-	anyDead := false
-	keptHashed := 0
-	for _, tRef := range s.hashedTables {
-		if c.IsWhite(tRef) {
-			continue
-		}
-		t := arena.AsSmall[Table](a, tRef)
-		if s.hasDeadHashKeys && t.hdr.Flags&tblFlagHasDeadKeys != 0 {
-			tableHasDead := false
-			nodes := arena.AsSmall[tableHash](a, t.storageRef).nodesSlice(a)
-			for i := range nodes {
-				nd := &nodes[i]
-				if nd.state == nodeDead && nd.key.IsGCObject() {
-					if c.IsWhite(nd.key.Ref()) {
-						nd.key = deadKeyValue()
-					} else {
-						tableHasDead = true
-					}
-				}
-			}
-			if !tableHasDead {
-				t.hdr.Flags &^= tblFlagHasDeadKeys
-			} else {
-				anyDead = true
-			}
-		}
-		s.hashedTables[keptHashed] = tRef
-		keptHashed++
-	}
-	s.hashedTables = s.hashedTables[:keptHashed]
-	s.hasDeadHashKeys = anyDead
 }
 
 func (s *State) icValAlive(c *arena.Collector, v Value) bool {
@@ -923,7 +900,6 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		a.Free(ref)
 	case gcKindTable:
 		t := arena.AsSmall[Table](a, ref)
-		t.consumeArrHint(s)
 		if t.arrRef != arena.NullRef {
 			a.Free(t.arrRef)
 		}
@@ -1179,15 +1155,6 @@ func (s *State) registerFinalizable(ref arena.ObjRef, mt *Table) {
 	s.collector.RegisterFinalizer(ref)
 }
 
-func (s *State) registerWeakCandidate(t, mt *Table) {
-	if mt == nil {
-		return
-	}
-	if !mt.RawGetStr(s, s.intern.tms[TMMode]).IsNil() {
-		t.hdr.Flags |= tblFlagGCWeakCand
-	}
-}
-
 // Ref pins a Lua Value so Lua's Arena GC keeps it reachable from the Go host (like luaL_ref).
 func (s *State) Ref(v Value) int {
 	if s.pinnedRefs == nil {
@@ -1316,7 +1283,6 @@ func (s *State) Close() {
 		s.natives = nativeRegistry{}
 		s.pinnedRefs = nil
 		s.tempRoots = nil
-		s.hashedTables = nil
 		s.twups = arena.NullRef
 		s.deferredStackFrees = nil
 		s.protos = nil

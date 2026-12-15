@@ -1013,15 +1013,9 @@ func nativeTableCreate(s *State, args []Value) ([]Value, error) {
 			return nil, fmt.Errorf("bad argument #2 to 'create' (out of range)")
 		}
 	}
-	if nrec > maxHashSize || nseq > maxArrSize {
-		return nil, fmt.Errorf("table overflow")
-	}
 	t, err := s.NewTable(int(nseq), int(nrec))
 	if err != nil {
 		return nil, err
-	}
-	if t == nil {
-		return nil, s.memError()
 	}
 	return []Value{TableValue(t)}, nil
 }

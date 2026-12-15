@@ -1068,10 +1068,11 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("TemplateDeferredArrHintMemoryAccounting", func(t *testing.T) {
-		// Exact Codex Round 2 repro: table created with large unused sequence capacity in setup
-		// must preserve its extraMemBytes reservation in clones so materializing cannot bypass memLimit.
-		const bigSeq = 1 << 20 // 8 MiB array reservation
+	t.Run("TemplatePreallocatedTableMemoryAccounting", func(t *testing.T) {
+		// Table created with large sequence capacity in setup allocates its real backing array
+		// upfront (no deferred reservation mixed into Used/extraMemBytes), so cloned States
+		// carry the exact occupied Arena usage and honor a lowered memLimit.
+		const bigSeq = 1 << 20 // 16 MiB array backing
 		tmpl, err := NewTemplate(func(s *State) error {
 			tbl, err := s.NewTable(bigSeq, 0)
 			if err != nil {
@@ -1085,13 +1086,26 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 
 		s := tmpl.NewState()
 		defer s.Close()
-		if usage := s.MemoryUsage(); usage < bigSeq*8 {
-			t.Fatalf("cloned State MemoryUsage = %d, want >= %d (preserved arrHint reservation)", usage, bigSeq*8)
+		st := s.MemoryStats()
+		if st.Reserved != 0 || st.Used() < bigSeq*16 || s.MemoryUsage() != st.Used() {
+			t.Fatalf("cloned State stats = %+v usage=%d, want Reserved=0 and Used >= %d", st, s.MemoryUsage(), bigSeq*16)
 		}
-		// Setting a limit below the reserved 8 MiB must reject materializing big[1] = 1.
+		// Writing into preallocated sequence slots succeeds in place with zero extra allocation,
+		// while lowering the limit rejects new allocations such as compiling a chunk.
+		bigVal, err := s.GetGlobal("big")
+		if err != nil {
+			t.Fatalf("GetGlobal(big): %v", err)
+		}
+		big := s.TableOf(bigVal)
+		if err := big.SetInt(1, Int(1)); err != nil {
+			t.Fatalf("in-place write to preallocated slot failed: %v", err)
+		}
+		if s.MemoryUsage() != st.Used() {
+			t.Fatalf("in-place write changed MemoryUsage: %d -> %d", st.Used(), s.MemoryUsage())
+		}
 		s.SetMemoryLimit(64 << 10)
-		if _, err := s.DoString(`big[1] = 1`); err == nil {
-			t.Fatalf("expected memory limit error when materializing big[1] above cap, got nil (usage=%d)", s.MemoryUsage())
+		if _, err := s.DoString(`big[2] = 2`); err == nil {
+			t.Fatalf("expected memory limit error above lowered cap, got nil (stats=%+v)", s.MemoryStats())
 		}
 	})
 }

@@ -278,8 +278,7 @@ type State struct {
 	protos       []*boundProto
 	freeProtoIDs []uint32
 
-	// Weak/auxiliary GC tracking lists.
-	hashedTables       []arena.ObjRef
+	// Auxiliary GC tracking list for deferred stack frees.
 	deferredStackFrees []deferredStackFree
 
 	// Host-pinned references (analog of luaL_ref) & transient GC roots.
@@ -334,7 +333,6 @@ type State struct {
 	uncaughtErrThread  arena.ObjRef
 	memExceeded        bool
 	closeSelfPending   bool // coroutine.close on the running thread can unwind through a callback
-	hasDeadHashKeys    bool
 	preserveFramesInGC bool
 	lastResumeErrIsMem bool
 	warnOn             bool
@@ -353,6 +351,7 @@ type State struct {
 	stdoutRef        arena.ObjRef
 	stderrRef        arena.ObjRef
 	protoEpoch       uint64
+	nextDictGen      uint64
 	stdinInput       Value
 	defaultInput     Value
 	defaultOutput    Value

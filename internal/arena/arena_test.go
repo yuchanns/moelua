@@ -327,6 +327,10 @@ func TestProgressiveSlabGrowthAndSpareSafety(t *testing.T) {
 	for _, r := range ramp {
 		a.Free(r)
 	}
+	if a.ActivePages() != 1 || a.BackingBytes() != arena.PageSize {
+		t.Fatalf("freeing 32 KiB ramp pages must not stash them in smallSpare: pages=%d backing=%d",
+			a.ActivePages(), a.BackingBytes())
+	}
 	a.Free(rBig1)
 	a.Free(rBig2)
 	if a.ActivePages() != 0 || a.BackingBytes() != arena.PageSize {
@@ -347,6 +351,92 @@ func TestProgressiveSlabGrowthAndSpareSafety(t *testing.T) {
 			a.ActivePages(), a.BackingBytes())
 	}
 	a.Free(rAfter)
+
+	// Small-page bitmap accounting & sole-page reclassification invariants:
+	// 1) <= 2 KiB 32B page bills 16B (2 words); 16B->32B sole-page reclassify keeps metaDelta == 0.
+	allocN := func(ar *arena.Arena, n, sz int) []arena.ObjRef {
+		t.Helper()
+		refs := make([]arena.ObjRef, n)
+		for i := range refs {
+			r, err := ar.AllocZeroed(sz)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refs[i] = r
+		}
+		return refs
+	}
+	freeSlice := func(ar *arena.Arena, refs []arena.ObjRef) {
+		for _, r := range refs {
+			ar.Free(r)
+		}
+	}
+
+	ba := arena.New()
+	defer ba.Close()
+	var bl arena.Ledger
+	bl.Init(ba.AllocBytes(), ba.MetadataBytes())
+	ba.BindLedger(&bl)
+	bl.SetReady(true)
+
+	baseMeta := ba.MetadataBytes()
+	_, m32, ok := ba.AllocCost(32)
+	r32Init := allocN(ba, 1, 32)[0]
+	if !ok || ba.MetadataBytes()-baseMeta != m32 || bl.Stats().Metadata != ba.MetadataBytes() {
+		t.Fatalf("initial 32B meta delta=%d want %d (ledger=%d)", ba.MetadataBytes()-baseMeta, m32, bl.Stats().Metadata)
+	}
+	preFreeMeta := ba.MetadataBytes()
+	ba.Free(r32Init)
+	if preFreeMeta-ba.MetadataBytes() != 16 {
+		t.Fatalf("<= 2 KiB 32B bitmap bytes = %d, want 16", preFreeMeta-ba.MetadataBytes())
+	}
+
+	r16 := allocN(ba, 1, 16)[0]
+	metaReclass, usedBefore := ba.MetadataBytes(), bl.Used()
+	if rl, rm, ok := ba.ReallocCost(r16, 32); !ok || rl != 16 || rm != 0 {
+		t.Fatalf("2 KiB 16B->32B ReallocCost = (%d,%d,%v), want (16,0,true)", rl, rm, ok)
+	}
+	bl.SetLimit(usedBefore + 15)
+	if _, err := ba.Realloc(r16, 16, 32, false); !errors.Is(err, arena.ErrOutOfMemory) {
+		t.Fatalf("15B-headroom 16B->32B Realloc unexpectedly succeeded: %v", err)
+	}
+	bl.SetLimit(usedBefore + 16)
+	r32, err := ba.Realloc(r16, 16, 32, false)
+	if err != nil || ba.ActivePages() != 1 || ba.MetadataBytes() != metaReclass || bl.Used() != usedBefore+16 {
+		t.Fatalf("exact-fit 16B->32B reclassify mismatch: err=%v pages=%d meta=%d->%d used=%d->%d",
+			err, ba.ActivePages(), metaReclass, ba.MetadataBytes(), usedBefore, bl.Used())
+	}
+	bl.SetLimit(0)
+	ba.Free(r32)
+
+	// 2) >= 4 KiB page (16B 4-word -> 32B 2-word) allocates a fresh page instead of retaining cap=4.
+	hold32 := allocN(ba, 64, 32)
+	p16 := allocN(ba, 129, 16)
+	freeSlice(ba, p16[:128])
+	meta4K := ba.MetadataBytes()
+	if rl, rm, ok := ba.ReallocCost(p16[128], 32); !ok || rl != 16 || rm != -16 {
+		t.Fatalf("4 KiB 16B->32B ReallocCost = (%d,%d,%v), want (16,-16,true)", rl, rm, ok)
+	}
+	r4k32, err := ba.Realloc(p16[128], 16, 32, false)
+	if err != nil || r4k32 == p16[128] || ba.MetadataBytes() != meta4K-16 || bl.Stats().Metadata != ba.MetadataBytes() {
+		t.Fatalf("4 KiB 16B->32B Realloc mismatch: err=%v ref=%v->%v meta=%d->%d", err, p16[128], r4k32, meta4K, ba.MetadataBytes())
+	}
+	ba.Free(r4k32)
+	freeSlice(ba, hold32)
+
+	// 3) Single-page CompactSnapshot (1-word liveBits) neither reclassifies into 2-word class nor enters spareSmall.
+	ca := arena.New()
+	defer ca.Close()
+	c32 := allocN(ca, 64, 32)
+	ca.CompactSnapshot()
+	anchor := allocN(ca, 1, 128)[0]
+	freeSlice(ca, c32[1:])
+	if _, rm, ok := ca.ReallocCost(c32[0], 16); !ok || rm != 8 {
+		t.Fatalf("compacted single-page 32B->16B ReallocCost metaDelta=%d ok=%v, want (8,true)", rm, ok)
+	}
+	ca.Free(c32[0])
+	freeSlice(ca, allocN(ca, 128, 16))
+	ca.Free(anchor)
 }
 
 func TestCompactSnapshotAndCloneSnapshot(t *testing.T) {
