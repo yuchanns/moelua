@@ -88,6 +88,63 @@ func TestHostHookYieldCountInterleavedCoroutines(t *testing.T) {
 			if len(res) != 3 || res[0].Int() != 720 || res[1].Int() != 5040 || res[2].Int() < 10 {
 				t.Fatalf("unexpected results: %v", res)
 			}
+
+			// Verbatim #92 extra/hook.lua acceptance case (kept at line 1 / col 1).
+			const extraHookLua = "" +
+				"local function rec(n)\n" +
+				"    assert(n >= 0)\n" +
+				"    if n == 0 then return 42 end\n" +
+				"    return 1 + rec(n-1)\n" +
+				"end\n" +
+				"local x = coroutine.create(function()\n" +
+				"    set_yield_hook(2)\n" +
+				"    local v = rec(6)\n" +
+				"    return v-6\n" +
+				"end)\n" +
+				"repeat\n" +
+				"    local ok, v = coroutine.resume(x)\n" +
+				"    assert(ok, v)\n" +
+				"    if coroutine.status(x) == \"dead\" then return v end\n" +
+				"    collectgarbage(\"collect\")\n" +
+				"until false\n"
+			res, err = s.DoString(extraHookLua)
+			if err != nil {
+				t.Fatalf("extra/hook.lua failed: %v", err)
+			}
+			if len(res) != 1 || !res[0].IsInt() || res[0].Int() != 42 {
+				t.Fatalf("extra/hook.lua returned %v, want [42]", res)
+			}
+
+			// Dynamic-top chain (OP_SETLIST vB=0, OP_CALL B=0, OP_TAILCALL B=0, OP_RETURN B=0)
+			// under count=1 hook yields with full GC on every suspension.
+			_, err = s.DoString(`
+				local function pass(...) return ... end
+				local function tail(...) return pass(...) end
+				for _, n in ipairs({0, 100}) do
+					local a = {}
+					for i = 1, n do a[i] = {i} end
+					local co = coroutine.create(function()
+						set_yield_hook(1)
+						local list = {table.unpack(a)}
+						return table.pack(tail(table.unpack(list)))
+					end)
+					local steps = 0
+					while true do
+						local ok, r = coroutine.resume(co)
+						assert(ok, r)
+						if coroutine.status(co) == "dead" then
+							assert(steps > 0 and r.n == n, "n=" .. n .. " got " .. tostring(r.n))
+							for i = 1, n do assert(r[i] == a[i]) end
+							break
+						end
+						steps = steps + 1
+						collectgarbage("collect")
+					end
+				end
+			`)
+			if err != nil {
+				t.Fatalf("dynamic-top full-GC hook yield failed: %v", err)
+			}
 		})
 	}
 }
