@@ -94,9 +94,26 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		var total int64
 		if sh.transRef != arena.NullRef {
 			total += int64(a.SlotSize(sh.transRef))
+			if h := arena.AsSmall[tableHash](a, sh.transRef); h.nodesRef != arena.NullRef {
+				total += int64(a.SlotSize(h.nodesRef))
+			}
 		}
 		if sh.indexRef != arena.NullRef {
 			total += int64(a.SlotSize(sh.indexRef))
+		}
+		if ref == s.shapes.rootRef {
+			if s.shapes.metaCacheRef != arena.NullRef {
+				total += int64(a.SlotSize(s.shapes.metaCacheRef))
+				if h := arena.AsSmall[tableHash](a, s.shapes.metaCacheRef); h.nodesRef != arena.NullRef {
+					total += int64(a.SlotSize(h.nodesRef))
+				}
+			}
+			if s.shapes.metaTransRef != arena.NullRef {
+				total += int64(a.SlotSize(s.shapes.metaTransRef))
+				if h := arena.AsSmall[tableHash](a, s.shapes.metaTransRef); h.nodesRef != arena.NullRef {
+					total += int64(a.SlotSize(h.nodesRef))
+				}
+			}
 		}
 		return total
 	case gcKindClosure:
@@ -193,9 +210,6 @@ func (s *State) gcMarkRoots(c *arena.Collector) {
 	}
 	if s.shapes.rootRef != arena.NullRef {
 		c.MarkObject(s.shapes.rootRef)
-	}
-	if s.pinnedShapeRef != arena.NullRef {
-		c.MarkObject(s.pinnedShapeRef)
 	}
 	s.markValue(c, s.stdinInput)
 	s.markValue(c, s.defaultInput)
@@ -749,7 +763,7 @@ func (s *State) gcRemarkUpvals(c *arena.Collector) {
 // soon-to-be-freed object is White.
 func (s *State) gcPreSweep(c *arena.Collector) {
 	// 1. Prune dead weak shape transitions and metatable shape caches.
-	s.shapes.pruneDead(s.arena, c)
+	s.shapes.pruneDead(s, c)
 
 	// 2. Sweep inline caches on all surviving ArenaProtos so no IC entry outlives a White shape/table/val.
 	s.gcSweepInlineCaches(c)
@@ -916,6 +930,9 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 	case gcKindShape:
 		sh := arena.AsSmall[Shape](a, ref)
 		if sh.transRef != arena.NullRef {
+			if h := arena.AsSmall[tableHash](a, sh.transRef); h.nodesRef != arena.NullRef {
+				a.Free(h.nodesRef)
+			}
 			a.Free(sh.transRef)
 		}
 		if sh.indexRef != arena.NullRef {
@@ -1295,7 +1312,11 @@ func (s *State) Close() {
 		}
 		s.intern.Close()
 		if s.arena != nil {
+			s.shapes.freeMetaHashes(s.arena)
+			s.shapes = shapeRegistry{}
 			s.arena.Close()
+		} else {
+			s.shapes = shapeRegistry{}
 		}
 		s.mem.Reset()
 		s.extraMemBytes = 0

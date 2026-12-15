@@ -920,7 +920,6 @@ func (s *State) setFieldSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 				noNewIdx := !t.hasMeta() || s.getTM(t.Metatable(s), TMNewIndex).IsNil()
 				sp := t.slotPtr(s.arena, int(slot))
 				if !sp.IsNil() || noNewIdx {
-					s.noteShapeMetaKeyWrite(t, key)
 					if t.isProto() {
 						s.onProtoMutate(t)
 					}
@@ -944,41 +943,25 @@ func (s *State) setFieldSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 				if val.IsNil() {
 					return false, nil
 				}
-				s.noteShapeMetaKeyWrite(t, key)
+				if t.isProto() {
+					s.onProtoMutate(t)
+				}
 				oldSh := sh
-				next, serr := s.transitionShapeFor(oldSh, key, TableValue(t), val)
-				if serr != nil {
-					return s.catchSlow(th, ev, false, serr)
-				}
-				if next != nil {
-					if !t.appendSlotFor(s, next, key, val) {
-						return s.catchSlow(th, ev, false, s.ConsumeMemErr())
-					}
-					if t.isProto() {
-						s.onProtoMutate(t)
-					}
-					t.setShape(s, next)
-					s.barrierBackTable(t)
-					if t.tmFlags != 0 {
-						t.tmFlags = 0
-					}
-					if t.isProto() {
-						if key == s.intern.tms[TMIndex] || key == s.intern.tms[TMNewIndex] {
-							if val.IsTable() {
-								s.asTable(val).markProto(s)
-							}
-						}
-					} else if canCacheIC {
-						ic.setAddSlotFor(oldSh, next, int32(next.slot), s.protoEpoch, !oldSh.hasMeta())
-					}
-					return false, nil
-				}
-				if err := s.demoteTableToDict(t, StringValue(key), val); err != nil {
-					return s.catchSlow(th, ev, false, err)
-				}
-				t.RawSetStr(s, key, val)
+				nextRef := t.setAbsentShortStr(s, oldSh, key, val)
 				if err := s.ConsumeMemErr(); err != nil {
 					return s.catchSlow(th, ev, false, err)
+				}
+				if t.tmFlags != 0 {
+					t.tmFlags = 0
+				}
+				if t.isProto() {
+					if key == s.intern.tms[TMIndex] || key == s.intern.tms[TMNewIndex] {
+						if val.IsTable() {
+							s.asTable(val).markProto(s)
+						}
+					}
+				} else if nextRef != arena.NullRef && canCacheIC {
+					ic.setAddSlot(oldSh.self, nextRef, int32(t.slotsLen-1), s.protoEpoch, !oldSh.hasMeta())
 				}
 				return false, nil
 			}

@@ -2,7 +2,6 @@ package vm
 
 import (
 	"fmt"
-	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -77,12 +76,7 @@ type Template struct {
 	protos       []*tmplProtoDesc
 	freeProtoIDs []uint32
 
-	nextShapeID    uint64
-	shapesRootRef  arena.ObjRef
-	metaRoots      map[metaRootKey]arena.ObjRef
-	metaTrans      map[metaTransKey]arena.ObjRef
-	transShapes    []arena.ObjRef
-	proxyShapes    []arena.ObjRef
+	shapes         shapeRegistry
 	twups          arena.ObjRef
 	warnOn         bool
 	immUpvalTokens map[uint32][]uint64
@@ -330,12 +324,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		extraMemBytes:         b.extraMemBytes,
 		protos:                protos,
 		freeProtoIDs:          slices.Clone(b.freeProtoIDs),
-		nextShapeID:           b.shapes.nextID,
-		shapesRootRef:         b.shapes.rootRef,
-		metaRoots:             maps.Clone(b.shapes.metaRoots),
-		metaTrans:             maps.Clone(b.shapes.metaTrans),
-		transShapes:           slices.Clone(b.shapes.transShapes),
-		proxyShapes:           slices.Clone(b.shapes.proxyShapes),
+		shapes:                b.shapes,
 		twups:                 b.twups,
 		warnOn:                b.warnOn,
 		immUpvalTokens:        cloneUpvalTokens(b.immUpvalTokens),
@@ -427,14 +416,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 			nextID:      tmpl.nextStrID,
 			seed:        newStrSeed(),
 		},
-		shapes: shapeRegistry{
-			nextID:      tmpl.nextShapeID,
-			rootRef:     tmpl.shapesRootRef,
-			metaRoots:   maps.Clone(tmpl.metaRoots),
-			metaTrans:   maps.Clone(tmpl.metaTrans),
-			transShapes: slices.Clone(tmpl.transShapes),
-			proxyShapes: slices.Clone(tmpl.proxyShapes),
-		},
+		shapes:                tmpl.shapes,
 		twups:                 tmpl.twups,
 		warnOn:                tmpl.warnOn,
 		immUpvalTokens:        cloneUpvalTokens(tmpl.immUpvalTokens),

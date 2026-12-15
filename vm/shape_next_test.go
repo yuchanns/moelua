@@ -3,6 +3,8 @@ package vm
 import (
 	"fmt"
 	"testing"
+
+	"github.com/yuchanns/moelua/internal/arena"
 )
 
 func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
@@ -157,6 +159,108 @@ func TestTableNextShapeZeroAllocs(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("expected 0 Go heap allocs iterating 32-key Shape table via Next(), got %.2f", allocs)
 	}
+}
+
+func TestShapeDeletionDemotionReclaimAndCloneIsolation(t *testing.T) {
+	if !OptimizeEnabled {
+		t.Skip("shape tables disabled under moeluafaithful build tag")
+	}
+
+	// 1. Sparse full-capacity deletion demotes to a compact dict on new-key write and reclaims
+	// external slots in both interpreter/ASM and JIT modes.
+	for _, useJIT := range []bool{false, true} {
+		s := NewState()
+		if useJIT {
+			s.SetJITEnabled(true)
+			if !s.JITEnabled() {
+				s.Close()
+				continue
+			}
+		}
+		res := runTableTestLua(t, s, "shape_demote", `
+			local big = {}
+			for i = 1, 32 do big["k" .. i] = i end
+			for i = 1, 28 do big["k" .. i] = nil end
+			big.fresh = 999
+			assert(big.fresh == 999 and big.k29 == 29 and big.k32 == 32 and big.k1 == nil)
+			return big
+		`)
+		big := s.asTable(res[0])
+		if big.shapeRef != arena.NullRef || !big.hasHash() || arena.AsSmall[tableHash](s.arena, big.storageRef).size() != 8 {
+			s.Close()
+			t.Fatalf("jit=%v expected big demoted to 8-slot dict after 28/32 deletions", useJIT)
+		}
+		s.Close()
+	}
+
+	// 2. Under-capacity table (slotsLen < slotsCap) reuses cached shape transition with 0B allocation
+	// even with deleted slots; full-capacity demotion OOM preserves original Shape and live entries.
+	s := NewState()
+	defer s.Close()
+	k0, k1, k2, k4 := mustInternTest(t, s, "d0"), mustInternTest(t, s, "d1"), mustInternTest(t, s, "d2"), mustInternTest(t, s, "d4")
+	warm := mustTableTest(t, s, 0, 4)
+	for i, k := range []*LuaString{k0, k1, k2} {
+		warm.RawSetStr(s, k, IntValue(int64(i+1)))
+	}
+	tbl := mustTableTest(t, s, 0, 4)
+	tbl.RawSetStr(s, k0, IntValue(1))
+	tbl.RawSetStr(s, k1, IntValue(2))
+	tbl.RawSetStr(s, k0, NilValue())
+	s.SetGlobal("KEEP_WARM", TableValue(warm))
+	s.SetGlobal("KEEP_DEMOTE_OOM", TableValue(tbl))
+	s.SetGlobal("KEEP_DEMOTE_KEY", StringValue(k4))
+	s.CollectFull()
+	usageBefore := s.MemoryUsage()
+	s.SetMemoryLimit(usageBefore)
+	tbl.RawSetStr(s, k2, IntValue(3))
+	if err := s.ConsumeMemErr(); err != nil {
+		s.SetMemoryLimit(0)
+		t.Fatalf("under-capacity cached transition allocated unexpectedly: %v", err)
+	}
+	s.SetMemoryLimit(0)
+	if tbl.hasHash() || s.MemoryUsage() != usageBefore || tbl.RawGetStr(s, k2).Int() != 3 {
+		t.Fatalf("expected 0B shape write under capacity, hasHash=%v usage=%d want=%d", tbl.hasHash(), s.MemoryUsage(), usageBefore)
+	}
+	// Fill to capacity (slotsLen == slotsCap == 4) with 3 dead slots (1 live -> 2-node dict 112B < 128B growth);
+	// 5th key triggers demotion OOM and must preserve original Shape and live entries.
+	k3 := mustInternTest(t, s, "d3")
+	tbl.RawSetStr(s, k3, IntValue(4))
+	tbl.RawSetStr(s, k1, NilValue())
+	tbl.RawSetStr(s, k2, NilValue())
+	origShape := tbl.shapeRef
+	s.SetGlobal("KEEP_WARM", NilValue())
+	s.CollectFull()
+	s.SetMemoryLimit(s.MemoryUsage() + 1)
+	tbl.RawSetStr(s, k4, IntValue(5))
+	oomErr := s.ConsumeMemErr()
+	s.SetMemoryLimit(0)
+	if oomErr == nil {
+		t.Fatalf("expected OOM when demoting full 4-slot shape to dict under tight limit")
+	}
+	if tbl.shapeRef != origShape || tbl.hasHash() || !tbl.RawGetStr(s, k2).IsNil() ||
+		tbl.RawGetStr(s, k3).Int() != 4 || !tbl.RawGetStr(s, k4).IsNil() {
+		t.Fatalf("failed demotion mutated table: shape=%d want %d hasHash=%v", tbl.shapeRef, origShape, tbl.hasHash())
+	}
+
+	// 3. Template.Clone isolates metaCacheRef, transHead, and proxyHead across clones.
+	tmpl, err := BuildTemplate(LibBase, seedShapeCloneTemplate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, c2 := tmpl.Clone(true), tmpl.Clone(true)
+	defer c1.Close()
+	defer c2.Close()
+	runTableTestLua(t, c1, "shape_clone_c1", `MT.__index = { v = 99 }; OBJ.b = 2; assert(OBJ.v == 99 and OBJ.a == 1 and OBJ.b == 2); collectgarbage("collect")`)
+	runTableTestLua(t, c2, "shape_clone_c2", `assert(OBJ.v == 42 and OBJ.a == 1 and OBJ.b == nil); OBJ.c = 3; collectgarbage("collect"); assert(OBJ.v == 42 and OBJ.c == 3)`)
+}
+
+func seedShapeCloneTemplate(b *State) error {
+	cl, err := b.LoadChunk([]byte(`PROTO = { v = 42 }; MT = { __index = PROTO }; OBJ = setmetatable({ a = 1 }, MT)`), "=shape_clone_seed")
+	if err != nil {
+		return err
+	}
+	_, err = b.Call(cl)
+	return err
 }
 
 func BenchmarkTableNextShape(b *testing.B) {

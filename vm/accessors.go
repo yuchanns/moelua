@@ -39,18 +39,10 @@ func (s *State) setStringMeta(mt *Table) {
 
 func (s *State) gcNeedsStep() bool { return s.collector.NeedsStep() }
 
-func (s *State) noteShapeMetaKeyWrite(_ *Table, _ *LuaString) {}
-
 // --- Arena GC write barriers ---
 
 func (s *State) barrierTableVal(t *Table, val Value) {
 	if val.IsGCObject() && t.hdr.IsBlack() {
-		s.barrierBackRef(t.self)
-	}
-}
-
-func (s *State) barrierBackTable(t *Table) {
-	if t.hdr.IsBlack() {
 		s.barrierBackRef(t.self)
 	}
 }
@@ -302,25 +294,6 @@ func (t *Table) shapePtr(a *arena.Arena) *Shape {
 	return arena.AsSmall[Shape](a, t.shapeRef)
 }
 
-func (t *Table) setShape(_ *State, sh *Shape) {
-	if sh == nil {
-		t.shapeRef = arena.NullRef
-		return
-	}
-	t.shapeRef = sh.self
-}
-
-func (t *Table) appendSlotFor(s *State, next *Shape, key *LuaString, val Value) bool {
-	if s.memLimit > 0 && t.slotsLen == t.slotsCap && next != nil {
-		prevPinned := s.pinnedShapeRef
-		s.pinnedShapeRef = next.self
-		ok := t.appendSlot(s, key, val)
-		s.pinnedShapeRef = prevPinned
-		return ok
-	}
-	return t.appendSlot(s, key, val)
-}
-
 func (sh *Shape) lookupKey(s *State, k *LuaString) int32 { return sh.Lookup(s, k) }
 func (sh *Shape) hasMeta() bool                          { return sh.metaRef != arena.NullRef || sh.isMetaProxy() }
 
@@ -352,10 +325,6 @@ func (ic *ICEntry) setEnvSlotFor(s *State, t *Table, slot int32, noMeta bool) {
 
 func (ic *ICEntry) setProtoValFor(sh *Shape, v Value, epoch uint64, noMeta bool) {
 	ic.setProtoVal(sh.self, v, epoch, noMeta)
-}
-
-func (ic *ICEntry) setAddSlotFor(oldSh, nextSh *Shape, slot int32, epoch uint64, noMeta bool) {
-	ic.setAddSlot(oldSh.self, nextSh.self, slot, epoch, noMeta)
 }
 
 func (ic *ICEntry) tryPolyGetField(s *State, t *Table) (Value, bool) {
@@ -393,15 +362,4 @@ func (ic *ICEntry) tryPolySetField(s *State, t *Table, val Value) bool {
 		}
 	}
 	return false
-}
-
-func (s *State) transitionShapeFor(oldSh *Shape, key *LuaString, tblVal, val Value) (*Shape, error) {
-	return s.shapes.Transition(s, oldSh.self, key, tblVal, val)
-}
-
-func (s *State) demoteTableToDict(t *Table, key, val Value) error {
-	if !t.demoteToDict(s, key, val) {
-		return s.ConsumeMemErr()
-	}
-	return nil
 }

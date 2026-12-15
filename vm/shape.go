@@ -9,17 +9,12 @@ import (
 const (
 	maxShapeProps = 64
 
-	shapeFlagTransMask         uint8 = 0x07 // bits 0..2: nTrans (0..4)
+	shapeFlagTransMask         uint8 = 0x07 // bits 0..2: inline transition count (0..4; also serves as overflow when transRef != NullRef cannot grow)
 	shapeFlagTracked           uint8 = 1 << 3
 	shapeFlagMetaProxy         uint8 = 1 << 4 // metaRef is the __index target proto table, not the wrapper metatable
 	shapeFlagMetaProxyPoisoned uint8 = 1 << 5 // proxy shape invalidated by in-place mutation of a proxy metatable
+	shapeFlagProxyTracked      uint8 = 1 << 6 // linked in shapeRegistry.proxyHead
 )
-
-type shapeTrans struct {
-	keyID    uint64       // 8B: LuaString.ID
-	childRef arena.ObjRef // 4B: Shape ObjRef in State.arena (weak edge pruned in PreSweep)
-	_        uint32       // 4B
-}
 
 type shapeIndexEntry struct {
 	keyRef arena.ObjRef // 4B: LuaString ObjRef
@@ -35,23 +30,25 @@ const (
 
 // Shape is a 128-byte noscan hidden class stored in State.arena (ptrdata == 0).
 // Metatable identity (metaRef) is encoded directly inside the Shape so a single
-// shapeID comparison covers receiver layout, __index/__newindex, and metatable identity.
+// shapeRef comparison covers receiver layout, __index/__newindex, and metatable identity.
 type Shape struct {
-	hdr        arena.WorkHeader // 12B: Kind=gcKindShape, Flags=nTrans|shapeFlagTracked
-	self       arena.ObjRef     // 4B: own ObjRef in State.arena
-	id         uint64           // 8B: monotonic shape ID
-	keyVal     Value            // 16B: short LuaString Value added by this transition (Nil on root)
-	parentRef  arena.ObjRef     // 4B: parent Shape ObjRef (NullRef on root)
-	metaRef    arena.ObjRef     // 4B: metatable Table ObjRef (NullRef if none)
-	transRef   arena.ObjRef     // 4B: optional raw Arena []shapeTrans overflow array
-	indexRef   arena.ObjRef     // 4B: lazily-built compact Arena []shapeIndexEntry for >8 props
-	slot       int8             // 1B: slot index for keyVal (-1 on root)
-	length     int8             // 1B: total number of properties in this shape
-	transLen   uint16           // 2B: live entries in transRef
-	transCap   uint16           // 2B: capacity of transRef
-	indexMask  uint8            // 1B: 0 if no index, else len(entries)-1 (31/63/127)
-	lookupHits uint8            // 1B: saturated lookup count; builds index lazily on 2nd lookup
-	transSmall [4]shapeTrans    // 64B: inline small transition cache (weak edges)
+	hdr          arena.WorkHeader // 12B: Kind=gcKindShape, Flags=nTrans|shapeFlag*
+	self         arena.ObjRef     // 4B: own ObjRef in State.arena
+	id           uint64           // 8B: monotonic shape ID
+	keyVal       Value            // 16B: short LuaString Value added by this transition (Nil on root)
+	parentRef    arena.ObjRef     // 4B: parent Shape ObjRef (NullRef on root)
+	metaRef      arena.ObjRef     // 4B: metatable Table ObjRef (NullRef if none)
+	transRef     arena.ObjRef     // 4B: optional Arena *tableHash (keyID -> child Shape ObjRef)
+	indexRef     arena.ObjRef     // 4B: lazily-built compact Arena []shapeIndexEntry for >8 props
+	nextTransRef arena.ObjRef     // 4B: intrusive link in shapeRegistry.transHead
+	nextProxyRef arena.ObjRef     // 4B: intrusive link in shapeRegistry.proxyHead
+	transKeys    [4]uint64        // 32B: inline small transition keys (LuaString.ID, 0..4)
+	transChilds  [4]arena.ObjRef  // 16B: inline small transition child Shape ObjRefs (weak)
+	slot         int8             // 1B: slot index for keyVal (-1 on root)
+	length       int8             // 1B: total number of properties in this shape
+	indexMask    uint8            // 1B: 0 if no index, else len(entries)-1 (31/63/127)
+	lookupHits   uint8            // 1B: saturated lookup count; builds index lazily on 2nd lookup
+	_            [12]byte         // 12B pad -> 128B exact
 }
 
 const (
@@ -224,24 +221,35 @@ func (sh *Shape) Keys(a *arena.Arena) []Value {
 	return sh.FillKeys(a, nil)
 }
 
-type metaRootKey struct {
-	metaRef   arena.ObjRef
-	metaProxy bool
-}
-
-type metaTransKey struct {
-	shapeRef  arena.ObjRef
-	metaRef   arena.ObjRef
-	metaProxy bool
-}
-
+// shapeRegistry holds pure noscan Arena ObjRef handles for a State's Shape graph
+// (ptrdata == 0: zero Go maps/slices; Template.Clone copies it as a 32-byte value).
 type shapeRegistry struct {
-	nextID      uint64
-	rootRef     arena.ObjRef
-	metaRoots   map[metaRootKey]arena.ObjRef
-	metaTrans   map[metaTransKey]arena.ObjRef
-	transShapes []arena.ObjRef // shapes with >= 1 transition; pruned in GC PreSweep
-	proxyShapes []arena.ObjRef // canonical __index-proxy shapes; cleared on poison or GC PreSweep
+	nextID       uint64
+	rootRef      arena.ObjRef
+	metaCacheRef arena.ObjRef // Arena *tableHash caching canonical metaRoots (shRef == 0)
+	metaTransRef arena.ObjRef // optional Arena *tableHash caching WithMeta shortcuts (shRef != 0)
+	transHead    arena.ObjRef // intrusive list of Shapes with inline/hash transitions (via Shape.nextTransRef)
+	proxyHead    arena.ObjRef // intrusive list of live canonical proxy Shapes (via Shape.nextProxyRef)
+}
+
+// packMetaKey losslessly packs small-slab (shRef [31b], metaRef [31b], metaProxy [1b])
+// into a 63-bit IntValue key for shapeRegistry's meta hash tables.
+// Canonical metaRoots (metaCacheRef) use shRef == NullRef (0); optional WithMeta
+// shortcuts (metaTransRef) use shRef != NullRef.
+func packMetaKey(shRef, metaRef arena.ObjRef, metaProxy bool) Value {
+	k := (uint64(shRef) << 32) | (uint64(metaRef) << 1)
+	if metaProxy {
+		k |= 1
+	}
+	return IntValue(int64(k))
+}
+
+func unpackMetaKey(v Value) (shRef, metaRef arena.ObjRef, metaProxy bool) {
+	k := uint64(v.Int())
+	shRef = arena.ObjRef(k >> 32)
+	metaRef = arena.ObjRef((k >> 1) & 0x7fffffff)
+	metaProxy = (k & 1) != 0
+	return shRef, metaRef, metaProxy
 }
 
 func (sr *shapeRegistry) init(s *State) {
@@ -261,114 +269,371 @@ func (sr *shapeRegistry) init(s *State) {
 func (sr *shapeRegistry) trackTrans(sh *Shape) {
 	if !sh.isTracked() {
 		sh.markTracked()
-		sr.transShapes = append(sr.transShapes, sh.self)
+		sh.nextTransRef = sr.transHead
+		sr.transHead = sh.self
+	}
+}
+
+func (sr *shapeRegistry) trackProxy(sh *Shape) {
+	if sh.hdr.Flags&shapeFlagProxyTracked == 0 {
+		sh.hdr.Flags |= shapeFlagProxyTracked
+		sh.nextProxyRef = sr.proxyHead
+		sr.proxyHead = sh.self
+	}
+}
+
+func freeMetaHash(a *arena.Arena, ref *arena.ObjRef) {
+	if *ref == arena.NullRef {
+		return
+	}
+	h := arena.AsSmall[tableHash](a, *ref)
+	if h.nodesRef != arena.NullRef {
+		a.Free(h.nodesRef)
+	}
+	a.Free(*ref)
+	*ref = arena.NullRef
+}
+
+func (sr *shapeRegistry) freeMetaHashes(a *arena.Arena) {
+	freeMetaHash(a, &sr.metaCacheRef)
+	freeMetaHash(a, &sr.metaTransRef)
+}
+
+func metaHashGet(a *arena.Arena, ref arena.ObjRef, key Value) arena.ObjRef {
+	if ref == arena.NullRef {
+		return arena.NullRef
+	}
+	h := arena.AsSmall[tableHash](a, ref)
+	if slot, ok := h.findIntSlot(a, key.Int()); ok {
+		if v := h.nodesSlice(a)[slot].val; !v.IsNil() {
+			return arena.ObjRef(v.Int())
+		}
+	}
+	return arena.NullRef
+}
+
+func putShapeHashPlanned(s *State, h *tableHash, slot int, key, val Value) {
+	if slot >= 0 {
+		nd := &h.nodesSlice(s.arena)[slot]
+		if nd.val.IsNil() {
+			h.shapeLive++
+		}
+		nd.val = val
+		return
+	}
+	if _, ok := h.insertKey(s, nil, key, val); !ok {
+		panic("shape hash insertion without reserved capacity")
+	}
+	h.shapeLive++
+}
+
+// shapeHashGrowCap computes the rehash target capacity in O(1) from h.shapeLive plus any
+// inline overflow entries being migrated into h. Only called after canInsertAbsentInt
+// returns false (lastfree == 0, zero virgin slots), so h.shapeLive < h.size() is exact
+// for whether deleted tombstones exist.
+func shapeHashGrowCap(h *tableHash, extraLive int) (int, bool) {
+	live := uint64(h.shapeLive)
+	newCap, ok := hashCapWithSlack(live+uint64(extraLive)+1, live < uint64(h.size()))
+	if !ok || newCap > arena.MaxAllocSize/int(unsafe.Sizeof(hashNode{})) {
+		return 0, false
+	}
+	return newCap, true
+}
+
+func swapShapeHashNodes(s *State, h *tableHash, newNodesRef arena.ObjRef, newCap int) {
+	oldNodesRef := h.nodesRef
+	oldLen := h.size()
+	h.nodesRef = newNodesRef
+	h.lsize = uint8(ceilLog2(uint32(newCap)))
+	h.lastfree = uint32(newCap)
+	initHashNodes(h.nodesSlice(s.arena))
+	if oldNodesRef != arena.NullRef {
+		oldNodes := arena.SliceFast[hashNode](s.arena, oldNodesRef, 0, oldLen)
+		for i := range oldNodes {
+			nd := &oldNodes[i]
+			if !nd.val.IsNil() {
+				if _, ok := h.insertKey(s, nil, nd.key, nd.val); !ok {
+					panic("shape hash rehash without reserved capacity")
+				}
+			}
+		}
+		s.arena.Free(oldNodesRef)
+	}
+}
+
+// tryResizeShapeHash resizes a weak shape cache to newCap under s.mem without invoking GC.
+func tryResizeShapeHash(s *State, h *tableHash, newCap int) {
+	newBytes := newCap * int(unsafe.Sizeof(hashNode{}))
+	var tx arena.ReserveTx
+	if s.memLimit > 0 {
+		var sizes [1]int
+		sizes[0] = newBytes
+		var oldRefs [1]arena.ObjRef
+		oldRefs[0] = h.nodesRef
+		var err error
+		tx, err = s.tryBeginReplaceNoGC(sizes[:], oldRefs[:], 0, 0, 0)
+		if err != nil {
+			return
+		}
+		defer tx.Release(&s.mem)
+	}
+	newNodesRef, err := s.arena.AllocInTx(&tx, newBytes, false)
+	if err != nil {
+		return
+	}
+	swapShapeHashNodes(s, h, newNodesRef, newCap)
+}
+
+// maintainShapeHash shrinks an oversized weak shape cache by half when it stayed below
+// 1/4 occupancy across the cycle (matching PUC-Rio Lua 5.5.1 lgc.c:checkSizes), or clears
+// pruned tombstones without opening new Arena pages when the cache was actively used.
+func maintainShapeHash(s *State, h *tableHash, c *arena.Collector, before, live int) {
+	oldCap := h.size()
+	if !c.IsEmergency() && before < oldCap>>2 {
+		tryResizeShapeHash(s, h, oldCap>>1)
+		return
+	}
+	if before <= live {
+		return
+	}
+	if live == 1 {
+		nodes := h.nodesSlice(s.arena)
+		var k, v Value
+		for i := range nodes {
+			if !nodes[i].val.IsNil() {
+				k, v = nodes[i].key, nodes[i].val
+				break
+			}
+		}
+		h.lastfree = uint32(oldCap)
+		initHashNodes(nodes)
+		if _, ok := h.insertKey(s, nil, k, v); !ok {
+			panic("shape hash in-place compact failed")
+		}
+		h.shapeLive = 1
+		return
+	}
+	if !c.IsEmergency() && s.arena.CanAllocFast(oldCap*int(unsafe.Sizeof(hashNode{}))) {
+		tryResizeShapeHash(s, h, oldCap)
+	}
+}
+
+func pruneMetaHash(s *State, c *arena.Collector, ref *arena.ObjRef) {
+	if *ref == arena.NullRef {
+		return
+	}
+	a := s.arena
+	h := arena.AsSmall[tableHash](a, *ref)
+	nodes := h.nodesSlice(a)
+	before, live := int(h.shapeLive), 0
+	for i := range nodes {
+		nd := &nodes[i]
+		if nd.val.IsNil() {
+			continue
+		}
+		shRef, metaRef, _ := unpackMetaKey(nd.key)
+		valRef := arena.ObjRef(nd.val.Int())
+		if (shRef != arena.NullRef && c.IsWhite(shRef)) ||
+			(metaRef != arena.NullRef && c.IsWhite(metaRef)) ||
+			c.IsWhite(valRef) {
+			nd.val = NilValue()
+		} else {
+			live++
+		}
+	}
+	if live == 0 {
+		freeMetaHash(a, ref)
+	} else {
+		h.shapeLive = uint32(live)
+		maintainShapeHash(s, h, c, before, live)
+	}
+}
+
+func poisonMetaHash(a *arena.Arena, ref *arena.ObjRef, protoRef arena.ObjRef) {
+	if *ref == arena.NullRef {
+		return
+	}
+	h := arena.AsSmall[tableHash](a, *ref)
+	nodes := h.nodesSlice(a)
+	live := 0
+	for i := range nodes {
+		nd := &nodes[i]
+		if nd.val.IsNil() {
+			continue
+		}
+		_, metaRef, metaProxy := unpackMetaKey(nd.key)
+		if metaProxy && metaRef == protoRef {
+			nd.val = NilValue()
+		} else {
+			live++
+		}
+	}
+	if live == 0 {
+		freeMetaHash(a, ref)
+	} else {
+		h.shapeLive = uint32(live)
 	}
 }
 
 // pruneDead removes all weak shape cache entries referencing White (soon-to-be-freed)
-// shapes or metatables during GC PreSweep (zero weak.Pointer overhead!).
-func (sr *shapeRegistry) pruneDead(a *arena.Arena, c *arena.Collector) {
-	for k, shRef := range sr.metaRoots {
-		if c.IsWhite(k.metaRef) || c.IsWhite(shRef) {
-			delete(sr.metaRoots, k)
-		}
+// shapes or metatables during GC PreSweep, demoting sparse transition hashes back inline,
+// freeing empty hashes immediately, evicting optional WithMeta shortcuts on emergency GC,
+// and shrinking oversized caches on non-emergency cycles.
+func (sr *shapeRegistry) pruneDead(s *State, c *arena.Collector) {
+	a := s.arena
+	pruneMetaHash(s, c, &sr.metaCacheRef)
+	if c.IsEmergency() {
+		freeMetaHash(a, &sr.metaTransRef)
+	} else {
+		pruneMetaHash(s, c, &sr.metaTransRef)
 	}
-	for k, shRef := range sr.metaTrans {
-		if c.IsWhite(k.shapeRef) || (k.metaRef != arena.NullRef && c.IsWhite(k.metaRef)) || c.IsWhite(shRef) {
-			delete(sr.metaTrans, k)
-		}
-	}
-	kept := 0
-	for _, shRef := range sr.transShapes {
+
+	tp := &sr.transHead
+	for *tp != arena.NullRef {
+		shRef := *tp
+		sh := arena.AsSmall[Shape](a, shRef)
 		if c.IsWhite(shRef) {
+			*tp = sh.nextTransRef
+			sh.nextTransRef = arena.NullRef
+			sh.hdr.Flags &^= shapeFlagTracked
 			continue
 		}
-		sh := arena.AsSmall[Shape](a, shRef)
 		n := sh.nTrans()
 		kn := 0
 		for i := range n {
-			st := sh.transSmall[i]
-			if st.childRef != arena.NullRef && !c.IsWhite(st.childRef) {
-				sh.transSmall[kn] = st
+			childRef := sh.transChilds[i]
+			if childRef != arena.NullRef && !c.IsWhite(childRef) {
+				sh.transKeys[kn] = sh.transKeys[i]
+				sh.transChilds[kn] = childRef
 				kn++
 			}
 		}
 		for i := kn; i < n; i++ {
-			sh.transSmall[i] = shapeTrans{}
+			sh.transKeys[i] = 0
+			sh.transChilds[i] = arena.NullRef
 		}
 		sh.setNTrans(kn)
-		if sh.transRef != arena.NullRef && sh.transLen > 0 {
-			arr := arena.SliceFast[shapeTrans](a, sh.transRef, 0, int(sh.transLen))
-			kl := 0
-			for i := range int(sh.transLen) {
-				st := arr[i]
-				if st.childRef != arena.NullRef && !c.IsWhite(st.childRef) {
-					arr[kl] = st
-					kl++
+		live := kn
+		if sh.transRef != arena.NullRef {
+			h := arena.AsSmall[tableHash](a, sh.transRef)
+			nodes := h.nodesSlice(a)
+			before := int(h.shapeLive)
+			hashLive := 0
+			for i := range nodes {
+				nd := &nodes[i]
+				if nd.val.IsNil() {
+					continue
+				}
+				childRef := arena.ObjRef(nd.val.Int())
+				if childRef == arena.NullRef || c.IsWhite(childRef) {
+					nd.val = NilValue()
+				} else {
+					hashLive++
 				}
 			}
-			for i := kl; i < int(sh.transLen); i++ {
-				arr[i] = shapeTrans{}
-			}
-			sh.transLen = uint16(kl)
-			if kl == 0 {
+			live = hashLive + kn
+			if hashLive == 0 {
+				if h.nodesRef != arena.NullRef {
+					a.Free(h.nodesRef)
+				}
 				a.Free(sh.transRef)
 				sh.transRef = arena.NullRef
-				sh.transCap = 0
+			} else if live <= len(sh.transKeys) {
+				idx := kn
+				for i := range nodes {
+					nd := &nodes[i]
+					if !nd.val.IsNil() {
+						sh.transKeys[idx] = uint64(nd.key.Int())
+						sh.transChilds[idx] = arena.ObjRef(nd.val.Int())
+						idx++
+					}
+				}
+				sh.setNTrans(idx)
+				if h.nodesRef != arena.NullRef {
+					a.Free(h.nodesRef)
+				}
+				a.Free(sh.transRef)
+				sh.transRef = arena.NullRef
+			} else {
+				h.shapeLive = uint32(hashLive)
+				maintainShapeHash(s, h, c, before, hashLive)
 			}
 		}
-		if kn == 0 && sh.transLen == 0 {
+		if live == 0 {
+			*tp = sh.nextTransRef
+			sh.nextTransRef = arena.NullRef
 			sh.hdr.Flags &^= shapeFlagTracked
 			continue
 		}
-		sr.transShapes[kept] = shRef
-		kept++
+		tp = &sh.nextTransRef
 	}
-	sr.transShapes = sr.transShapes[:kept]
-	keptProxy := 0
-	for _, shRef := range sr.proxyShapes {
+
+	pp := &sr.proxyHead
+	for *pp != arena.NullRef {
+		shRef := *pp
+		sh := arena.AsSmall[Shape](a, shRef)
 		if c.IsWhite(shRef) {
+			*pp = sh.nextProxyRef
+			sh.nextProxyRef = arena.NullRef
+			sh.hdr.Flags &^= shapeFlagProxyTracked
 			continue
 		}
-		sh := arena.AsSmall[Shape](a, shRef)
 		if sh.metaRef == arena.NullRef || c.IsWhite(sh.metaRef) {
+			*pp = sh.nextProxyRef
+			sh.nextProxyRef = arena.NullRef
+			sh.hdr.Flags &^= shapeFlagProxyTracked
 			sh.hdr.Flags |= shapeFlagMetaProxyPoisoned
 			sh.metaRef = arena.NullRef
 			continue
 		}
-		sr.proxyShapes[keptProxy] = shRef
-		keptProxy++
+		pp = &sh.nextProxyRef
 	}
-	sr.proxyShapes = sr.proxyShapes[:keptProxy]
 }
 
 // poisonProxyProto releases strong/weak proxy-shape references to protoRef immediately
 // when any wrapper metatable proxying protoRef is mutated in place.
 func (sr *shapeRegistry) poisonProxyProto(a *arena.Arena, protoRef arena.ObjRef) {
-	delete(sr.metaRoots, metaRootKey{metaRef: protoRef, metaProxy: true})
-	for k := range sr.metaTrans {
-		if k.metaProxy && k.metaRef == protoRef {
-			delete(sr.metaTrans, k)
+	if sr.metaCacheRef != arena.NullRef {
+		h := arena.AsSmall[tableHash](a, sr.metaCacheRef)
+		key := packMetaKey(arena.NullRef, protoRef, true)
+		if slot, ok := h.findIntSlot(a, key.Int()); ok {
+			nd := &h.nodesSlice(a)[slot]
+			if !nd.val.IsNil() {
+				nd.val = NilValue()
+				h.shapeLive--
+				if h.shapeLive == 0 {
+					freeMetaHash(a, &sr.metaCacheRef)
+				}
+			}
 		}
 	}
-	kept := 0
-	for _, shRef := range sr.proxyShapes {
+	poisonedKeyed := false
+	pp := &sr.proxyHead
+	for *pp != arena.NullRef {
+		shRef := *pp
 		sh := arena.AsSmall[Shape](a, shRef)
 		if sh.metaRef == protoRef {
+			*pp = sh.nextProxyRef
+			sh.nextProxyRef = arena.NullRef
+			sh.hdr.Flags &^= shapeFlagProxyTracked
 			sh.hdr.Flags |= shapeFlagMetaProxyPoisoned
 			sh.metaRef = arena.NullRef
+			if sh.length > 0 {
+				poisonedKeyed = true
+			}
 			continue
 		}
-		sr.proxyShapes[kept] = shRef
-		kept++
+		pp = &sh.nextProxyRef
 	}
-	sr.proxyShapes = sr.proxyShapes[:kept]
+	if poisonedKeyed {
+		poisonMetaHash(a, &sr.metaTransRef, protoRef)
+	}
 }
 
-func (sr *shapeRegistry) allocShapeWithRoots(s *State, parentRef, metaRef arena.ObjRef, proxyFlags uint8, keyVal Value, slot, length int8, r1, r2, r3 Value) (*Shape, error) {
-	ref, err := s.allocGCWithRoots(int(unsafe.Sizeof(Shape{})), gcKindShape, r1, r2, r3)
+func (sr *shapeRegistry) allocShapeInTx(s *State, tx *arena.ReserveTx, parentRef, metaRef arena.ObjRef, proxyFlags uint8, keyVal Value, slot, length int8) (*Shape, error) {
+	ref, err := s.collector.AllocInTx(tx, int(unsafe.Sizeof(Shape{})), gcKindShape)
 	if err != nil {
-		return nil, err
+		return nil, s.memError()
 	}
 	sr.nextID++
 	sh := arena.AsSmall[Shape](s.arena, ref)
@@ -381,145 +646,465 @@ func (sr *shapeRegistry) allocShapeWithRoots(s *State, parentRef, metaRef arena.
 	sh.slot = slot
 	sh.length = length
 	if proxyFlags&shapeFlagMetaProxy != 0 && proxyFlags&shapeFlagMetaProxyPoisoned == 0 && metaRef != arena.NullRef {
-		sr.proxyShapes = append(sr.proxyShapes, ref)
+		sr.trackProxy(sh)
 	}
 	return sh, nil
 }
 
-func (sr *shapeRegistry) Root(s *State, metaRef arena.ObjRef, metaProxy bool, rootObj, metaRoot Value) *Shape {
-	if metaRef == arena.NullRef {
-		return arena.AsSmall[Shape](s.arena, sr.rootRef)
-	}
-	rk := metaRootKey{metaRef: metaRef, metaProxy: metaProxy}
-	if sr.metaRoots == nil {
-		sr.metaRoots = make(map[metaRootKey]arena.ObjRef, 16)
-	} else if shRef, ok := sr.metaRoots[rk]; ok {
-		return arena.AsSmall[Shape](s.arena, shRef)
-	}
-	var proxyFlags uint8
-	if metaProxy {
-		proxyFlags = shapeFlagMetaProxy
-	}
-	sh, err := sr.allocShapeWithRoots(s, arena.NullRef, metaRef, proxyFlags, NilValue(), -1, 0, rootObj, metaRoot, NilValue())
-	if err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	sr.metaRoots[rk] = sh.self
-	return sh
-}
-
 const (
-	// maxShapeTransCap caps per-shape overflow transition cache entries so uint16
-	// transLen/transCap never overflow and linear transition scans stay bounded.
-	maxShapeTransCap = 1024
+	shapeHashNoAlloc uint8 = iota
+	shapeHashCreate
+	shapeHashRehash
+	shapeHashInlineOverflow
+
+	shapeSlotAbsent  = -1
+	shapeSlotUnknown = -2
 )
 
-// Transition returns the child shape adding key k (assumed absent from sh), or (nil, nil) if maxShapeProps exceeded.
-func (sr *shapeRegistry) Transition(s *State, shRef arena.ObjRef, k *LuaString, r1, r2 Value) (*Shape, error) {
-	sh := arena.AsSmall[Shape](s.arena, shRef)
-	if sh.length >= maxShapeProps {
-		return nil, nil
+type shapeHashPlan struct {
+	mode   uint8
+	slot   int
+	newCap int
+	oldRef arena.ObjRef
+}
+
+func planShapeHashInsert(a *arena.Arena, hashRef arena.ObjRef, ikey int64, initCap, knownSlot, extraLive int) (shapeHashPlan, bool) {
+	if hashRef == arena.NullRef {
+		return shapeHashPlan{mode: shapeHashCreate, slot: shapeSlotAbsent, newCap: initCap}, true
 	}
-	kid := k.ID
-	n := sh.nTrans()
-	for i := range n {
-		if sh.transSmall[i].keyID == kid && sh.transSmall[i].childRef != arena.NullRef {
-			return arena.AsSmall[Shape](s.arena, sh.transSmall[i].childRef), nil
+	if knownSlot >= 0 {
+		return shapeHashPlan{mode: shapeHashNoAlloc, slot: knownSlot}, true
+	}
+	h := arena.AsSmall[tableHash](a, hashRef)
+	if knownSlot == shapeSlotUnknown {
+		if slot, ok := h.findIntSlot(a, ikey); ok {
+			return shapeHashPlan{mode: shapeHashNoAlloc, slot: slot}, true
 		}
 	}
-	if sh.transRef != arena.NullRef && sh.transLen > 0 {
-		arr := arena.SliceFast[shapeTrans](s.arena, sh.transRef, 0, int(sh.transLen))
-		for i := range arr {
-			if arr[i].keyID == kid && arr[i].childRef != arena.NullRef {
-				return arena.AsSmall[Shape](s.arena, arr[i].childRef), nil
+	if h.canInsertAbsentInt(a, ikey) {
+		return shapeHashPlan{mode: shapeHashNoAlloc, slot: shapeSlotAbsent}, true
+	}
+	newCap, ok := shapeHashGrowCap(h, extraLive)
+	if !ok {
+		return shapeHashPlan{}, false
+	}
+	return shapeHashPlan{mode: shapeHashRehash, slot: shapeSlotAbsent, newCap: newCap, oldRef: h.nodesRef}, true
+}
+
+func appendShapeHashPlan(sizes []int, oldRefs []arena.ObjRef, plan shapeHashPlan, withShape bool) ([]int, []arena.ObjRef) {
+	switch plan.mode {
+	case shapeHashCreate:
+		sizes = append(sizes, int(unsafe.Sizeof(tableHash{})), plan.newCap*int(unsafe.Sizeof(hashNode{})))
+	case shapeHashRehash:
+		sizes = append(sizes, plan.newCap*int(unsafe.Sizeof(hashNode{})))
+		oldRefs = append(oldRefs, plan.oldRef)
+	}
+	if withShape {
+		sizes = append(sizes, int(unsafe.Sizeof(Shape{})))
+	}
+	return sizes, oldRefs
+}
+
+func freeShapeHashBufs(a *arena.Arena, hashRef, nodesRef arena.ObjRef) {
+	if nodesRef != arena.NullRef {
+		a.Free(nodesRef)
+	}
+	if hashRef != arena.NullRef {
+		a.Free(hashRef)
+	}
+}
+
+func allocShapeHashBufsInTx(s *State, tx *arena.ReserveTx, plan shapeHashPlan) (newHashRef, newNodesRef arena.ObjRef, ok bool) {
+	switch plan.mode {
+	case shapeHashCreate:
+		var err error
+		newHashRef, err = s.arena.AllocInTx(tx, int(unsafe.Sizeof(tableHash{})), true)
+		if err != nil {
+			return arena.NullRef, arena.NullRef, false
+		}
+		newNodesRef, err = s.arena.AllocInTx(tx, plan.newCap*int(unsafe.Sizeof(hashNode{})), false)
+		if err != nil {
+			s.arena.Free(newHashRef)
+			return arena.NullRef, arena.NullRef, false
+		}
+	case shapeHashRehash:
+		var err error
+		newNodesRef, err = s.arena.AllocInTx(tx, plan.newCap*int(unsafe.Sizeof(hashNode{})), false)
+		if err != nil {
+			return arena.NullRef, arena.NullRef, false
+		}
+	}
+	return newHashRef, newNodesRef, true
+}
+
+func initShapeHash(a *arena.Arena, hashRef, nodesRef arena.ObjRef, cap int) *tableHash {
+	h := arena.AsSmall[tableHash](a, hashRef)
+	h.nodesRef = nodesRef
+	h.lsize = uint8(ceilLog2(uint32(cap)))
+	h.lastfree = uint32(cap)
+	h.shapeLive = 0
+	initHashNodes(h.nodesSlice(a))
+	return h
+}
+
+func commitMetaInsert(s *State, ref *arena.ObjRef, plan shapeHashPlan, newHashRef, newNodesRef arena.ObjRef, key Value, valRef arena.ObjRef) {
+	val := IntValue(int64(valRef))
+	switch plan.mode {
+	case shapeHashCreate:
+		h := initShapeHash(s.arena, newHashRef, newNodesRef, plan.newCap)
+		*ref = newHashRef
+		putShapeHashPlanned(s, h, shapeSlotAbsent, key, val)
+	case shapeHashNoAlloc:
+		putShapeHashPlanned(s, arena.AsSmall[tableHash](s.arena, *ref), plan.slot, key, val)
+	case shapeHashRehash:
+		h := arena.AsSmall[tableHash](s.arena, *ref)
+		swapShapeHashNodes(s, h, newNodesRef, plan.newCap)
+		putShapeHashPlanned(s, h, shapeSlotAbsent, key, val)
+	}
+}
+
+// tryMetaTransPutNoGC records an optional WithMeta shortcut entry in metaTransRef without
+// invoking emergency GC. Under an active memory limit, it only inserts into already-allocated
+// free capacity without full-table resize counting or allocation so optional shortcuts never
+// consume budget or displace required metaRoots.
+func (sr *shapeRegistry) tryMetaTransPutNoGC(s *State, key Value, valRef arena.ObjRef) {
+	if s.memLimit > 0 {
+		if sr.metaTransRef == arena.NullRef {
+			return
+		}
+		h := arena.AsSmall[tableHash](s.arena, sr.metaTransRef)
+		ikey := key.Int()
+		if slot, ok := h.findIntSlot(s.arena, ikey); ok {
+			putShapeHashPlanned(s, h, slot, key, IntValue(int64(valRef)))
+		} else if h.canInsertAbsentInt(s.arena, ikey) {
+			putShapeHashPlanned(s, h, shapeSlotAbsent, key, IntValue(int64(valRef)))
+		}
+		return
+	}
+	plan, ok := planShapeHashInsert(s.arena, sr.metaTransRef, key.Int(), 1, shapeSlotUnknown, 0)
+	if !ok {
+		return
+	}
+	if plan.mode == shapeHashNoAlloc {
+		putShapeHashPlanned(s, arena.AsSmall[tableHash](s.arena, sr.metaTransRef), plan.slot, key, IntValue(int64(valRef)))
+		return
+	}
+	var tx arena.ReserveTx
+	newHashRef, newNodesRef, ok := allocShapeHashBufsInTx(s, &tx, plan)
+	if !ok {
+		return
+	}
+	commitMetaInsert(s, &sr.metaTransRef, plan, newHashRef, newNodesRef, key, valRef)
+}
+
+func (sr *shapeRegistry) lookupMetaRoot(a *arena.Arena, metaRef arena.ObjRef, metaProxy bool) (rootRef arena.ObjRef, rootKey Value, knownSlot int) {
+	if metaRef == arena.NullRef {
+		return sr.rootRef, NilValue(), shapeSlotAbsent
+	}
+	rootKey = packMetaKey(arena.NullRef, metaRef, metaProxy)
+	knownSlot = shapeSlotAbsent
+	if sr.metaCacheRef != arena.NullRef {
+		h := arena.AsSmall[tableHash](a, sr.metaCacheRef)
+		if slot, ok := h.findIntSlot(a, rootKey.Int()); ok {
+			if v := h.nodesSlice(a)[slot].val; !v.IsNil() {
+				return arena.ObjRef(v.Int()), rootKey, slot
+			}
+			knownSlot = slot
+		}
+	}
+	return arena.NullRef, rootKey, knownSlot
+}
+
+func planTransition(a *arena.Arena, sh *Shape, kid uint64, knownSlot int) (shapeHashPlan, bool) {
+	if sh.transRef == arena.NullRef && sh.nTrans() < len(sh.transKeys) {
+		return shapeHashPlan{mode: shapeHashNoAlloc, slot: shapeSlotAbsent}, true
+	}
+	return planShapeHashInsert(a, sh.transRef, int64(kid), 8, knownSlot, sh.nTrans())
+}
+
+func lookupTransitionHash(a *arena.Arena, transRef arena.ObjRef, kid uint64) (arena.ObjRef, int) {
+	h := arena.AsSmall[tableHash](a, transRef)
+	if slot, ok := h.findIntSlot(a, int64(kid)); ok {
+		if v := h.nodesSlice(a)[slot].val; !v.IsNil() {
+			return arena.ObjRef(v.Int()), slot
+		}
+		return arena.NullRef, slot
+	}
+	return arena.NullRef, shapeSlotAbsent
+}
+
+func lookupTransitionRef(a *arena.Arena, sh *Shape, kid uint64) (arena.ObjRef, int) {
+	if n := int(sh.hdr.Flags & shapeFlagTransMask); n > 0 {
+		for i := range n {
+			if sh.transKeys[i] == kid {
+				return sh.transChilds[i], shapeSlotAbsent
 			}
 		}
 	}
-	child, err := sr.allocShapeWithRoots(s, sh.self, sh.metaRef, sh.hdr.Flags&(shapeFlagMetaProxy|shapeFlagMetaProxyPoisoned), StringValue(k), sh.length, sh.length+1, r1, StringValue(k), r2)
-	if err != nil {
-		return nil, err
+	if sh.transRef != arena.NullRef {
+		return lookupTransitionHash(a, sh.transRef, kid)
 	}
-	// Reload sh pointer after potential emergency GC (Arena is non-moving, sh stays valid).
-	sh = arena.AsSmall[Shape](s.arena, shRef)
-	n = sh.nTrans()
-	if n < 4 {
-		sh.transSmall[n] = shapeTrans{keyID: kid, childRef: child.self}
+	return arena.NullRef, shapeSlotAbsent
+}
+
+func (sr *shapeRegistry) linkTransition(s *State, sh *Shape, kid uint64, childRef arena.ObjRef, plan shapeHashPlan, newHashRef, newNodesRef arena.ObjRef) {
+	kidVal := IntValue(int64(kid))
+	childVal := IntValue(int64(childRef))
+	switch plan.mode {
+	case shapeHashNoAlloc:
+		if sh.transRef == arena.NullRef {
+			n := sh.nTrans()
+			sh.transKeys[n] = kid
+			sh.transChilds[n] = childRef
+			sh.setNTrans(n + 1)
+		} else {
+			putShapeHashPlanned(s, arena.AsSmall[tableHash](s.arena, sh.transRef), plan.slot, kidVal, childVal)
+		}
+	case shapeHashInlineOverflow:
+		n := sh.nTrans()
+		sh.transKeys[n] = kid
+		sh.transChilds[n] = childRef
 		sh.setNTrans(n + 1)
-	} else {
-		if int(sh.transLen) >= int(sh.transCap) {
-			if int(sh.transCap) >= maxShapeTransCap {
-				return child, nil // transition cache full; child shape remains valid without caching
-			}
-			newCap := min(max(int(sh.transCap)*2, 8), maxShapeTransCap)
-			byteLen := newCap * int(unsafe.Sizeof(shapeTrans{}))
-			newRef, ok := s.tryReallocArenaNoGC(sh.transRef, int(sh.transLen)*int(unsafe.Sizeof(shapeTrans{})), byteLen, false)
-			if !ok {
-				return child, nil // child shape is still valid even without caching transition
-			}
-			sh.transRef = newRef
-			sh.transCap = uint16(newCap)
+	case shapeHashCreate:
+		h := initShapeHash(s.arena, newHashRef, newNodesRef, plan.newCap)
+		n := sh.nTrans()
+		for i := range n {
+			putShapeHashPlanned(s, h, shapeSlotAbsent, IntValue(int64(sh.transKeys[i])), IntValue(int64(sh.transChilds[i])))
+			sh.transKeys[i] = 0
+			sh.transChilds[i] = arena.NullRef
 		}
-		arr := arena.SliceFast[shapeTrans](s.arena, sh.transRef, 0, int(sh.transCap))
-		arr[sh.transLen] = shapeTrans{keyID: kid, childRef: child.self}
-		sh.transLen++
+		sh.setNTrans(0)
+		putShapeHashPlanned(s, h, shapeSlotAbsent, kidVal, childVal)
+		sh.transRef = newHashRef
+	case shapeHashRehash:
+		h := arena.AsSmall[tableHash](s.arena, sh.transRef)
+		swapShapeHashNodes(s, h, newNodesRef, plan.newCap)
+		if n := sh.nTrans(); n > 0 {
+			for i := range n {
+				putShapeHashPlanned(s, h, shapeSlotAbsent, IntValue(int64(sh.transKeys[i])), IntValue(int64(sh.transChilds[i])))
+				sh.transKeys[i] = 0
+				sh.transChilds[i] = arena.NullRef
+			}
+			sh.setNTrans(0)
+		}
+		putShapeHashPlanned(s, h, shapeSlotAbsent, kidVal, childVal)
 	}
 	sr.trackTrans(sh)
+}
+
+func (sr *shapeRegistry) commitTransitionInTx(s *State, tx *arena.ReserveTx, shRef arena.ObjRef, k *LuaString, kid uint64, plan shapeHashPlan) (*Shape, error) {
+	sh := arena.AsSmall[Shape](s.arena, shRef)
+	newHashRef, newNodesRef, ok := allocShapeHashBufsInTx(s, tx, plan)
+	if !ok {
+		return nil, s.memError()
+	}
+	child, err := sr.allocShapeInTx(s, tx, sh.self, sh.metaRef, sh.hdr.Flags&(shapeFlagMetaProxy|shapeFlagMetaProxyPoisoned), StringValue(k), sh.length, sh.length+1)
+	if err != nil {
+		freeShapeHashBufs(s.arena, newHashRef, newNodesRef)
+		return nil, err
+	}
+	sr.linkTransition(s, sh, kid, child.self, plan, newHashRef, newNodesRef)
 	return child, nil
 }
 
-// WithMeta returns a shape having the exact same ordered keys as shRef, but with metatable
-// (or canonical __index proxy prototype when metaProxy is true) metaRef.
+//go:noinline
+func (sr *shapeRegistry) transitionUnlimited(s *State, shRef arena.ObjRef, k *LuaString, kid uint64, knownSlot int) (*Shape, error) {
+	plan, ok := planTransition(s.arena, arena.AsSmall[Shape](s.arena, shRef), kid, knownSlot)
+	if !ok {
+		return nil, s.memError()
+	}
+	var tx arena.ReserveTx
+	return sr.commitTransitionInTx(s, &tx, shRef, k, kid, plan)
+}
+
+// WithMeta returns a shape having the exact same ordered keys as shRef (non-NullRef),
+// but with metatable (or canonical __index proxy prototype when metaProxy is true) metaRef.
 // metaRoot must be the live metatable Value so emergency GC keeps both the wrapper and its
 // target prototype rooted across shape allocation.
 func (sr *shapeRegistry) WithMeta(s *State, shRef, metaRef arena.ObjRef, metaProxy bool, rootObj, metaRoot Value) (arena.ObjRef, bool) {
-	if shRef == arena.NullRef {
-		r := sr.Root(s, metaRef, metaProxy, rootObj, metaRoot)
-		if r == nil {
-			return arena.NullRef, false
-		}
-		return r.self, true
-	}
 	sh := arena.AsSmall[Shape](s.arena, shRef)
-	if sh.metaRef == metaRef && sh.isMetaProxy() == metaProxy {
+	if sh.metaRef == metaRef && sh.isMetaProxy() == metaProxy && !sh.isMetaProxyPoisoned() {
 		return shRef, true
 	}
 	if sh.length == 0 {
-		if r := sr.Root(s, metaRef, metaProxy, rootObj, metaRoot); r != nil {
-			return r.self, true
+		rootRef, rootKey, knownSlot := sr.lookupMetaRoot(s.arena, metaRef, metaProxy)
+		if rootRef != arena.NullRef {
+			return rootRef, true
 		}
-		s.memExceeded = true
-		return shRef, false
+		return sr.withMetaSlow(s, shRef, metaRef, metaProxy, NilValue(), rootKey, knownSlot, rootObj, metaRoot)
 	}
-	key := metaTransKey{shapeRef: shRef, metaRef: metaRef, metaProxy: metaProxy}
-	if sr.metaTrans != nil {
-		if cached, ok := sr.metaTrans[key]; ok {
-			return cached, true
+	key := packMetaKey(shRef, metaRef, metaProxy)
+	if cached := metaHashGet(s.arena, sr.metaTransRef, key); cached != arena.NullRef {
+		return cached, true
+	}
+	return sr.withMetaSlow(s, shRef, metaRef, metaProxy, key, NilValue(), shapeSlotUnknown, rootObj, metaRoot)
+}
+
+func (sr *shapeRegistry) allocMetaChainInTx(s *State, tx *arena.ReserveTx, curRef, metaRef arena.ObjRef, metaProxy, rootCreated bool, keys []Value, missIdx int) (firstRef, finalRef arena.ObjRef, err error) {
+	var proxyFlags uint8
+	tailStart := 0
+	if rootCreated {
+		if metaProxy {
+			proxyFlags = shapeFlagMetaProxy
 		}
+		rootSh, aerr := sr.allocShapeInTx(s, tx, arena.NullRef, metaRef, proxyFlags, NilValue(), -1, 0)
+		if aerr != nil {
+			return arena.NullRef, arena.NullRef, aerr
+		}
+		firstRef = rootSh.self
+		finalRef = rootSh.self
 	} else {
-		sr.metaTrans = make(map[metaTransKey]arena.ObjRef, 16)
+		parent := arena.AsSmall[Shape](s.arena, curRef)
+		proxyFlags = parent.hdr.Flags & (shapeFlagMetaProxy | shapeFlagMetaProxyPoisoned)
+		firstChild, aerr := sr.allocShapeInTx(s, tx, curRef, parent.metaRef, proxyFlags, keys[missIdx], parent.length, parent.length+1)
+		if aerr != nil {
+			return arena.NullRef, arena.NullRef, aerr
+		}
+		firstRef = firstChild.self
+		finalRef = firstChild.self
+		tailStart = missIdx + 1
 	}
-	cur := sr.Root(s, metaRef, metaProxy, rootObj, metaRoot)
-	if cur == nil {
-		s.memExceeded = true
-		return shRef, false
+	for i := tailStart; i < len(keys); i++ {
+		kv := keys[i]
+		pSh := arena.AsSmall[Shape](s.arena, finalRef)
+		child, aerr := sr.allocShapeInTx(s, tx, finalRef, pSh.metaRef, proxyFlags, kv, pSh.length, pSh.length+1)
+		if aerr != nil {
+			return arena.NullRef, arena.NullRef, aerr
+		}
+		pSh = arena.AsSmall[Shape](s.arena, finalRef)
+		pSh.transKeys[0] = s.asString(kv).ID
+		pSh.transChilds[0] = child.self
+		pSh.setNTrans(1)
+		sr.trackTrans(pSh)
+		finalRef = child.self
 	}
-	curRef := cur.self
+	return firstRef, finalRef, nil
+}
+
+// withMetaSlow resolves or atomically constructs the target shape (root or full key chain)
+// for WithMeta, reserving the full shape + hash plan upfront under s.memLimit > 0 so OOM
+// leaves zero partial roots or hash allocations behind.
+//
+//go:noinline
+func (sr *shapeRegistry) withMetaSlow(s *State, shRef, metaRef arena.ObjRef, metaProxy bool, key, initRootKey Value, initKnownSlot int, rootObj, metaRoot Value) (arena.ObjRef, bool) {
 	var keysBuf [maxShapeProps]Value
-	keys := sh.FillKeys(s.arena, keysBuf[:0])
-	for _, kv := range keys {
-		prevPinned := s.pinnedShapeRef
-		s.pinnedShapeRef = curRef
-		next, err := sr.Transition(s, curRef, s.asString(kv), rootObj, metaRoot)
-		s.pinnedShapeRef = prevPinned
-		if err != nil || next == nil {
+	keys := arena.AsSmall[Shape](s.arena, shRef).FillKeys(s.arena, keysBuf[:0])
+
+	var tx arena.ReserveTx
+	var curRef arena.ObjRef
+	var rootKey Value
+	var plan shapeHashPlan
+	var rootCreated bool
+	var missIdx int
+	for attempt := 0; ; attempt++ {
+		var rootRef arena.ObjRef
+		var knownSlot int
+		if attempt == 0 && !initRootKey.IsNil() {
+			rootKey = initRootKey
+			knownSlot = initKnownSlot
+		} else {
+			rootRef, rootKey, knownSlot = sr.lookupMetaRoot(s.arena, metaRef, metaProxy)
+		}
+		curRef = rootRef
+		rootCreated = rootRef == arena.NullRef
+		missIdx = 0
+		if !rootCreated {
+			for missIdx < len(keys) {
+				nextRef, slot := lookupTransitionRef(s.arena, arena.AsSmall[Shape](s.arena, curRef), s.asString(keys[missIdx]).ID)
+				if nextRef == arena.NullRef {
+					knownSlot = slot
+					break
+				}
+				curRef = nextRef
+				missIdx++
+			}
+			if missIdx == len(keys) {
+				if !key.IsNil() {
+					sr.tryMetaTransPutNoGC(s, key, curRef)
+				}
+				return curRef, true
+			}
+		}
+		var ok bool
+		if rootCreated {
+			plan, ok = planShapeHashInsert(s.arena, sr.metaCacheRef, rootKey.Int(), 1, knownSlot, 0)
+		} else {
+			plan, ok = planTransition(s.arena, arena.AsSmall[Shape](s.arena, curRef), s.asString(keys[missIdx]).ID, knownSlot)
+		}
+		if !ok {
 			s.memExceeded = true
 			return shRef, false
 		}
-		curRef = next.self
+		if s.memLimit <= 0 {
+			break
+		}
+		var sizesBuf [maxShapeProps + 3]int
+		var oldBuf [1]arena.ObjRef
+		sizes, oldRefs := appendShapeHashPlan(sizesBuf[:0], oldBuf[:0], plan, false)
+		needShapes := len(keys) - missIdx
+		if rootCreated {
+			needShapes++
+		}
+		for range needShapes {
+			sizes = append(sizes, int(unsafe.Sizeof(Shape{})))
+		}
+		var rerr error
+		tx, rerr = s.tryBeginReplaceNoGC(sizes, oldRefs, 0, 0, 0)
+		if rerr == nil {
+			break
+		}
+		if rerr == errReserveNeedGC && !rootCreated && plan.mode == shapeHashRehash &&
+			arena.AsSmall[Shape](s.arena, curRef).nTrans() < len(arena.AsSmall[Shape](s.arena, curRef).transKeys) {
+			plan = shapeHashPlan{mode: shapeHashInlineOverflow, slot: shapeSlotAbsent}
+			sizes = sizesBuf[:0]
+			for range needShapes {
+				sizes = append(sizes, int(unsafe.Sizeof(Shape{})))
+			}
+			tx, rerr = s.tryBeginReplaceNoGC(sizes, nil, 0, 0, 0)
+			if rerr == nil {
+				break
+			}
+		}
+		if attempt > 0 || rerr != errReserveNeedGC {
+			s.memExceeded = true
+			return shRef, false
+		}
+		mark := s.PinTempMark()
+		s.PinTemp(rootObj)
+		s.PinTemp(metaRoot)
+		s.pinTempRef(shRef)
+		s.pinTempRef(metaRef)
+		ran := s.mem.TryEmergencyGC()
+		s.UnpinTemp(mark)
+		if !ran {
+			s.memExceeded = true
+			return shRef, false
+		}
 	}
-	sr.metaTrans[key] = curRef
-	return curRef, true
+
+	newHashRef, newNodesRef, ok := allocShapeHashBufsInTx(s, &tx, plan)
+	if !ok {
+		tx.Release(&s.mem)
+		s.memExceeded = true
+		return shRef, false
+	}
+	firstRef, finalRef, err := sr.allocMetaChainInTx(s, &tx, curRef, metaRef, metaProxy, rootCreated, keys, missIdx)
+	if err != nil {
+		freeShapeHashBufs(s.arena, newHashRef, newNodesRef)
+		tx.Release(&s.mem)
+		s.memExceeded = true
+		return shRef, false
+	}
+	if rootCreated {
+		commitMetaInsert(s, &sr.metaCacheRef, plan, newHashRef, newNodesRef, rootKey, firstRef)
+	} else {
+		sr.linkTransition(s, arena.AsSmall[Shape](s.arena, curRef), s.asString(keys[missIdx]).ID, firstRef, plan, newHashRef, newNodesRef)
+	}
+	tx.Release(&s.mem)
+	if !rootCreated && !key.IsNil() {
+		sr.tryMetaTransPutNoGC(s, key, finalRef)
+	}
+	return finalRef, true
 }
 
 // icKind identifies what a per-PC inline cache entry caches.

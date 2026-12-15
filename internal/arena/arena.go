@@ -457,6 +457,331 @@ func (a *Arena) AllocBatchCost(sizes ...int) (liveDelta, metaDelta int64, ok boo
 	return liveDelta, metaDelta, ok
 }
 
+type costPageTrack struct {
+	pid     uint32
+	delta   int
+	emptied bool
+}
+
+type costSim struct {
+	a             *Arena
+	pageLen       int
+	pageCap       int
+	largeLen      int
+	largeCap      int
+	freePage      uint32
+	freeLarge     uint32
+	freedPages    int
+	freedLarge    int
+	sharedEmptied int
+	liveDelta     int64
+	classInit     [NumClasses]bool
+	curAvailPid   [NumClasses]uint32
+	curAvailRem   [NumClasses]uint16
+	freedSlots    [NumClasses]uint32
+	newPageRem    [NumClasses]uint16
+	classOpened   [NumClasses]uint8
+	trackedLen    int
+	trackedInline [8]costPageTrack
+	trackedSpill  []costPageTrack
+}
+
+func (sim *costSim) init(a *Arena) {
+	sim.a = a
+	sim.pageLen = len(a.pages)
+	sim.pageCap = cap(a.pages)
+	sim.largeLen = len(a.largeSpans)
+	sim.largeCap = cap(a.largeSpans)
+	sim.freePage = a.freePage
+	sim.freeLarge = a.freeLarge
+}
+
+func (sim *costSim) trackedEntries() []costPageTrack {
+	if sim.trackedSpill != nil {
+		return sim.trackedSpill
+	}
+	return sim.trackedInline[:sim.trackedLen]
+}
+
+func (sim *costSim) trackIdx(pid uint32) int {
+	entries := sim.trackedEntries()
+	for i := range entries {
+		if entries[i].pid == pid {
+			return i
+		}
+	}
+	return -1
+}
+
+func (sim *costSim) pageDelta(pid uint32) int {
+	if idx := sim.trackIdx(pid); idx >= 0 {
+		return sim.trackedEntries()[idx].delta
+	}
+	return 0
+}
+
+func (sim *costSim) isEmptied(pid uint32) bool {
+	if idx := sim.trackIdx(pid); idx >= 0 {
+		return sim.trackedEntries()[idx].emptied
+	}
+	return false
+}
+
+func (sim *costSim) watchRef(ref ObjRef) {
+	if ref == NullRef || ref.IsLarge() {
+		return
+	}
+	pid, _ := splitPageRef(ref)
+	if pid == 0 || int(pid) >= len(sim.a.pages) || !sim.a.pageMeta[pid].active {
+		return
+	}
+	if sim.trackIdx(pid) >= 0 {
+		return
+	}
+	entry := costPageTrack{pid: pid}
+	if sim.trackedSpill != nil {
+		sim.trackedSpill = append(sim.trackedSpill, entry)
+		return
+	}
+	if sim.trackedLen < len(sim.trackedInline) {
+		sim.trackedInline[sim.trackedLen] = entry
+		sim.trackedLen++
+		return
+	}
+	sim.trackedSpill = make([]costPageTrack, len(sim.trackedInline)+1, len(sim.trackedInline)*2)
+	copy(sim.trackedSpill, sim.trackedInline[:])
+	sim.trackedSpill[len(sim.trackedInline)] = entry
+}
+
+func (sim *costSim) pageAvailRem(pid uint32) uint16 {
+	m := &sim.a.pageMeta[pid]
+	return uint16(int(m.capWords/classWords[m.class]) - (int(m.liveCount) + sim.pageDelta(pid)))
+}
+
+func (sim *costSim) nextLiveAvail(pid uint32) uint32 {
+	next := sim.a.pageMeta[pid].nextAvail
+	for next != 0 && sim.isEmptied(next) {
+		next = sim.a.pageMeta[next].nextAvail
+	}
+	return next
+}
+
+func (sim *costSim) ensureClass(cls uint8) {
+	if sim.classInit[cls] {
+		return
+	}
+	sim.classInit[cls] = true
+	sim.classOpened[cls] = sim.a.classOpened[cls]
+	pid := sim.a.classAvail[cls]
+	for pid != 0 && sim.isEmptied(pid) {
+		pid = sim.a.pageMeta[pid].nextAvail
+	}
+	sim.curAvailPid[cls] = pid
+	if pid != 0 {
+		sim.curAvailRem[cls] = sim.pageAvailRem(pid)
+	}
+}
+
+func (sim *costSim) allocBatch(newSizes []int) (allocLive, allocMeta int64, ok bool) {
+	if len(newSizes) == 0 {
+		return 0, 0, true
+	}
+	if sim.pageLen == 0 {
+		sim.pageLen = 1
+		sim.pageCap = initPageIndexCap
+		allocMeta += int64(initPageIndexCap) * pageIndexEntryBytes
+	}
+	if sim.largeLen == 0 {
+		sim.largeLen = 1
+		sim.largeCap = initLargeSpanCap
+		allocMeta += int64(initLargeSpanCap) * largeSpanEntryBytes
+	}
+	for _, size := range newSizes {
+		if size <= 0 || size > MaxAllocSize {
+			return 0, 0, false
+		}
+		cls, need := SizeClassFor(size)
+		if allocLive > math.MaxInt64-int64(need) {
+			return 0, 0, false
+		}
+		allocLive += int64(need)
+		if cls == LargeClass {
+			if sim.freedLarge > 0 {
+				sim.freedLarge--
+			} else if sim.freeLarge != 0 {
+				sim.freeLarge = sim.a.largeSpans[sim.freeLarge].nextFree
+			} else {
+				if uint64(sim.largeLen) > uint64(largeMask) {
+					return 0, 0, false
+				}
+				if sim.largeLen == sim.largeCap {
+					newCap := nextIndexCap(sim.largeCap, initLargeSpanCap, int(largeMask)+1)
+					allocMeta += int64(newCap-sim.largeCap) * largeSpanEntryBytes
+					sim.largeCap = newCap
+				}
+				sim.largeLen++
+			}
+			continue
+		}
+		sim.ensureClass(cls)
+		if pid := sim.curAvailPid[cls]; pid != 0 {
+			if idx := sim.trackIdx(pid); idx >= 0 {
+				sim.trackedEntries()[idx].delta++
+			}
+			sim.curAvailRem[cls]--
+			if sim.curAvailRem[cls] == 0 {
+				next := sim.nextLiveAvail(pid)
+				sim.curAvailPid[cls] = next
+				if next != 0 {
+					sim.curAvailRem[cls] = sim.pageAvailRem(next)
+				}
+			}
+			continue
+		}
+		if sim.freedSlots[cls] > 0 {
+			sim.freedSlots[cls]--
+			continue
+		}
+		if sim.newPageRem[cls] > 0 {
+			sim.newPageRem[cls]--
+			continue
+		}
+		if sim.freedPages > 0 {
+			sim.freedPages--
+		} else if sim.freePage != 0 {
+			sim.freePage = sim.a.pageMeta[sim.freePage].nextAvail
+		} else {
+			if sim.pageLen > maxPageID {
+				return 0, 0, false
+			}
+			if sim.pageLen == sim.pageCap {
+				newCap := nextIndexCap(sim.pageCap, initPageIndexCap, maxPageID+1)
+				allocMeta += int64(newCap-sim.pageCap) * pageIndexEntryBytes
+				sim.pageCap = newCap
+			}
+			sim.pageLen++
+		}
+		pageBytes := nextPageBytes(cls, sim.classOpened[cls])
+		if sim.classOpened[cls] < maxClassOpened {
+			sim.classOpened[cls]++
+		}
+		slots := pageBytes / int(classSizes[cls])
+		bitWords := pageBitmapWords(pageBytes, int(classSizes[cls]))
+		allocMeta += int64(bitWords) * 8
+		sim.newPageRem[cls] = uint16(slots - 1)
+	}
+	curLive := sim.a.allocBytes + sim.liveDelta
+	if curLive > math.MaxInt64-allocLive {
+		return 0, 0, false
+	}
+	sim.liveDelta += allocLive
+	return allocLive, allocMeta, true
+}
+
+func (sim *costSim) freeBatch(oldRefs []ObjRef) (freeLive, freeMeta int64) {
+	if len(oldRefs) == 0 {
+		return 0, 0
+	}
+	type freePageCount struct {
+		pid   uint32
+		count uint16
+	}
+	var batchBuf [8]freePageCount
+	batch := batchBuf[:0]
+	for _, ref := range oldRefs {
+		if ref == NullRef {
+			continue
+		}
+		freeLive += int64(sim.a.SlotSize(ref))
+		if ref.IsLarge() {
+			sim.freedLarge++
+			continue
+		}
+		pid, _ := splitPageRef(ref)
+		if pid == 0 || int(pid) >= len(sim.a.pages) || !sim.a.pageMeta[pid].active {
+			continue
+		}
+		found := false
+		for i := range batch {
+			if batch[i].pid == pid {
+				batch[i].count++
+				found = true
+				break
+			}
+		}
+		if !found {
+			batch = append(batch, freePageCount{pid: pid, count: 1})
+		}
+	}
+	entries := sim.trackedEntries()
+	for _, item := range batch {
+		meta := &sim.a.pageMeta[item.pid]
+		cls := meta.class
+		sim.ensureClass(cls)
+		idx := sim.trackIdx(item.pid)
+		entries[idx].delta -= int(item.count)
+		liveAfter := int(meta.liveCount) + entries[idx].delta
+		if liveAfter > 0 {
+			if sim.curAvailPid[cls] == item.pid {
+				sim.curAvailRem[cls] += item.count
+			} else {
+				sim.freedSlots[cls] += uint32(item.count)
+			}
+			continue
+		}
+		entries[idx].emptied = true
+		sim.freedPages++
+		if sim.curAvailPid[cls] == item.pid {
+			next := sim.nextLiveAvail(item.pid)
+			sim.curAvailPid[cls] = next
+			if next != 0 {
+				sim.curAvailRem[cls] = sim.pageAvailRem(next)
+			}
+		}
+		if meta.sharedSlab {
+			sim.sharedEmptied++
+			if int32(sim.sharedEmptied) == sim.a.sharedSlabPages {
+				freeMeta += sim.a.sharedBitmapBytes
+			}
+		} else {
+			freeMeta += int64(len(meta.liveBits)) * 8
+			buf := sim.a.pages[item.pid]
+			if len(buf) <= smallSpareMaxBytes && len(buf) == nextPageBytes(cls, 0) && sim.classOpened[cls] == 1 {
+				sim.classOpened[cls] = 0
+			}
+		}
+	}
+	sim.liveDelta -= freeLive
+	return freeLive, freeMeta
+}
+
+func (sim *costSim) canReclassifySolePage(oldRef ObjRef, newCls uint8, newSlot int) bool {
+	if oldRef.IsLarge() || newCls == LargeClass {
+		return false
+	}
+	sim.ensureClass(newCls)
+	if sim.curAvailPid[newCls] != 0 || sim.newPageRem[newCls] > 0 || sim.freedSlots[newCls] > 0 {
+		return false
+	}
+	pid, _ := splitPageRef(oldRef)
+	if pid == 0 || int(pid) >= len(sim.a.pages) || sim.isEmptied(pid) {
+		return false
+	}
+	meta := &sim.a.pageMeta[pid]
+	if !meta.active || meta.sharedSlab || int(meta.liveCount)+sim.pageDelta(pid) != 1 {
+		return false
+	}
+	return pageCanReclassify(sim.a.pages[pid], meta.liveBits, newCls, newSlot, sim.classOpened[newCls])
+}
+
+func pageCanReclassify(buf []byte, liveBits []uint64, newCls uint8, newSlot int, opened uint8) bool {
+	pageBytes := len(buf)
+	if pageBytes != nextPageBytes(newCls, opened) {
+		return false
+	}
+	return pageBitmapWords(pageBytes, newSlot) == len(liveBits) && len(liveBits) == cap(liveBits)
+}
+
 // ReplaceCost returns the exact (allocLive, allocMeta, freeLive, freeMeta) for allocating
 // all newSizes sequentially and then freeing all distinct non-null oldRefs without mutating
 // Arena state. Batches touching up to 8 distinct old slab pages stay stack-allocated (zero
@@ -465,171 +790,173 @@ func (a *Arena) AllocBatchCost(sizes ...int) (liveDelta, metaDelta int64, ok boo
 // metadata is not erroneously credited as freed.
 func (a *Arena) ReplaceCost(newSizes []int, oldRefs []ObjRef) (allocLive, allocMeta, freeLive, freeMeta int64, ok bool) {
 	if len(oldRefs) == 0 {
-		if len(newSizes) == 0 {
+		switch len(newSizes) {
+		case 0:
 			return 0, 0, 0, 0, true
-		}
-		if len(newSizes) == 1 {
+		case 1:
 			l, m, good := a.AllocCost(newSizes[0])
 			return l, m, 0, 0, good
-		}
-	}
-
-	// Deduplicate active slab page IDs owned by oldRefs (stack-backed for <= 8 distinct pages,
-	// spilling cleanly to heap for larger batches without silent truncation).
-	type oldPageEntry struct {
-		pid   uint32
-		count uint16
-		added int
-	}
-	var oldPagesBuf [8]oldPageEntry
-	oldPages := oldPagesBuf[:0]
-	for _, ref := range oldRefs {
-		if ref == NullRef {
-			continue
-		}
-		freeLive += int64(a.SlotSize(ref))
-		if ref.IsLarge() {
-			continue
-		}
-		pid, _ := splitPageRef(ref)
-		if pid == 0 || int(pid) >= len(a.pages) || !a.pageMeta[pid].active {
-			continue
-		}
-		found := false
-		for i := range oldPages {
-			if oldPages[i].pid == pid {
-				oldPages[i].count++
-				found = true
-				break
-			}
-		}
-		if !found {
-			oldPages = append(oldPages, oldPageEntry{pid: pid, count: 1})
-		}
-	}
-
-	if len(newSizes) > 0 {
-		pageLen := len(a.pages)
-		pageCap := cap(a.pages)
-		largeLen := len(a.largeSpans)
-		largeCap := cap(a.largeSpans)
-		if pageLen == 0 {
-			pageLen = 1
-			pageCap = initPageIndexCap
-			allocMeta += int64(initPageIndexCap) * pageIndexEntryBytes
-		}
-		if largeLen == 0 {
-			largeLen = 1
-			largeCap = initLargeSpanCap
-			allocMeta += int64(initLargeSpanCap) * largeSpanEntryBytes
-		}
-		freePage := a.freePage
-		freeLarge := a.freeLarge
-		var classInit [NumClasses]bool
-		var curAvailPid [NumClasses]uint32
-		var curAvailRem [NumClasses]int
-		var newPageRem [NumClasses]int
-		var classOpened [NumClasses]uint8
-
-		for _, size := range newSizes {
-			if size <= 0 || size > MaxAllocSize {
-				return 0, 0, 0, 0, false
-			}
-			cls, need := SizeClassFor(size)
-			if allocLive > math.MaxInt64-int64(need) {
-				return 0, 0, 0, 0, false
-			}
-			allocLive += int64(need)
-			if cls == LargeClass {
-				if freeLarge != 0 {
-					freeLarge = a.largeSpans[freeLarge].nextFree
-				} else {
-					if uint64(largeLen) > uint64(largeMask) {
-						return 0, 0, 0, 0, false
+		case 2:
+			s0, s1 := newSizes[0], newSizes[1]
+			if s0 > 0 && s0 <= MaxSmallSize && s1 > 0 && s1 <= MaxSmallSize {
+				c0, n0 := SizeClassFor(s0)
+				c1, n1 := SizeClassFor(s1)
+				if c0 != c1 && a.classAvail[c0] != 0 && a.classAvail[c1] != 0 {
+					live := int64(n0) + int64(n1)
+					if a.allocBytes <= math.MaxInt64-live {
+						return live, 0, 0, 0, true
 					}
-					if largeLen == largeCap {
-						newCap := nextIndexCap(largeCap, initLargeSpanCap, int(largeMask)+1)
-						allocMeta += int64(newCap-largeCap) * largeSpanEntryBytes
-						largeCap = newCap
-					}
-					largeLen++
-				}
-				continue
-			}
-			if !classInit[cls] {
-				classInit[cls] = true
-				classOpened[cls] = a.classOpened[cls]
-				pid := a.classAvail[cls]
-				curAvailPid[cls] = pid
-				if pid != 0 {
-					m := &a.pageMeta[pid]
-					curAvailRem[cls] = int(m.capWords/classWords[cls]) - int(m.liveCount)
-				}
-			}
-			if pid := curAvailPid[cls]; pid != 0 {
-				for i := range oldPages {
-					if oldPages[i].pid == pid {
-						oldPages[i].added++
-						break
-					}
-				}
-				curAvailRem[cls]--
-				if curAvailRem[cls] == 0 {
-					next := a.pageMeta[pid].nextAvail
-					curAvailPid[cls] = next
-					if next != 0 {
-						m := &a.pageMeta[next]
-						curAvailRem[cls] = int(m.capWords/classWords[cls]) - int(m.liveCount)
-					}
-				}
-				continue
-			}
-			if newPageRem[cls] > 0 {
-				newPageRem[cls]--
-				continue
-			}
-			if freePage != 0 {
-				freePage = a.pageMeta[freePage].nextAvail
-			} else {
-				if pageLen > maxPageID {
 					return 0, 0, 0, 0, false
 				}
-				if pageLen == pageCap {
-					newCap := nextIndexCap(pageCap, initPageIndexCap, maxPageID+1)
-					allocMeta += int64(newCap-pageCap) * pageIndexEntryBytes
-					pageCap = newCap
+			}
+		}
+	} else if len(oldRefs) == 1 {
+		switch len(newSizes) {
+		case 1:
+			s0 := newSizes[0]
+			if s0 > 0 && s0 <= MaxSmallSize {
+				c0, n0 := SizeClassFor(s0)
+				if pid := a.classAvail[c0]; pid != 0 {
+					live := int64(n0)
+					if a.allocBytes > math.MaxInt64-live {
+						return 0, 0, 0, 0, false
+					}
+					oldRef := oldRefs[0]
+					if oldRef == NullRef {
+						return live, 0, 0, 0, true
+					}
+					fLive := int64(a.SlotSize(oldRef))
+					var fMeta int64
+					if !oldRef.IsLarge() {
+						if oldPid, _ := splitPageRef(oldRef); oldPid != pid {
+							fMeta = a.freeMetaDelta(oldRef)
+						}
+					}
+					return live, 0, fLive, fMeta, true
 				}
-				pageLen++
 			}
-			pageBytes := nextPageBytes(cls, classOpened[cls])
-			if classOpened[cls] < maxClassOpened {
-				classOpened[cls]++
+		case 2:
+			s0, s1 := newSizes[0], newSizes[1]
+			if s0 > 0 && s0 <= MaxSmallSize && s1 > 0 && s1 <= MaxSmallSize {
+				c0, n0 := SizeClassFor(s0)
+				c1, n1 := SizeClassFor(s1)
+				if c0 != c1 {
+					if pid0, pid1 := a.classAvail[c0], a.classAvail[c1]; pid0 != 0 && pid1 != 0 {
+						live := int64(n0) + int64(n1)
+						if a.allocBytes > math.MaxInt64-live {
+							return 0, 0, 0, 0, false
+						}
+						oldRef := oldRefs[0]
+						if oldRef == NullRef {
+							return live, 0, 0, 0, true
+						}
+						fLive := int64(a.SlotSize(oldRef))
+						var fMeta int64
+						if !oldRef.IsLarge() {
+							if oldPid, _ := splitPageRef(oldRef); oldPid != pid0 && oldPid != pid1 {
+								fMeta = a.freeMetaDelta(oldRef)
+							}
+						}
+						return live, 0, fLive, fMeta, true
+					}
+				}
+			} else if s0 > MaxSmallSize && s0 <= MaxAllocSize && s1 > 0 && s1 <= MaxSmallSize {
+				oldRef := oldRefs[0]
+				if oldRef != NullRef && oldRef.IsLarge() {
+					c1, n1 := SizeClassFor(s1)
+					if a.classAvail[c1] != 0 {
+						l0, m0, ok0 := a.AllocCost(s0)
+						if !ok0 || l0 > math.MaxInt64-int64(n1) {
+							return 0, 0, 0, 0, false
+						}
+						live := l0 + int64(n1)
+						if a.allocBytes > math.MaxInt64-live {
+							return 0, 0, 0, 0, false
+						}
+						return live, m0, int64(a.SlotSize(oldRef)), 0, true
+					}
+				}
 			}
-			slots := pageBytes / int(classSizes[cls])
-			bitWords := pageBitmapWords(pageBytes, int(classSizes[cls]))
-			allocMeta += int64(bitWords) * 8
-			newPageRem[cls] = slots - 1
-		}
-		if a.allocBytes > math.MaxInt64-allocLive {
-			return 0, 0, 0, 0, false
 		}
 	}
-
-	sharedEmptied := 0
-	for i := range oldPages {
-		meta := &a.pageMeta[oldPages[i].pid]
-		if int(meta.liveCount)+oldPages[i].added == int(oldPages[i].count) {
-			if meta.sharedSlab {
-				sharedEmptied++
-			} else {
-				freeMeta += int64(len(meta.liveBits)) * 8
-			}
-		}
+	var sim costSim
+	sim.init(a)
+	for _, ref := range oldRefs {
+		sim.watchRef(ref)
 	}
-	if sharedEmptied > 0 && int32(sharedEmptied) == a.sharedSlabPages {
-		freeMeta += a.sharedBitmapBytes
+	allocLive, allocMeta, ok = sim.allocBatch(newSizes)
+	if !ok {
+		return 0, 0, 0, 0, false
 	}
+	freeLive, freeMeta = sim.freeBatch(oldRefs)
 	return allocLive, allocMeta, freeLive, freeMeta, true
+}
+
+// ReplaceThenReallocCost returns the exact step-1 reservation components (s1Total, s1Credit)
+// and combined sequential net delta (totalNet) for committing Replace(step1Sizes, step1OldRefs)
+// followed by Realloc(reallocRef, reallocSize) (or no step-2 when reallocSize == 0).
+// Step-2 evaluates post-step-1 page availability, freed pages, and sole-page reclassification.
+func (a *Arena) ReplaceThenReallocCost(step1Sizes []int, step1OldRefs []ObjRef, reallocRef ObjRef, reallocSize int) (s1Total, s1Credit, totalNet int64, ok bool) {
+	if reallocSize < 0 || reallocSize > MaxAllocSize {
+		return 0, 0, 0, false
+	}
+	if reallocSize == 0 {
+		aL, aM, fL, fM, good := a.ReplaceCost(step1Sizes, step1OldRefs)
+		if !good {
+			return 0, 0, 0, false
+		}
+		s1Total = aL + aM
+		s1Credit = fL + fM
+		return s1Total, s1Credit, s1Total - s1Credit, true
+	}
+	if len(step1Sizes) == 0 && len(step1OldRefs) == 0 {
+		if reallocRef == NullRef {
+			l, m, good := a.AllocCost(reallocSize)
+			return 0, 0, l + m, good
+		}
+		l, m, good := a.ReallocCost(reallocRef, reallocSize)
+		return 0, 0, l + m, good
+	}
+	var sim costSim
+	sim.init(a)
+	for _, ref := range step1OldRefs {
+		sim.watchRef(ref)
+	}
+	if reallocRef != NullRef {
+		sim.watchRef(reallocRef)
+	}
+	s1ALive, s1AMeta, ok := sim.allocBatch(step1Sizes)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	s1FLive, s1FMeta := sim.freeBatch(step1OldRefs)
+	s1Total = s1ALive + s1AMeta
+	s1Credit = s1FLive + s1FMeta
+	step1Net := s1Total - s1Credit
+	if reallocRef == NullRef {
+		s2Sizes := [1]int{reallocSize}
+		s2ALive, s2AMeta, good := sim.allocBatch(s2Sizes[:])
+		if !good {
+			return 0, 0, 0, false
+		}
+		return s1Total, s1Credit, step1Net + s2ALive + s2AMeta, true
+	}
+	oldSlot := a.SlotSize(reallocRef)
+	newCls, newSlot := SizeClassFor(reallocSize)
+	if newSlot == oldSlot {
+		return s1Total, s1Credit, step1Net, true
+	}
+	if sim.canReclassifySolePage(reallocRef, newCls, newSlot) {
+		return s1Total, s1Credit, step1Net + int64(newSlot) - int64(oldSlot), true
+	}
+	s2Sizes := [1]int{reallocSize}
+	s2ALive, s2AMeta, good := sim.allocBatch(s2Sizes[:])
+	if !good {
+		return 0, 0, 0, false
+	}
+	s2Old := [1]ObjRef{reallocRef}
+	s2FLive, s2FMeta := sim.freeBatch(s2Old[:])
+	return s1Total, s1Credit, step1Net + (s2ALive + s2AMeta) - (s2FLive + s2FMeta), true
 }
 
 func (a *Arena) freeMetaDelta(ref ObjRef) int64 {
@@ -871,35 +1198,49 @@ func (a *Arena) AllocInTx(tx *ReserveTx, size int, zero bool) (ObjRef, error) {
 	if size <= 0 || size > MaxAllocSize {
 		return NullRef, ErrOutOfMemory
 	}
-	_, need := SizeClassFor(size)
+	cls, need := SizeClassFor(size)
 	if a.limit > 0 && (int64(need) > a.limit || a.allocBytes > a.limit-int64(need)) {
 		return NullRef, ErrOutOfMemory
 	}
-	if a.ledger.limit <= 0 {
+	l := a.ledger
+	if l.limit <= 0 {
 		beforeMeta := a.MetadataBytes()
-		ref, liveDelta, err := a.allocRaw(size, zero)
+		ref, liveDelta, err := a.allocRawClass(cls, need, zero)
 		if err != nil {
 			return NullRef, err
 		}
-		a.ledger.applyDelta(liveDelta, a.MetadataBytes()-beforeMeta, true)
+		l.applyDelta(liveDelta, a.MetadataBytes()-beforeMeta, true)
 		return ref, nil
+	}
+	// Fast slab-slot path: active page exists so metadata cannot change and budget
+	// is already covered by tx.reserved + tx.credit.
+	if cls != LargeClass && a.limit == 0 {
+		if pid := a.classAvail[cls]; pid != 0 && a.allocBytes <= math.MaxInt64-int64(need) {
+			need64 := int64(need)
+			if tx.reserved+tx.credit >= need64 {
+				l.consumeTxCovered(tx, need64)
+				ref := a.allocSmallFromPage(pid, cls, need, zero)
+				l.addLiveFast(need64)
+				return ref, nil
+			}
+		}
 	}
 	liveDelta, metaDelta, ok := a.AllocCost(size)
 	if !ok {
 		return NullRef, ErrOutOfMemory
 	}
 	totalDelta := liveDelta + metaDelta
-	_, fromExtra, ok := a.ledger.consumeTxForAlloc(tx, totalDelta)
+	_, fromExtra, ok := l.consumeTxForAlloc(tx, totalDelta)
 	if !ok {
 		return NullRef, ErrOutOfMemory
 	}
 	beforeMeta := a.MetadataBytes()
-	ref, actualLive, err := a.allocRaw(size, zero)
+	ref, actualLive, err := a.allocRawClass(cls, need, zero)
 	if err != nil {
-		a.ledger.cancelReserved(fromExtra)
+		l.cancelReserved(fromExtra)
 		return NullRef, err
 	}
-	a.ledger.commitReserved(fromExtra, actualLive, a.MetadataBytes()-beforeMeta)
+	l.commitReserved(fromExtra, actualLive, a.MetadataBytes()-beforeMeta)
 	return ref, nil
 }
 
@@ -940,6 +1281,17 @@ func (a *Arena) OwnsStringData(s string) bool {
 // On failure, oldRef is untouched, no reservation or metadata is leaked, and ErrOutOfMemory is returned.
 // When newSize == 0, oldRef is freed and (NullRef, nil) is returned.
 func (a *Arena) Realloc(oldRef ObjRef, oldUsed, newSize int, zeroTail bool) (ObjRef, error) {
+	return a.reallocInternal(nil, oldRef, oldUsed, newSize, zeroTail)
+}
+
+// ReallocInTx replaces oldRef inside a dedicated pre-verified ReserveTx (credit == 0,
+// reserved == max(ReallocCost, 0)), consuming and closing tx without re-running ReallocCost
+// or triggering emergency GC. Falls back to Realloc when tx is nil or inactive.
+func (a *Arena) ReallocInTx(tx *ReserveTx, oldRef ObjRef, oldUsed, newSize int, zeroTail bool) (ObjRef, error) {
+	return a.reallocInternal(tx, oldRef, oldUsed, newSize, zeroTail)
+}
+
+func (a *Arena) reallocInternal(tx *ReserveTx, oldRef ObjRef, oldUsed, newSize int, zeroTail bool) (ObjRef, error) {
 	if newSize < 0 || newSize > MaxAllocSize {
 		return NullRef, ErrOutOfMemory
 	}
@@ -950,7 +1302,7 @@ func (a *Arena) Realloc(oldRef ObjRef, oldUsed, newSize int, zeroTail bool) (Obj
 		return NullRef, nil
 	}
 	if oldRef == NullRef {
-		return a.allocInternal(newSize, zeroTail)
+		return a.AllocInTx(tx, newSize, zeroTail)
 	}
 	oldSlot := a.SlotSize(oldRef)
 	newCls, newSlot := SizeClassFor(newSize)
@@ -970,14 +1322,21 @@ func (a *Arena) Realloc(oldRef ObjRef, oldUsed, newSize int, zeroTail bool) (Obj
 	if oldUsed >= 0 && oldUsed < copyN {
 		copyN = oldUsed
 	}
-	// Fast slab-to-slab unlimited path: newCls already has an active page and freeing oldRef
-	// leaves its page non-empty, so metadata cannot change and no GC/limit check is needed.
-	if !oldRef.IsLarge() && newCls != LargeClass && a.limit == 0 && (a.ledger == nil || a.ledger.limit <= 0) {
+	preReserved := tx != nil && tx.active && tx.credit == 0 && a.ledger != nil
+	// Fast slab-to-slab path (unlimited or pre-reserved): newCls already has an active page
+	// or oldRef is a sole reclassifiable page, so no GC or ReallocCost recomputation is needed.
+	if !oldRef.IsLarge() && newCls != LargeClass && a.limit == 0 && (preReserved || a.ledger == nil || a.ledger.limit <= 0) {
 		if newPid := a.classAvail[newCls]; newPid != 0 {
 			oldPid, oldWordOff := splitPageRef(oldRef)
 			oldMeta := &a.pageMeta[oldPid]
 			netLive := int64(newSlot) - int64(oldSlot)
 			if netLive <= 0 || a.allocBytes <= math.MaxInt64-netLive {
+				var resBytes int64
+				if preReserved {
+					resBytes = tx.reserved
+					tx.reserved = 0
+					tx.active = false
+				}
 				newRef := a.allocSmallFromPage(newPid, newCls, newSlot, false)
 				_, newWordOff := splitPageRef(newRef)
 				newOff := int(newWordOff) << AlignShift
@@ -993,12 +1352,20 @@ func (a *Arena) Realloc(oldRef ObjRef, oldUsed, newSize int, zeroTail bool) (Obj
 					a.clearSlabSlot(oldWordOff, oldMeta)
 					a.pushFreeSlabSlot(oldRef, oldPid, oldWordOff, oldMeta)
 					if a.ledger != nil {
-						a.ledger.adjustLiveFast(netLive)
+						if resBytes > 0 {
+							a.ledger.commitReserved(resBytes, netLive, 0)
+						} else {
+							a.ledger.adjustLiveFast(netLive)
+						}
 					}
 				} else {
 					_, metaFreed := a.freeRaw(oldRef)
 					if a.ledger != nil {
-						a.ledger.applyDelta(netLive, -metaFreed, true)
+						if resBytes > 0 {
+							a.ledger.commitReserved(resBytes, netLive, -metaFreed)
+						} else {
+							a.ledger.applyDelta(netLive, -metaFreed, true)
+						}
 					}
 				}
 				return newRef, nil
@@ -1006,15 +1373,25 @@ func (a *Arena) Realloc(oldRef ObjRef, oldUsed, newSize int, zeroTail bool) (Obj
 		} else if pid, oldWordOff, ok := a.canReclassifySolePage(oldRef, newCls, newSlot); ok {
 			netLive := int64(newSlot) - int64(oldSlot)
 			if netLive <= 0 || a.allocBytes <= math.MaxInt64-netLive {
+				var resBytes int64
+				if preReserved {
+					resBytes = tx.reserved
+					tx.reserved = 0
+					tx.active = false
+				}
 				newRef := a.reclassifySolePage(pid, oldWordOff, oldSlot, newCls, newSlot, copyN, zeroTail)
 				if a.ledger != nil {
-					a.ledger.adjustLiveFast(netLive)
+					if resBytes > 0 {
+						a.ledger.commitReserved(resBytes, netLive, 0)
+					} else {
+						a.ledger.adjustLiveFast(netLive)
+					}
 				}
 				return newRef, nil
 			}
 		}
 	}
-	return a.reallocSlow(oldRef, oldSlot, newCls, newSize, newSlot, copyN, zeroTail)
+	return a.reallocSlow(tx, oldRef, oldSlot, newCls, newSize, newSlot, copyN, zeroTail)
 }
 
 // canReclassifySolePage reports whether oldRef is the sole live slot on a standalone
@@ -1032,11 +1409,7 @@ func (a *Arena) canReclassifySolePage(oldRef ObjRef, newCls uint8, newSlot int) 
 	if !meta.active || meta.sharedSlab || meta.liveCount != 1 {
 		return 0, 0, false
 	}
-	pageBytes := len(a.pages[pid])
-	if pageBytes != nextPageBytes(newCls, a.classOpened[newCls]) {
-		return 0, 0, false
-	}
-	if pageBitmapWords(pageBytes, newSlot) != len(meta.liveBits) || len(meta.liveBits) != cap(meta.liveBits) {
+	if !pageCanReclassify(a.pages[pid], meta.liveBits, newCls, newSlot, a.classOpened[newCls]) {
 		return 0, 0, false
 	}
 	return pid, wordOff, true
@@ -1076,7 +1449,7 @@ func (a *Arena) reclassifySolePage(pid uint32, oldWordOff uint16, oldSlot int, n
 }
 
 //go:noinline
-func (a *Arena) reallocSlow(oldRef ObjRef, oldSlot int, newCls uint8, newSize, newSlot, copyN int, zeroTail bool) (ObjRef, error) {
+func (a *Arena) reallocSlow(tx *ReserveTx, oldRef ObjRef, oldSlot int, newCls uint8, newSize, newSlot, copyN int, zeroTail bool) (ObjRef, error) {
 	netLive := int64(newSlot) - int64(oldSlot)
 	if netLive > 0 && a.allocBytes > math.MaxInt64-netLive {
 		return NullRef, ErrOutOfMemory
@@ -1086,7 +1459,11 @@ func (a *Arena) reallocSlow(oldRef ObjRef, oldSlot int, newCls uint8, newSize, n
 	}
 	l := a.ledger
 	var resBytes int64
-	if l != nil && l.limit > 0 {
+	if tx != nil && tx.active && tx.credit == 0 && l != nil {
+		resBytes = tx.reserved
+		tx.reserved = 0
+		tx.active = false
+	} else if l != nil && l.limit > 0 {
 		liveDelta, metaDelta, ok := a.ReallocCost(oldRef, newSize)
 		if !ok {
 			return NullRef, ErrOutOfMemory

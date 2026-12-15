@@ -272,7 +272,6 @@ type State struct {
 	goRefs    *arena.GoRefs
 
 	intern stringInterner
-	shapes shapeRegistry
 
 	// Live boundProto table indexed by 1-based ArenaProto.protoIdx (cleared on ArenaProto sweep).
 	protos       []*boundProto
@@ -343,7 +342,7 @@ type State struct {
 
 	tempRootsBuf     [8]arena.ObjRef
 	typeMetaRefs     [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
-	pinnedShapeRef   arena.ObjRef
+	shapes           shapeRegistry
 	stringMetaRef    arena.ObjRef
 	fileMetaRef      arena.ObjRef
 	pkgRef           arena.ObjRef

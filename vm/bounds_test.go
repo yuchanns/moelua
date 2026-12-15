@@ -158,8 +158,9 @@ func TestFullHashProbeTerminates(t *testing.T) {
 	if !tbl.setNodeVectorInTx(s, nil, 4) {
 		t.Fatal("initialize hash")
 	}
+	h := arena.AsSmall[tableHash](s.arena, tbl.storageRef)
 	for i := int64(-4); i < 0; i++ {
-		if _, ok := tbl.insertKey(s, IntValue(i), IntValue(i)); !ok {
+		if _, ok := h.insertKey(s, tbl, IntValue(i), IntValue(i)); !ok {
 			t.Fatalf("insertKey(%d) failed in 4-slot hash", i)
 		}
 	}
@@ -178,7 +179,6 @@ func TestFullHashProbeTerminates(t *testing.T) {
 	}
 	// Delete a key that sits at its own main position so insertKey reuses its slot in place
 	// even when no virgin key.IsNil() free slot remains.
-	h := arena.AsSmall[tableHash](s.arena, tbl.storageRef)
 	var reusedKey int64
 	reusedSlot := -1
 	for i := int64(-4); i < 0; i++ {
@@ -196,7 +196,7 @@ func TestFullHashProbeTerminates(t *testing.T) {
 	nodes[reusedSlot].val = NilValue()
 	// Insert a new key with the same main position (key + 3 == key (mod 3)).
 	replKey := reusedKey - 3
-	if slot, ok := tbl.insertKey(s, IntValue(replKey), IntValue(5)); !ok || slot != reusedSlot {
+	if slot, ok := h.insertKey(s, tbl, IntValue(replKey), IntValue(5)); !ok || slot != reusedSlot {
 		t.Fatalf("expected in-place main-position slot reuse at %d, got slot=%d ok=%v", reusedSlot, slot, ok)
 	}
 	if slot, found := tbl.hashFindSlot(s, IntValue(replKey), false); !found || nodes[slot].val != IntValue(5) {
