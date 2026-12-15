@@ -729,8 +729,12 @@ func (s *State) getTabUpSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 			} else if t.shapePtr(s.arena) == nil {
 				if slot, ok := t.hashFindStrSlot(s, key); ok {
 					v := s.tableHashValAt(t, slot)
-					if !v.IsNil() || !t.hasMeta() {
+					if !v.IsNil() {
 						ic.setEnvSlotFor(s, t, int32(slot), !t.hasMeta())
+						regs[a] = v
+						return false, nil
+					}
+					if !t.hasMeta() {
 						regs[a] = v
 						return false, nil
 					}
@@ -1066,7 +1070,14 @@ func (s *State) setTableSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, r
 	ra := regs[a]
 	if ra.IsTable() {
 		t := s.asTable(ra)
-		if !t.RawGet(s, rb).IsNil() || !t.hasMeta() || s.getTM(t.Metatable(s), TMNewIndex).IsNil() {
+		if !t.hasMeta() || !t.RawGet(s, rb).IsNil() || s.getTM(t.Metatable(s), TMNewIndex).IsNil() {
+			if rb.IsInt() {
+				t.RawSetInt(s, rb.Int(), val)
+				if !s.memExceeded {
+					return false, nil
+				}
+				return s.catchSlow(th, ev, false, s.ConsumeMemErr())
+			}
 			return s.catchSlow(th, ev, false, t.RawSet(s, rb, val))
 		}
 	}
@@ -2612,9 +2623,6 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		if err != nil {
 			return coldContinue, pc, err
 		}
-		if err := s.ConsumeMemErr(); err != nil {
-			return coldContinue, pc, err
-		}
 		regs[a] = TableValue(t)
 		if s.closeSelfPending {
 			return coldContinue, pc, errCoroCloseSelf
@@ -3728,6 +3736,15 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			n = max(0, th.stackSize()-1-(ev.base+int(a)))
 		}
 		t := s.asTable(regs[a])
+		if target := uint64(last) + uint64(n); target > uint64(t.arrCap) {
+			if target > maxArrSize {
+				return coldContinue, pc, fmt.Errorf("table overflow")
+			}
+			if err := t.resizeArray(s, uint32(target)); err != nil {
+				return coldContinue, pc, err
+			}
+			t = s.asTable(th.stackSlice(s.arena)[ev.base+int(a)])
+		}
 		for i := 1; i <= n; i++ {
 			t.RawSetInt(s, int64(last+i), th.stackSlice(s.arena)[ev.base+int(a)+i])
 			if s.memExceeded {
@@ -3771,9 +3788,6 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		if p.Flag&bytecode.PFVarargTable != 0 {
 			vt, err := s.NewTable(nextra, 1)
 			if err != nil {
-				return coldContinue, pc, err
-			}
-			if err := s.ConsumeMemErr(); err != nil {
 				return coldContinue, pc, err
 			}
 			for i := 0; i < nextra; i++ {

@@ -156,8 +156,6 @@ func BoolValue(b bool) Value {
 	return Value{tag: tagFalse}
 }
 
-func deadKeyValue() Value { return Value{tag: tagDeadKey} }
-
 func StringValue(ls *LuaString) Value {
 	if ls == nil {
 		return NilValue()

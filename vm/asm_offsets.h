@@ -140,14 +140,15 @@
 
 // tableHash layout (sizeof == 32)
 #define THASH_NODESREF 0
-#define THASH_MASK     4
+#define THASH_LASTFREE 4
 #define THASH_DICTGEN  8
+#define THASH_LSIZE    16
 
 // hashNode layout (sizeof == 40)
-#define HNODE_SIZE  40
-#define HNODE_KEY   0
-#define HNODE_VAL   16
-#define HNODE_STATE 32
+#define HNODE_SIZE 40
+#define HNODE_KEY  0
+#define HNODE_VAL  16
+#define HNODE_NEXT 32
 
 // boundProto layout (!moeluaregcheck)
 #define BP_INSNS     8

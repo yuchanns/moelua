@@ -390,8 +390,8 @@ func (l *Ledger) applyDelta(liveDelta, arenaMetaDelta int64, adjustDebt bool) {
 	}
 }
 
-// AdjustLive records a direct external live-byte delta (e.g. boundProto Go metadata,
-// open file buffers, or deferred table array hints) and optionally adjusts GC debt.
+// AdjustLive records a direct external live-byte delta (e.g. boundProto Go metadata
+// or open file buffers) and optionally adjusts GC debt.
 func (l *Ledger) AdjustLive(delta int64, adjustDebt bool) {
 	if delta >= 0 || -delta <= l.live {
 		l.live += delta

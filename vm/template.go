@@ -71,22 +71,21 @@ type Template struct {
 	pkgAllowOS    bool
 	fsSearchers   int
 	protoEpoch    uint64
+	nextDictGen   uint64
 	extraMemBytes int64
 
 	protos       []*tmplProtoDesc
 	freeProtoIDs []uint32
 
-	nextShapeID     uint64
-	shapesRootRef   arena.ObjRef
-	metaRoots       map[metaRootKey]arena.ObjRef
-	metaTrans       map[metaTransKey]arena.ObjRef
-	transShapes     []arena.ObjRef
-	proxyShapes     []arena.ObjRef
-	hashedTables    []arena.ObjRef
-	twups           arena.ObjRef
-	hasDeadHashKeys bool
-	warnOn          bool
-	immUpvalTokens  map[uint32][]uint64
+	nextShapeID    uint64
+	shapesRootRef  arena.ObjRef
+	metaRoots      map[metaRootKey]arena.ObjRef
+	metaTrans      map[metaTransKey]arena.ObjRef
+	transShapes    []arena.ObjRef
+	proxyShapes    []arena.ObjRef
+	twups          arena.ObjRef
+	warnOn         bool
+	immUpvalTokens map[uint32][]uint64
 
 	natives               nativeRegistry
 	lastUpvalTokenID      uint64
@@ -327,6 +326,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		pkgAllowOS:            b.pkgAllowOS,
 		fsSearchers:           b.fsSearchers,
 		protoEpoch:            b.protoEpoch,
+		nextDictGen:           b.nextDictGen,
 		extraMemBytes:         b.extraMemBytes,
 		protos:                protos,
 		freeProtoIDs:          slices.Clone(b.freeProtoIDs),
@@ -336,9 +336,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		metaTrans:             maps.Clone(b.shapes.metaTrans),
 		transShapes:           slices.Clone(b.shapes.transShapes),
 		proxyShapes:           slices.Clone(b.shapes.proxyShapes),
-		hashedTables:          slices.Clone(b.hashedTables),
 		twups:                 b.twups,
-		hasDeadHashKeys:       b.hasDeadHashKeys,
 		warnOn:                b.warnOn,
 		immUpvalTokens:        cloneUpvalTokens(b.immUpvalTokens),
 		builtinNext:           natives.descriptor(b.builtinNext),
@@ -418,6 +416,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		pkgAllowOS:       tmpl.pkgAllowOS,
 		fsSearchers:      tmpl.fsSearchers,
 		protoEpoch:       tmpl.protoEpoch,
+		nextDictGen:      tmpl.nextDictGen,
 		protos:           protos,
 		freeProtoIDs:     freeProtoIDs,
 		extraMemBytes:    tmpl.extraMemBytes,
@@ -436,9 +435,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 			transShapes: slices.Clone(tmpl.transShapes),
 			proxyShapes: slices.Clone(tmpl.proxyShapes),
 		},
-		hashedTables:          slices.Clone(tmpl.hashedTables),
 		twups:                 tmpl.twups,
-		hasDeadHashKeys:       tmpl.hasDeadHashKeys,
 		warnOn:                tmpl.warnOn,
 		immUpvalTokens:        cloneUpvalTokens(tmpl.immUpvalTokens),
 		nextRefID:             1,
@@ -591,11 +588,11 @@ func collectReachableFrozenLongs(b *State, snap arena.CollectorSnapshot) []arena
 				if t.hasHash() {
 					h := arena.AsSmall[tableHash](a, t.storageRef)
 					for _, nd := range h.nodesSlice(a) {
-						if nd.state == nodeEmpty {
+						if nd.key.IsNil() {
 							continue
 						}
 						visit(nd.key)
-						if nd.state == nodeLive {
+						if !nd.val.IsNil() {
 							visit(nd.val)
 						}
 					}
