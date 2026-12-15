@@ -1027,7 +1027,7 @@ func TestLedgerReallocReplaceAndEmergencyGC(t *testing.T) {
 	a := arena.New()
 	defer a.Close()
 	var l arena.Ledger
-	l.Init(a.AllocBytes(), a.MetadataBytes(), 0)
+	l.Init(a.AllocBytes(), a.MetadataBytes())
 	a.BindLedger(&l)
 
 	inGCProbe := false
@@ -1148,7 +1148,7 @@ func TestArenaIndexShrinkAndPreservation(t *testing.T) {
 	a := arena.New()
 	defer a.Close()
 	var l arena.Ledger
-	l.Init(a.AllocBytes(), a.MetadataBytes(), 0)
+	l.Init(a.AllocBytes(), a.MetadataBytes())
 	a.BindLedger(&l)
 
 	allocN := func(n, sz int, base byte) []arena.ObjRef {

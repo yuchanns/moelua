@@ -222,26 +222,21 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 			finRan = false
 			do local _ = setmetatable({}, {__gc = function() finRan = true end}) end
 		`)
-		baseline := s.MemoryUsage()
-
 		// Create enough unique short strings to grow si.buckets past minStrBuckets.
 		for i := range 2000 {
 			if _, err := s.Intern(fmt.Sprintf("sh_%d", i)); err != nil {
 				t.Fatalf("Intern(%d): %v", i, err)
 			}
 		}
-		grownBuckets := s.intern.bucketBytes()
+		grownBuckets := int64(len(s.intern.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0)))
 		if grownBuckets < 2048*4 {
-			t.Fatalf("expected bucketBytes >= %d, got %d", 2048*4, grownBuckets)
-		}
-		if s.MemoryUsage() < baseline+grownBuckets {
-			t.Fatalf("MemoryUsage (%d) does not include bucketBytes (%d)", s.MemoryUsage(), grownBuckets)
+			t.Fatalf("expected bucket bytes >= %d, got %d", 2048*4, grownBuckets)
 		}
 
 		// Emergency GC must NOT resize/allocate string buckets (lgc.c:936 !g->gcemergency)
 		// and must NOT invoke __gc finalizers mid-allocation.
 		s.collectEmergency()
-		if got := s.intern.bucketBytes(); got != grownBuckets {
+		if got := int64(len(s.intern.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0))); got != grownBuckets {
 			t.Fatalf("emergency GC resized string buckets: got %d, want unchanged %d", got, grownBuckets)
 		}
 		if s.GetGlobal("finRan").IsTrue() {
@@ -250,11 +245,26 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 
 		// Normal full GC halves oversized buckets per cycle (lgc.c:937-938) and drains finalizers.
 		s.CollectFull()
-		if got := s.intern.bucketBytes(); got != grownBuckets/2 {
+		if got := int64(len(s.intern.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0))); got != grownBuckets/2 {
 			t.Fatalf("normal GC did not halve string buckets: got %d, want %d", got, grownBuckets/2)
 		}
 		if !s.GetGlobal("finRan").IsTrue() {
 			t.Fatalf("normal CollectFull did not drain deferred __gc finalizer")
+		}
+		// CollectFull #2 sweeps the finalized table/metatable/closure from cycle #1 and halves buckets again;
+		// CollectFull #3 has zero remaining dead objects, so Arena AllocBytes and Ledger Live must drop
+		// by the exact halved bucket size.
+		s.CollectFull()
+		allocBefore := s.ArenaStats().AllocBytes
+		liveBefore := s.mem.Stats().Live
+		s.CollectFull()
+		wantDrop := grownBuckets / 8
+		if got := int64(len(s.intern.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0))); got != wantDrop {
+			t.Fatalf("third normal GC did not halve string buckets: got %d, want %d", got, wantDrop)
+		}
+		if allocBefore-s.ArenaStats().AllocBytes != wantDrop || liveBefore-s.mem.Stats().Live != wantDrop {
+			t.Fatalf("bucket shrink accounting mismatch: allocDrop=%d liveDrop=%d want=%d",
+				allocBefore-s.ArenaStats().AllocBytes, liveBefore-s.mem.Stats().Live, wantDrop)
 		}
 	})
 
@@ -444,7 +454,7 @@ func TestStateAllocLedgerLongStringsAndStats(t *testing.T) {
 		t.Helper()
 		st := s.MemoryStats()
 		if s.MemoryUsage() != st.Used() || st.Reserved != 0 ||
-			st.Metadata != s.arena.MetadataBytes()+s.goRefs.MetadataBytes()+s.intern.bucketBytes() ||
+			st.Metadata != s.arena.MetadataBytes()+s.goRefs.MetadataBytes() ||
 			st.Live != s.arena.AllocBytes()+s.extraMemBytes {
 			t.Fatalf("%s: stats mismatch: usage=%d stats=%+v", label, s.MemoryUsage(), st)
 		}
@@ -675,5 +685,335 @@ func TestPR07ArenaIndexAndGoRefsLifecycle(t *testing.T) {
 		if called != 1 {
 			t.Fatalf("closing=%v: finalizer called %d times, want 1", closing, called)
 		}
+	}
+}
+
+// TestStringInternHashResizeAndOOM covers PR 08 boundaries:
+//   - PUC-Rio luaS_hash vectors and natural zero-hash caching (strFlagUnhashed).
+//   - Arena-owned short-string buckets: preflight & mid-init rollback, grow-failure keeping old buckets,
+//     and shrink-failure restoring chains.
+//   - Zero-headroom first-result-string OOM vs fixed reserved-word success, and __tostring reuse.
+//   - nativeStringUnpack stack-rooting of dead-but-unswept dynamic short strings across emergency GC.
+func TestStringInternHashResizeAndOOM(t *testing.T) {
+	// 1. Exact PUC-Rio Lua 5.5.1 lstring.c:luaS_hash vectors + natural zero-hash caching.
+	vectors := []struct {
+		s    string
+		seed uint32
+		want uint32
+	}{
+		{"", 0x12345678, 0x12345678},
+		{"hello", 0x12345678, 0xb99f49b3},
+		{"__index", 0x9e3779b9, 0x0fdcb11b},
+		{strings.Repeat("A", 50), 0xdeadbeef, 0x6c4dfd7e},
+	}
+	for _, tc := range vectors {
+		if got := luaSHash(tc.s, tc.seed); got != tc.want {
+			t.Fatalf("luaSHash(%q, 0x%08x) = 0x%08x, want 0x%08x", tc.s, tc.seed, got, tc.want)
+		}
+	}
+	// Clean State with seed=48: luaS_hash(48 zero bytes, 48) == 0; calling hashStr twice catches
+	// any fallback that treats Hash==0 as unhashed (since luaS_hash(48 zero bytes, 0) != 0).
+	zs := NewStateWithLibs(0, false)
+	zs.intern.seed = 48
+	zls, err := zs.Intern(strings.Repeat("\x00", 48))
+	if err != nil {
+		zs.Close()
+		t.Fatal(err)
+	}
+	if h1, h2 := zs.hashStr(zls), zs.hashStr(zls); h1 != 0 || h2 != 0 || zls.hdr.Flags&strFlagUnhashed != 0 {
+		zs.Close()
+		t.Fatalf("zero hash recomputed or unmarked: h1=0x%x h2=0x%x flags=%d", h1, h2, zls.hdr.Flags)
+	}
+	zs.Close()
+
+	// 2. Initial bucket failure (preflight 1B-short + low-level bucket-succeeds/string-fails rollback)
+	// and grow failure keeping old buckets.
+	s := NewStateWithLibs(0, false)
+	defer s.Close()
+	s.intern.seed = 0x9e3779b9
+	s.CollectFull()
+	if s.intern.bucketsRef != arena.NullRef || len(s.intern.buckets) != 0 {
+		t.Fatalf("fresh State should start with lazy nil buckets: ref=%v len=%d", s.intern.bucketsRef, len(s.intern.buckets))
+	}
+	base := s.MemoryUsage()
+	initBucketBytes := minStrBuckets * int(unsafe.Sizeof(arena.ObjRef(0)))
+	firstKey := "first_dyn_short"
+	liveD, metaD, ok := s.arena.AllocBatchCost(initBucketBytes, luaStringHeaderSize+len(firstKey))
+	if !ok {
+		t.Fatal("AllocBatchCost failed")
+	}
+	s.SetMemoryLimit(base + liveD + metaD - 1)
+	if ls, err := s.Intern(firstKey); !isMemError(err) || ls != nil || s.intern.bucketsRef != arena.NullRef || s.MemoryUsage() != base {
+		t.Fatalf("1B-short initial bucket alloc failed rollback: ls=%v err=%v ref=%v used=%d base=%d",
+			ls, err, s.intern.bucketsRef, s.MemoryUsage(), base)
+	}
+	s.SetMemoryLimit(0)
+	// Exercise actual mid-init rollback where initBucketsInTx succeeds and string alloc fails.
+	rb := NewStateWithLibs(0, false)
+	rb.CollectFull()
+	bLive, _, ok := rb.arena.AllocCost(initBucketBytes)
+	if !ok {
+		rb.Close()
+		t.Fatal("AllocCost(initBucketBytes) failed")
+	}
+	rbAllocBase := rb.arena.AllocBytes()
+	rb.arena.SetLimit(rbAllocBase + bLive)
+	if ls, err := rb.Intern(firstKey); err == nil || ls != nil || rb.intern.bucketsRef != arena.NullRef ||
+		len(rb.intern.buckets) != 0 || rb.arena.AllocBytes() != rbAllocBase {
+		gotRef, gotLen, gotAlloc := rb.intern.bucketsRef, len(rb.intern.buckets), rb.arena.AllocBytes()
+		rb.Close()
+		t.Fatalf("mid-init rollback failed: ls=%v err=%v ref=%v len=%d alloc=%d base=%d",
+			ls, err, gotRef, gotLen, gotAlloc, rbAllocBase)
+	}
+	rb.arena.SetLimit(0)
+	if ls, err := rb.Intern(firstKey); err != nil || ls == nil || rb.intern.bucketsRef == arena.NullRef {
+		rb.Close()
+		t.Fatalf("retry after mid-init rollback failed: ls=%v err=%v", ls, err)
+	}
+	rb.Close()
+
+	s.SetMemoryLimit(base + liveD + metaD)
+	ls0, err := s.Intern(firstKey)
+	if err != nil || ls0 == nil || s.intern.bucketsRef == arena.NullRef || len(s.intern.buckets) != minStrBuckets {
+		t.Fatalf("exact-fit initial bucket alloc failed: ls=%v err=%v ref=%v len=%d",
+			ls0, err, s.intern.bucketsRef, len(s.intern.buckets))
+	}
+	s.SetMemoryLimit(0)
+
+	// Fill to minStrBuckets live pinned dynamic short strings, then trigger grow failure.
+	pins := []int{s.Ref(StringValue(ls0))}
+	keys := []string{firstKey}
+	ptrs := []*LuaString{ls0}
+	for len(keys) < minStrBuckets {
+		k := fmt.Sprintf("fill_k_%02d", len(keys))
+		ls, err := s.Intern(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pins = append(pins, s.Ref(StringValue(ls)))
+		keys = append(keys, k)
+		ptrs = append(ptrs, ls)
+	}
+	oldRef := s.intern.bucketsRef
+	oldLen := len(s.intern.buckets)
+	overKey := "over_32_fits_without_grow"
+	strLive, strMeta, ok := s.arena.AllocCost(luaStringHeaderSize + len(overKey))
+	if !ok {
+		t.Fatal("AllocCost failed")
+	}
+	growLive, growMeta, ok := s.arena.ReallocCost(oldRef, oldLen*2*int(unsafe.Sizeof(arena.ObjRef(0))))
+	if !ok || growLive+growMeta <= 0 {
+		t.Fatalf("expected positive grow cost, got ok=%v %d+%d", ok, growLive, growMeta)
+	}
+	s.SetMemoryLimit(s.MemoryUsage() + strLive + strMeta)
+	overLS, err := s.Intern(overKey)
+	if err != nil || overLS == nil {
+		t.Fatalf("Intern failed when grow failed but string itself fit: err=%v", err)
+	}
+	if s.intern.bucketsRef != oldRef || len(s.intern.buckets) != oldLen {
+		t.Fatalf("grow failure did not keep old buckets: ref %v->%v len %d->%d", oldRef, s.intern.bucketsRef, oldLen, len(s.intern.buckets))
+	}
+	pins = append(pins, s.Ref(StringValue(overLS)))
+	keys = append(keys, overKey)
+	ptrs = append(ptrs, overLS)
+	for i, k := range keys {
+		got, err := s.Intern(k)
+		if err != nil || got != ptrs[i] {
+			t.Fatalf("post-grow-fail lookup[%d] %q mismatch: got=%p want=%p err=%v", i, k, got, ptrs[i], err)
+		}
+	}
+
+	// 3. Shrink failure restores old buckets & all chains intact; lifting limit shrinks cleanly.
+	s.SetMemoryLimit(0)
+	for i := range 200 {
+		if _, err := s.Intern(fmt.Sprintf("ephem_grow_%03d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range pins[6:] {
+		s.Unref(p)
+	}
+	pins, keys, ptrs = pins[:6], keys[:6], ptrs[:6]
+	s.collectEmergency()
+	bigLen := len(s.intern.buckets)
+	bigRef := s.intern.bucketsRef
+	if bigLen <= minStrBuckets*2 {
+		t.Fatalf("expected oversized buckets before shrink test, got %d", bigLen)
+	}
+	halfBytes := (bigLen / 2) * int(unsafe.Sizeof(arena.ObjRef(0)))
+	var fillers []arena.ObjRef
+	// Share bigRef's slab page so shrink cannot reclassify in-place and exercises page allocation failure.
+	if comp, err := s.arena.AllocZeroed(bigLen * int(unsafe.Sizeof(arena.ObjRef(0)))); err != nil {
+		t.Fatal(err)
+	} else {
+		fillers = append(fillers, comp)
+	}
+	for range 64 {
+		liveD, metaD, ok := s.arena.ReallocCost(bigRef, halfBytes)
+		if ok && liveD+metaD > 0 {
+			break
+		}
+		fillSz := arena.MaxSmallSize
+		if fillSz == halfBytes {
+			fillSz = 16384
+		}
+		r, err := s.arena.AllocZeroed(fillSz)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fillers = append(fillers, r)
+	}
+	if liveDShrink, metaDShrink, okShrink := s.arena.ReallocCost(bigRef, halfBytes); !okShrink || liveDShrink+metaDShrink <= 0 {
+		t.Fatalf("failed to reach shrink metadata-growth boundary: ok=%v liveD=%d metaD=%d", okShrink, liveDShrink, metaDShrink)
+	}
+	s.SetMemoryLimit(s.MemoryUsage())
+	beforeUsage := s.MemoryUsage()
+	if s.intern.resizeBuckets(bigLen/2, false) {
+		t.Fatal("expected shrink Realloc to fail when page-table metadata growth exceeds limit")
+	}
+	if s.intern.bucketsRef != bigRef || len(s.intern.buckets) != bigLen || s.MemoryUsage() != beforeUsage {
+		t.Fatalf("shrink failure corrupted buckets or ledger: ref %v->%v len %d->%d usage %d->%d",
+			bigRef, s.intern.bucketsRef, bigLen, len(s.intern.buckets), beforeUsage, s.MemoryUsage())
+	}
+	for i, k := range keys {
+		got, ok := s.intern.lookupExistingShort(k)
+		if !ok || got != ptrs[i] {
+			t.Fatalf("shrink failure lost/corrupted key[%d] %q", i, k)
+		}
+	}
+	s.SetMemoryLimit(0)
+	for _, r := range fillers {
+		s.arena.Free(r)
+	}
+	s.CollectFull()
+	if len(s.intern.buckets) != bigLen/2 {
+		t.Fatalf("normal GC did not halve buckets after lifting limit: got %d want %d", len(s.intern.buckets), bigLen/2)
+	}
+	for i, k := range keys {
+		got, ok := s.intern.lookupExistingShort(k)
+		if !ok || got != ptrs[i] {
+			t.Fatalf("post-shrink lookup[%d] %q failed", i, k)
+		}
+	}
+	for _, p := range pins {
+		s.Unref(p)
+	}
+
+	// 4. Zero-headroom first-result-string OOM vs fixed reserved-word success (matching Lua 5.5.1 luaX_init).
+	limitCases := []struct {
+		name  string
+		setup string
+		call  string
+		want  string // empty => expect OOM; non-empty => expect fixed string with 0 memory delta
+	}{
+		{"type_num", "", "return type(1)", ""},
+		{"math.type_int", "", "return math.type(1)", ""},
+		{"math.type_float", "", "return math.type(1.5)", ""},
+		{"io.type_open", "", "return io.type(io.stdout)", ""},
+		{"io.type_closed", "F = io.tmpfile(); F:close()", "return io.type(F)", ""},
+		{"os.setlocale", "", "return os.setlocale()", ""},
+		{"tostring_num", "", "return tostring(12345)", ""},
+		{"tostring_nil", "", "return tostring(nil)", "nil"},
+		{"tostring_true", "", "return tostring(true)", "true"},
+		{"tostring_false", "", "return tostring(false)", "false"},
+		{"type_nil", "", "return type(nil)", "nil"},
+		{"type_fn", "", "return type(tostring)", "function"},
+		{"tostring_mm_existing", `S = string.rep("L", 60); O = setmetatable({}, {__tostring = function() return S end})`, "return tostring(O)", strings.Repeat("L", 60)},
+		{"tostring_mm_num", `A = setmetatable({}, {__tostring = function() return 12345 end})`, "return tostring(A)", ""},
+	}
+	for _, tc := range limitCases {
+		fs := NewStateNoEnv()
+		if tc.setup != "" {
+			cl, err := fs.LoadChunk([]byte(tc.setup), "=setup")
+			if err != nil {
+				fs.Close()
+				t.Fatalf("%s setup load: %v", tc.name, err)
+			}
+			if _, err := fs.Call(cl); err != nil {
+				fs.Close()
+				t.Fatalf("%s setup call: %v", tc.name, err)
+			}
+		}
+		cl, err := fs.LoadChunk([]byte(tc.call), "=call")
+		if err != nil {
+			fs.Close()
+			t.Fatalf("%s call load: %v", tc.name, err)
+		}
+		pin := fs.Ref(cl)
+		fs.CollectFull()
+		before := fs.MemoryUsage()
+		fs.SetMemoryLimit(before)
+		res, cerr := fs.Call(cl)
+		fs.Unref(pin)
+		if tc.want == "" {
+			if !isMemError(cerr) {
+				fs.Close()
+				t.Fatalf("%s at zero headroom: err=%v, want memError", tc.name, cerr)
+			}
+		} else if cerr != nil || len(res) != 1 || !res[0].IsString() || fs.asString(res[0]).Str() != tc.want {
+			fs.Close()
+			t.Fatalf("%s at zero headroom: res=%v err=%v, want %q", tc.name, res, cerr, tc.want)
+		}
+		if after := fs.MemoryUsage(); after != before {
+			fs.Close()
+			t.Fatalf("%s at zero headroom mutated memory: before=%d after=%d", tc.name, before, after)
+		}
+		fs.SetMemoryLimit(0)
+		fs.Close()
+	}
+
+	// 5. nativeStringUnpack dead-but-unswept dynamic short strings must take stack-rooted Pass 2.
+	for _, tc := range []struct {
+		slack   int64
+		wantOOM bool
+	}{
+		{-176, true},
+		{-128, false},
+	} {
+		us := NewStateNoEnv()
+		clSetup, err := us.LoadChunk([]byte(`
+			local unpack, sub, rep = string.unpack, string.sub, string.rep
+			local buf = "alpha_dyn_short_str_one\0beta_dyn_short_str_two\0" .. rep("P", 20)
+			PREP = function() local _1, _2, _3 = sub(buf, 1, 23), sub(buf, 25, 46), rep("J", 80) end
+			RUN = function() return unpack("zz", buf) end
+			collectgarbage("collect")
+			collectgarbage("stop")
+		`), "=unpack_dead")
+		if err != nil {
+			us.Close()
+			t.Fatal(err)
+		}
+		if _, err := us.Call(clSetup); err != nil {
+			us.Close()
+			t.Fatal(err)
+		}
+		us.CollectFull()
+		if _, err := us.Call(us.GetGlobal("PREP")); err != nil {
+			us.Close()
+			t.Fatal(err)
+		}
+		us.SetMemoryLimit(us.MemoryUsage() + tc.slack)
+		ures, uerr := us.Call(us.GetGlobal("RUN"))
+		us.SetMemoryLimit(0)
+		if tc.wantOOM {
+			if !isMemError(uerr) {
+				us.Close()
+				t.Fatalf("unpack slack=%d: got res=%v err=%v, want memError", tc.slack, ures, uerr)
+			}
+		} else {
+			if uerr != nil || len(ures) != 3 || !ures[0].IsString() || !ures[1].IsString() || !ures[2].IsInt() ||
+				!us.arena.IsLive(ures[0].Ref()) || !us.arena.IsLive(ures[1].Ref()) ||
+				us.asString(ures[0]).Str() != "alpha_dyn_short_str_one" ||
+				us.asString(ures[1]).Str() != "beta_dyn_short_str_two" ||
+				ures[2].Int() != 48 {
+				us.Close()
+				t.Fatalf("unpack slack=%d: unexpected res=%v err=%v", tc.slack, ures, uerr)
+			}
+			if s1, err := us.Intern("alpha_dyn_short_str_one"); err != nil || ures[0] != StringValue(s1) {
+				us.Close()
+				t.Fatalf("unpack slack=%d: result[0] lost canonical interning: err=%v", tc.slack, err)
+			}
+		}
+		us.Close()
 	}
 }

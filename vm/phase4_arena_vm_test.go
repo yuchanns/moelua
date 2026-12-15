@@ -391,7 +391,7 @@ func TestPhase4LoadChunkICMemoryPreflightAccountsArenaRounding(t *testing.T) {
 		t.Fatalf("expected Arena rounding gap for ICCount=%d: unrounded=%d rounded=%d",
 			p.ICCount, unroundedICBytes, roundedICBytes)
 	}
-	sizes, _, extraBytes := s.loadPreflightPlan(p, true)
+	sizes, _, extraBytes, _ := s.loadPreflightPlan(p, true)
 	pLive, pMeta, ok := s.arena.AllocBatchCost(sizes...)
 	if !ok {
 		t.Fatal("AllocBatchCost failed")

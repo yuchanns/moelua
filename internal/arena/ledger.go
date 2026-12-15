@@ -7,8 +7,8 @@ type MemoryStats struct {
 	// Live is the byte total of currently live allocations (Arena slots/large spans
 	// plus retained VM-owned external live storage).
 	Live int64
-	// Metadata is the byte total of VM/Arena internal bookkeeping structures
-	// (Arena page/span indices, live bitmaps, GoRefs handle slots, and string-interner bucket tables).
+	// Metadata is the byte total of Arena internal bookkeeping structures
+	// (Arena page/span indices, live bitmaps, and GoRefs handle slots).
 	Metadata int64
 	// Reserved is the byte total currently reserved for in-flight or deferred allocations
 	// that have been budgeted against the limit but not yet materialized in Live/Metadata.
@@ -47,10 +47,9 @@ type Ledger struct {
 
 	live      int64
 	arenaMeta int64 // internal Arena slab/span index, live-bitmap & GoRefs metadata
-	vmMeta    int64 // Lua-visible VM metadata (string-interner bucket array)
 	reserved  int64
 	temporary int64
-	used      int64 // cached live + arenaMeta + vmMeta + temporary
+	used      int64 // cached live + arenaMeta + temporary
 	limit     int64 // <= 0 disables limit enforcement
 
 	stopEm int32 // > 0 suppresses emergency GC (lstate.h: g->gcstopem)
@@ -67,31 +66,25 @@ type ReserveTx struct {
 	active   bool
 }
 
-// Init resets the ledger to initial live, Arena-metadata, and Lua-visible VM-metadata totals
-// (preserving bindings/limit).
-func (l *Ledger) Init(live, arenaMeta, vmMeta int64) {
+// Init resets the ledger to initial live and Arena-metadata totals (preserving bindings/limit).
+func (l *Ledger) Init(live, arenaMeta int64) {
 	if live < 0 {
 		live = 0
 	}
 	if arenaMeta < 0 {
 		arenaMeta = 0
 	}
-	if vmMeta < 0 {
-		vmMeta = 0
-	}
 	l.live = live
 	l.arenaMeta = arenaMeta
-	l.vmMeta = vmMeta
 	l.reserved = 0
 	l.temporary = 0
-	l.used = live + arenaMeta + vmMeta
+	l.used = live + arenaMeta
 }
 
 // Reset zeroes all accounting counters (used on State.Close).
 func (l *Ledger) Reset() {
 	l.live = 0
 	l.arenaMeta = 0
-	l.vmMeta = 0
 	l.reserved = 0
 	l.temporary = 0
 	l.used = 0
@@ -130,14 +123,14 @@ func (l *Ledger) Used() int64 { return l.used }
 func (l *Ledger) Live() int64 { return l.live }
 
 // LuaBytes returns the O(1) Lua-visible allocated byte total matching PUC-Rio gettotalbytes(g):
-// Live + VM-owned Lua metadata (string-table buckets) + Temporary, excluding internal Arena slab metadata.
-func (l *Ledger) LuaBytes() int64 { return l.live + l.vmMeta + l.temporary }
+// Live (including Arena-owned string buckets) + Temporary, excluding internal Arena slab metadata.
+func (l *Ledger) LuaBytes() int64 { return l.live + l.temporary }
 
 // Stats returns the full four-category accounting snapshot in O(1).
 func (l *Ledger) Stats() MemoryStats {
 	return MemoryStats{
 		Live:      l.live,
-		Metadata:  l.arenaMeta + l.vmMeta,
+		Metadata:  l.arenaMeta,
 		Reserved:  l.reserved,
 		Temporary: l.temporary,
 	}
@@ -333,24 +326,16 @@ func (l *Ledger) consumeTxForAlloc(tx *ReserveTx, totalDelta int64) (fromRes int
 	return fromRes, fromExtra, true
 }
 
-// CommitTxDelta consumes liveDelta+vmMetaDelta from tx (checking any overflow against l.limit)
-// and commits the delta to l. Used for non-Arena components inside a compound ReserveTx
-// (such as protoGoBytes or string-interner bucket growth).
-func (l *Ledger) CommitTxDelta(tx *ReserveTx, liveDelta, vmMetaDelta int64, adjustDebt bool) bool {
-	total := liveDelta + vmMetaDelta
-	if total > 0 && tx != nil && tx.active {
-		_, fromExtra, ok := l.consumeTxForAlloc(tx, total)
-		if !ok {
-			return false
-		}
-		l.cancelReserved(fromExtra)
-		l.applyVMDelta(liveDelta, vmMetaDelta, adjustDebt)
-		return true
-	}
-	if total > 0 && !l.CanFit(total) {
+// CommitTxDelta consumes delta from an active tx (checking any overflow against l.limit)
+// and commits it to live accounting. Used for non-Arena components inside a compound ReserveTx
+// (such as protoGoBytes).
+func (l *Ledger) CommitTxDelta(tx *ReserveTx, delta int64, adjustDebt bool) bool {
+	_, fromExtra, ok := l.consumeTxForAlloc(tx, delta)
+	if !ok {
 		return false
 	}
-	l.applyVMDelta(liveDelta, vmMetaDelta, adjustDebt)
+	l.cancelReserved(fromExtra)
+	l.AdjustLive(delta, adjustDebt)
 	return true
 }
 
@@ -368,7 +353,7 @@ func (l *Ledger) adjustLiveFast(delta int64) {
 		l.used += delta
 	} else {
 		l.live = 0
-		l.used = l.arenaMeta + l.vmMeta + l.temporary
+		l.used = l.arenaMeta + l.temporary
 	}
 	if c := l.collector; c != nil {
 		c.AdjustDebt(delta)
@@ -381,7 +366,7 @@ func (l *Ledger) subLiveFast(freed int64) {
 		l.used -= freed
 	} else {
 		l.live = 0
-		l.used = l.arenaMeta + l.vmMeta + l.temporary
+		l.used = l.arenaMeta + l.temporary
 	}
 	if c := l.collector; c != nil {
 		c.AdjustDebt(-freed)
@@ -399,28 +384,9 @@ func (l *Ledger) applyDelta(liveDelta, arenaMetaDelta int64, adjustDebt bool) {
 	if l.arenaMeta < 0 {
 		l.arenaMeta = 0
 	}
-	l.used = l.live + l.arenaMeta + l.vmMeta + l.temporary
+	l.used = l.live + l.arenaMeta + l.temporary
 	if adjustDebt && l.collector != nil && liveDelta != 0 {
 		l.collector.AdjustDebt(liveDelta)
-	}
-}
-
-// applyVMDelta records VM-owned (live, vmMeta) bytes (e.g. Proto storage, string buckets).
-// Both liveDelta and vmMetaDelta are part of LuaBytes() and adjust GC debt symmetrically.
-func (l *Ledger) applyVMDelta(liveDelta, vmMetaDelta int64, adjustDebt bool) {
-	l.live += liveDelta
-	if l.live < 0 {
-		l.live = 0
-	}
-	l.vmMeta += vmMetaDelta
-	if l.vmMeta < 0 {
-		l.vmMeta = 0
-	}
-	l.used = l.live + l.arenaMeta + l.vmMeta + l.temporary
-	if adjustDebt && l.collector != nil {
-		if total := liveDelta + vmMetaDelta; total != 0 {
-			l.collector.AdjustDebt(total)
-		}
 	}
 }
 
@@ -432,20 +398,11 @@ func (l *Ledger) AdjustLive(delta int64, adjustDebt bool) {
 		l.used += delta
 	} else {
 		l.live = 0
-		l.used = l.arenaMeta + l.vmMeta + l.temporary
+		l.used = l.arenaMeta + l.temporary
 	}
 	if adjustDebt && l.collector != nil {
 		l.collector.AdjustDebt(delta)
 	}
-}
-
-// AdjustMetadata records a VM metadata byte delta (e.g. string interner bucket array resize)
-// and adjusts GC debt.
-func (l *Ledger) AdjustMetadata(delta int64) {
-	if delta == 0 {
-		return
-	}
-	l.applyVMDelta(0, delta, true)
 }
 
 // AddTemporary adds delta bytes to Temporary after checking the memory limit
@@ -458,7 +415,7 @@ func (l *Ledger) AddTemporary(delta int64) bool {
 		return false
 	}
 	l.temporary += delta
-	l.used = l.live + l.arenaMeta + l.vmMeta + l.temporary
+	l.used = l.live + l.arenaMeta + l.temporary
 	if l.collector != nil {
 		l.collector.AdjustDebt(delta)
 	}
@@ -477,7 +434,7 @@ func (l *Ledger) SubTemporary(delta int64) {
 		released = l.temporary
 		l.temporary = 0
 	}
-	l.used = l.live + l.arenaMeta + l.vmMeta + l.temporary
+	l.used = l.live + l.arenaMeta + l.temporary
 	if l.collector != nil && released > 0 {
 		l.collector.AdjustDebt(-released)
 	}

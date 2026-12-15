@@ -34,8 +34,10 @@ func (s *State) initCollector() {
 		RunFinalizer:      s.gcRunFinalizer,
 		CheckSizes:        s.gcCheckSizes,
 	})
-	s.intern.arena = s.arena
-	s.intern.collector = s.collector
+	if !s.intern.isBootstrapping() {
+		s.intern.arena = s.arena
+		s.intern.collector = s.collector
+	}
 	s.intern.ledger = &s.mem
 	s.mem.BindCollector(s.collector)
 }
@@ -1380,7 +1382,7 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			return []Value{NilValue()}, nil
 		}
 		// Mirror PUC-Rio LUA_GCCOUNT/LUA_GCCOUNTB (gettotalbytes(g)): report Lua-allocated
-		// bytes (Live + Temporary + string-table buckets) without internal Arena slab metadata.
+		// bytes (Live + Temporary, including Arena-owned string buckets) without internal Arena slab metadata.
 		kb := float64(s.mem.LuaBytes()) / 1024.0
 		return []Value{FloatValue(kb)}, nil
 	case "step":

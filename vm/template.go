@@ -45,8 +45,7 @@ type tmplProtoDesc struct {
 type Template struct {
 	// Immutable read-only frozen bootstrap strings shared across cloned States.
 	strArena      *arena.Arena
-	frozenBuckets []arena.ObjRef
-	frozenMask    uint32
+	frozenStrings *frozenStringTable
 	tms           [tmCount]*LuaString
 	nextStrID     uint64
 
@@ -180,6 +179,10 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		b.closeJIT()
 		b.collector.SetMode(arena.ModeIncremental)
 		b.CollectFull()
+		// A host __gc finalizer invoked by CollectFull may re-enable a memory limit;
+		// clear it again before shrinking GoRefs and capturing Template snapshots so no
+		// emergency GC can fire during finalization.
+		b.SetMemoryLimit(0)
 		b.goRefs.Shrink()
 		b.compactOpenFiles()
 		if len(b.openFiles) > 0 {
@@ -275,10 +278,16 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		}
 	}
 
-	// Freeze all bootstrap strings into the template's read-only string arena and compact
-	// both snapshot arenas so Clone() copies one flat slab with zero pointer relocation.
-	strArena, frozenBuckets, frozenMask := b.intern.FreezeBootstrap()
-	strArena.CompactSnapshot()
+	gcSnap := b.collector.Snapshot()
+	liveLongs := collectReachableFrozenLongs(b, gcSnap)
+
+	// Freeze all bootstrap strings and buckets into the template's read-only string arena
+	// and compact both snapshot arenas so Clone() copies one flat slab with zero pointer relocation.
+	strArena, frozenStrings, err := b.intern.FreezeBootstrap(liveLongs)
+	if err != nil {
+		b.Close()
+		return nil, err
+	}
 	var tms [tmCount]*LuaString
 	for i := range tmCount {
 		if b.intern.tms[i] != nil {
@@ -296,14 +305,13 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		natives:               natives,
 		lastUpvalTokenID:      b.lastUpvalTokenID,
 		strArena:              strArena,
-		frozenBuckets:         frozenBuckets,
-		frozenMask:            frozenMask,
+		frozenStrings:         frozenStrings,
 		tms:                   tms,
 		nextStrID:             b.intern.nextID,
 		arena:                 b.arena,
 		goRefs:                tmplGoRefs,
 		hasMutableGoRefs:      hasMutableGoRefs,
-		gcSnap:                b.collector.Snapshot(),
+		gcSnap:                gcSnap,
 		mainThreadRef:         b.mainThreadRef,
 		registryRef:           b.registryRef,
 		stringMetaRef:         b.stringMetaRef,
@@ -414,12 +422,11 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		freeProtoIDs:     freeProtoIDs,
 		extraMemBytes:    tmpl.extraMemBytes,
 		intern: stringInterner{
-			seed:          globalStrSeed,
-			nextID:        tmpl.nextStrID,
-			frozenArena:   tmpl.strArena,
-			frozenBuckets: tmpl.frozenBuckets,
-			frozenMask:    tmpl.frozenMask,
-			tms:           &tmpl.tms,
+			frozenArena: tmpl.strArena,
+			frozen:      tmpl.frozenStrings,
+			tms:         &tmpl.tms,
+			nextID:      tmpl.nextStrID,
+			seed:        newStrSeed(),
 		},
 		shapes: shapeRegistry{
 			nextID:      tmpl.nextShapeID,
@@ -475,7 +482,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 	}
 	s.goRefs = goRefs
 
-	s.mem.Init(a.AllocBytes()+tmpl.extraMemBytes, a.MetadataBytes()+goRefs.MetadataBytes(), s.intern.bucketBytes())
+	s.mem.Init(a.AllocBytes()+tmpl.extraMemBytes, a.MetadataBytes()+goRefs.MetadataBytes())
 	a.BindLedger(&s.mem)
 	goRefs.BindLedger(&s.mem)
 	s.mem.BindEmergencyGC(s)
@@ -539,6 +546,114 @@ func (s *State) ApplyPackageEnv() {
 	if !s.isNoEnv() {
 		s.applyPackageEnv()
 	}
+}
+
+func collectReachableFrozenLongs(b *State, snap arena.CollectorSnapshot) []arena.ObjRef {
+	bootArena := b.intern.bootArena
+	var seen map[arena.ObjRef]struct{}
+	var liveLongs []arena.ObjRef
+	visit := func(v Value) {
+		if v.tag != tagFrozenString {
+			return
+		}
+		ref := v.Ref()
+		ls := arena.AsFast[LuaString](bootArena, ref)
+		if ls.IsShort() {
+			return
+		}
+		if seen == nil {
+			seen = make(map[arena.ObjRef]struct{}, 8)
+		}
+		if _, dup := seen[ref]; dup {
+			return
+		}
+		seen[ref] = struct{}{}
+		liveLongs = append(liveLongs, ref)
+	}
+	visitSlice := func(vs []Value) {
+		for _, v := range vs {
+			visit(v)
+		}
+	}
+	visit(b.stdinInput)
+	visit(b.defaultInput)
+	visit(b.defaultOutput)
+	a := b.arena
+	for _, head := range [3]arena.ObjRef{snap.AllGC, snap.FinObj, snap.FixedGC} {
+		for ref := head; ref != arena.NullRef; ref = a.Header(ref).Next {
+			switch a.Header(ref).Kind {
+			case gcKindTable:
+				t := arena.AsSmall[Table](a, ref)
+				if t.arrKind == arrGeneric && t.arrLen > 0 {
+					visitSlice(t.arrValSlice(a))
+				}
+				visitSlice(t.slotsSlice(a))
+				if t.hasHash() {
+					h := arena.AsSmall[tableHash](a, t.storageRef)
+					for _, nd := range h.nodesSlice(a) {
+						if nd.state == nodeEmpty {
+							continue
+						}
+						visit(nd.key)
+						if nd.state == nodeLive {
+							visit(nd.val)
+						}
+					}
+				}
+			case gcKindUpvalue:
+				uv := arena.AsSmall[Upvalue](a, ref)
+				if uv.ownerRef == arena.NullRef {
+					visit(uv.closed)
+				}
+			case gcKindNative:
+				visitSlice(arena.AsSmall[ArenaNative](a, ref).upvalsSlice(a))
+			case gcKindUserdata:
+				u := arena.AsSmall[Userdata](a, ref)
+				visitSlice(u.uvalsSlice(a))
+				visitSlice(u.gcRefsSlice(a))
+			case gcKindThread:
+				th := arena.AsSmall[Thread](a, ref)
+				frames := th.framesSlice(a)
+				lim := th.top
+				for i := range th.nframe {
+					cf := &frames[i]
+					if cf.clRef != arena.NullRef {
+						cl := arena.AsSmall[Closure](a, cf.clRef)
+						if end := cf.base + int(b.boundProtoOf(cl).maxStack); end > lim {
+							lim = end
+						}
+					}
+					visit(cf.errFunc)
+					visit(cf.closeErr)
+					visit(cf.nativeFn)
+				}
+				visit(th.errObj)
+				visit(th.lastErrNative)
+				visit(th.yieldNativeFn)
+				visit(th.hook)
+				visitSlice(th.yieldValsSlice(a))
+				visitSlice(th.syncCloseSlice(a))
+				stack := th.stackSlice(a)
+				if lim > len(stack) {
+					lim = len(stack)
+				}
+				visitSlice(stack[:lim])
+				for uvRef := th.openUpval; uvRef != arena.NullRef; {
+					uv := arena.AsSmall[Upvalue](a, uvRef)
+					if idx := int(uv.stackIdx); idx >= lim && idx < len(stack) {
+						visit(stack[idx])
+					}
+					uvRef = uv.openNext()
+				}
+			case gcKindProto:
+				ap := arena.AsSmall[ArenaProto](a, ref)
+				if ap.constsRef != arena.NullRef {
+					visitSlice(arena.SliceFast[Value](a, ap.constsRef, 0, int(ap.nConsts)))
+				}
+			}
+		}
+	}
+	return liveLongs
 }
 
 func cloneUpvalTokens(src map[uint32][]uint64) map[uint32][]uint64 {

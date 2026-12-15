@@ -429,6 +429,7 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 	// enforcing the memory limit before allocating result storage.
 	var count int64
 	var strBytes int64
+	var hasDynamicStr bool
 	th := s.cur()
 	nextPos, err := luastdlib.UnpackEach(fmtStr, data, initPos, func(pv luastdlib.PackValue) error {
 		count++
@@ -438,9 +439,15 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 		if s.memLimit > 0 {
 			checkNow := (count & 63) == 0
 			if pv.Kind == luastdlib.PackString {
-				if _, exists := s.intern.lookupExistingShort(pv.Str); !exists {
+				ls, exists := s.intern.lookupExistingShort(pv.Str)
+				if !exists {
 					strBytes += int64(len(pv.Str)) + 48
 					checkNow = true
+					hasDynamicStr = true
+				} else if !ls.IsFixed() {
+					// Dynamic short strings (including dead-but-unswept entries) can be
+					// swept or resurrected during Pass 2 emergency GC and must be stack-rooted.
+					hasDynamicStr = true
 				}
 			}
 			if checkNow {
@@ -460,9 +467,10 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	// Pass 2: fill a single exact-sized []Value slice (rooting on the active thread stack
-	// when strings are interned under a memory limit so emergency GC recounts earlier strings).
+	// whenever dynamic strings may be interned/resurrected under a memory limit so emergency
+	// GC recounts earlier unpacked strings).
 	nOut := int(count) + 1
-	if s.memLimit > 0 && strBytes > 0 {
+	if s.memLimit > 0 && hasDynamicStr {
 		th := s.cur()
 		savedTop := th.top
 		baseTop := savedTop

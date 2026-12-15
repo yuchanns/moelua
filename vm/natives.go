@@ -100,17 +100,7 @@ func nativePrint(s *State, args []Value) ([]Value, error) {
 	return nil, nil
 }
 
-func (s *State) toStringValue(v Value) (string, error) {
-	if tm := s.getTMByObj(v, TMToString); !tm.IsNil() {
-		res, err := s.Call(tm, v)
-		if err != nil {
-			return "", err
-		}
-		if len(res) > 0 && (res[0].IsString() || res[0].IsNumber()) {
-			return s.FormatValue(res[0]), nil
-		}
-		return "", fmt.Errorf("'__tostring' must return a string")
-	}
+func (s *State) formatDefaultToString(v Value) (string, error) {
 	// Per Lua 5.5 lauxlib.c:luaL_tolstring, numbers, strings, booleans, and nil always
 	// format as their primitive representation even if their metatable defines __name.
 	if v.IsNumber() || v.IsString() || v.IsBool() || v.IsNil() {
@@ -129,6 +119,33 @@ func (s *State) toStringValue(v Value) (string, error) {
 		}
 	}
 	return s.FormatValue(v), nil
+}
+
+// callToStringMM invokes v's __tostring metamethod when present.
+// Returns (NilValue(), nil) when v has no __tostring metamethod; otherwise
+// returns the metamethod's string or number result Value or an error.
+func (s *State) callToStringMM(v Value) (Value, error) {
+	tm := s.getTMByObj(v, TMToString)
+	if tm.IsNil() {
+		return NilValue(), nil
+	}
+	res, err := s.Call(tm, v)
+	if err != nil {
+		return NilValue(), err
+	}
+	if len(res) > 0 && (res[0].IsString() || res[0].IsNumber()) {
+		return res[0], nil
+	}
+	return NilValue(), fmt.Errorf("'__tostring' must return a string")
+}
+
+func (s *State) toStringValue(v Value) (string, error) {
+	if res, err := s.callToStringMM(v); err != nil {
+		return "", err
+	} else if !res.IsNil() {
+		return s.FormatValue(res), nil
+	}
+	return s.formatDefaultToString(v)
 }
 
 func nativeAssert(s *State, args []Value) ([]Value, error) {
@@ -264,10 +281,23 @@ func nativeToString(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'tostring' (value expected)")
 	}
-	if args[0].IsString() && s.getTMByObj(args[0], TMToString).IsNil() {
-		return []Value{args[0]}, nil
+	v := args[0]
+	if res, err := s.callToStringMM(v); err != nil {
+		return nil, err
+	} else if !res.IsNil() {
+		if res.IsString() {
+			return []Value{res}, nil
+		}
+		ls, err := s.Intern(s.FormatValue(res))
+		if err != nil {
+			return nil, err
+		}
+		return []Value{StringValue(ls)}, nil
 	}
-	str, err := s.toStringValue(args[0])
+	if v.IsString() {
+		return []Value{v}, nil
+	}
+	str, err := s.formatDefaultToString(v)
 	if err != nil {
 		return nil, err
 	}
