@@ -1871,17 +1871,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 
 	cl := s.asClosure(fn)
 	bp := s.boundProtoOf(cl)
-	base := th.top
-	if th.nframe > 0 {
-		prev := &th.framesSlice(s.arena)[th.nframe-1]
-		if prev.kind == frameLua && prev.clRef != arena.NullRef {
-			prevCL := arena.AsSmall[Closure](s.arena, prev.clRef)
-			if prevEnd := prev.base + int(s.boundProtoOf(prevCL).maxStack); prevEnd > base {
-				base = prevEnd
-			}
-		}
-	}
-	funcIdx := base
+	funcIdx := s.luaFrameTop(th)
 	argBase := funcIdx + 1
 	if err := s.ensureStackWithRoots(th, argBase+len(args)+int(bp.maxStack), fn, args); err != nil {
 		if th.nframe == 0 && !th.inErrHandler {
@@ -2011,17 +2001,8 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 			prevCB := th.inCCallback
 			th.inCCallback = false
 
-			base := th.top
-			if th.nframe > 0 {
-				prev := &th.framesSlice(s.arena)[th.nframe-1]
-				if prev.kind == frameLua && prev.clRef != arena.NullRef {
-					prevCL := arena.AsSmall[Closure](s.arena, prev.clRef)
-					if prevEnd := prev.base + int(s.boundProtoOf(prevCL).maxStack); prevEnd > base {
-						base = prevEnd
-					}
-				}
-			}
-			funcIdx := base
+			frames := th.framesSlice(s.arena)
+			funcIdx := s.luaFrameTopIn(th, frames)
 			argBase := funcIdx + 1
 			maxStack := int(bp.maxStack)
 			need := argBase + len(args) + maxStack
@@ -2041,7 +2022,6 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 				th.noteStack(max(frameEnd, argBase+len(args)))
 
 				entryDepth := th.nframe
-				frames := th.framesSlice(s.arena)
 				nf := &frames[entryDepth]
 				if nf.dirty {
 					*nf = callFrame{}
@@ -2121,17 +2101,8 @@ func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
 			prevCB := th.inCCallback
 			th.inCCallback = false
 
-			base := th.top
-			if th.nframe > 0 {
-				prev := &th.framesSlice(s.arena)[th.nframe-1]
-				if prev.kind == frameLua && prev.clRef != arena.NullRef {
-					prevCL := arena.AsSmall[Closure](s.arena, prev.clRef)
-					if prevEnd := prev.base + int(s.boundProtoOf(prevCL).maxStack); prevEnd > base {
-						base = prevEnd
-					}
-				}
-			}
-			funcIdx := base
+			frames := th.framesSlice(s.arena)
+			funcIdx := s.luaFrameTopIn(th, frames)
 			argBase := funcIdx + 1
 			maxStack := int(bp.maxStack)
 			need := argBase + 2 + maxStack
@@ -2158,7 +2129,6 @@ func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
 				th.noteStack(max(frameEnd, argBase+2))
 
 				entryDepth := th.nframe
-				frames := th.framesSlice(s.arena)
 				nf := &frames[entryDepth]
 				if nf.dirty {
 					*nf = callFrame{}

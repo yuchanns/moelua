@@ -40,60 +40,72 @@ func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error
 		th.hookYielded = false
 		return nil
 	}
-	if th.hookMask == 0 || th.inHook || th.suppressHook {
+	mask := th.hookMask & (HookMaskCount | HookMaskLine)
+	if mask == 0 || th.inHook || th.suppressHook {
 		return nil
 	}
-	p := ev.bp.proto
-	// Per Lua 5.5 lvm.c/ldebug.c: OP_VARARGPREP at pc==0 is prologue, not a traced user instruction.
-	if pc == 0 && len(p.Code) > 0 && p.Code[0].Op() == bytecode.OP_VARARGPREP {
+	// Per Lua 5.5 lvm.c/ldebug.c: OP_VARARGPREP (verified at pc==0 iff isVararg)
+	// is function prologue, not a traced user instruction.
+	if pc == 0 && ev.bp.isVararg {
 		return nil
 	}
-	frames := th.framesSlice(s.arena)
-	frames[ev.ci].dirty = true
-	frames[ev.ci].atCurrentPC = true
-	defer func() {
-		// Keep atCurrentPC set while suspended via hook yield so debug.getinfo/getlocal/traceback
-		// inspect the exact suspended instruction; resumeThread clears it upon resume.
-		if th.hookYielded {
-			return
+	countHook := false
+	if mask&HookMaskCount != 0 {
+		th.hookCount--
+		if th.hookCount <= 0 {
+			th.hookCount = th.baseHookCount
+			countHook = true
 		}
+	}
+	lineHook := mask&HookMaskLine != 0
+	if !countHook && !lineHook {
+		return nil
+	}
+	// Per PUC-Rio ldebug.c:956-957 (luaG_traceexec): calibrate th.top to ci.top
+	// unless the upcoming instruction consumes dynamic L->top (lopcodes.c:luaP_isIT).
+	frameEnd := ev.base + int(ev.bp.maxStack)
+	if !usesDynamicTop(ev.insns.at(pc)) {
+		th.top = frameEnd
+	}
+	var (
+		fireLine bool
+		line     int
+	)
+	if !countHook {
+		line, fireLine = checkLineHook(&ev.frames[ev.ci], ev.bp.proto, pc)
+		if !fireLine {
+			return nil
+		}
+	}
+	cf := &ev.frames[ev.ci]
+	cf.dirty = true
+	cf.atCurrentPC = true
+	var err error
+	if countHook {
+		err = s.fireHookAt(th, HookCount, -1, max(th.top, frameEnd))
+		if err == nil && th.hookMask&HookMaskLine != 0 {
+			line, fireLine = checkLineHook(&th.framesSlice(s.arena)[ev.ci], ev.bp.proto, pc)
+		}
+	}
+	if err == nil && fireLine {
+		err = s.fireHookAt(th, HookLine, line, max(th.top, frameEnd))
+	}
+	// Keep atCurrentPC set while suspended via hook yield so debug.getinfo/getlocal/traceback
+	// inspect the exact suspended instruction; resumeThread clears it upon resume.
+	if !th.hookYielded {
 		fs := th.framesSlice(s.arena)
 		if ev.ci < len(fs) {
 			fs[ev.ci].atCurrentPC = false
 		}
-	}()
-	if th.hookMask&HookMaskCount != 0 {
-		th.hookCount--
-		if th.hookCount <= 0 {
-			th.hookCount = th.baseHookCount
-			if err := s.fireHook(th, HookCount, -1); err != nil {
-				return err
-			}
-		}
 	}
-	if th.hookMask&HookMaskLine != 0 && ev.bp != nil {
-		cf := &th.framesSlice(s.arena)[ev.ci]
-		line := getFuncLine(p, pc)
-		oldPC := cf.oldPC
-		fire := false
-		if oldPC < 0 {
-			fire = true
-		} else if pc <= oldPC {
-			fire = true
-		} else {
-			oldLine := getFuncLine(p, oldPC)
-			if line != oldLine {
-				fire = true
-			}
-		}
-		cf.oldPC = pc
-		if fire {
-			if err := s.fireHook(th, HookLine, line); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return err
+}
+
+func checkLineHook(cf *callFrame, p *bytecode.Proto, pc int) (int, bool) {
+	line := getFuncLine(p, pc)
+	oldPC := cf.oldPC
+	cf.oldPC = pc
+	return line, oldPC < 0 || pc <= oldPC || line != getFuncLine(p, oldPC)
 }
 
 //go:noinline
@@ -102,11 +114,12 @@ func (s *State) fireCallHook(th *Thread, ci, nargs, nparams, entryDepth int) (bo
 		return false, nil
 	}
 	nt := min(nargs, nparams)
-	cf := &th.framesSlice(s.arena)[ci]
+	frames := th.framesSlice(s.arena)
+	cf := &frames[ci]
 	cf.dirty = true
 	cf.ftransfer = 1
 	cf.ntransfer = uint16(nt)
-	if err := s.fireHook(th, HookCall, -1); err != nil {
+	if err := s.fireHookAt(th, HookCall, -1, s.luaFrameTopIn(th, frames)); err != nil {
 		if s.handleError(th, entryDepth, err) {
 			return true, nil
 		}
@@ -124,25 +137,26 @@ func (s *State) fireLuaCallHook(th *Thread, cl *Closure, nargs int) error {
 	}
 	bp := s.boundProtoOf(cl)
 	nt := min(nargs, int(bp.numParams))
-	cf := &th.framesSlice(s.arena)[th.nframe-1]
+	frames := th.framesSlice(s.arena)
+	cf := &frames[th.nframe-1]
 	cf.dirty = true
 	cf.ftransfer = 1
 	cf.ntransfer = uint16(nt)
 	if bp.isVararg && len(bp.proto.Code) > 0 && bp.proto.Code[0].Op() == bytecode.OP_VARARGPREP {
 		return nil
 	}
-	return s.fireHook(th, HookCall, -1)
+	return s.fireHookAt(th, HookCall, -1, s.luaFrameTopIn(th, frames))
+}
+
+func (s *State) fireHook(th *Thread, event HookEvent, line int) error {
+	return s.fireHookAt(th, event, line, s.luaFrameTop(th))
 }
 
 //go:noinline
-func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
+func (s *State) fireHookAt(th *Thread, event HookEvent, line, top int) error {
 	if !th.hasHook() || th.inHook || th.suppressHook {
 		return nil
 	}
-	// lua_closethread resets the stack before luaD_hook can enable hooks again.
-	// Keep hooks disabled until that reset has run the pending __close methods.
-	th.inHook = true
-	defer func() { th.inHook = errors.Is(err, errCoroCloseSelf) }()
 	if th.hostHookRef != arena.NullGoHandle {
 		hfn, ok := s.goRefs.GetAs[HostHookFunc](th.hostHookRef)
 		if !ok || hfn == nil {
@@ -153,49 +167,29 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 		}
 		savedTop := th.top
 		savedNFrame := th.nframe
+		// Per PUC-Rio ldo.c:454-455 (luaD_hook): protect the active Lua frame's
+		// register window while the hook runs, restoring savedTop on return/yield.
+		th.inHook = true
+		th.top = top
 		s.nCcalls++
-		defer func() {
-			th.top = savedTop
-			s.nCcalls--
-		}()
 		err := hfn(s, th, event, line)
-		if th.nframe > savedNFrame {
-			return errCoroCloseSelf
-		}
-		if err == nil && s.closeSelfPending {
-			err = errCoroCloseSelf
-		}
-		if err == nil {
+		th.top = savedTop
+		s.nCcalls--
+		if err == nil && th.nframe <= savedNFrame && !s.closeSelfPending {
+			th.inHook = false
 			return nil
 		}
-		if errors.Is(err, ErrHookYield) {
-			if event != HookLine && event != HookCount {
-				str1, err := s.Intern("attempt to yield across a C-call boundary")
-				if err != nil {
-					return err
-				}
-				return &LuaError{Val: StringValue(str1)}
-			}
-			if !th.IsYieldable() {
-				if s.isMainThread(th) {
-					str2, err := s.Intern("attempt to yield from outside a coroutine")
-					if err != nil {
-						return err
-					}
-					return &LuaError{Val: StringValue(str2)}
-				}
-				str3, err := s.Intern("attempt to yield across a C-call boundary")
-				if err != nil {
-					return err
-				}
-				return &LuaError{Val: StringValue(str3)}
-			}
-			th.hookYielded = true
-			th.clearYieldVals()
-			return errYieldSentinel
-		}
-		return err
+		return s.finishHostHookErr(th, event, savedNFrame, err)
 	}
+	return s.fireLuaHookAt(th, event, line, top)
+}
+
+//go:noinline
+func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err error) {
+	// lua_closethread resets the stack before luaD_hook can enable hooks again.
+	// Keep hooks disabled until that reset has run the pending __close methods.
+	th.inHook = true
+	defer func() { th.inHook = errors.Is(err, errCoroCloseSelf) }()
 	if th.hook.IsNil() {
 		return nil
 	}
@@ -216,18 +210,7 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 		cl := s.asClosure(hookFn)
 		bp := s.boundProtoOf(cl)
 		savedTop := th.top
-		base := th.top
-		if th.nframe > 0 {
-			prev := &th.framesSlice(s.arena)[th.nframe-1]
-			if prev.kind == frameLua {
-				if prevCL := s.frameClosure(prev); prevCL != nil {
-					if prevEnd := prev.base + int(s.boundProtoOf(prevCL).maxStack); prevEnd > base {
-						base = prevEnd
-					}
-				}
-			}
-		}
-		funcIdx := base
+		funcIdx := top
 		if err := s.ensureStackWithRoots(th, funcIdx+3+int(bp.maxStack), hookFn, nil); err != nil {
 			th.top = savedTop
 			return err
@@ -298,4 +281,72 @@ func (s *State) fireHook(th *Thread, event HookEvent, line int) (err error) {
 	}
 	_, err = s.callOnThread(th, hookFn, []Value{StringValue(str5), lineVal})
 	return err
+}
+
+//go:noinline
+func (s *State) finishHostHookErr(th *Thread, event HookEvent, savedNFrame int, err error) error {
+	if th.nframe > savedNFrame || (err == nil && s.closeSelfPending) {
+		th.inHook = true
+		return errCoroCloseSelf
+	}
+	if errors.Is(err, ErrHookYield) {
+		th.inHook = false
+		if (event != HookLine && event != HookCount) || !th.IsYieldable() {
+			msg := "attempt to yield across a C-call boundary"
+			if (event == HookLine || event == HookCount) && s.isMainThread(th) {
+				msg = "attempt to yield from outside a coroutine"
+			}
+			str, ierr := s.Intern(msg)
+			if ierr != nil {
+				return ierr
+			}
+			return &LuaError{Val: StringValue(str)}
+		}
+		th.hookYielded = true
+		th.clearYieldVals()
+		return errYieldSentinel
+	}
+	th.inHook = errors.Is(err, errCoroCloseSelf)
+	return err
+}
+
+// luaFrameTopIn returns max(th.top, ci.top) when the topmost frame in frames is a
+// Lua frame (matching PUC-Rio ldo.c:454-455). Kept within the inlining budget so
+// hot call paths inline it even when th.nframe > 0.
+func (s *State) luaFrameTopIn(th *Thread, frames []callFrame) int {
+	if th.nframe > 0 {
+		prev := &frames[th.nframe-1]
+		if prev.kind == frameLua && prev.clRef != arena.NullRef {
+			prevCL := (*Closure)(arena.PtrInPages(s.arena.PagePtrs(), prev.clRef))
+			return max(th.top, prev.base+int(s.protos[prevCL.protoIdx].maxStack))
+		}
+	}
+	return th.top
+}
+
+// luaFrameTop returns max(th.top, ci.top) when the topmost frame is a Lua frame
+// (matching PUC-Rio ldo.c:454-455).
+func (s *State) luaFrameTop(th *Thread) int {
+	if th.nframe == 0 {
+		return th.top
+	}
+	return s.luaFrameTopIn(th, th.framesSlice(s.arena))
+}
+
+// usesDynamicTop reports whether a traced instruction reads dynamic L->top set by the
+// previous instruction (matching PUC-Rio lopcodes.c:luaP_isIT; OP_VARARGPREP only appears
+// at pc==0 of vararg protos per bytecode/verify.go and is skipped before tracing).
+func usesDynamicTop(inst bytecode.Instruction) bool {
+	op := inst.Op()
+	if op < bytecode.OP_CALL {
+		return false
+	}
+	switch op {
+	case bytecode.OP_CALL, bytecode.OP_TAILCALL, bytecode.OP_RETURN:
+		return inst.B() == 0
+	case bytecode.OP_SETLIST:
+		return inst.VB() == 0
+	default:
+		return false
+	}
 }
