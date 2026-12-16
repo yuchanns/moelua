@@ -41,7 +41,7 @@ func TestPhase4NoscanArenaStructZeroPointers(t *testing.T) {
 		tableHash{},
 		hashNode{},
 		Shape{},
-		shapeTrans{},
+		shapeRegistry{},
 		shapeIndexEntry{},
 		ICEntry{},
 		polyEntry{},
@@ -307,51 +307,126 @@ func TestPhase4HighDensityMultiVMGoGCIsolation(t *testing.T) {
 	}
 }
 
-func TestPhase4ShapeTransitionCacheCapsWithoutOverflow(t *testing.T) {
-	s := NewState()
-	defer s.Close()
-
-	// Disable automatic GC while creating 33,000 tables with distinct first short-string keys
-	// sharing the root shape; transition cache must cap cleanly instead of overflowing uint16.
-	s.collector.Stop()
-	const n = 33000
-	holder, err := s.NewTable(n, 0)
+func mustInternTest(t *testing.T, s *State, name string) *LuaString {
+	t.Helper()
+	ls, err := s.Intern(name)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return ls
+}
+
+func mustTableTest(t *testing.T, s *State, nseq, nrec int) *Table {
+	t.Helper()
+	tbl, err := s.NewTable(nseq, nrec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tbl
+}
+
+func TestPhase4ShapeTransitionHashReuseAndWeakReclaim(t *testing.T) {
+	if !OptimizeEnabled {
+		t.Skip("shapes disabled under moeluafaithful")
+	}
+	s := NewState()
+	defer s.Close()
+
+	// 1. > 1024 transitions on rootSh promote to tableHash and reuse exact Shapes (zero orphans).
+	s.collector.Stop()
+	const n = 1500
+	holder := mustTableTest(t, s, n, 0)
 	s.SetGlobal("HOLDER", TableValue(holder))
 	for i := range n {
-		tbl, err := s.NewTable(0, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		k, err := s.Intern(fmt.Sprintf("k%d", i))
-		if err != nil {
-			t.Fatal(err)
-		}
-		tbl.RawSetStr(s, k, IntValue(int64(i+1)))
+		tbl := mustTableTest(t, s, 0, 0)
+		tbl.RawSetStr(s, mustInternTest(t, s, fmt.Sprintf("k%d", i)), IntValue(int64(i+1)))
 		holder.RawSetInt(s, int64(i+1), TableValue(tbl))
 	}
-
 	rootSh := arena.AsSmall[Shape](s.arena, s.shapes.rootRef)
-	if int(rootSh.transCap) > maxShapeTransCap || int(rootSh.transLen) > maxShapeTransCap {
-		t.Fatalf("root shape transition cache exceeded cap: len=%d cap=%d max=%d",
-			rootSh.transLen, rootSh.transCap, maxShapeTransCap)
+	if rootSh.transRef == arena.NullRef || rootSh.nTrans() != 0 {
+		t.Fatalf("expected rootSh to promote to tableHash, got transRef=%d nTrans=%d", rootSh.transRef, rootSh.nTrans())
 	}
-	// Spot-check early, boundary, and late tables to ensure every uncached child shape works properly.
-	for _, idx := range []int{0, 3, 4, maxShapeTransCap - 1, maxShapeTransCap, maxShapeTransCap + 1, n - 1} {
-		tv := holder.RawGetInt(s, int64(idx+1))
-		if !tv.IsTable() {
-			t.Fatalf("holder[%d] is not a table: %v", idx+1, tv)
-		}
-		str1, err := s.Intern(fmt.Sprintf("k%d", idx))
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := s.asTable(tv).RawGetStr(s, str1)
-		if !got.IsInt() || got.Int() != int64(idx+1) {
+	for _, idx := range []int{0, 3, 4, 1023, 1024, 1025, n - 1} {
+		orig := s.asTable(holder.RawGetInt(s, int64(idx+1)))
+		k := mustInternTest(t, s, fmt.Sprintf("k%d", idx))
+		if got := orig.RawGetStr(s, k); !got.IsInt() || got.Int() != int64(idx+1) {
 			t.Fatalf("table %d key k%d = %v, want %d", idx, idx, got, idx+1)
 		}
+		reuse := mustTableTest(t, s, 0, 0)
+		reuse.RawSetStr(s, k, IntValue(99))
+		if reuse.shapeRef != orig.shapeRef {
+			t.Fatalf("key k%d created orphan Shape %d != reused %d", idx, reuse.shapeRef, orig.shapeRef)
+		}
+	}
+
+	// 2. Inline->tableHash spill OOM (+80B fits neither transition spill nor dict fallback)
+	// must leave RawSetStr's table unchanged and create zero orphan Shapes; then reuse the same
+	// parent Shape to verify hash promotion, inline demotion at <=4 survivors, and unlink at 0.
+	parent := mustTableTest(t, s, 0, 1)
+	kBase := mustInternTest(t, s, "oom_base")
+	parent.RawSetStr(s, kBase, IntValue(1))
+	s.SetGlobal("OOM_PARENT", TableValue(parent))
+	kids := mustTableTest(t, s, 8, 0)
+	s.SetGlobal("SPILL_KIDS", TableValue(kids))
+	for i := range 4 {
+		c := mustTableTest(t, s, 0, 2)
+		c.RawSetStr(s, kBase, IntValue(1))
+		c.RawSetStr(s, mustInternTest(t, s, fmt.Sprintf("spill_%d", i)), IntValue(int64(i)))
+		kids.RawSetInt(s, int64(i+1), TableValue(c))
+	}
+	kFresh := mustInternTest(t, s, "spill_4_oom")
+	s.SetGlobal("OOM_KEY", StringValue(kFresh))
+	s.collector.Restart()
+	s.CollectFull()
+
+	origRef, origNextID := parent.shapeRef, s.shapes.nextID
+	s.SetMemoryLimit(s.MemoryUsage() + 80)
+	parent.RawSetStr(s, kFresh, IntValue(8))
+	oomErr := s.ConsumeMemErr()
+	s.SetMemoryLimit(0)
+	if oomErr == nil {
+		t.Fatalf("expected OOM on shape write under +80B limit")
+	}
+	if parent.shapeRef != origRef || parent.RawGetStr(s, kBase).Int() != 1 || !parent.RawGetStr(s, kFresh).IsNil() {
+		t.Fatalf("failed write mutated table: shape=%d want %d", parent.shapeRef, origRef)
+	}
+	if s.shapes.nextID != origNextID {
+		t.Fatalf("failed write allocated orphan shape: nextID %d -> %d", origNextID, s.shapes.nextID)
+	}
+
+	// 3. Drop rootSh's 1500 tables -> rootSh transition hash shrinks; promote parent to 8 kids,
+	// then prune to 2 (demotes inline) and to 0 (unlinks from transHead).
+	origRootTransSize := arena.AsSmall[tableHash](s.arena, rootSh.transRef).size()
+	s.SetGlobal("HOLDER", NilValue())
+	s.SetGlobal("OOM_KEY", NilValue())
+	for i := 4; i < 8; i++ {
+		c := mustTableTest(t, s, 0, 2)
+		c.RawSetStr(s, kBase, IntValue(1))
+		c.RawSetStr(s, mustInternTest(t, s, fmt.Sprintf("spill_%d", i)), IntValue(int64(i)))
+		kids.RawSetInt(s, int64(i+1), TableValue(c))
+	}
+	parentSh := arena.AsSmall[Shape](s.arena, parent.shapeRef)
+	if parentSh.transRef == arena.NullRef || parentSh.nTrans() != 0 {
+		t.Fatalf("expected parentSh to promote to tableHash, got transRef=%d nTrans=%d", parentSh.transRef, parentSh.nTrans())
+	}
+	for i := 2; i < 8; i++ {
+		kids.RawSetInt(s, int64(i+1), NilValue())
+	}
+	s.CollectFull()
+	if parentSh.transRef != arena.NullRef || parentSh.nTrans() != 2 || !parentSh.isTracked() {
+		t.Fatalf("expected parentSh to demote inline with 2 survivors, got transRef=%d nTrans=%d tracked=%v",
+			parentSh.transRef, parentSh.nTrans(), parentSh.isTracked())
+	}
+	s.SetGlobal("SPILL_KIDS", NilValue())
+	s.CollectFull()
+	if rootSh.transRef != arena.NullRef {
+		if shrunk := arena.AsSmall[tableHash](s.arena, rootSh.transRef).size(); shrunk >= origRootTransSize {
+			t.Fatalf("expected rootSh transition hash to shrink after idle GC: before=%d after=%d", origRootTransSize, shrunk)
+		}
+	}
+	if parentSh.transRef != arena.NullRef || parentSh.nTrans() != 0 || parentSh.isTracked() {
+		t.Fatalf("expected parentSh transitions fully reclaimed and unlinked, got transRef=%d nTrans=%d tracked=%v",
+			parentSh.transRef, parentSh.nTrans(), parentSh.isTracked())
 	}
 }
 

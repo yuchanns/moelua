@@ -1,6 +1,15 @@
 package vm
 
-import "github.com/yuchanns/moelua/internal/arena"
+import (
+	"errors"
+
+	"github.com/yuchanns/moelua/internal/arena"
+)
+
+var (
+	errReserveNeedGC  = errors.New("reserve needs emergency GC")
+	errReserveInvalid = errors.New("reserve size invalid")
+)
 
 // MemoryStats reports a State's O(1) incremental memory accounting breakdown.
 type MemoryStats = arena.MemoryStats
@@ -277,6 +286,52 @@ func (s *State) allocGCWithRoots(size int, kind uint8, r1, r2, r3 Value) (arena.
 	return s.allocGC(size, kind)
 }
 
+// reserveVerifiedNoGC reserves a pre-checked (totalNeed, credit) pair that the caller
+// already verified fits without emergency GC.
+func (s *State) reserveVerifiedNoGC(totalNeed, credit int64) arena.ReserveTx {
+	tx, err := s.beginReserveNoGC(totalNeed, credit)
+	if err != nil {
+		panic("verified arena reservation failed")
+	}
+	return tx
+}
+
+// beginReserveNoGC reserves exact net budget for precomputed (totalNeed, credit)
+// without invoking emergency GC.
+func (s *State) beginReserveNoGC(totalNeed, credit int64) (arena.ReserveTx, error) {
+	need := totalNeed - credit
+	if totalNeed == 0 || (need <= 0 && s.mem.CanFitRealloc(need)) {
+		tx, _ := s.mem.BeginReserveNoGC(0, credit)
+		return tx, nil
+	}
+	if need > 0 {
+		if tx, ok := s.mem.BeginReserveNoGC(need, credit); ok {
+			return tx, nil
+		}
+	}
+	return arena.ReserveTx{}, errReserveNeedGC
+}
+
+// tryBeginReplaceNoGC reserves exact net budget (via Arena.ReplaceCost plus optional
+// extra/GoRefs costs) without invoking emergency GC. Returns nil on success,
+// errReserveNeedGC when budget requires emergency GC retry, or errReserveInvalid on overflow.
+func (s *State) tryBeginReplaceNoGC(newSizes []int, oldRefs []arena.ObjRef, extraNeed, extraCredit int64, goRefsCount int) (arena.ReserveTx, error) {
+	allocLive, allocMeta, freeLive, freeMeta, ok := s.arena.ReplaceCost(newSizes, oldRefs)
+	if !ok {
+		return arena.ReserveTx{}, errReserveInvalid
+	}
+	if goRefsCount > 0 && (goRefsCount > 1 || !s.goRefs.CanAllocFast()) {
+		goRefsMeta, gok := s.goRefs.AllocBatchCost(goRefsCount)
+		if !gok {
+			return arena.ReserveTx{}, errReserveInvalid
+		}
+		allocMeta = safeAddInt64(allocMeta, goRefsMeta)
+	}
+	credit := safeAddInt64(safeAddInt64(freeLive, freeMeta), extraCredit)
+	totalNeed := safeAddInt64(safeAddInt64(allocLive, allocMeta), extraNeed)
+	return s.beginReserveNoGC(totalNeed, credit)
+}
+
 // beginReplaceTxWithRoots reserves exact net budget (via Arena.ReplaceCost) for a
 // multi-block allocation or block replacement. On the unlimited fast path (s.memLimit <= 0),
 // returns an inactive zero-cost ReserveTx immediately. Always pair with defer tx.Release(&s.mem).
@@ -288,38 +343,12 @@ func (s *State) beginReplaceTx(newSizes []int, oldRefs []arena.ObjRef, extraNeed
 	if s.memLimit <= 0 {
 		return arena.ReserveTx{}, nil
 	}
-	tryReserve := func() (tx arena.ReserveTx, reserved bool, valid bool) {
-		allocLive, allocMeta, freeLive, freeMeta, ok := s.arena.ReplaceCost(newSizes, oldRefs)
-		if !ok {
-			return arena.ReserveTx{}, false, false
-		}
-		if goRefsCount > 0 && (goRefsCount > 1 || !s.goRefs.CanAllocFast()) {
-			goRefsMeta, gok := s.goRefs.AllocBatchCost(goRefsCount)
-			if !gok {
-				return arena.ReserveTx{}, false, false
-			}
-			allocMeta = safeAddInt64(allocMeta, goRefsMeta)
-		}
-		credit := safeAddInt64(safeAddInt64(freeLive, freeMeta), extraCredit)
-		totalNeed := safeAddInt64(safeAddInt64(allocLive, allocMeta), extraNeed)
-		need := totalNeed - credit
-		if totalNeed == 0 || (need <= 0 && s.mem.CanFitRealloc(need)) {
-			tx, _ := s.mem.BeginReserveNoGC(0, credit)
-			return tx, true, true
-		}
-		if need > 0 {
-			if tx, ok := s.mem.BeginReserveNoGC(need, credit); ok {
-				return tx, true, true
-			}
-		}
-		return arena.ReserveTx{}, false, true
-	}
-	tx, ok, valid := tryReserve()
-	if !valid {
-		return arena.ReserveTx{}, s.memError()
-	}
-	if ok {
+	tx, err := s.tryBeginReplaceNoGC(newSizes, oldRefs, extraNeed, extraCredit, goRefsCount)
+	if err == nil {
 		return tx, nil
+	}
+	if err != errReserveNeedGC {
+		return arena.ReserveTx{}, s.memError()
 	}
 	mark := s.PinTempMark()
 	s.PinTemp(r1)
@@ -333,8 +362,8 @@ func (s *State) beginReplaceTx(newSizes []int, oldRefs []arena.ObjRef, extraNeed
 	if !ran {
 		return arena.ReserveTx{}, s.memError()
 	}
-	tx, ok, valid = tryReserve()
-	if !valid || !ok {
+	tx, err = s.tryBeginReplaceNoGC(newSizes, oldRefs, extraNeed, extraCredit, goRefsCount)
+	if err != nil {
 		return arena.ReserveTx{}, s.memError()
 	}
 	return tx, nil

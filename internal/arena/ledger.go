@@ -175,10 +175,13 @@ func (l *Ledger) CanFit(delta int64) bool {
 //   - netDelta == 0: fits unless current budget already exceeds a lowered limit.
 //   - netDelta > 0: fits iff CanFit(netDelta).
 func (l *Ledger) CanFitRealloc(netDelta int64) bool {
+	return l.canFitReallocAt(l.used+l.reserved, netDelta)
+}
+
+func (l *Ledger) canFitReallocAt(budget, netDelta int64) bool {
 	if netDelta < 0 {
 		return true
 	}
-	budget := l.used + l.reserved
 	if l.limit <= 0 {
 		return netDelta == 0 || budget <= math.MaxInt64-netDelta
 	}
@@ -186,6 +189,23 @@ func (l *Ledger) CanFitRealloc(netDelta int64) bool {
 		return budget <= l.limit
 	}
 	return netDelta <= l.limit && budget <= l.limit-netDelta
+}
+
+// CanFitTwoStep reports in O(1) whether an optional step-1 replacement (net delta s1Net)
+// followed by an optional step-2 reallocation (net delta s2Net) each pass CanFitRealloc
+// against the evolving budget without triggering emergency GC.
+func (l *Ledger) CanFitTwoStep(hasStep1 bool, s1Net int64, hasStep2 bool, s2Net int64) bool {
+	budget := l.used + l.reserved
+	if hasStep1 {
+		if !l.canFitReallocAt(budget, s1Net) {
+			return false
+		}
+		budget = max(budget+s1Net, 0)
+	}
+	if hasStep2 {
+		return l.canFitReallocAt(budget, s2Net)
+	}
+	return true
 }
 
 // TryEmergencyGC runs at most one emergency GC cycle if allowed by CanEmergencyGC.
@@ -290,6 +310,25 @@ func (l *Ledger) cancelReserved(reservedBytes int64) {
 	}
 }
 
+// consumeTxCovered deducts delta from tx.reserved first, then tx.credit, and reduces
+// l.reserved by the consumed reservation amount.
+func (l *Ledger) consumeTxCovered(tx *ReserveTx, delta int64) int64 {
+	var fromRes int64
+	if tx.reserved > 0 {
+		fromRes = min(tx.reserved, delta)
+		tx.reserved -= fromRes
+		if l.reserved >= fromRes {
+			l.reserved -= fromRes
+		} else {
+			l.reserved = 0
+		}
+	}
+	if rem := delta - fromRes; rem > 0 && tx.credit > 0 {
+		tx.credit -= min(tx.credit, rem)
+	}
+	return fromRes
+}
+
 // consumeTxForAlloc checks and consumes totalDelta from tx (and checks any overflow against l.limit),
 // returning how many bytes were drawn from tx.reserved and how many from tx.credit/extra.
 func (l *Ledger) consumeTxForAlloc(tx *ReserveTx, totalDelta int64) (fromRes int64, fromExtra int64, ok bool) {
@@ -304,22 +343,7 @@ func (l *Ledger) consumeTxForAlloc(tx *ReserveTx, totalDelta int64) (fromRes int
 		}
 		fromExtra = extra
 	}
-	if tx.reserved > 0 {
-		fromRes = min(tx.reserved, totalDelta)
-		tx.reserved -= fromRes
-	}
-	rem := totalDelta - fromRes
-	if rem > 0 && tx.credit > 0 {
-		fromCred := min(tx.credit, rem)
-		tx.credit -= fromCred
-	}
-	if fromRes > 0 {
-		if l.reserved >= fromRes {
-			l.reserved -= fromRes
-		} else {
-			l.reserved = 0
-		}
-	}
+	fromRes = l.consumeTxCovered(tx, totalDelta)
 	if fromExtra > 0 {
 		l.reserved += fromExtra
 	}

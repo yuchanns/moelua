@@ -591,6 +591,9 @@ func TestCodexReviewRound3VMRegressions(t *testing.T) {
 		if s.arena.IsLive(mt2Ref) {
 			t.Fatalf("metatable retained by metaTrans after dropping shaped table")
 		}
+		if s.shapes.metaCacheRef != arena.NullRef {
+			t.Fatalf("empty metaCacheRef was not freed after GC")
+		}
 	})
 
 	// 4. Appending to specialized arrays (int/float/bool) via OP_SETTABLE honors __newindex.
@@ -715,7 +718,7 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 		if isSameShape(nestedChildRef, nestedChildID) {
 			t.Fatalf("non-root shape retained transient child shape")
 		}
-		if psh := s.asShape(parent.shapeRef); psh != nil && (psh.nTrans() != 0 || psh.transLen != 0) {
+		if psh := s.asShape(parent.shapeRef); psh != nil && (psh.nTrans() != 0 || psh.transRef != arena.NullRef) {
 			t.Fatalf("non-root shape retained transient child transition")
 		}
 	})
