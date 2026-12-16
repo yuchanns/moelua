@@ -293,12 +293,13 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 	res, err := r.s.callUnprotected(r.fn)
 	if err != nil {
 		r.eof = true
-		var le *LuaError
-		if errors.As(err, &le) && le.xpHandled {
-			ev := r.s.normalizeErrVal(le.Val)
-			return 0, loadReaderLuaErr{val: ev, msg: r.s.FormatValue(ev)}
+		var ev Value
+		var uerr error
+		if le, ok := err.(*LuaError); ok && le.xpHandled {
+			ev = r.s.normalizeErrVal(le.Val)
+		} else {
+			ev, uerr = r.s.applyActiveErrHandler(err)
 		}
-		ev, uerr := r.s.applyActiveErrHandler(err)
 		if uerr != nil {
 			return 0, uerr
 		}
@@ -345,22 +346,35 @@ func (s *State) setChunkEnv(cl *Closure, env Value) {
 	s.setClosedUpvalVal(s.closureUpval(cl, 0), env)
 }
 
-func (s *State) beginCompileScope() (int, int, *Thread) {
-	savedNCcalls := s.nCcalls
-	th := s.cur()
-	var closeLevel int
-	if th != nil {
-		closeLevel = s.luaFrameTop(th)
-		th.nny++
-	}
-	return savedNCcalls, closeLevel, th
+type compileScope struct {
+	th           *Thread
+	savedNCcalls int
+	closeLevel   int
+	savedNFrame  int
+	savedTop     int
 }
 
-func (s *State) endCompileScope(th *Thread, savedNCcalls, closeLevel int, err error, materialize bool) error {
-	s.nCcalls = savedNCcalls
+func (s *State) beginCompileScope() compileScope {
+	cs := compileScope{
+		savedNCcalls: s.nCcalls,
+		th:           s.cur(),
+	}
+	if cs.th != nil {
+		cs.closeLevel = s.luaFrameTop(cs.th)
+		cs.savedNFrame = cs.th.nframe
+		cs.savedTop = cs.th.top
+		cs.th.nny++
+	}
+	return cs
+}
+
+func (s *State) endCompileScope(cs compileScope, err error, materialize bool) error {
+	s.nCcalls = cs.savedNCcalls
+	th := cs.th
 	if th != nil {
 		if err != nil && !errors.Is(err, errCoroCloseSelf) {
-			if th.hasTBCAtOrAbove(s.arena, closeLevel) {
+			s.unwindFramesTo(th, cs.savedNFrame)
+			if th.hasTBCAtOrAbove(s.arena, cs.closeLevel) {
 				// Match ldo.c:1094 inside luaD_protectedparser (ldo.c:1183):
 				// close <close> variables and upvalues opened by a failing reader AFTER restoring L->nCcalls.
 				var (
@@ -378,7 +392,7 @@ func (s *State) endCompileScope(th *Thread, savedNCcalls, closeLevel int, err er
 				} else {
 					errVal = s.runtimeErrorToValue(th, err)
 				}
-				closeRes := th.closeAllSync(s, closeLevel, errStatus, errVal)
+				closeRes := th.closeAllSync(s, cs.closeLevel, errStatus, errVal)
 				if s.closeSelfPending {
 					err = errCoroCloseSelf
 				} else if closeRes.raised || closeRes.errVal != errVal || closeRes.status != errStatus {
@@ -394,12 +408,19 @@ func (s *State) endCompileScope(th *Thread, savedNCcalls, closeLevel int, err er
 					}
 				}
 			} else if th.openUpval != arena.NullRef {
-				th.closeUpvals(s, closeLevel)
+				th.closeUpvals(s, cs.closeLevel)
 			}
+			if th.top > cs.savedTop {
+				st := th.stackSlice(s.arena)
+				if end := min(th.top, len(st)); cs.savedTop < end {
+					fillNil(st[cs.savedTop:end])
+				}
+			}
+			th.top = cs.savedTop
 		}
 		th.nny--
 	}
-	if err != nil && (materialize || savedNCcalls == 0) {
+	if err != nil && (materialize || cs.savedNCcalls == 0) {
 		return s.materializeLuaError(err)
 	}
 	return err
@@ -420,9 +441,9 @@ func (s *State) compileText(name, src string, r io.Reader, hasSkipOpt, skipHeade
 }
 
 func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (res Value, err error) {
-	savedNCcalls, savedTop, th := s.beginCompileScope()
+	cs := s.beginCompileScope()
 	defer func() {
-		err = s.endCompileScope(th, savedNCcalls, savedTop, err, false)
+		err = s.endCompileScope(cs, err, false)
 	}()
 	isBin := len(src) > 0 && src[0] == 0x1b
 	if isBin {
@@ -499,9 +520,9 @@ func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, h
 }
 
 func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (res Value, err error) {
-	savedNCcalls, savedTop, th := s.beginCompileScope()
+	cs := s.beginCompileScope()
 	defer func() {
-		err = s.endCompileScope(th, savedNCcalls, savedTop, err, false)
+		err = s.endCompileScope(cs, err, false)
 	}()
 	br, ok := r.(*bufio.Reader)
 	if !ok {
@@ -739,9 +760,9 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 // honoring the State's memory limit and shared nCcalls recursion budget.
 func (s *State) CompileString(name, src string) (proto *bytecode.Proto, err error) {
 	if s.memLimit == 0 {
-		savedNCcalls, savedTop, th := s.beginCompileScope()
+		cs := s.beginCompileScope()
 		defer func() {
-			err = s.endCompileScope(th, savedNCcalls, savedTop, err, true)
+			err = s.endCompileScope(cs, err, true)
 		}()
 		return s.compileText(name, src, nil, false, false, nil)
 	}
@@ -755,9 +776,9 @@ func (s *State) CompileReader(name string, r io.Reader) (proto *bytecode.Proto, 
 		return nil, fmt.Errorf("cannot read %s: nil reader", name)
 	}
 	if s.memLimit == 0 {
-		savedNCcalls, savedTop, th := s.beginCompileScope()
+		cs := s.beginCompileScope()
 		defer func() {
-			err = s.endCompileScope(th, savedNCcalls, savedTop, err, true)
+			err = s.endCompileScope(cs, err, true)
 		}()
 		return s.compileText(name, "", r, false, false, nil)
 	}
@@ -765,13 +786,13 @@ func (s *State) CompileReader(name string, r io.Reader) (proto *bytecode.Proto, 
 }
 
 func (s *State) compileTextLimited(name, src string, r io.Reader) (proto *bytecode.Proto, err error) {
-	savedNCcalls, savedTop, th := s.beginCompileScope()
+	cs := s.beginCompileScope()
 	var compileTempBytes int64
 	defer func() {
 		if compileTempBytes > 0 {
 			s.subTempMem(compileTempBytes)
 		}
-		err = s.endCompileScope(th, savedNCcalls, savedTop, err, true)
+		err = s.endCompileScope(cs, err, true)
 	}()
 	checkMem := func(n int64) error {
 		if n <= compileTempBytes {
@@ -887,26 +908,6 @@ func nativeLoadFile(s *State, args []Value) ([]Value, error) {
 		return []Value{NilValue(), s.internErrStr(err.Error())}, nil
 	}
 	return []Value{fn}, nil
-}
-
-// dofileArgs truncates dofile arguments to the single optional filename parameter
-// matching PUC-Rio lbaselib.c:luaB_dofile (lua_settop(L, 1); luaL_loadfilex(L, fname, "bt")).
-func dofileArgs(args []Value) []Value {
-	if len(args) > 1 {
-		return args[:1]
-	}
-	return args
-}
-
-func nativeDoFile(s *State, args []Value) ([]Value, error) {
-	res, err := nativeLoadFile(s, dofileArgs(args))
-	if err != nil {
-		return nil, err
-	}
-	if res[0].IsNil() {
-		return nil, &LuaError{Val: res[1]}
-	}
-	return s.callUnprotected(res[0])
 }
 
 // --- io library ---
@@ -1727,15 +1728,8 @@ func nativeFileSetvbuf(s *State, args []Value) ([]Value, error) {
 func (s *State) methodArgNum(n int) int {
 	th := s.cur()
 	if th != nil && th.nframe > 0 {
-		frames := th.framesSlice(s.arena)
-		idx := th.nframe - 1
-		if frames[idx].kind == frameNative && idx > 0 {
-			idx--
-		}
-		if frames[idx].kind == frameLua {
-			if _, nw := s.funcNameFromCallerFrame(&frames[idx]); nw == "method" {
-				return n - 1
-			}
+		if _, nw := s.funcNameFromCall(th, th.nframe-1); nw == "method" {
+			return n - 1
 		}
 	}
 	return n
@@ -2278,30 +2272,25 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 	// so emergency GC triggered while reading later formats still accounts for earlier strings.
 	th := s.cur()
 	savedTop := th.top
-	baseTop := savedTop
-	frames := th.framesSlice(s.arena)
-	for fi := range th.nframe {
-		cf := &frames[fi]
-		if cl := s.frameClosure(cf); cl != nil {
-			if end := cf.base + int(s.boundProtoOf(cl).proto.MaxStackSize); end > baseTop {
-				baseTop = end
-			}
-		}
-	}
+	baseTop := s.luaFrameTop(th)
 	if err := th.ensureStack(s, baseTop+len(fmts)+2); err != nil {
 		return nil, err
 	}
 	written := 0
+	okRet := false
 	defer func() {
-		if written > 0 {
-			fillNil(th.stackSlice(s.arena)[baseTop : baseTop+written])
+		if okRet {
+			if written > 0 {
+				fillNil(th.stackSlice(s.arena)[baseTop : baseTop+written])
+			}
+			th.top = savedTop
 		}
-		th.top = savedTop
 	}()
 	for _, f := range fmts {
 		v, ok, err := readOneItem(s, lf, f)
 		if err != nil {
 			if re, ok := err.(ioReadErr); ok {
+				okRet = true
 				return ioFail(s, re.err)
 			}
 			return nil, err
@@ -2315,6 +2304,7 @@ func nativeFileRead(s *State, args []Value) ([]Value, error) {
 	}
 	out := make([]Value, written)
 	copy(out, th.stackSlice(s.arena)[baseTop:baseTop+written])
+	okRet = true
 	return out, nil
 }
 
@@ -3334,16 +3324,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 	// stack across all Lua callbacks so GC cannot prematurely finalize them while require runs.
 	th := s.cur()
 	savedTop := th.top
-	baseTop := savedTop
-	frames := th.framesSlice(s.arena)
-	for fi := range th.nframe {
-		cf := &frames[fi]
-		if cl := s.frameClosure(cf); cl != nil {
-			if end := cf.base + int(s.boundProtoOf(cl).proto.MaxStackSize); end > baseTop {
-				baseTop = end
-			}
-		}
-	}
+	baseTop := s.luaFrameTop(th)
 	if err := s.ensureStackWithRoots(th, baseTop+5, loadedVal, nil); err != nil {
 		return nil, err
 	}
@@ -3352,18 +3333,22 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 	stSlice[baseTop+1] = NilValue()
 	stSlice[baseTop+2] = NilValue()
 	th.top = baseTop + 3
+	okRet := false
 	defer func() {
-		stSlice := th.stackSlice(s.arena)
-		stSlice[baseTop] = NilValue()
-		stSlice[baseTop+1] = NilValue()
-		stSlice[baseTop+2] = NilValue()
-		th.top = savedTop
+		if okRet {
+			stSlice := th.stackSlice(s.arena)
+			stSlice[baseTop] = NilValue()
+			stSlice[baseTop+1] = NilValue()
+			stSlice[baseTop+2] = NilValue()
+			th.top = savedTop
+		}
 	}()
 	existing, err := s.tableGetStrAny(loadedVal, key)
 	if err != nil {
 		return nil, err
 	}
 	if !existing.IsFalsy() {
+		okRet = true
 		return []Value{existing}, nil
 	}
 	sv, err := s.pkgField("searchers")
@@ -3452,6 +3437,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 			return nil, err
 		}
 	}
+	okRet = true
 	return []Value{finalVal, extra}, nil
 }
 

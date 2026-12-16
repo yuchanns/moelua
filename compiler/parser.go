@@ -44,14 +44,14 @@ type funcState struct {
 }
 
 func (ls *lexState) enterLevel() {
-	*ls.cstack++
-	if *ls.cstack >= ls.maxRecursion {
-		ls.handleCStackOverflow()
+	*ls.callDepth++
+	if *ls.callDepth >= ls.maxRecursion {
+		ls.handleCallDepthOverflow()
 	}
 }
 
 //go:noinline
-func (ls *lexState) handleCStackOverflow() {
+func (ls *lexState) handleCallDepthOverflow() {
 	if ls.recursion != nil {
 		if err := ls.recursion.CheckRecursionOverflow(); err != nil {
 			panic(compilePanic{err: err})
@@ -62,7 +62,7 @@ func (ls *lexState) handleCStackOverflow() {
 }
 
 func (ls *lexState) leaveLevel() {
-	*ls.cstack--
+	*ls.callDepth--
 }
 
 func (ls *lexState) errorExpected(tok int) {

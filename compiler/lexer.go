@@ -109,8 +109,8 @@ type lexState struct {
 	reof         bool // true once r has returned io.EOF
 	compatGlobal bool
 	maxRecursion int
-	nCcalls      int
-	cstack       *int
+	localDepth   int
+	callDepth    *int
 	recursion    RecursionCounter
 	checkMem     func(int64) error
 	memUsed      int64
@@ -119,11 +119,11 @@ type lexState struct {
 	dyd dynData
 }
 
-func (ls *lexState) initRecursion(cfg *Config, cstack *int) {
+func (ls *lexState) initRecursion(cfg *Config, callDepth *int) {
 	maxRec := cfg.MaxRecursion
 	if cfg.Recursion != nil {
 		ls.recursion = cfg.Recursion
-		ls.cstack = cstack
+		ls.callDepth = callDepth
 		if maxRec <= 0 {
 			maxRec = cfg.Recursion.RecursionLimit()
 		}
@@ -132,12 +132,12 @@ func (ls *lexState) initRecursion(cfg *Config, cstack *int) {
 		maxRec = DefaultMaxRecursion
 	}
 	ls.maxRecursion = maxRec
-	if ls.cstack == nil {
-		ls.cstack = &ls.nCcalls
+	if ls.callDepth == nil {
+		ls.callDepth = &ls.localDepth
 	}
 }
 
-func newLexState(name string, src string, cfg *Config, cstack *int) *lexState {
+func newLexState(name string, src string, cfg *Config, callDepth *int) *lexState {
 	ls := &lexState{
 		src:          src,
 		linenumber:   1,
@@ -147,7 +147,7 @@ func newLexState(name string, src string, cfg *Config, cstack *int) *lexState {
 		checkMem:     cfg.CheckMem,
 		buff:         make([]byte, 0, 64),
 	}
-	ls.initRecursion(cfg, cstack)
+	ls.initRecursion(cfg, callDepth)
 	ls.lookahead.tok = tkEOS
 
 	// Handle optional UTF-8 BOM and initial shebang / '#' comment line.
@@ -181,7 +181,7 @@ func newLexState(name string, src string, cfg *Config, cstack *int) *lexState {
 	return ls
 }
 
-func newLexStateReader(name string, r io.Reader, cfg *Config, cstack *int) *lexState {
+func newLexStateReader(name string, r io.Reader, cfg *Config, callDepth *int) *lexState {
 	ls := &lexState{
 		r:            r,
 		rbuf:         make([]byte, 4096),
@@ -192,7 +192,7 @@ func newLexStateReader(name string, r io.Reader, cfg *Config, cstack *int) *lexS
 		checkMem:     cfg.CheckMem,
 		buff:         make([]byte, 0, 64),
 	}
-	ls.initRecursion(cfg, cstack)
+	ls.initRecursion(cfg, callDepth)
 	ls.lookahead.tok = tkEOS
 
 	allowBOM := true

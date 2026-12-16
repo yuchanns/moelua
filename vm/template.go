@@ -81,16 +81,10 @@ type Template struct {
 	warnOn         bool
 	immUpvalTokens map[uint32][]uint64
 
-	natives               nativeRegistry
-	lastUpvalTokenID      uint64
-	builtinNext           *NativeFunc
-	builtinIPairsIter     *NativeFunc
-	builtinDebugGetInfo   *NativeFunc
-	builtinDebugTraceback *NativeFunc
-	builtinDebugGetLocal  *NativeFunc
-	builtinDebugSetLocal  *NativeFunc
-	builtinDebugSetHook   *NativeFunc
-	builtinCoroYield      *NativeFunc
+	natives           nativeRegistry
+	lastUpvalTokenID  uint64
+	builtinNext       *NativeFunc
+	builtinIPairsIter *NativeFunc
 }
 
 var (
@@ -295,47 +289,41 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 
 	natives := b.natives.clone()
 	return &Template{
-		natives:               natives,
-		lastUpvalTokenID:      b.lastUpvalTokenID,
-		strArena:              strArena,
-		frozenStrings:         frozenStrings,
-		tms:                   tms,
-		nextStrID:             b.intern.nextID,
-		arena:                 b.arena,
-		goRefs:                tmplGoRefs,
-		hasMutableGoRefs:      hasMutableGoRefs,
-		gcSnap:                gcSnap,
-		mainThreadRef:         b.mainThreadRef,
-		registryRef:           b.registryRef,
-		stringMetaRef:         b.stringMetaRef,
-		fileMetaRef:           b.fileMetaRef,
-		pkgRef:                b.pkgRef,
-		stdinRef:              stdinRef,
-		stdoutRef:             stdoutRef,
-		stderrRef:             stderrRef,
-		defaultInput:          b.defaultInput,
-		defaultOutput:         b.defaultOutput,
-		typeMetaRefs:          b.typeMetaRefs,
-		openedLibs:            b.openedLibs,
-		pkgAllowOS:            b.pkgAllowOS,
-		fsSearchers:           b.fsSearchers,
-		protoEpoch:            b.protoEpoch,
-		nextDictGen:           b.nextDictGen,
-		extraMemBytes:         b.extraMemBytes,
-		protos:                protos,
-		freeProtoIDs:          slices.Clone(b.freeProtoIDs),
-		shapes:                b.shapes,
-		twups:                 b.twups,
-		warnOn:                b.warnOn,
-		immUpvalTokens:        cloneUpvalTokens(b.immUpvalTokens),
-		builtinNext:           natives.descriptor(b.builtinNext),
-		builtinIPairsIter:     natives.descriptor(b.builtinIPairsIter),
-		builtinDebugGetInfo:   natives.descriptor(b.builtinDebugGetInfo),
-		builtinDebugTraceback: natives.descriptor(b.builtinDebugTraceback),
-		builtinDebugGetLocal:  natives.descriptor(b.builtinDebugGetLocal),
-		builtinDebugSetLocal:  natives.descriptor(b.builtinDebugSetLocal),
-		builtinDebugSetHook:   natives.descriptor(b.builtinDebugSetHook),
-		builtinCoroYield:      natives.descriptor(b.builtinCoroYield),
+		natives:           natives,
+		lastUpvalTokenID:  b.lastUpvalTokenID,
+		strArena:          strArena,
+		frozenStrings:     frozenStrings,
+		tms:               tms,
+		nextStrID:         b.intern.nextID,
+		arena:             b.arena,
+		goRefs:            tmplGoRefs,
+		hasMutableGoRefs:  hasMutableGoRefs,
+		gcSnap:            gcSnap,
+		mainThreadRef:     b.mainThreadRef,
+		registryRef:       b.registryRef,
+		stringMetaRef:     b.stringMetaRef,
+		fileMetaRef:       b.fileMetaRef,
+		pkgRef:            b.pkgRef,
+		stdinRef:          stdinRef,
+		stdoutRef:         stdoutRef,
+		stderrRef:         stderrRef,
+		defaultInput:      b.defaultInput,
+		defaultOutput:     b.defaultOutput,
+		typeMetaRefs:      b.typeMetaRefs,
+		openedLibs:        b.openedLibs,
+		pkgAllowOS:        b.pkgAllowOS,
+		fsSearchers:       b.fsSearchers,
+		protoEpoch:        b.protoEpoch,
+		nextDictGen:       b.nextDictGen,
+		extraMemBytes:     b.extraMemBytes,
+		protos:            protos,
+		freeProtoIDs:      slices.Clone(b.freeProtoIDs),
+		shapes:            b.shapes,
+		twups:             b.twups,
+		warnOn:            b.warnOn,
+		immUpvalTokens:    cloneUpvalTokens(b.immUpvalTokens),
+		builtinNext:       natives.descriptor(b.builtinNext),
+		builtinIPairsIter: natives.descriptor(b.builtinIPairsIter),
 	}, nil
 }
 
@@ -416,22 +404,16 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 			nextID:      tmpl.nextStrID,
 			seed:        newStrSeed(),
 		},
-		shapes:                tmpl.shapes,
-		twups:                 tmpl.twups,
-		warnOn:                tmpl.warnOn,
-		immUpvalTokens:        cloneUpvalTokens(tmpl.immUpvalTokens),
-		nextRefID:             1,
-		out:                   os.Stdout,
-		errOut:                os.Stderr,
-		startTime:             time.Now(),
-		builtinNext:           natives.descriptor(tmpl.builtinNext),
-		builtinIPairsIter:     natives.descriptor(tmpl.builtinIPairsIter),
-		builtinDebugGetInfo:   natives.descriptor(tmpl.builtinDebugGetInfo),
-		builtinDebugTraceback: natives.descriptor(tmpl.builtinDebugTraceback),
-		builtinDebugGetLocal:  natives.descriptor(tmpl.builtinDebugGetLocal),
-		builtinDebugSetLocal:  natives.descriptor(tmpl.builtinDebugSetLocal),
-		builtinDebugSetHook:   natives.descriptor(tmpl.builtinDebugSetHook),
-		builtinCoroYield:      natives.descriptor(tmpl.builtinCoroYield),
+		shapes:            tmpl.shapes,
+		twups:             tmpl.twups,
+		warnOn:            tmpl.warnOn,
+		immUpvalTokens:    cloneUpvalTokens(tmpl.immUpvalTokens),
+		nextRefID:         1,
+		out:               os.Stdout,
+		errOut:            os.Stderr,
+		startTime:         time.Now(),
+		builtinNext:       natives.descriptor(tmpl.builtinNext),
+		builtinIPairsIter: natives.descriptor(tmpl.builtinIPairsIter),
 	}
 	var goRefs *arena.GoRefs
 	if tmpl.hasMutableGoRefs {
@@ -600,13 +582,10 @@ func collectReachableFrozenLongs(b *State, snap arena.CollectorSnapshot) []arena
 							lim = end
 						}
 					}
-					visit(cf.errFunc)
 					visit(cf.closeErr)
 					visit(cf.nativeFn)
 				}
 				visit(th.errObj)
-				visit(th.lastErrNative)
-				visit(th.yieldNativeFn)
 				visit(th.hook)
 				visitSlice(th.yieldValsSlice(a))
 				visitSlice(th.syncCloseSlice(a))

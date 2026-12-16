@@ -2632,6 +2632,7 @@ func TestCodexReviewRound15VMRegressions(t *testing.T) {
 			assert(cinfo.func == coroutine.yield, "expected suspended level 0 func == coroutine.yield")
 			assert(cinfo.nups == 0 and cinfo.nparams == 0 and cinfo.isvararg == true)
 			assert(cinfo.istailcall == false and cinfo.what == "C" and cinfo.name == "yield")
+			assert(debug.getlocal(co, 0, 1) == nil)
 			return "ok"
 		`), "=getinfo_lvl0")
 		if err != nil {
@@ -4371,13 +4372,14 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 			local info2, info3
 			local function doSort()
 				table.sort({2, 1}, function(a, b)
-					info2 = debug.getinfo(2, "nS")
+					info2 = debug.getinfo(2, "nSr")
 					info3 = debug.getinfo(3, "nS")
 					return a < b
 				end)
 			end
 			doSort()
-			assert(info2 and info2.what == "C" and info2.name == "sort", "info2=" .. tostring(info2 and info2.what) .. "/" .. tostring(info2 and info2.name))
+			assert(info2 and info2.what == "C" and info2.name == "sort" and info2.namewhat == "field", "info2=" .. tostring(info2 and info2.what) .. "/" .. tostring(info2 and info2.name) .. "/" .. tostring(info2 and info2.namewhat))
+			assert(info2.ftransfer == 0 and info2.ntransfer == 0, "transfer=" .. tostring(info2.ftransfer) .. "/" .. tostring(info2.ntransfer))
 			assert(info3 and info3.what == "Lua" and info3.name == "doSort", "info3=" .. tostring(info3 and info3.name))
 
 			-- Tailcall to native and pcall fires caller return hook

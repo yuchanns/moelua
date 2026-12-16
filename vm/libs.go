@@ -553,8 +553,8 @@ func (s *State) initBaseLib() {
 	s.registerFunc(env, "print", intrNone, nativePrint)
 	s.registerFunc(env, "assert", intrNone, nativeAssert)
 	s.registerFunc(env, "error", intrNone, nativeError)
-	s.registerFunc(env, "pcall", intrPCall, nativePCall)
-	s.registerFunc(env, "xpcall", intrXPCall, nativeXPCall)
+	s.registerFunc(env, "pcall", intrPCall, nil)
+	s.registerFunc(env, "xpcall", intrXPCall, nil)
 	s.registerFunc(env, "type", intrType, nativeType)
 	s.registerFunc(env, "tostring", intrNone, nativeToString)
 	s.registerFunc(env, "tonumber", intrNone, nativeToNumber)
@@ -569,7 +569,7 @@ func (s *State) initBaseLib() {
 
 	s.builtinNext = s.registerFunc(env, "next", intrNext, nativeNext)
 	s.builtinIPairsIter = s.asNative(s.allocStaticNative(&NativeFunc{Name: "ipairs_iter", Fn: nativeIPairsIter, Intrinsic: intrIPairsIter}))
-	s.registerFunc(env, "pairs", intrPairs, nativePairs)
+	s.registerFunc(env, "pairs", intrPairs, nil)
 	s.registerFunc(env, "ipairs", intrNone, nativeIPairs)
 
 	s.registerFunc(env, "warn", intrNone, nativeWarn)
@@ -579,7 +579,7 @@ func (s *State) initBaseLib() {
 func (s *State) initBaseFileLib() {
 	env := s.GlobalEnv()
 	s.registerFunc(env, "loadfile", intrNone, nativeLoadFile)
-	s.registerFunc(env, "dofile", intrDoFile, nativeDoFile)
+	s.registerFunc(env, "dofile", intrDoFile, nil)
 }
 
 func (s *State) initMathLib() *Table {

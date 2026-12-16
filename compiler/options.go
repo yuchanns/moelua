@@ -153,17 +153,17 @@ func (c *Config) CompileReader(name string, r io.Reader) (*bytecode.Proto, error
 }
 
 func (c *Config) compile(name string, src string, r io.Reader) (proto *bytecode.Proto, err error) {
-	var cstack *int
+	var callDepth *int
 	var savedDepth int
 	if c.Recursion != nil {
-		cstack = c.Recursion.RecursionDepth()
-		if cstack != nil {
-			savedDepth = *cstack
+		callDepth = c.Recursion.RecursionDepth()
+		if callDepth != nil {
+			savedDepth = *callDepth
 		}
 	}
 	defer func() {
-		if cstack != nil {
-			*cstack = savedDepth
+		if callDepth != nil {
+			*callDepth = savedDepth
 		}
 		if rec := recover(); rec != nil {
 			if cp, ok := rec.(compilePanic); ok {
@@ -177,9 +177,9 @@ func (c *Config) compile(name string, src string, r io.Reader) (proto *bytecode.
 
 	var ls *lexState
 	if r != nil {
-		ls = newLexStateReader(name, r, c, cstack)
+		ls = newLexStateReader(name, r, c, callDepth)
 	} else {
-		ls = newLexState(name, src, c, cstack)
+		ls = newLexState(name, src, c, callDepth)
 	}
 	p := ls.parseMain()
 	var verifyMem func(int64) error

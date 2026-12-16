@@ -2416,14 +2416,14 @@ op_CALL:
 	MOVD	TH_STACKLEN(R12), R2
 	CMP	R2, R11
 	BGT	exit_cold                   // need > stackLen -> Go
-	// Compute nf = &frames[newCI] (sizeof(callFrame) == 200)
+	// Compute nf = &frames[newCI] (sizeof(callFrame) == 160)
 	MOVD	$CF_SIZE, R2
 	MUL	R13, R2, R4
 	MOVD	CTX_FRAMES(R19), R6
 	ADD	R4, R6, R4                  // R4 = nf
 	MOVBU	CF_DIRTY(R4), R11
 	CBZ	R11, call_nf_clean
-	// Lazily clear dirty callFrame in place (200B = 12*16B + 8B) so future calls at this
+	// Lazily clear dirty callFrame in place (160B = 10*16B) so future calls at this
 	// depth stay inside Plan 9 asm instead of bouncing to callSlow/pushLuaFrame!
 	STP	(ZR, ZR), 0(R4)
 	STP	(ZR, ZR), 16(R4)
@@ -2435,9 +2435,6 @@ op_CALL:
 	STP	(ZR, ZR), 112(R4)
 	STP	(ZR, ZR), 128(R4)
 	STP	(ZR, ZR), 144(R4)
-	STP	(ZR, ZR), 160(R4)
-	STP	(ZR, ZR), 176(R4)
-	MOVD	ZR, 192(R4)
 call_nf_clean:
 	// Fill missing params with nil: nargs = B - 1 < nparams
 	SUB	$1, R3, R3                  // nargs = B - 1
@@ -2479,6 +2476,7 @@ call_params_done:
 	MOVD	R2, TH_HIGHFRAMES(R12)
 call_hf_ok:
 	// R9 still holds frameEnd = newBase + maxStack
+	MOVD	R9, TH_TOP(R12)
 	MOVD	TH_HIGHSTACK(R12), R3
 	CMP	R3, R9
 	BLE	call_hs_ok

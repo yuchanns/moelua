@@ -602,25 +602,30 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	}
 	frames := th.framesSlice(a)
 	maxFrameEnd := th.top
+	preserve := s.preserveFramesInGC
 	for i := range th.nframe {
 		cf := &frames[i]
-		if cf.clRef != arena.NullRef {
-			c.MarkObject(cf.clRef)
-			cl := arena.AsSmall[Closure](a, cf.clRef)
-			if end := cf.base + int(s.boundProtoOf(cl).maxStack); end > maxFrameEnd {
-				maxFrameEnd = end
+		if cf.kind == frameLua {
+			if cf.clRef != arena.NullRef {
+				c.MarkObject(cf.clRef)
+				if preserve {
+					cl := arena.AsSmall[Closure](a, cf.clRef)
+					if end := cf.base + int(s.boundProtoOf(cl).maxStack); end > maxFrameEnd {
+						maxFrameEnd = end
+					}
+				}
 			}
+			if cf.varargTabRef != arena.NullRef {
+				c.MarkObject(cf.varargTabRef)
+			}
+		} else {
+			s.markValue(c, cf.nativeFn)
 		}
-		s.markValue(c, cf.errFunc)
-		s.markValue(c, cf.closeErr)
-		s.markValue(c, cf.nativeFn)
-		if cf.varargTabRef != arena.NullRef {
-			c.MarkObject(cf.varargTabRef)
+		if !cf.closeErr.IsNil() {
+			s.markValue(c, cf.closeErr)
 		}
 	}
 	s.markValue(c, th.errObj)
-	s.markValue(c, th.lastErrNative)
-	s.markValue(c, th.yieldNativeFn)
 	s.markValue(c, th.hook)
 	for _, yv := range th.yieldValsSlice(a) {
 		s.markValue(c, yv)
@@ -702,9 +707,7 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 				th.tbcCap = 0
 			}
 			if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 {
-				a.Free(th.yieldValsRef)
-				th.yieldValsRef = arena.NullRef
-				th.yieldValsCap = 0
+				th.freeYieldVals(a)
 			}
 			if th.syncCloseRef != arena.NullRef && th.syncCloseLen == 0 {
 				a.Free(th.syncCloseRef)
@@ -713,9 +716,7 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 			}
 		} else if !c.IsEmergency() && !th.inErrHandler {
 			if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 && th.yieldValsCap > 16 {
-				a.Free(th.yieldValsRef)
-				th.yieldValsRef = arena.NullRef
-				th.yieldValsCap = 0
+				th.freeYieldVals(a)
 			}
 			keepEnd := max(lim, maxFrameEnd, th.top)
 			if th.self == s.curRef && s.gcSavedTop > keepEnd {
@@ -1109,56 +1110,96 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 	if tm.IsNil() {
 		return
 	}
-	if !tm.IsClosure() && !tm.IsNative() && s.getTMByObj(tm, TMCall).IsNil() {
-		s.emitWarning("error in __gc (attempt to call a ", s.objTypeName(tm), " value (metamethod '__gc'))")
-		return
-	}
 	th := s.cur()
+	savedNFrame := th.nframe
+	savedTop := th.top
 	closeLevel := s.luaFrameTop(th)
 	savedSuppress := th.suppressHook
 	savedErrFunc := th.errFuncSlot
 	th.suppressHook = true
 	th.errFuncSlot = 0 // lgc.c:984 GCTM isolates finalizers from any outer xpcall handler
 	th.nny++
-	th.nextFrameFinalizer = true
+	// Match PUC-Rio lgc.c:983-985: set CIST_FIN on the CALLER frame (or base_ci when
+	// nframe == 0) while invoking the finalizer, NOT on the finalizer's own callee frame.
+	if savedNFrame > 0 {
+		callerIdx := savedNFrame - 1
+		cf := &th.framesSlice(s.arena)[callerIdx]
+		prevFin := cf.isFinalizer
+		cf.isFinalizer = true
+		cf.dirty = true
+		defer func() {
+			if th.nframe > callerIdx {
+				th.framesSlice(s.arena)[callerIdx].isFinalizer = prevFin
+			}
+		}()
+	} else {
+		prevBaseFin := th.baseFinalizer
+		th.baseFinalizer = true
+		defer func() {
+			th.baseFinalizer = prevBaseFin
+		}()
+	}
 	_, err := s.callOnThreadMode(th, tm, []Value{obj}, false)
-	th.nextFrameFinalizer = false
-	if err != nil && !errors.Is(err, errCoroCloseSelf) {
+	if err != nil {
+		if errors.Is(err, errCoroCloseSelf) {
+			th.nny--
+			th.errFuncSlot = savedErrFunc
+			th.suppressHook = savedSuppress
+			s.closeSelfPending = true
+			return
+		}
+		errStatus := closeStatusFromErr(err)
+		// Materialize and root error BEFORE unwinding frames so VM errors in __gc
+		// retain their failing file:line prefix (ldebug.c:luaG_addinfo).
+		ev := s.runtimeErrorToValue(th, err)
+		mark := s.PinTempMark()
+		s.PinTemp(ev)
+		s.unwindFramesTo(th, savedNFrame)
 		if th.hasTBCAtOrAbove(s.arena, closeLevel) {
-			closeRes := th.closeAllSync(s, closeLevel, closeStatusFromErr(err), s.runtimeErrorToValue(th, err))
+			closeRes := th.closeAllSync(s, closeLevel, errStatus, ev)
 			if s.closeSelfPending {
-				err = errCoroCloseSelf
-			} else if closeRes.raised || closeRes.status != closeStatusFromErr(err) {
-				err = &LuaError{
-					Val:      closeRes.errVal,
-					isMemErr: closeRes.status == closeErrMem,
-					isErrErr: closeRes.status == closeErrErr,
+				s.UnpinTemp(mark)
+				if th.top > savedTop {
+					st := th.stackSlice(s.arena)
+					if end := min(th.top, len(st)); savedTop < end {
+						fillNil(st[savedTop:end])
+					}
 				}
+				th.top = savedTop
+				th.nny--
+				th.errFuncSlot = savedErrFunc
+				th.suppressHook = savedSuppress
+				return
+			}
+			if closeRes.raised || closeRes.status != errStatus {
+				ev = closeRes.errVal
+				s.PinTemp(ev)
 			}
 		} else if th.openUpval != arena.NullRef {
 			th.closeUpvals(s, closeLevel)
 		}
+		if th.top > savedTop {
+			st := th.stackSlice(s.arena)
+			if end := min(th.top, len(st)); savedTop < end {
+				fillNil(st[savedTop:end])
+			}
+		}
+		th.top = savedTop
+		th.nny--
+		th.errFuncSlot = savedErrFunc
+		th.suppressHook = savedSuppress
+		th.shrinkStack(s)
+		if ev.IsString() {
+			s.emitWarning("error in __gc (", s.asString(ev).Str(), ")")
+		} else {
+			s.emitWarning("error in __gc (error object is not a string)")
+		}
+		s.UnpinTemp(mark)
+		return
 	}
 	th.nny--
 	th.errFuncSlot = savedErrFunc
 	th.suppressHook = savedSuppress
-	if err != nil {
-		if errors.Is(err, errCoroCloseSelf) {
-			s.closeSelfPending = true
-			return
-		}
-		th.shrinkStack(s)
-		var le *LuaError
-		if errors.As(err, &le) {
-			if le.Val.IsString() {
-				s.emitWarning("error in __gc (", s.asString(le.Val).Str(), ")")
-			} else {
-				s.emitWarning("error in __gc (error object is not a string)")
-			}
-		} else {
-			s.emitWarning("error in __gc (", err.Error(), ")")
-		}
-	}
 }
 
 // gcNeedsCheck reports whether an automatic GC step is due at the next safepoint.
