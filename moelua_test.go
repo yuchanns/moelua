@@ -12,6 +12,7 @@ import (
 	"testing/fstest"
 
 	"github.com/yuchanns/moelua"
+	"github.com/yuchanns/moelua/compiler"
 )
 
 func TestPublicAPIQuickstart(t *testing.T) {
@@ -893,6 +894,65 @@ func TestStateCompileChecksStateAndMemoryLimit(t *testing.T) {
 	}
 	if _, err := sMem.DoString(hugeLit); err == nil || !strings.Contains(err.Error(), "not enough memory") {
 		t.Fatalf("expected memory error from State.DoString, got %v", err)
+	}
+
+	// 3. Standalone and State compile/load APIs share unified C stack overflow semantics
+	//    (bare "C stack overflow", ErrCStackOverflow, not *SyntaxError) and live nCcalls budget.
+	codeN := func(n int) string { return "return " + strings.Repeat("(", n) + "1" + strings.Repeat(")", n) }
+	sRec := moelua.New()
+	for _, tc := range []struct {
+		name string
+		fn   func(string) error
+	}{
+		{"moelua.Compile", func(src string) error { _, e := moelua.Compile("=p", src); return e }},
+		{"moelua.CompileReader", func(src string) error { _, e := moelua.CompileReader("=p", strings.NewReader(src)); return e }},
+		{"State.Compile", func(src string) error { _, e := sRec.Compile("=p", src); return e }},
+		{"State.CompileReader", func(src string) error { _, e := sRec.CompileReader("=p", strings.NewReader(src)); return e }},
+	} {
+		if err := tc.fn(codeN(197)); err != nil {
+			t.Fatalf("%s(197) failed: %v", tc.name, err)
+		}
+		err := tc.fn(codeN(198))
+		var se *compiler.SyntaxError
+		if err == nil || err.Error() != "C stack overflow" || !errors.Is(err, compiler.ErrCStackOverflow) || errors.As(err, &se) {
+			t.Fatalf("%s(198) = (%T) %v, want bare ErrCStackOverflow", tc.name, err, err)
+		}
+	}
+
+	cb, err := sRec.NewFunc("compile_nested", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		src := codeN(int(args[0].Int()))
+		_, e1 := st.Compile("=nested_str", src)
+		_, e2 := st.CompileReader("=nested_rdr", strings.NewReader(src))
+		_, e3 := st.LoadReader("=nested_load", strings.NewReader(src))
+		fmtErr := func(e error) moelua.Value {
+			if e == nil {
+				return moelua.Nil()
+			}
+			v, _ := st.NewString(e.Error())
+			return v
+		}
+		return []moelua.Value{fmtErr(e1), fmtErr(e2), fmtErr(e3)}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sRec.SetGlobal("compile_nested", cb)
+	if _, err := sRec.DoString(`
+		local ok1, e1, e2, e3 = pcall(compile_nested, 195)
+		assert(ok1 and e1 == nil and e2 == nil and e3 == nil, tostring(e1) .. " " .. tostring(e2) .. " " .. tostring(e3))
+		local ok2, f1, f2, f3 = pcall(compile_nested, 196)
+		assert(ok2 and f1 == "C stack overflow" and f2 == "C stack overflow" and f3 == "C stack overflow",
+			tostring(f1) .. " | " .. tostring(f2) .. " | " .. tostring(f3))
+		local ok3, r1, r2, r3 = pcall(compile_nested, 195)
+		assert(ok3 and r1 == nil and r2 == nil and r3 == nil, "budget not restored after overflow")
+	`); err != nil {
+		t.Fatalf("root unified nCcalls check failed: %v", err)
+	}
+	// Top-level Compile C stack overflow error message must stay valid after State.Close.
+	_, ovfErr := sRec.Compile("=top_ovf", codeN(200))
+	sRec.Close()
+	if ovfErr == nil || ovfErr.Error() != "C stack overflow" {
+		t.Fatalf("expected materialized C stack overflow after Close, got %v", ovfErr)
 	}
 }
 

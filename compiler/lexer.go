@@ -98,7 +98,6 @@ type lexState struct {
 	rbuf       []byte    // 4 KiB chunk buffer when r != nil
 	rlen       int       // valid bytes in rbuf[0:rlen]
 	pendingErr error     // deferred non-EOF error from r after draining buffered bytes
-	reof       bool      // true once r has returned io.EOF
 	current    int       // current byte (0..255) or eoz (-1)
 	linenumber int
 	lastline   int
@@ -107,9 +106,12 @@ type lexState struct {
 	buff       []byte
 	source     string
 
+	reof         bool // true once r has returned io.EOF
 	compatGlobal bool
 	maxRecursion int
 	nCcalls      int
+	cstack       *int
+	recursion    RecursionCounter
 	checkMem     func(int64) error
 	memUsed      int64
 
@@ -117,27 +119,45 @@ type lexState struct {
 	dyd dynData
 }
 
-func newLexState(name string, src string, cfg config) *lexState {
+func (ls *lexState) initRecursion(cfg *Config, cstack *int) {
+	maxRec := cfg.MaxRecursion
+	if cfg.Recursion != nil {
+		ls.recursion = cfg.Recursion
+		ls.cstack = cstack
+		if maxRec <= 0 {
+			maxRec = cfg.Recursion.RecursionLimit()
+		}
+	}
+	if maxRec <= 0 {
+		maxRec = DefaultMaxRecursion
+	}
+	ls.maxRecursion = maxRec
+	if ls.cstack == nil {
+		ls.cstack = &ls.nCcalls
+	}
+}
+
+func newLexState(name string, src string, cfg *Config, cstack *int) *lexState {
 	ls := &lexState{
 		src:          src,
 		linenumber:   1,
 		lastline:     1,
 		source:       name,
-		compatGlobal: cfg.compatGlobal,
-		maxRecursion: cfg.maxRecursion,
-		checkMem:     cfg.checkMem,
+		compatGlobal: cfg.CompatGlobal,
+		checkMem:     cfg.CheckMem,
 		buff:         make([]byte, 0, 64),
 	}
+	ls.initRecursion(cfg, cstack)
 	ls.lookahead.tok = tkEOS
 
 	// Handle optional UTF-8 BOM and initial shebang / '#' comment line.
 	allowBOM := true
 	allowAnyHash := strings.HasPrefix(name, "@")
 	allowShebang := true
-	if cfg.hasSkipHeaderOpt {
-		allowBOM = cfg.skipFileHeader
-		allowAnyHash = cfg.skipFileHeader
-		allowShebang = cfg.skipFileHeader
+	if cfg.HasSkipHeaderOpt {
+		allowBOM = cfg.SkipFileHeader
+		allowAnyHash = cfg.SkipFileHeader
+		allowShebang = cfg.SkipFileHeader
 	}
 
 	if allowBOM && strings.HasPrefix(ls.src, "\xef\xbb\xbf") {
@@ -161,27 +181,27 @@ func newLexState(name string, src string, cfg config) *lexState {
 	return ls
 }
 
-func newLexStateReader(name string, r io.Reader, cfg config) *lexState {
+func newLexStateReader(name string, r io.Reader, cfg *Config, cstack *int) *lexState {
 	ls := &lexState{
 		r:            r,
 		rbuf:         make([]byte, 4096),
 		linenumber:   1,
 		lastline:     1,
 		source:       name,
-		compatGlobal: cfg.compatGlobal,
-		maxRecursion: cfg.maxRecursion,
-		checkMem:     cfg.checkMem,
+		compatGlobal: cfg.CompatGlobal,
+		checkMem:     cfg.CheckMem,
 		buff:         make([]byte, 0, 64),
 	}
+	ls.initRecursion(cfg, cstack)
 	ls.lookahead.tok = tkEOS
 
 	allowBOM := true
 	allowAnyHash := strings.HasPrefix(name, "@")
 	allowShebang := true
-	if cfg.hasSkipHeaderOpt {
-		allowBOM = cfg.skipFileHeader
-		allowAnyHash = cfg.skipFileHeader
-		allowShebang = cfg.skipFileHeader
+	if cfg.HasSkipHeaderOpt {
+		allowBOM = cfg.SkipFileHeader
+		allowAnyHash = cfg.SkipFileHeader
+		allowShebang = cfg.SkipFileHeader
 	}
 
 	if allowBOM {

@@ -163,7 +163,7 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 	case bytecode.OP_TFORCALL:
 		fn := regs[a]
 		c := int(uint8(w >> bytecode.PosC))
-		if fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() {
+		if s.nCcalls < maxCCalls-1 && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() {
 			t := s.asTable(regs[a+1])
 			if !t.hasMeta() && regs[a+3].IsInt() {
 				ni := regs[a+3].Int() + 1

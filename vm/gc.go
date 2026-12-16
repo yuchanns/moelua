@@ -34,6 +34,7 @@ func (s *State) initCollector() {
 		RunFinalizer:      s.gcRunFinalizer,
 		CheckSizes:        s.gcCheckSizes,
 	})
+	s.collector.SetFinalizerDepthLimit(&s.nCcalls, maxCCalls-2)
 	if !s.intern.isBootstrapping() {
 		s.intern.arena = s.arena
 		s.intern.collector = s.collector
@@ -652,12 +653,21 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 			uvRef = uv.openNext()
 		}
 	}
+	maxTBCIdx := -1
+	if tbc := th.tbcSlice(a); len(tbc) > 0 {
+		maxTBCIdx = int(tbc[len(tbc)-1])
+		for _, idx := range tbc {
+			if int(idx) >= lim && int(idx) < len(stack) {
+				s.markValue(c, stack[idx])
+			}
+		}
+	}
 
 	if inAtomic {
 		if th.nframe < len(frames) {
 			clear(frames[th.nframe:])
 		}
-		if clearStart := max(lim, maxOpenUpvalIdx+1); clearStart < len(stack) {
+		if clearStart := max(lim, maxOpenUpvalIdx+1, maxTBCIdx+1); clearStart < len(stack) {
 			fillNil(stack[clearStart:])
 		}
 		// Always reclaim dead-coroutine stacks/frames (even during emergency GC),
@@ -1104,13 +1114,33 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 		return
 	}
 	th := s.cur()
+	closeLevel := s.luaFrameTop(th)
 	savedSuppress := th.suppressHook
+	savedErrFunc := th.errFuncSlot
 	th.suppressHook = true
+	th.errFuncSlot = 0 // lgc.c:984 GCTM isolates finalizers from any outer xpcall handler
 	th.nny++
 	th.nextFrameFinalizer = true
-	_, err := s.callOnThread(th, tm, []Value{obj})
+	_, err := s.callOnThreadMode(th, tm, []Value{obj}, false)
 	th.nextFrameFinalizer = false
+	if err != nil && !errors.Is(err, errCoroCloseSelf) {
+		if th.hasTBCAtOrAbove(s.arena, closeLevel) {
+			closeRes := th.closeAllSync(s, closeLevel, closeStatusFromErr(err), s.runtimeErrorToValue(th, err))
+			if s.closeSelfPending {
+				err = errCoroCloseSelf
+			} else if closeRes.raised || closeRes.status != closeStatusFromErr(err) {
+				err = &LuaError{
+					Val:      closeRes.errVal,
+					isMemErr: closeRes.status == closeErrMem,
+					isErrErr: closeRes.status == closeErrErr,
+				}
+			}
+		} else if th.openUpval != arena.NullRef {
+			th.closeUpvals(s, closeLevel)
+		}
+	}
 	th.nny--
+	th.errFuncSlot = savedErrFunc
 	th.suppressHook = savedSuppress
 	if err != nil {
 		if errors.Is(err, errCoroCloseSelf) {

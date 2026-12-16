@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -8,29 +9,52 @@ import (
 	"github.com/yuchanns/moelua/bytecode"
 )
 
+// DefaultMaxRecursion matches PUC-Rio Lua 5.5.1 LUAI_MAXCCALLS (200).
+const DefaultMaxRecursion = 200
+
+// ErrCStackOverflow is returned when compilation exceeds the recursion depth budget
+// (matching PUC-Rio Lua 5.5.1 LUA_ERRRUN "C stack overflow", distinct from *SyntaxError).
+var ErrCStackOverflow = errors.New("C stack overflow")
+
 const (
-	defaultMaxRecursion = 200
-	luaIDSize           = 60
-	maxShortStrLen      = 40
-	luaEnv              = "_ENV"
+	luaIDSize      = 60
+	maxShortStrLen = 40
+	luaEnv         = "_ENV"
 )
 
-type config struct {
-	compatGlobal     bool
-	maxRecursion     int
-	skipFileHeader   bool
-	hasSkipHeaderOpt bool
-	checkMem         func(int64) error
+// RecursionCounter binds compilation to a caller-owned live recursion budget
+// (matching PUC-Rio Lua 5.5.1 L->nCcalls / LUAI_MAXCCALLS) so nested loads,
+// reader callbacks, and VM calls share one recursion counter and overflow policy.
+type RecursionCounter interface {
+	// RecursionDepth returns a pointer to the live shared counter. Compile and
+	// CompileReader restore *RecursionDepth() to its entry value on any exit.
+	RecursionDepth() *int
+	// RecursionLimit returns the overflow threshold (<= 0 uses DefaultMaxRecursion).
+	RecursionLimit() int
+	// CheckRecursionOverflow is called after incrementing when *RecursionDepth() >= limit.
+	// Returning a non-nil error aborts compilation immediately with that error;
+	// returning nil permits execution to continue using overflow-handling headroom.
+	CheckRecursionOverflow() error
+}
+
+// Config configures compilation directly without per-call Option closure allocations.
+type Config struct {
+	CompatGlobal     bool
+	MaxRecursion     int
+	SkipFileHeader   bool
+	HasSkipHeaderOpt bool
+	CheckMem         func(int64) error
+	Recursion        RecursionCounter
 }
 
 // Option configures compilation behavior.
-type Option func(*config)
+type Option func(*Config)
 
 // CompatGlobal controls whether "global" is context-sensitive (true, matching
 // LUA_COMPAT_GLOBAL=1 default in Lua 5.5.1) or a strict reserved keyword (false).
 func CompatGlobal(enable bool) Option {
-	return func(c *config) {
-		c.compatGlobal = enable
+	return func(c *Config) {
+		c.CompatGlobal = enable
 	}
 }
 
@@ -39,18 +63,18 @@ func CompatGlobal(enable bool) Option {
 // skipped automatically, and any initial '#' line is skipped when name starts
 // with '@' (matching luaL_loadfilex).
 func SkipFileHeader(enable bool) Option {
-	return func(c *config) {
-		c.skipFileHeader = enable
-		c.hasSkipHeaderOpt = true
+	return func(c *Config) {
+		c.SkipFileHeader = enable
+		c.HasSkipHeaderOpt = true
 	}
 }
 
 // MaxRecursionDepth sets the maximum syntactic nesting depth before failing
-// with a syntax error instead of exhausting the Go stack. Defaults to 200.
+// with ErrCStackOverflow instead of exhausting the Go stack. Defaults to 200.
 func MaxRecursionDepth(depth int) Option {
-	return func(c *config) {
+	return func(c *Config) {
 		if depth > 0 {
-			c.maxRecursion = depth
+			c.MaxRecursion = depth
 		}
 	}
 }
@@ -59,8 +83,8 @@ func MaxRecursionDepth(depth int) Option {
 // allocated during compilation (e.g. token buffer, bytecode, and constant pools)
 // so callers can enforce memory limits incrementally while streaming input.
 func WithMemoryCheck(fn func(int64) error) Option {
-	return func(c *config) {
-		c.checkMem = fn
+	return func(c *Config) {
+		c.CheckMem = fn
 	}
 }
 
@@ -89,10 +113,9 @@ type compilePanic struct {
 	err error
 }
 
-func defaultConfig(opts []Option) config {
-	cfg := config{
-		compatGlobal: true,
-		maxRecursion: defaultMaxRecursion,
+func defaultConfig(opts []Option) Config {
+	cfg := Config{
+		CompatGlobal: true,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -104,59 +127,65 @@ func defaultConfig(opts []Option) config {
 
 // Compile compiles Lua 5.5.1 source code into a verified PUC-Rio Lua 5.5.1 Proto
 // using the zero-copy string fast path.
-func Compile(name string, src string, opts ...Option) (proto *bytecode.Proto, err error) {
+func Compile(name string, src string, opts ...Option) (*bytecode.Proto, error) {
 	cfg := defaultConfig(opts)
-
-	defer func() {
-		if r := recover(); r != nil {
-			if cp, ok := r.(compilePanic); ok {
-				proto = nil
-				err = cp.err
-				return
-			}
-			panic(r)
-		}
-	}()
-
-	ls := newLexState(name, src, cfg)
-	p := ls.parseMain()
-	var verifyMem func(int64) error
-	if cfg.checkMem != nil {
-		verifyMem = func(extra int64) error {
-			return cfg.checkMem(ls.memUsed + extra)
-		}
-	}
-	if verr := bytecode.VerifyWithLimit(p, verifyMem); verr != nil {
-		return nil, verr
-	}
-	return p, nil
+	return cfg.Compile(name, src)
 }
 
 // CompileReader streams Lua 5.5.1 source code from r into a verified PUC-Rio Lua 5.5.1
 // Proto using a ZIO-style chunk buffer without reading the entire input into memory first.
-func CompileReader(name string, r io.Reader, opts ...Option) (proto *bytecode.Proto, err error) {
+func CompileReader(name string, r io.Reader, opts ...Option) (*bytecode.Proto, error) {
+	cfg := defaultConfig(opts)
+	return cfg.CompileReader(name, r)
+}
+
+// Compile compiles Lua 5.5.1 source code into a verified Proto under c.
+func (c *Config) Compile(name string, src string) (*bytecode.Proto, error) {
+	return c.compile(name, src, nil)
+}
+
+// CompileReader streams Lua 5.5.1 source code from r into a verified Proto under c.
+func (c *Config) CompileReader(name string, r io.Reader) (*bytecode.Proto, error) {
 	if r == nil {
 		return nil, fmt.Errorf("compile: nil reader")
 	}
-	cfg := defaultConfig(opts)
+	return c.compile(name, "", r)
+}
 
+func (c *Config) compile(name string, src string, r io.Reader) (proto *bytecode.Proto, err error) {
+	var cstack *int
+	var savedDepth int
+	if c.Recursion != nil {
+		cstack = c.Recursion.RecursionDepth()
+		if cstack != nil {
+			savedDepth = *cstack
+		}
+	}
 	defer func() {
-		if r := recover(); r != nil {
-			if cp, ok := r.(compilePanic); ok {
+		if cstack != nil {
+			*cstack = savedDepth
+		}
+		if rec := recover(); rec != nil {
+			if cp, ok := rec.(compilePanic); ok {
 				proto = nil
 				err = cp.err
 				return
 			}
-			panic(r)
+			panic(rec)
 		}
 	}()
 
-	ls := newLexStateReader(name, r, cfg)
+	var ls *lexState
+	if r != nil {
+		ls = newLexStateReader(name, r, c, cstack)
+	} else {
+		ls = newLexState(name, src, c, cstack)
+	}
 	p := ls.parseMain()
 	var verifyMem func(int64) error
-	if cfg.checkMem != nil {
+	if ls.checkMem != nil {
 		verifyMem = func(extra int64) error {
-			return cfg.checkMem(ls.memUsed + extra)
+			return ls.checkMem(ls.memUsed + extra)
 		}
 	}
 	if verr := bytecode.VerifyWithLimit(p, verifyMem); verr != nil {

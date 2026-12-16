@@ -538,9 +538,12 @@ func TestAdversarialDeepNestingDoesNotOverflowStack(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected recursion limit error for %s, got nil", tc.name)
 			}
+			if !errors.Is(err, compiler.ErrCStackOverflow) || err.Error() != "C stack overflow" {
+				t.Fatalf("expected ErrCStackOverflow (C stack overflow), got %T: %v", err, err)
+			}
 			var se *compiler.SyntaxError
-			if !errors.As(err, &se) {
-				t.Fatalf("expected *SyntaxError, got %T: %v", err, err)
+			if errors.As(err, &se) {
+				t.Fatalf("recursion overflow must not be wrapped as *SyntaxError: %v", err)
 			}
 		})
 	}

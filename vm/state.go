@@ -19,7 +19,7 @@ import (
 const (
 	initialStackSize    = 512
 	stackSlack          = 264 // >= 256 slots above frame base so *[256]Value window is always in-bounds
-	maxCCalls           = 200
+	maxCCalls           = compiler.DefaultMaxRecursion
 	maxCCallsErrHandler = maxCCalls * 11 / 10 // extra headroom for xpcall error handlers (ldo.c)
 )
 
@@ -288,8 +288,7 @@ type State struct {
 	errOut    io.Writer
 	startTime time.Time
 
-	compilerFn       CompileFunc
-	compilerReaderFn func(name string, r io.Reader, opts ...compiler.Option) (*bytecode.Proto, error)
+	compilerFn CompileFunc
 
 	natives nativeRegistry
 
@@ -337,6 +336,7 @@ type State struct {
 	warnOn             bool
 	pkgAllowOS         bool
 	applyEnvInSetup    bool
+	customCompiler     bool
 	openedLibs         LibMask
 	extraMemBytes      int64
 
@@ -360,14 +360,7 @@ type State struct {
 	fsSearchers      int
 	rng              [4]uint64    // Lua 5.5 xoshiro256** PRNG state
 	childExecDepth   atomic.Int32 // >0 while os.execute child process is running (ignores CLI SIGINT)
-}
-
-func defaultCompileFunc(name, src string) (*bytecode.Proto, error) {
-	return compiler.Compile(name, src)
-}
-
-func defaultCompileReaderFunc(name string, r io.Reader, opts ...compiler.Option) (*bytecode.Proto, error) {
-	return compiler.CompileReader(name, r, opts...)
+	closeSelfNCcalls int32        // live nCcalls captured when coroutine.close() targets running thread (uses trailing 4B pad)
 }
 
 // Fast per-State Arena dereference helpers.
@@ -592,15 +585,13 @@ func newBootstrapStateWithLibs(mask LibMask) *State {
 	a := arena.New()
 	goRefs := arena.NewGoRefs()
 	s := &State{
-		arena:            a,
-		goRefs:           goRefs,
-		intern:           newBootstrapStringInterner(),
-		nextRefID:        1,
-		out:              os.Stdout,
-		errOut:           os.Stderr,
-		startTime:        time.Now(),
-		compilerFn:       defaultCompileFunc,
-		compilerReaderFn: defaultCompileReaderFunc,
+		arena:     a,
+		goRefs:    goRefs,
+		intern:    newBootstrapStringInterner(),
+		nextRefID: 1,
+		out:       os.Stdout,
+		errOut:    os.Stderr,
+		startTime: time.Now(),
 	}
 	s.mem.Init(
 		a.AllocBytes()+s.intern.bootArena.AllocBytes(),
@@ -646,6 +637,13 @@ func isMemError(err error) bool {
 	return errors.As(err, &le2) && le2.isMemErr
 }
 
+func (e *LuaError) Unwrap() error {
+	if e != nil && e.isCStack && !e.xpHandled {
+		return compiler.ErrCStackOverflow
+	}
+	return nil
+}
+
 func (s *State) errErrError() *LuaError {
 	return &LuaError{
 		Val:      StringValue(s.intern.fixedErrorString("error in error handling")),
@@ -653,6 +651,327 @@ func (s *State) errErrError() *LuaError {
 		hasMsg:   true,
 		isErrErr: true,
 	}
+}
+
+type stateRecursion State
+
+func (r *stateRecursion) RecursionDepth() *int          { return &(*State)(r).nCcalls }
+func (r *stateRecursion) RecursionLimit() int           { return maxCCalls }
+func (r *stateRecursion) CheckRecursionOverflow() error { return (*State)(r).checkCStack() }
+
+func (s *State) activeXPCallFrame(th *Thread) int {
+	if th == nil || th.errFuncSlot == 0 {
+		return -1
+	}
+	idx := int(th.errFuncSlot - 1)
+	if idx < 0 || idx >= th.nframe {
+		return -1
+	}
+	if th.framesSlice(s.arena)[idx].kind != frameXPCall {
+		return -1
+	}
+	return idx
+}
+
+func (s *State) luaTopFramePrefix(th *Thread) string {
+	if th == nil || th.inCCallback || th.nframe <= 0 {
+		return ""
+	}
+	cf := &th.framesSlice(s.arena)[th.nframe-1]
+	if cf.kind != frameLua {
+		return ""
+	}
+	cl := s.frameClosure(cf)
+	if cl == nil {
+		return ""
+	}
+	p := s.boundProtoOf(cl).proto
+	pc := cf.pc
+	if !cf.atCurrentPC && pc > 0 {
+		pc--
+	}
+	line := getFuncLine(p, pc)
+	if line > 0 {
+		return fmt.Sprintf("%s:%d: ", shortSrc(p.Source), line)
+	}
+	src := "?"
+	if !p.NoSource && p.Source != "" {
+		src = shortSrc(p.Source)
+	}
+	return fmt.Sprintf("%s:?: ", src)
+}
+
+// applyActiveErrHandler runs the active xpcall message handler on err (matching
+// ldebug.c:luaG_errormsg inside luaD_protectedparser where L->errfunc is inherited).
+// Skips LUA_ERRMEM, LUA_ERRERR, and errors already handled by an xpcall handler.
+func (s *State) applyActiveErrHandler(err error) (Value, error) {
+	if errors.Is(err, errCoroCloseSelf) {
+		return NilValue(), err
+	}
+	th := s.cur()
+	rawVal := s.rawRuntimeErrorToValue(th, err)
+	if isMemError(err) || isErrErr(err) {
+		return s.normalizeErrVal(rawVal), nil
+	}
+	var le *LuaError
+	if errors.As(err, &le) && le.xpHandled {
+		return s.normalizeErrVal(rawVal), nil
+	}
+	if j := s.activeXPCallFrame(th); j >= 0 {
+		errVal, _, uerr := s.callXPCallHandler(th, th.framesSlice(s.arena)[j].errFunc, rawVal)
+		if uerr != nil {
+			s.closeSelfPending = true
+			return NilValue(), uerr
+		}
+		return errVal, nil
+	}
+	return s.normalizeErrVal(rawVal), nil
+}
+
+// handleNativeCallError runs the active xpcall message handler while the native
+// call's +1 nCcalls level is still live (matching lua_call -> luaG_errormsg).
+func (s *State) handleNativeCallError(th *Thread, err error) error {
+	if err == nil || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) || isMemError(err) || isErrErr(err) {
+		return err
+	}
+	var le *LuaError
+	if errors.As(err, &le) && le.xpHandled {
+		return err
+	}
+	j := s.activeXPCallFrame(th)
+	if j < 0 {
+		return err
+	}
+	rawVal := s.rawRuntimeErrorToValue(th, err)
+	errVal, errSt, uerr := s.callXPCallHandler(th, th.framesSlice(s.arena)[j].errFunc, rawVal)
+	if uerr != nil {
+		s.closeSelfPending = true
+		return uerr
+	}
+	return &LuaError{
+		Val:       errVal,
+		xpHandled: true,
+		isMemErr:  errSt == closeErrMem,
+		isErrErr:  errSt == closeErrErr,
+	}
+}
+
+// checkCStack implements PUC-Rio lstate.c:luaE_checkcstack when s.nCcalls >= maxCCalls.
+// Caller must already have incremented s.nCcalls to the live level.
+//   - s.nCcalls == maxCCalls: raises "C stack overflow" (with Lua file:line prefix iff
+//     isLua(L->ci) per ldebug.c:863), running any active xpcall message handler while
+//     s.nCcalls == maxCCalls (matching ldebug.c:luaG_errormsg so the handler runs at
+//     maxCCalls+1 with headroom up to maxCCallsErrHandler-1).
+//   - s.nCcalls >= maxCCallsErrHandler: raises LUA_ERRERR ("error in error handling"),
+//     bypassing message handlers (matching ldo.c:luaD_errerr).
+//   - maxCCalls < s.nCcalls < maxCCallsErrHandler: returns nil (overflow-handling headroom).
+//
+//go:noinline
+func (s *State) checkCStack() error {
+	if s.nCcalls >= maxCCallsErrHandler {
+		return s.errErrError()
+	}
+	if s.nCcalls != maxCCalls {
+		return nil
+	}
+	th := s.cur()
+	msgStr := "C stack overflow"
+	msgVal := StringValue(s.intern.fixedErrorString("C stack overflow"))
+	if prefix := s.luaTopFramePrefix(th); prefix != "" {
+		msgStr = prefix + "C stack overflow"
+		if ls, ierr := s.Intern(msgStr); ierr == nil {
+			msgVal = StringValue(ls)
+		} else {
+			return s.memError()
+		}
+	}
+	if j := s.activeXPCallFrame(th); j >= 0 {
+		errVal, st, uerr := s.callXPCallHandler(th, th.framesSlice(s.arena)[j].errFunc, msgVal)
+		if uerr != nil {
+			s.closeSelfPending = true
+			return uerr
+		}
+		if st == closeErrErr {
+			return s.errErrError()
+		}
+		if st == closeErrMem {
+			return s.memError()
+		}
+		return &LuaError{Val: errVal, xpHandled: true}
+	}
+	return &LuaError{
+		Val:      msgVal,
+		msg:      msgStr,
+		hasMsg:   true,
+		isCStack: true,
+	}
+}
+
+func (s *State) enterCStackCall() (int, error) {
+	saved := s.nCcalls
+	s.nCcalls++
+	if s.nCcalls >= maxCCalls {
+		if err := s.checkCStack(); err != nil {
+			s.nCcalls = saved
+			return saved, err
+		}
+	}
+	return saved, nil
+}
+
+func (s *State) advanceThreadCStackGen(th *Thread) {
+	th.cStackGen++
+	if th.cStackGen == 0 {
+		frames := th.framesSlice(s.arena)
+		for i := range th.nframe {
+			frames[i].cStackSlots = 0
+			frames[i].finishCStackSlots = 0
+			frames[i].cStackGen = 0
+		}
+		th.cStackGen = 1
+	}
+}
+
+// attachFrameCStack records 1 already-charged nCcalls slot on th.frames[frameIdx].
+// When asFinish is true, the slot is also tracked in finishCStackSlots so completeFinishOp
+// releases only continuation slots while preserving frame-owned root slots.
+func (s *State) attachFrameCStack(th *Thread, frameIdx int, asFinish bool) {
+	if th.cStackGen == 0 {
+		th.cStackGen = 1
+	}
+	cf := &th.framesSlice(s.arena)[frameIdx]
+	if cf.cStackGen != th.cStackGen {
+		cf.cStackGen = th.cStackGen
+		cf.cStackSlots = 0
+		cf.finishCStackSlots = 0
+	}
+	cf.cStackSlots++
+	if asFinish {
+		cf.finishCStackSlots++
+	}
+	cf.dirty = true
+	th.cStackHeldCount++
+}
+
+// addFrameCStack charges +1 to State.nCcalls and attributes it to th.frames[frameIdx].
+func (s *State) addFrameCStack(th *Thread, frameIdx int) {
+	s.attachFrameCStack(th, frameIdx, false)
+	s.nCcalls++
+}
+
+// acquireFrameCStack charges +1 slot on th.frames[frameIdx] and checks for C stack overflow.
+// On error, releases the slot before returning.
+func (s *State) acquireFrameCStack(th *Thread, frameIdx int, asFinish bool) error {
+	s.attachFrameCStack(th, frameIdx, asFinish)
+	s.nCcalls++
+	if s.nCcalls >= maxCCalls {
+		if err := s.checkCStack(); err != nil {
+			s.releaseFrameCStack(th, frameIdx, asFinish, false)
+			return err
+		}
+	}
+	return nil
+}
+
+// releaseFrameCStackSlot releases all active C-stack slots attributed to cf.
+func (s *State) releaseFrameCStackSlot(th *Thread, cf *callFrame) {
+	if cf.cStackGen == th.cStackGen && cf.cStackSlots > 0 {
+		n := int(cf.cStackSlots)
+		cf.cStackSlots = 0
+		cf.finishCStackSlots = 0
+		cf.cStackGen = 0
+		th.cStackHeldCount -= uint16(n)
+		s.nCcalls -= n
+	}
+}
+
+// releaseFrameCStack releases C-stack slots on th.frames[frameIdx]:
+// finishOnly=true releases continuation slots (1 when !all, all finishCStackSlots when all);
+// finishOnly=false releases frame slots (1 when !all, all cStackSlots when all).
+func (s *State) releaseFrameCStack(th *Thread, frameIdx int, finishOnly, all bool) {
+	if th.cStackHeldCount == 0 || frameIdx < 0 || frameIdx >= th.nframe {
+		return
+	}
+	cf := &th.framesSlice(s.arena)[frameIdx]
+	if cf.cStackGen != th.cStackGen {
+		return
+	}
+	if !finishOnly && all {
+		s.releaseFrameCStackSlot(th, cf)
+		return
+	}
+	var n int
+	if finishOnly {
+		if cf.finishCStackSlots == 0 {
+			return
+		}
+		if all {
+			n = int(cf.finishCStackSlots)
+			cf.finishCStackSlots = 0
+		} else {
+			n = 1
+			cf.finishCStackSlots--
+		}
+		cf.cStackSlots -= uint8(n)
+	} else {
+		if cf.cStackSlots == 0 {
+			return
+		}
+		n = 1
+		cf.cStackSlots--
+	}
+	if cf.cStackSlots == 0 {
+		cf.finishCStackSlots = 0
+		cf.cStackGen = 0
+	}
+	th.cStackHeldCount -= uint16(n)
+	s.nCcalls -= n
+}
+
+// releaseAllThreadCStack releases every active C-stack slot held on th in O(1)
+// (matching ldo.c:luaD_rawrunprotected / precover restoring L->nCcalls on yieldable error).
+func (s *State) releaseAllThreadCStack(th *Thread) {
+	if th.cStackHeldCount == 0 {
+		return
+	}
+	s.nCcalls -= int(th.cStackHeldCount)
+	th.cStackHeldCount = 0
+	s.advanceThreadCStackGen(th)
+}
+
+// discardAllThreadCStack invalidates every active C-stack slot on th in O(1) without
+// modifying s.nCcalls (used when resumeThread's defer restores s.nCcalls on yield/error/close).
+func (s *State) discardAllThreadCStack(th *Thread) {
+	if th.cStackHeldCount == 0 {
+		return
+	}
+	th.cStackHeldCount = 0
+	s.advanceThreadCStackGen(th)
+}
+
+func (s *State) popProtectedFrame(th *Thread) {
+	idx := th.nframe - 1
+	s.releaseFrameCStack(th, idx, false, true)
+	cf := &th.framesSlice(s.arena)[idx]
+	th.errFuncSlot = cf.prevErrFuncSlot
+	th.nframe = idx
+}
+
+func (s *State) unwindFramesTo(th *Thread, target int) {
+	if th.nframe <= target {
+		return
+	}
+	frames := th.framesSlice(s.arena)
+	for i := th.nframe - 1; i >= target; i-- {
+		cf := &frames[i]
+		if cf.kind == framePCall || cf.kind == frameXPCall {
+			th.errFuncSlot = cf.prevErrFuncSlot
+		}
+		if th.cStackHeldCount > 0 {
+			s.releaseFrameCStackSlot(th, cf)
+		}
+	}
+	th.nframe = target
 }
 
 func isErrErr(err error) bool {
@@ -694,7 +1013,7 @@ func (s *State) ensureFrameCapWithRoots(th *Thread, need int, extra Value, args 
 // SetCompiler registers a source-to-bytecode compiler for load()/loadfile()/dofile()/require().
 func (s *State) SetCompiler(fn CompileFunc) {
 	s.compilerFn = fn
-	s.compilerReaderFn = nil
+	s.customCompiler = true
 }
 
 // SetOutput redirects print() output (useful for differential testing and benchmarks).
@@ -718,7 +1037,17 @@ func (s *State) SetGCGenerational() {
 
 // ToStringValue converts v to a Go string honoring __tostring / __name metamethods
 // (matching PUC-Rio luaL_tolstring without consulting global _G.tostring).
-func (s *State) ToStringValue(v Value) (string, error) { return s.toStringValue(v) }
+func (s *State) ToStringValue(v Value) (string, error) {
+	th := s.cur()
+	savedNCcalls := s.nCcalls
+	closeLevel := s.luaFrameTop(th)
+	entryDepth := th.nframe
+	str, err := s.toStringValue(v)
+	if err != nil {
+		return "", s.finishHostBoundaryErr(th, savedNCcalls, closeLevel, entryDepth, err)
+	}
+	return str, nil
+}
 
 // TracebackFromNative formats a Lua 5.5 stack traceback starting just below the given
 // native function (skipping self if a frameNative was pushed by debug hooks).
@@ -962,7 +1291,11 @@ func (s *State) FormatError(err error) string {
 			return s.FormatValue(v)
 		}
 		if tm := s.getTMByObj(v, TMToString); !tm.IsNil() {
-			res, terr := s.Call(tm, v)
+			th := s.cur()
+			savedErrFunc := th.errFuncSlot
+			th.errFuncSlot = 0
+			res, terr := s.callOnThreadMode(th, tm, []Value{v}, true)
+			th.errFuncSlot = savedErrFunc
 			if terr == nil && len(res) > 0 && res[0].IsString() {
 				return strings.Clone(s.asString(res[0]).Str())
 			}
@@ -1487,15 +1820,91 @@ func (s *State) UndumpAndLoad(chunk []byte) (*Closure, error) {
 	return s.Load(p)
 }
 
+// Unprotected exposes metamethod-invoking host operations that propagate Lua errors
+// directly to an enclosing CallProtected boundary without prematurely closing <close>
+// variables (matching PUC-Rio lua_getglobal, lua_setglobal, lua_len, and luaL_tolstring
+// inside a protected C entry such as lua.c:pmain). Callers must return any non-nil error
+// directly to the enclosing protected call without continuing Lua execution.
+type Unprotected struct {
+	s *State
+}
+
+// Unprotected returns an unprotected operations view for callbacks running inside
+// CallProtected that propagate errors directly to the enclosing protected boundary.
+func (s *State) Unprotected() Unprotected { return Unprotected{s: s} }
+
+// GetGlobalMM retrieves a global honoring `__index` without closing pending `<close>` on error.
+func (u Unprotected) GetGlobalMM(name string) (Value, error) { return u.s.getGlobalMM(name) }
+
+// SetGlobalMM assigns a global honoring `__newindex` without closing pending `<close>` on error.
+func (u Unprotected) SetGlobalMM(name string, val Value) error { return u.s.setGlobalMM(name, val) }
+
+// TableLen evaluates `#v` honoring `__len` without closing pending `<close>` on error.
+func (u Unprotected) TableLen(v Value) (int64, error) { return u.s.tableLen(v) }
+
+// ToStringValue formats v honoring `__tostring`/`__name` without closing pending `<close>` on error.
+func (u Unprotected) ToStringValue(v Value) (string, error) { return u.s.toStringValue(v) }
+
+// finishHostBoundaryErr closes pending <close> variables and open upvalues above
+// closeLevel at an error-returning public Go API boundary (GetGlobalMM, SetGlobalMM,
+// TableLen, ToStringValue, and native Call), restoring stack top and materializing
+// top-level errors.
+func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entryDepth int, err error) error {
+	if err == nil || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
+		return err
+	}
+	if th.hasTBCAtOrAbove(s.arena, closeLevel) {
+		var xpHandled bool
+		var le *LuaError
+		if errors.As(err, &le) && le.xpHandled {
+			xpHandled = true
+		}
+		ev := s.runtimeErrorToValue(th, err)
+		s.nCcalls = savedNCcalls
+		closeRes := th.closeAllSync(s, closeLevel, closeStatusFromErr(err), ev)
+		if closeRes.raised {
+			xpHandled = false
+		}
+		if s.closeSelfPending {
+			th.closeUpvals(s, closeLevel)
+			th.clearCallTop(s, closeLevel, entryDepth)
+			return errCoroCloseSelf
+		}
+		th.clearCallTop(s, closeLevel, entryDepth)
+		if entryDepth == 0 && !th.inErrHandler {
+			th.shrinkStack(s)
+		}
+		err = &LuaError{
+			Val:       closeRes.errVal,
+			xpHandled: xpHandled,
+			isMemErr:  closeRes.status == closeErrMem,
+			isErrErr:  closeRes.status == closeErrErr,
+		}
+	} else if th.openUpval != arena.NullRef {
+		th.closeUpvals(s, closeLevel)
+	}
+	if savedNCcalls == 0 {
+		return s.materializeLuaError(err)
+	}
+	return err
+}
+
 // Call invokes a Lua closure or native function on the current Thread and returns its results.
 func (s *State) Call(fn Value, args ...Value) ([]Value, error) {
-	return s.callOnThread(s.cur(), fn, args)
+	return s.callOnThreadMode(s.cur(), fn, args, true)
+}
+
+// callUnprotected invokes fn(args...) as an internal unprotected lua_call: errors unwind frames
+// without running <close> metamethods, deferring closing to the enclosing protected boundary
+// (matching PUC-Rio ldo.c:161-168, 1083-1098, 1183).
+func (s *State) callUnprotected(fn Value, args ...Value) ([]Value, error) {
+	return s.callOnThreadMode(s.cur(), fn, args, false)
 }
 
 // Call1 invokes fn(args...) and returns its first result (or NilValue if none) with zero
 // return-slice allocation on the hot Lua/FastFn paths.
 func (s *State) Call1(fn Value, args ...Value) (Value, error) {
-	return s.call1OnThread(s.cur(), fn, args)
+	return s.call1OnThreadMode(s.cur(), fn, args, true)
 }
 
 // CallProtected invokes fn(args...) in protected mode with message handler msgh
@@ -1511,18 +1920,14 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 	} else if s.closeSelfPending {
 		return nil, NilValue(), false, errCoroCloseSelf
 	}
-	cLimit := maxCCalls
-	if th.inErrHandler {
-		cLimit = maxCCallsErrHandler
-	}
-	if s.nCcalls >= cLimit {
-		return nil, StringValue(s.intern.fixedErrorString("C stack overflow")), false, nil
-	}
-	s.nCcalls++
+	savedNCcalls := s.nCcalls
+	prevCB := th.inCCallback
+	th.inCCallback = false
 	th.nny++
 	defer func() {
 		th.nny--
-		s.nCcalls--
+		th.inCCallback = prevCB
+		s.nCcalls = savedNCcalls
 		if s.nCcalls == 0 {
 			s.closeSelfPending = false
 		}
@@ -1585,7 +1990,7 @@ func (s *State) callProtectedMode(fn Value, msgh Value, isXP bool, args []Value,
 	th.noteStack(setupEnd)
 	entryDepth := th.nframe
 	clearTop := func() {
-		th.nframe = entryDepth
+		s.unwindFramesTo(th, entryDepth)
 		stack := th.stackSlice(s.arena)
 		fslice := th.framesSlice(s.arena)
 		if entryDepth == 0 && th.openUpval == arena.NullRef {
@@ -1684,29 +2089,31 @@ func slicesOverlapValues(a, b []Value) bool {
 	return aStart < bEnd && bStart < aEnd
 }
 
-func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error) {
+func (s *State) callOnThreadMode(th *Thread, fn Value, args []Value, closeTBC bool) ([]Value, error) {
 	if s.nCcalls == 0 {
 		s.closeSelfPending = false
 	}
 	if s.closeSelfPending {
 		return nil, errCoroCloseSelf
 	}
-	cLimit := maxCCalls
-	if th.inErrHandler {
-		cLimit = maxCCallsErrHandler
-	}
-	if s.nCcalls >= cLimit {
-		return nil, s.materializeLuaError(&LuaError{Val: StringValue(s.intern.fixedErrorString("C stack overflow"))})
-	}
+	savedNCcalls := s.nCcalls
 	s.nCcalls++
 	th.nny++
 	defer func() {
 		th.nny--
-		s.nCcalls--
+		s.nCcalls = savedNCcalls
 		if s.nCcalls == 0 {
 			s.closeSelfPending = false
 		}
 	}()
+	if s.nCcalls >= maxCCalls {
+		if err := s.checkCStack(); err != nil {
+			if savedNCcalls == 0 {
+				err = s.materializeLuaError(err)
+			}
+			return nil, err
+		}
+	}
 
 	var extraDepth uint8
 	if !fn.IsClosure() && !fn.IsNative() {
@@ -1717,22 +2124,24 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 				if err != nil {
 					return nil, err
 				}
-				le := &LuaError{Val: StringValue(str4)}
+				var cerr error = &LuaError{Val: StringValue(str4)}
+				cerr = s.handleNativeCallError(th, cerr)
 				if s.nCcalls == 1 {
-					_ = s.materializeLuaError(le)
+					cerr = s.materializeLuaError(cerr)
 				}
-				return nil, le
+				return nil, cerr
 			}
 			if depth > 15 {
 				str5, err := s.Intern("'__call' chain too long")
 				if err != nil {
 					return nil, err
 				}
-				le := &LuaError{Val: StringValue(str5)}
+				var cerr error = &LuaError{Val: StringValue(str5)}
+				cerr = s.handleNativeCallError(th, cerr)
 				if s.nCcalls == 1 {
-					_ = s.materializeLuaError(le)
+					cerr = s.materializeLuaError(cerr)
 				}
-				return nil, le
+				return nil, cerr
 			}
 			all := make([]Value, len(args)+1)
 			all[0] = fn
@@ -1777,6 +2186,12 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 			st := th.stackSlice(s.arena)
 			if end := min(cleanupEnd, len(st)); base < end {
 				fillNil(st[base:end])
+			}
+			if err != nil && !closeTBC && savedNCcalls > 0 {
+				if topIdx, ok := th.topTBCIndex(s.arena); ok && topIdx+1 > savedTop {
+					th.top = topIdx + 1
+					return
+				}
 			}
 			th.top = savedTop
 			if err != nil && th.nframe == 0 && !th.inErrHandler {
@@ -1823,6 +2238,12 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 			res, _, err = s.callNativeHooked(th, fn, base, len(args), extraDepth)
 			th.inCCallback = prevCB
 		}
+		if err != nil {
+			err = s.handleNativeCallError(th, err)
+			if closeTBC || savedNCcalls == 0 {
+				err = s.finishHostBoundaryErr(th, savedNCcalls, base, th.nframe, err)
+			}
+		}
 		if err == nil && len(res) > 0 && slicesOverlapValues(res, th.stackSlice(s.arena)) {
 			cp := make([]Value, len(res))
 			copy(cp, res)
@@ -1855,7 +2276,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 				return nil, errCoroCloseSelf
 			}
 		}
-		if s.nCcalls == 1 {
+		if savedNCcalls == 0 {
 			err = s.materializeLuaError(err)
 		}
 		return res, err
@@ -1892,15 +2313,8 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 		return nil, err
 	}
 	if herr := s.fireLuaCallHook(th, cl, len(args)); herr != nil {
-		th.nframe = entryDepth
-		th.clearCallTop(s, funcIdx, entryDepth)
-		if entryDepth == 0 && !th.inErrHandler {
-			th.shrinkStack(s)
-		}
-		if s.nCcalls == 1 {
-			herr = s.materializeLuaError(herr)
-		}
-		return nil, herr
+		herr = s.handleNativeCallError(th, herr)
+		return nil, s.finishCallError(th, funcIdx, entryDepth, savedNCcalls, herr, closeTBC)
 	}
 	err := s.runThread(th, entryDepth)
 	if uerr := th.uncaughtErr(s); uerr != nil {
@@ -1911,7 +2325,7 @@ func (s *State) callOnThread(th *Thread, fn Value, args []Value) ([]Value, error
 		err = errCoroCloseSelf
 	}
 	if err != nil {
-		return nil, s.finishCallError(th, funcIdx, entryDepth, err)
+		return nil, s.finishCallError(th, funcIdx, entryDepth, savedNCcalls, err, closeTBC)
 	}
 	if s.gcNeedsCheck() {
 		s.gcCheckStep(th.top)
@@ -1948,52 +2362,71 @@ func (th *Thread) clearCallTop(s *State, funcIdx, entryDepth int) {
 }
 
 //go:noinline
-func (s *State) finishCallError(th *Thread, funcIdx, entryDepth int, err error) error {
+func (s *State) finishCallError(th *Thread, funcIdx, entryDepth, savedNCcalls int, err error, closeTBC bool) error {
 	if errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
 		return err
 	}
 	var xpHandled bool
-	if le, ok := err.(*LuaError); ok && le.xpHandled {
+	var le *LuaError
+	if errors.As(err, &le) && le.xpHandled {
 		xpHandled = true
 	}
 	ev := s.runtimeErrorToValue(th, err)
-	// Unwind frames before running <close> metamethods (ldo.c:1092) so __close sees
-	// entryDepth and does not inherit dead overflowed frames or stale th.top.
-	th.nframe = entryDepth
-	closeRes := th.closeAllSync(s, funcIdx, closeStatusFromErr(err), ev)
+	status := closeStatusFromErr(err)
+	// Unwind frames back to entryDepth before closing (ldo.c:1092).
+	s.unwindFramesTo(th, entryDepth)
+	if !closeTBC && savedNCcalls > 0 {
+		// Internal unprotected lua_call: popped frames cannot retain open upvalues above
+		// th.top, so close them now while deferring <close> metamethods to the enclosing
+		// protected boundary (ldo.c:161-168, 1094).
+		th.closeUpvals(s, funcIdx)
+		if !th.hasTBCAtOrAbove(s.arena, funcIdx) {
+			th.clearCallTop(s, funcIdx, entryDepth)
+		}
+		return &LuaError{
+			Val:       ev,
+			xpHandled: xpHandled,
+			isMemErr:  status == closeErrMem,
+			isErrErr:  status == closeErrErr,
+		}
+	}
+	// Restore s.nCcalls before closing <close> vars (ldo.c:168 -> 1094).
+	s.nCcalls = savedNCcalls
+	closeRes := th.closeAllSync(s, funcIdx, status, ev)
 	if closeRes.raised {
 		xpHandled = false
 	}
 	if s.closeSelfPending {
 		th.closeUpvals(s, funcIdx)
-		th.nframe = entryDepth
+		s.unwindFramesTo(th, entryDepth)
 		th.clearCallTop(s, funcIdx, entryDepth)
 		return errCoroCloseSelf
 	}
-	th.nframe = entryDepth
+	s.unwindFramesTo(th, entryDepth)
 	th.clearCallTop(s, funcIdx, entryDepth)
 	if entryDepth == 0 && !th.inErrHandler {
 		th.shrinkStack(s)
 	}
-	le := &LuaError{
+	le = &LuaError{
 		Val:       closeRes.errVal,
 		xpHandled: xpHandled,
 		isMemErr:  closeRes.status == closeErrMem,
 		isErrErr:  closeRes.status == closeErrErr,
 	}
-	if s.nCcalls == 1 {
+	if savedNCcalls == 0 {
 		_ = s.materializeLuaError(le)
 	}
 	return le
 }
 
-func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error) {
+func (s *State) call1OnThreadMode(th *Thread, fn Value, args []Value, closeTBC bool) (Value, error) {
 	// Zero-allocation single-return fast path for direct Lua closure calls with no hooks/interrupts.
 	if fn.IsClosure() && !s.closeSelfPending && s.intrFlag == nil &&
-		s.nCcalls < maxCCalls && th.hookMask == 0 && !th.inHook && !th.suppressHook {
+		s.nCcalls < maxCCalls-1 && th.hookMask == 0 && !th.inHook && !th.suppressHook {
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
 		if !bp.isVararg {
+			savedNCcalls := s.nCcalls
 			s.nCcalls++
 			th.nny++
 			prevCB := th.inCCallback
@@ -2047,7 +2480,7 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 				var ret Value
 				var retErr error
 				if err != nil {
-					retErr = s.finishCallError(th, funcIdx, entryDepth, err)
+					retErr = s.finishCallError(th, funcIdx, entryDepth, savedNCcalls, err, closeTBC)
 				} else {
 					if s.gcNeedsCheck() {
 						s.gcCheckStep(th.top)
@@ -2068,7 +2501,7 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 
 				th.inCCallback = prevCB
 				th.nny--
-				s.nCcalls--
+				s.nCcalls = savedNCcalls
 				if s.nCcalls == 0 {
 					s.closeSelfPending = false
 				}
@@ -2076,24 +2509,25 @@ func (s *State) call1OnThread(th *Thread, fn Value, args []Value) (Value, error)
 			}
 			th.inCCallback = prevCB
 			th.nny--
-			s.nCcalls--
+			s.nCcalls = savedNCcalls
 		}
 	}
-	res, err := s.callOnThread(th, fn, args)
+	res, err := s.callOnThreadMode(th, fn, args, closeTBC)
 	if err != nil || len(res) == 0 {
 		return NilValue(), err
 	}
 	return res[0], nil
 }
 
-// call2OnThread invokes fn(a, b) and returns its first result with zero Go slice allocations
-// on the hot non-vararg Lua closure path (used by table.sort comparators and 2-arg callbacks).
-func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
+// call2Unprotected invokes fn(a, b) as an internal unprotected lua_call and returns its first
+// result with zero Go slice allocations on the hot non-vararg Lua closure path (table.sort).
+func (s *State) call2Unprotected(th *Thread, fn, a, b Value) (Value, error) {
 	if fn.IsClosure() && !s.closeSelfPending && s.intrFlag == nil &&
-		s.nCcalls < maxCCalls && th.hookMask == 0 && !th.inHook && !th.suppressHook {
+		s.nCcalls < maxCCalls-1 && th.hookMask == 0 && !th.inHook && !th.suppressHook {
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
 		if !bp.isVararg {
+			savedNCcalls := s.nCcalls
 			s.nCcalls++
 			th.nny++
 			prevCB := th.inCCallback
@@ -2154,7 +2588,7 @@ func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
 				var ret Value
 				var retErr error
 				if err != nil {
-					retErr = s.finishCallError(th, funcIdx, entryDepth, err)
+					retErr = s.finishCallError(th, funcIdx, entryDepth, savedNCcalls, err, false)
 				} else {
 					if s.gcNeedsCheck() {
 						s.gcCheckStep(th.top)
@@ -2175,7 +2609,7 @@ func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
 
 				th.inCCallback = prevCB
 				th.nny--
-				s.nCcalls--
+				s.nCcalls = savedNCcalls
 				if s.nCcalls == 0 {
 					s.closeSelfPending = false
 				}
@@ -2183,13 +2617,13 @@ func (s *State) call2OnThread(th *Thread, fn, a, b Value) (Value, error) {
 			}
 			th.inCCallback = prevCB
 			th.nny--
-			s.nCcalls--
+			s.nCcalls = savedNCcalls
 		}
 	}
 	var args [2]Value
 	args[0] = a
 	args[1] = b
-	return s.call1OnThread(th, fn, args[:])
+	return s.call1OnThreadMode(th, fn, args[:], false)
 }
 
 // runThread selects the interpreter according to the active hooks and signal handling.
@@ -2278,14 +2712,19 @@ func (s *State) GetMetatableOf(v Value) *Table { return s.getMetatableOf(v) }
 func (s *State) SetMetatableOf(v Value, mt *Table) { s.setMetatableOf(v, mt) }
 
 // TableLen evaluates the Lua length operation `#v` (honoring `__len` metamethods).
-func (s *State) TableLen(v Value) (int64, error) { return s.tableLen(v) }
+func (s *State) TableLen(v Value) (int64, error) {
+	th := s.cur()
+	savedNCcalls := s.nCcalls
+	closeLevel := s.luaFrameTop(th)
+	entryDepth := th.nframe
+	n, err := s.tableLen(v)
+	if err != nil {
+		return 0, s.finishHostBoundaryErr(th, savedNCcalls, closeLevel, entryDepth, err)
+	}
+	return n, nil
+}
 
-// TableGetInt evaluates `v[i]` (honoring `__index` metamethods).
-func (s *State) TableGetInt(v Value, i int64) (Value, error) { return s.tableGetInt(v, i) }
-
-// GetGlobalMM retrieves a global from registry[LUA_RIDX_GLOBALS], honoring `__index`
-// metamethods (matching PUC-Rio `lua_getglobal`).
-func (s *State) GetGlobalMM(name string) (Value, error) {
+func (s *State) getGlobalMM(name string) (Value, error) {
 	env := s.globalEnvValue()
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
@@ -2296,6 +2735,20 @@ func (s *State) GetGlobalMM(name string) (Value, error) {
 	}
 	s.PinTemp(StringValue(key))
 	return s.tableGetStrAny(env, key)
+}
+
+// GetGlobalMM retrieves a global from registry[LUA_RIDX_GLOBALS], honoring `__index`
+// metamethods (matching PUC-Rio `lua_getglobal`).
+func (s *State) GetGlobalMM(name string) (Value, error) {
+	th := s.cur()
+	savedNCcalls := s.nCcalls
+	closeLevel := s.luaFrameTop(th)
+	entryDepth := th.nframe
+	v, err := s.getGlobalMM(name)
+	if err != nil {
+		return NilValue(), s.finishHostBoundaryErr(th, savedNCcalls, closeLevel, entryDepth, err)
+	}
+	return v, nil
 }
 
 // Intern interns or wraps str as a *LuaString after checking newly allocated string
@@ -2394,9 +2847,7 @@ func (s *State) newUserdataInTx(tx *arena.ReserveTx, data any, nUValues int) (Va
 	return UserdataValue(u), nil
 }
 
-// SetGlobalMM assigns a global in registry[LUA_RIDX_GLOBALS], honoring `__newindex`
-// metamethods (matching PUC-Rio `lua_setglobal`).
-func (s *State) SetGlobalMM(name string, val Value) error {
+func (s *State) setGlobalMM(name string, val Value) error {
 	env := s.globalEnvValue()
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
@@ -2409,6 +2860,19 @@ func (s *State) SetGlobalMM(name string, val Value) error {
 	}
 	s.PinTemp(StringValue(key))
 	return s.tableSetStr(env, key, val)
+}
+
+// SetGlobalMM assigns a global in registry[LUA_RIDX_GLOBALS], honoring `__newindex`
+// metamethods (matching PUC-Rio `lua_setglobal`).
+func (s *State) SetGlobalMM(name string, val Value) error {
+	th := s.cur()
+	savedNCcalls := s.nCcalls
+	closeLevel := s.luaFrameTop(th)
+	entryDepth := th.nframe
+	if err := s.setGlobalMM(name, val); err != nil {
+		return s.finishHostBoundaryErr(th, savedNCcalls, closeLevel, entryDepth, err)
+	}
+	return nil
 }
 
 // tableSetStr assigns keyStr = val on a Lua table honoring `__newindex` metamethods
@@ -2449,7 +2913,7 @@ func (s *State) tableSetStr(tblVal Value, keyStr *LuaString, val Value) error {
 			}
 		}
 		if tm.IsFunction() {
-			_, err := s.Call(tm, cur, key, val)
+			_, err := s.callUnprotected(tm, cur, key, val)
 			return err
 		}
 		cur = tm

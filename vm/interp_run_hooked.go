@@ -879,7 +879,7 @@ reloadFrame:
 			c := int(uint8(w >> bytecode.PosC))
 			if OptimizeEnabled && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() && th.hookMask == 0 {
 				t := s.asTable(regs[a+1])
-				if !t.hasMeta() && regs[a+3].IsInt() {
+				if !t.hasMeta() && regs[a+3].IsInt() && s.nCcalls < maxCCalls-1 {
 					ni := regs[a+3].Int() + 1
 					v := t.RawGetInt(s, ni)
 					if v.IsNil() {

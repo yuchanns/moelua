@@ -95,11 +95,13 @@ const (
 	finishClose                 // resume closing remaining TBC vars after __close returns
 	finishPairs                 // normalize __pairs return arity to exactly 4 values
 	finishTailReturn            // finish OP_TAILCALL native yield when next insn is not matching OP_RETURN
+	finishCStack                // release C-stack slot held by flat lua_callk/luaD_call continuation
 )
 
 // callFrame is a zero-pointer (noscan, ptrdata == 0) entry on a Thread's flat Arena call stack.
 type callFrame struct {
 	kind         frameKind
+	cStackSlots  uint8        // active C-stack slots held by this frame when cStackGen == th.cStackGen (uses pad at offset 1)
 	clRef        arena.ObjRef // Closure ObjRef in State.arena (NullRef for non-Lua frames)
 	varargTabRef arena.ObjRef // Table ObjRef for vararg table (NullRef if none)
 	base         int          // register R[0] index in Thread stack
@@ -114,9 +116,10 @@ type callFrame struct {
 	oldTop   int
 
 	// Continuation metadata for yieldable metamethods & TBC closing.
-	finish     finishKind
-	finishReg  uint8
-	finishFlag bool
+	finish          finishKind
+	finishReg       uint8
+	finishFlag      bool
+	prevErrFuncSlot uint32 // saved Thread.errFuncSlot on framePCall/frameXPCall entry (uses pad at offset 100)
 	// Concat continuation state
 	concatStart int
 	concatIdx   int
@@ -130,17 +133,18 @@ type callFrame struct {
 	closeEntry  int
 
 	// Debug metadata
-	dirty        bool // true if any non-fast-path field was written (cleared lazily on next fast OP_CALL)
-	isTailCall   bool
-	isHook       bool
-	isFinalizer  bool // true when frame was invoked as a __gc finalizer (CIST_FIN -> db.lua:920)
-	atCurrentPC  bool // true during line/count hook before instruction executes (db.lua:696)
-	topProtected bool // true for host CallProtected frames (rendered as "[C]: in ?" in tracebacks)
-	errHandling  bool // true while this frameXPCall's message handler is actively running
-	extraArgs    uint8
-	oldPC        int // per-frame last traced PC (-1 = fresh frame)
-	ftransfer    uint16
-	ntransfer    uint16
+	dirty             bool // true if any non-fast-path field was written (cleared lazily on next fast OP_CALL)
+	isTailCall        bool
+	isHook            bool
+	isFinalizer       bool  // true when frame was invoked as a __gc finalizer (CIST_FIN -> db.lua:920)
+	atCurrentPC       bool  // true during line/count hook before instruction executes (db.lua:696)
+	topProtected      bool  // true for host CallProtected frames (internal lua_pcall boundary, hidden from stack inspection)
+	finishCStackSlots uint8 // subset of cStackSlots owned by the active finish continuation (offset 182; sizeof == 200)
+	extraArgs         uint8
+	oldPC             int // per-frame last traced PC (-1 = fresh frame)
+	ftransfer         uint16
+	ntransfer         uint16
+	cStackGen         uint32 // Thread.cStackGen epoch for cStackSlots (uses trailing 4B; sizeof == 200)
 }
 
 // Thread is a zero-pointer (noscan, ptrdata == 0) Lua 5.5 coroutine / execution thread
@@ -168,6 +172,7 @@ type Thread struct {
 	yieldValsCap int32
 	syncCloseLen int32
 	syncCloseCap int32
+	errFuncSlot  uint32 // 1-based active frameXPCall index (0 = none; mirrors L->errfunc, uses pad at offset 116)
 
 	yieldDst      int
 	yieldNRes     int
@@ -191,11 +196,13 @@ type Thread struct {
 	yieldedNative      bool     // true if suspended inside a native call (for HookMaskRet on resume)
 	hookYielded        bool     // true while suspended via CIST_HOOKYIELD (cleared on resumed instruction)
 	inHook             bool
-	inCCallback        bool // true while a native callee is running directly inside callOnThread
-	suppressHook       bool // true inside __gc finalizers (matching L->allowhook = 0 without clobbering hookMask)
-	inErrHandler       bool // true while running xpcall message handler (allows extra frame headroom)
-	closing            bool // true while coroutine.close(co) is actively closing TBC vars on co
-	nextFrameFinalizer bool // consumed by next pushLuaFrame to tag __gc finalizer frame (CIST_FIN)
+	inCCallback        bool   // true while a native callee is running directly inside callOnThread
+	suppressHook       bool   // true inside __gc finalizers (matching L->allowhook = 0 without clobbering hookMask)
+	inErrHandler       bool   // true while running xpcall message handler (allows extra frame headroom)
+	closing            bool   // true while coroutine.close(co) is actively closing TBC vars on co
+	nextFrameFinalizer bool   // consumed by next pushLuaFrame to tag __gc finalizer frame (CIST_FIN)
+	cStackGen          uint32 // active C-stack epoch on this Thread (O(1) invalidation on yield/precover)
+	cStackHeldCount    uint16 // total live C-stack slots across frames with cStackGen == th.cStackGen
 }
 
 // Hook mask bits matching Lua 5.5 lua.h.
@@ -254,6 +261,7 @@ func (s *State) newThreadInTx(tx *arena.ReserveTx, stackCap, frameCap int) (*Thr
 	th.lastErrNative = NilValue()
 	th.yieldNativeFn = NilValue()
 	th.hook = NilValue()
+	th.cStackGen = 1
 
 	sref, err := s.arena.AllocInTx(tx, stackCap*int(unsafe.Sizeof(Value{})), false)
 	if err != nil {
@@ -408,6 +416,12 @@ func (th *Thread) noteFrame(nf int) {
 }
 
 func (th *Thread) ensureFrameCap(s *State, need int) error {
+	if need <= th.framesCap {
+		if need > th.highFrames {
+			th.highFrames = need
+		}
+		return nil
+	}
 	return th.ensureFrameCapWithRoots(s, need, NilValue(), nil)
 }
 
@@ -439,6 +453,9 @@ func (th *Thread) ensureFrameCapWithRoots(s *State, need int, extra Value, args 
 }
 
 func (th *Thread) ensureStack(s *State, need int) error {
+	if need >= 0 && need <= th.stackLen-stackSlack {
+		return nil
+	}
 	return th.ensureStackWithRoots(s, need, NilValue(), nil)
 }
 
@@ -964,16 +981,44 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 		}
 		tm := s.getTMByObj(obj, TMClose)
 		if tm.IsNil() {
-			msg, err := s.Intern("attempt to call a nil value (metamethod 'close')")
-			if err != nil {
-				res.errVal = errorToLuaValue(s, err)
-				res.status = closeStatusFromErr(err)
-			} else {
-				res.errVal = StringValue(msg)
-				res.status = closeErrRun
+			savedNCcalls, cerr := s.enterCStackCall()
+			if cerr != nil {
+				if errors.Is(cerr, errCoroCloseSelf) {
+					if th.closing {
+						s.closeSelfPending = false
+						continue
+					}
+					s.closeSelfPending = true
+					return res
+				}
+				res.errVal = errorToLuaValue(s, cerr)
+				res.status = closeStatusFromErr(cerr)
+				setErrPin(res.errVal)
+				var le *LuaError
+				res.raised = !(errors.As(cerr, &le) && le.xpHandled)
+				continue
 			}
+			var err error
+			msg, ierr := s.Intern("attempt to call a nil value (metamethod 'close')")
+			if ierr != nil {
+				err = ierr
+			} else {
+				err = s.handleNativeCallError(th, &LuaError{Val: StringValue(msg)})
+			}
+			s.nCcalls = savedNCcalls
+			if errors.Is(err, errCoroCloseSelf) {
+				if th.closing {
+					s.closeSelfPending = false
+					continue
+				}
+				s.closeSelfPending = true
+				return res
+			}
+			res.errVal = errorToLuaValue(s, err)
+			res.status = closeStatusFromErr(err)
 			setErrPin(res.errVal)
-			res.raised = true
+			var le *LuaError
+			res.raised = !(errors.As(err, &le) && le.xpHandled)
 			continue
 		}
 		var args []Value
@@ -985,10 +1030,11 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 		if res.status == closeKeepTop && th.top < idx+1 {
 			th.top = idx + 1
 		}
-		if _, err := s.callOnThread(th, tm, args); err != nil {
+		if _, err := s.callOnThreadMode(th, tm, args, false); err != nil {
 			if errors.Is(err, errYieldSentinel) {
 				return res
 			}
+			th.closeUpvals(s, level)
 			if errors.Is(err, errCoroCloseSelf) {
 				if th.closing {
 					s.closeSelfPending = false
@@ -1000,7 +1046,8 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 			res.errVal = errorToLuaValue(s, err)
 			setErrPin(res.errVal)
 			res.status = closeStatusFromErr(err)
-			if le, ok := err.(*LuaError); ok && le.xpHandled {
+			var le *LuaError
+			if errors.As(err, &le) && le.xpHandled {
 				res.raised = false
 			} else {
 				res.raised = true
@@ -1041,18 +1088,25 @@ func (th *Thread) pushLuaFrame(s *State, cl *Closure, funcIdx, nargs, nresults i
 	}
 
 	frames := th.framesSlice(s.arena)
-	frames[th.nframe] = callFrame{
-		kind:        frameLua,
-		clRef:       cl.self,
-		base:        base,
-		funcIdx:     funcIdx,
-		pc:          0,
-		nresults:    nresults,
-		oldPC:       -1,
-		isFinalizer: th.nextFrameFinalizer,
-		dirty:       true,
+	nf := &frames[th.nframe]
+	if nf.dirty {
+		*nf = callFrame{}
 	}
-	th.nextFrameFinalizer = false
+	nf.kind = frameLua
+	nf.clRef = cl.self
+	nf.base = base
+	nf.funcIdx = funcIdx
+	nf.pc = 0
+	nf.nresults = nresults
+	nf.oldPC = -1
+	if th.nextFrameFinalizer {
+		nf.isFinalizer = true
+		nf.dirty = true
+		th.nextFrameFinalizer = false
+	}
+	if bp.isVararg || th.hookMask != 0 {
+		nf.dirty = true
+	}
 	th.nframe++
 	th.noteFrame(th.nframe)
 	th.noteStack(max(th.top, base+maxStack))
