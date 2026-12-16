@@ -710,4 +710,29 @@ func TestCLILua55ParityAuditRegressions(t *testing.T) {
 			t.Fatalf("expected [C]: in global 'error' and [C]: in ? in traceback:\n%s", stderrTB)
 		}
 	})
+
+	// 14. CLI pmain C-call depth matches lua.c (-e 196 ok / 197 fail; script load 195 ok / 196 fail).
+	t.Run("pmain_cstack_budget", func(t *testing.T) {
+		parens := func(n int) string { return "return " + strings.Repeat("(", n) + "1" + strings.Repeat(")", n) }
+		if _, stderr, err := run("", nil, "-E", "-e", parens(196)); err != nil {
+			t.Fatalf("-e 196 failed: err=%v stderr=%q", err, stderr)
+		}
+		if _, stderr, err := run("", nil, "-E", "-e", parens(197)); err == nil || !strings.Contains(stderr, "C stack overflow") {
+			t.Fatalf("-e 197 want C stack overflow, got err=%v stderr=%q", err, stderr)
+		}
+		out, stderr, err := run("", nil, "-E", "-e", `
+			local function p(n) return "return " .. string.rep("(", n) .. "1" .. string.rep(")", n) end
+			local f1, e1 = load(p(195))
+			local f2, e2 = load(p(196))
+			local ok, f3, e3 = pcall(load, p(194))
+			local ok2, f4, e4 = pcall(load, p(195))
+			print(f1 ~= nil, e1, f2 == nil, e2 and e2:match("[^\n]*"), ok and f3 ~= nil, ok2 and f4 == nil and e4 == "C stack overflow")
+		`)
+		if err != nil {
+			t.Fatalf("script load boundary failed: err=%v stderr=%q", err, stderr)
+		}
+		if strings.TrimSpace(out) != "true\tnil\ttrue\tC stack overflow\ttrue\ttrue" {
+			t.Fatalf("unexpected CLI load boundary output: %q", out)
+		}
+	})
 }

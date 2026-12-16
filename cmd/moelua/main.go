@@ -349,31 +349,48 @@ func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool
 	}
 	var args []vm.Value
 	if passArgs {
-		// Match lua.c:251-261 (pushargs): unprotected inside pmain (caught by lua_pcall in main).
-		argVal, gerr := c.s.GetGlobalMM("arg")
-		if gerr != nil {
-			return false, gerr
+		mark := c.s.PinTempMark()
+		var perr error
+		args, perr = c.pushArgs(fn)
+		if perr != nil {
+			// Keep fn/argVal rooted until CallProtected(pmainFn, ...) finishes __close unwind.
+			return false, perr
 		}
-		if !argVal.IsTable() {
-			return false, fmt.Errorf("'arg' is not a table")
-		}
-		n, lerr := c.s.TableLen(argVal)
-		if lerr != nil {
-			return false, lerr
-		}
-		if n > 1_000_000 {
-			return false, fmt.Errorf("too many arguments to script")
-		}
-		if n > 0 {
-			argTbl := c.s.AsTable(argVal)
-			args = make([]vm.Value, n)
-			for i := int64(1); i <= n; i++ {
-				args[i-1] = argTbl.RawGetInt(c.s, i)
-			}
-		}
+		// Match lua.c:259 (lua_remove): release fn/argVal temp roots before doCall.
+		c.s.UnpinTemp(mark)
 	}
 	_, ok := c.doCall(progName, fn, args...)
 	return ok, nil
+}
+
+func (c *cliState) pushArgs(fn vm.Value) ([]vm.Value, error) {
+	// Match lua.c:251-261 (pushargs): unprotected inside pmain (caught by lua_pcall in main).
+	c.s.PinTemp(fn)
+	u := c.s.Unprotected()
+	argVal, gerr := u.GetGlobalMM("arg")
+	if gerr != nil {
+		return nil, gerr
+	}
+	if !argVal.IsTable() {
+		return nil, fmt.Errorf("'arg' is not a table")
+	}
+	c.s.PinTemp(argVal)
+	n, lerr := u.TableLen(argVal)
+	if lerr != nil {
+		return nil, lerr
+	}
+	if n > 1_000_000 {
+		return nil, fmt.Errorf("too many arguments to script")
+	}
+	if n <= 0 {
+		return nil, nil
+	}
+	argTbl := c.s.AsTable(argVal)
+	args := make([]vm.Value, n)
+	for i := int64(1); i <= n; i++ {
+		args[i-1] = argTbl.RawGetInt(c.s, i)
+	}
+	return args, nil
 }
 
 func (c *cliState) doLibrary(progName, spec string) (bool, error) {
@@ -387,7 +404,8 @@ func (c *cliState) doLibrary(progName, spec string) (bool, error) {
 		globName = globName[:dash]
 	}
 	// Match lua.c:236-243 (dolibrary): lua_getglobal / lua_setglobal run unprotected inside pmain.
-	reqFn, gerr := c.s.GetGlobalMM("require")
+	u := c.s.Unprotected()
+	reqFn, gerr := u.GetGlobalMM("require")
 	if gerr != nil {
 		return false, gerr
 	}
@@ -403,7 +421,9 @@ func (c *cliState) doLibrary(progName, spec string) (bool, error) {
 	if len(res) > 0 {
 		val = res[0]
 	}
-	if serr := c.s.SetGlobalMM(globName, val); serr != nil {
+	if serr := u.SetGlobalMM(globName, val); serr != nil {
+		// setGlobalMM unpins val on return; keep it rooted until CallProtected(pmainFn) finishes __close.
+		c.s.PinTemp(val)
 		return false, serr
 	}
 	return true, nil
@@ -477,17 +497,23 @@ func getPrompt(s *vm.State, firstLine bool) (string, error) {
 		dflt = "> "
 	}
 	// Match lua.c:554-562 (get_prompt): unprotected lua_getglobal + luaL_tolstring inside pmain.
-	v, err := s.GetGlobalMM(name)
+	u := s.Unprotected()
+	v, err := u.GetGlobalMM(name)
 	if err != nil {
 		return "", err
 	}
 	if v.IsNil() {
 		return dflt, nil
 	}
-	p, serr := s.ToStringValue(v)
+	// Match lua.c:559 / lauxlib.c:913-918: keep v rooted across __tostring and on error unwind
+	// until CallProtected(pmainFn) finishes __close; release immediately on success.
+	mark := s.PinTempMark()
+	s.PinTemp(v)
+	p, serr := u.ToStringValue(v)
 	if serr != nil {
 		return "", serr
 	}
+	s.UnpinTemp(mark)
 	return p, nil
 }
 
@@ -587,23 +613,20 @@ repl:
 			continue
 		}
 		if len(res) > 0 {
-			if gerr := func() error {
-				mark := s.PinTempMark()
-				defer s.UnpinTemp(mark)
-				for _, v := range res {
-					s.PinTemp(v)
-				}
-				// Match lua.c:685: lua_getglobal(L, "print") runs unprotected outside lua_pcall.
-				printFn, gerr := s.GetGlobalMM("print")
-				if gerr != nil {
-					return gerr
-				}
-				if _, perr := s.Call(printFn, res...); perr != nil {
-					lMessage("", fmt.Sprintf("error calling 'print' (%s)", luaToStringErr(s, perr)))
-				}
-				return nil
-			}(); gerr != nil {
+			mark := s.PinTempMark()
+			for _, v := range res {
+				s.PinTemp(v)
+			}
+			// Match lua.c:685: lua_getglobal(L, "print") runs unprotected outside lua_pcall.
+			// On lookup error, keep res rooted until CallProtected(pmainFn) finishes __close.
+			printFn, gerr := s.Unprotected().GetGlobalMM("print")
+			if gerr != nil {
 				return gerr
+			}
+			// Match lua.c:686-688: release caller temp roots before calling print.
+			s.UnpinTemp(mark)
+			if _, perr := s.Call(printFn, res...); perr != nil {
+				lMessage("", fmt.Sprintf("error calling 'print' (%s)", luaToStringErr(s, perr)))
 			}
 		}
 	}
@@ -714,7 +737,9 @@ func main() {
 		s.Close()
 		os.Exit(1)
 	}
+	pmainMark := s.PinTempMark()
 	res, errVal, callOK, callErr := s.CallProtected(pmainFn, vm.NilValue(), vm.IntValue(int64(len(argv))), vm.LightUDTokenValue(argvToken))
+	s.UnpinTemp(pmainMark)
 	if callErr != nil {
 		lMessage(c.progName, reportError(s, callErr))
 		s.Close()
