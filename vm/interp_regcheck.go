@@ -58,9 +58,9 @@ func regcheckVerifyWindow(th *Thread, base int, winGen uint32, maxStack uint8, p
 // regcheckVerifyCleanFrame asserts the callFrame.dirty invariant: whenever fast OP_CALL reuses
 // a callFrame slot with !nf.dirty, every cold field MUST already be zero.
 func regcheckVerifyCleanFrame(nf *callFrame) {
-	if nf.kind != frameLua || nf.finish != finishNone || nf.hasVarargTab() || nf.nextraargs != 0 ||
+	if nf.kind != frameLua || nf.cStackSlots != 0 || nf.finishCStackSlots != 0 || nf.finish != finishNone || nf.hasVarargTab() || nf.nextraargs != 0 ||
 		nf.isTailCall || nf.isHook || nf.isFinalizer || nf.atCurrentPC || nf.extraArgs != 0 || nf.ntransfer != 0 {
-		panic(fmt.Sprintf("moelua: regcheck: fast OP_CALL reused dirty callFrame without dirty flag set (kind=%d finish=%d tail=%v hook=%v fin=%v ntransfer=%d)",
-			nf.kind, nf.finish, nf.isTailCall, nf.isHook, nf.isFinalizer, nf.ntransfer))
+		panic(fmt.Sprintf("moelua: regcheck: fast OP_CALL reused dirty callFrame without dirty flag set (kind=%d cstack=%d finishCStack=%d finish=%d tail=%v hook=%v fin=%v ntransfer=%d)",
+			nf.kind, nf.cStackSlots, nf.finishCStackSlots, nf.finish, nf.isTailCall, nf.isHook, nf.isFinalizer, nf.ntransfer))
 	}
 }

@@ -342,7 +342,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 			if cerr != nil {
 				return "", false, cerr
 			}
-			res, cerr := s.Call(repl, cargs...)
+			res, cerr := s.callUnprotected(repl, cargs...)
 			if cerr != nil {
 				return "", false, cerr
 			}

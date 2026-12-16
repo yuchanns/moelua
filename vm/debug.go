@@ -256,11 +256,10 @@ func (s *State) formatTraceback(th *Thread, msg string, hasMsg bool, level int, 
 	}
 	for i := th.nframe - 1; i >= 0; i-- {
 		cf := &frames[i]
+		if cf.topProtected {
+			continue
+		}
 		if cf.kind != frameLua {
-			if cf.topProtected {
-				entries = append(entries, "\n\t[C]: in ?")
-				continue
-			}
 			if name, namewhat := s.funcNameFromCall(th, i); namewhat != "" {
 				if namewhat == "metamethod" {
 					entries = append(entries, fmt.Sprintf("\n\t[C]: in metamethod '%s'", name))
@@ -594,31 +593,24 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			if target < 0 {
 				return []Value{NilValue()}, nil
 			}
-			frames := th.framesSlice(s.arena)
-			seen := 0
-			for i := th.nframe - 1; i >= 0; i-- {
-				if seen == target {
-					cf = &frames[i]
-					cfIdx = i
-					if cf.kind == frameLua {
-						if cl := s.frameClosure(cf); cl != nil {
-							fn = ClosureValue(cl)
-						}
-					}
-					break
-				}
-				seen++
-			}
-			if cf == nil {
+			cfIdx = s.visibleFrameAt(th, target)
+			if cfIdx < 0 {
 				return []Value{NilValue()}, nil
+			}
+			frames := th.framesSlice(s.arena)
+			cf = &frames[cfIdx]
+			if cf.kind == frameLua {
+				if cl := s.frameClosure(cf); cl != nil {
+					fn = ClosureValue(cl)
+				}
 			}
 			if cf.kind != frameLua {
 				cfunc := cf.nativeFn
 				cname, namewhat := "", ""
-				if !cf.topProtected && cfIdx > 0 && frames[cfIdx-1].kind == frameLua {
+				if cfIdx > 0 && frames[cfIdx-1].kind == frameLua {
 					cname, namewhat = s.funcNameFromCall(th, cfIdx)
 				}
-				if namewhat == "" && cname == "" && !cf.topProtected {
+				if namewhat == "" && cname == "" {
 					if cf.kind == framePCall {
 						cname = "pcall"
 						namewhat = "global"
@@ -1117,23 +1109,34 @@ func frameLocalLimit(s *State, th *Thread, cfIdx int) int {
 	return limit
 }
 
-func resolveFrameIndex(s *State, th *Thread, lv int, self *NativeFunc) int {
-	target := lv
-	if (th == s.cur() && !s.topFrameIsNative(th, self)) ||
-		(th != s.cur() && th.status == ThreadSuspended && !th.hookYielded) {
-		target--
-	}
+// visibleFrameAt walks active frames from top to bottom, skipping internal
+// topProtected boundaries, and returns the frame index at 0-based visible depth target
+// (or -1 if out of range).
+func (s *State) visibleFrameAt(th *Thread, target int) int {
 	if target < 0 {
 		return -1
 	}
+	frames := th.framesSlice(s.arena)
 	seen := 0
 	for i := th.nframe - 1; i >= 0; i-- {
+		if frames[i].topProtected {
+			continue
+		}
 		if seen == target {
 			return i
 		}
 		seen++
 	}
 	return -1
+}
+
+func resolveFrameIndex(s *State, th *Thread, lv int, self *NativeFunc) int {
+	target := lv
+	if (th == s.cur() && !s.topFrameIsNative(th, self)) ||
+		(th != s.cur() && th.status == ThreadSuspended && !th.hookYielded) {
+		target--
+	}
+	return s.visibleFrameAt(th, target)
 }
 
 func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {

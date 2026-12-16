@@ -44,14 +44,25 @@ type funcState struct {
 }
 
 func (ls *lexState) enterLevel() {
-	ls.nCcalls++
-	if ls.nCcalls >= ls.maxRecursion {
-		ls.lexError("C stack overflow", 0)
+	*ls.cstack++
+	if *ls.cstack >= ls.maxRecursion {
+		ls.handleCStackOverflow()
 	}
 }
 
+//go:noinline
+func (ls *lexState) handleCStackOverflow() {
+	if ls.recursion != nil {
+		if err := ls.recursion.CheckRecursionOverflow(); err != nil {
+			panic(compilePanic{err: err})
+		}
+		return
+	}
+	panic(compilePanic{err: ErrCStackOverflow})
+}
+
 func (ls *lexState) leaveLevel() {
-	ls.nCcalls--
+	*ls.cstack--
 }
 
 func (ls *lexState) errorExpected(tok int) {

@@ -46,7 +46,7 @@ func (s *State) initStringArithMetamethods(mt *Table) {
 				// Per Lua 5.5 lstrlib.c:trymt — if the 2nd operand is NOT a string and has the metamethod, call it!
 				if !args[1].IsString() {
 					if other := st.getTMByObj(args[1], tm); !other.IsNil() {
-						return st.Call(other, args[0], args[1])
+						return st.callUnprotected(other, args[0], args[1])
 					}
 				}
 				return nil, fmt.Errorf("attempt to %s a '%s' with a '%s'", op, args[0].TypeName(), args[1].TypeName())
@@ -129,7 +129,7 @@ func (s *State) callToStringMM(v Value) (Value, error) {
 	if tm.IsNil() {
 		return NilValue(), nil
 	}
-	res, err := s.Call(tm, v)
+	res, err := s.callUnprotected(tm, v)
 	if err != nil {
 		return NilValue(), err
 	}
@@ -175,8 +175,8 @@ func (s *State) errorWhere(level int) string {
 	if cur.nframe > 0 && frames[cur.nframe-1].kind == frameNative {
 		target = level
 	}
-	idx := cur.nframe - 1 - target
-	if idx < 0 || idx >= cur.nframe {
+	idx := s.visibleFrameAt(cur, target)
+	if idx < 0 {
 		return ""
 	}
 	cf := &frames[idx]
@@ -503,7 +503,7 @@ func nativePairs(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #1 to 'pairs'")
 	}
 	if tm := s.getTMByObj(args[0], TMPairs); !tm.IsNil() {
-		res, err := s.Call(tm, args[0])
+		res, err := s.callUnprotected(tm, args[0])
 		if err != nil {
 			return nil, err
 		}
@@ -1053,7 +1053,7 @@ func (s *State) tableLen(v Value) (int64, error) {
 			return t.Len(s), nil
 		}
 		if tm := s.getTM(t.Metatable(s), TMLen); !tm.IsNil() {
-			res, err := s.Call(tm, v, v)
+			res, err := s.callUnprotected(tm, v, v)
 			if err != nil {
 				return 0, err
 			}
@@ -1068,7 +1068,7 @@ func (s *State) tableLen(v Value) (int64, error) {
 		return t.Len(s), nil
 	}
 	if tm := s.getTMByObj(v, TMLen); !tm.IsNil() {
-		res, err := s.Call(tm, v, v)
+		res, err := s.callUnprotected(tm, v, v)
 		if err != nil {
 			return 0, err
 		}
@@ -1122,7 +1122,7 @@ func (s *State) tableSetInt(v Value, idx int64, val Value) error {
 			}
 		}
 		if tm.IsFunction() {
-			_, err := s.Call(tm, cur, key, val)
+			_, err := s.callUnprotected(tm, cur, key, val)
 			return err
 		}
 		cur = tm
@@ -1709,7 +1709,11 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 		if baseTop+sortTmpSlots <= len(st) {
 			fillNil(st[baseTop : baseTop+sortTmpSlots])
 		}
-		th.top = savedTop
+		if topIdx, ok := th.topTBCIndex(s.arena); ok && topIdx+1 > savedTop {
+			th.top = topIdx + 1
+		} else {
+			th.top = savedTop
+		}
 	}()
 	tbl := args[0]
 	getIdx := func(idx int) (Value, error) {
@@ -1723,7 +1727,7 @@ func nativeTableSort(s *State, args []Value) ([]Value, error) {
 	comp := func(a, b Value) (bool, error) {
 		th.top = baseTop + sortTmpSlots
 		if hasComp {
-			res, err := s.call2OnThread(th, args[1], a, b)
+			res, err := s.call2Unprotected(th, args[1], a, b)
 			if err != nil {
 				return false, err
 			}

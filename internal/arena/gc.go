@@ -178,19 +178,21 @@ type Callbacks struct {
 // Collector implements PUC-Rio Lua 5.5.1's per-State incremental tri-color mark-sweep
 // and generational minor/major garbage collector directly over a noscan Arena.
 type Collector struct {
-	arena  *Arena
-	ledger *Ledger
-	cb     Callbacks
+	arena           *Arena
+	ledger          *Ledger
+	finDepthCounter *int // optional live recursion counter checked before running finalizers
+	cb              Callbacks
 
-	state        GCState
-	mode         GCMode
-	currentWhite uint8
-	running      bool
-	inGC         bool
-	inFinalizer  bool
-	emergency    bool
-	closing      bool
-	freedAll     bool
+	state         GCState
+	mode          GCMode
+	currentWhite  uint8
+	running       bool
+	inGC          bool
+	inFinalizer   bool
+	emergency     bool
+	closing       bool
+	freedAll      bool
+	finDepthLimit uint16
 
 	// Intrusive GC object lists linked via GCHeader.Next (zero Go pointers).
 	allgc   ObjRef
@@ -1127,13 +1129,29 @@ func (c *Collector) markOld(from, to ObjRef) {
 	}
 }
 
+// SetFinalizerDepthLimit configures an optional live recursion-depth counter checked
+// before invoking __gc finalizers during normal/incremental GC cycles (matching
+// lgc.c:1296,1670). Finalizers are deferred when *counter >= limit (not checked in FreeAll).
+func (c *Collector) SetFinalizerDepthLimit(counter *int, limit int) {
+	c.finDepthCounter = counter
+	if limit > 0 {
+		c.finDepthLimit = uint16(limit)
+	} else {
+		c.finDepthLimit = 0
+	}
+}
+
+func (c *Collector) canRunFinalizer() bool {
+	return c.finDepthCounter == nil || *c.finDepthCounter < int(c.finDepthLimit)
+}
+
 func (c *Collector) finishGenCycle() {
 	c.correctGrayLists()
 	if !c.emergency && c.cb.CheckSizes != nil {
 		c.cb.CheckSizes(c)
 	}
 	c.state = GCSPropagate
-	if c.tobefnz != NullRef && !c.emergency {
+	if c.tobefnz != NullRef && !c.emergency && c.canRunFinalizer() {
 		c.callAllPendingFinalizers()
 	}
 }
@@ -1292,7 +1310,7 @@ func (c *Collector) singleStep(fast bool) int64 {
 		c.state = GCSCallFin
 		res = gcSweepMax
 	case GCSCallFin:
-		if c.tobefnz != NullRef && !c.emergency {
+		if c.tobefnz != NullRef && !c.emergency && c.canRunFinalizer() {
 			c.runOneFinalizer()
 			res = cwuFin
 		} else {

@@ -162,19 +162,15 @@ func (s *State) fireHookAt(th *Thread, event HookEvent, line, top int) error {
 		if !ok || hfn == nil {
 			return nil
 		}
-		if s.nCcalls >= maxCCalls {
-			return &LuaError{Val: StringValue(s.intern.fixedErrorString("C stack overflow"))}
-		}
 		savedTop := th.top
 		savedNFrame := th.nframe
-		// Per PUC-Rio ldo.c:454-455 (luaD_hook): protect the active Lua frame's
-		// register window while the hook runs, restoring savedTop on return/yield.
+		// Per PUC-Rio ldo.c:441-470 (luaD_hook): C/host hooks run directly without
+		// incrementing nCcalls (unlike ldblib.c:337 hookf which invokes a Lua hook
+		// via lua_call), while protecting the active Lua frame's register window.
 		th.inHook = true
 		th.top = top
-		s.nCcalls++
 		err := hfn(s, th, event, line)
 		th.top = savedTop
-		s.nCcalls--
 		if err == nil && th.nframe <= savedNFrame && !s.closeSelfPending {
 			th.inHook = false
 			return nil
@@ -207,6 +203,14 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err e
 	th.nny++
 	defer func() { th.nny-- }()
 	if hookFn.IsClosure() {
+		savedNCcalls := s.nCcalls
+		s.nCcalls++
+		defer func() { s.nCcalls = savedNCcalls }()
+		if s.nCcalls >= maxCCalls {
+			if cerr := s.checkCStack(); cerr != nil {
+				return cerr
+			}
+		}
 		cl := s.asClosure(hookFn)
 		bp := s.boundProtoOf(cl)
 		savedTop := th.top
@@ -230,7 +234,9 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err e
 			th.top = savedTop
 			return err
 		}
-		th.framesSlice(s.arena)[th.nframe-1].isHook = true
+		hf := &th.framesSlice(s.arena)[th.nframe-1]
+		hf.isHook = true
+		hf.dirty = true
 		if s.needsHookedRun(th) {
 			err = s.runHooked(th, entryDepth)
 		} else {
@@ -248,28 +254,28 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err e
 				return errCoroCloseSelf
 			}
 			var xpHandled bool
-			if le, ok := err.(*LuaError); ok && le.xpHandled {
+			var le *LuaError
+			if errors.As(err, &le) && le.xpHandled {
 				xpHandled = true
 			}
 			ev := s.runtimeErrorToValue(th, err)
-			th.nframe = entryDepth
-			closeRes := th.closeAllSync(s, funcIdx, closeStatusFromErr(err), ev)
-			if closeRes.raised {
-				xpHandled = false
-			}
-			th.nframe = entryDepth
-			th.top = savedTop
-			if s.closeSelfPending {
-				return errCoroCloseSelf
-			}
-			if entryDepth == 0 && !th.inErrHandler {
-				th.shrinkStack(s)
+			status := closeStatusFromErr(err)
+			s.unwindFramesTo(th, entryDepth)
+			// Match ldo.c:441-470 (luaD_hook -> luaD_callnoyield): close open upvalues of
+			// popped hook frames before lowering th.top, while deferring <close> metamethods
+			// to the enclosing protected boundary so __close runs after L->nCcalls is restored.
+			th.closeUpvals(s, funcIdx)
+			if !th.hasTBCAtOrAbove(s.arena, funcIdx) {
+				th.top = savedTop
+				if entryDepth == 0 && !th.inErrHandler {
+					th.shrinkStack(s)
+				}
 			}
 			return &LuaError{
-				Val:       closeRes.errVal,
+				Val:       ev,
 				xpHandled: xpHandled,
-				isMemErr:  closeRes.status == closeErrMem,
-				isErrErr:  closeRes.status == closeErrErr,
+				isMemErr:  status == closeErrMem,
+				isErrErr:  status == closeErrErr,
 			}
 		}
 		th.top = savedTop
@@ -279,7 +285,7 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err e
 	if err != nil {
 		return err
 	}
-	_, err = s.callOnThread(th, hookFn, []Value{StringValue(str5), lineVal})
+	_, err = s.callOnThreadMode(th, hookFn, []Value{StringValue(str5), lineVal}, false)
 	return err
 }
 

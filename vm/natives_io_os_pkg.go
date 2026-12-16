@@ -290,13 +290,18 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 	if r.eof {
 		return 0, io.EOF
 	}
-	res, err := r.s.Call(r.fn)
+	res, err := r.s.callUnprotected(r.fn)
 	if err != nil {
 		r.eof = true
-		if errors.Is(err, errCoroCloseSelf) {
-			return 0, err
+		var le *LuaError
+		if errors.As(err, &le) && le.xpHandled {
+			ev := r.s.normalizeErrVal(le.Val)
+			return 0, loadReaderLuaErr{val: ev, msg: r.s.FormatValue(ev)}
 		}
-		ev := errorToLuaValue(r.s, err)
+		ev, uerr := r.s.applyActiveErrHandler(err)
+		if uerr != nil {
+			return 0, uerr
+		}
 		return 0, loadReaderLuaErr{val: ev, msg: r.s.FormatValue(ev)}
 	}
 	if len(res) == 0 || res[0].IsNil() {
@@ -305,7 +310,11 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 	}
 	if !res[0].IsString() && !res[0].IsNumber() {
 		r.eof = true
-		return 0, fmt.Errorf("reader function must return a string")
+		ev, uerr := r.s.applyActiveErrHandler(fmt.Errorf("reader function must return a string"))
+		if uerr != nil {
+			return 0, uerr
+		}
+		return 0, loadReaderLuaErr{val: ev, msg: r.s.FormatValue(ev)}
 	}
 	piece := r.s.FormatValue(res[0])
 	if piece == "" {
@@ -336,7 +345,85 @@ func (s *State) setChunkEnv(cl *Closure, env Value) {
 	s.setClosedUpvalVal(s.closureUpval(cl, 0), env)
 }
 
-func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (Value, error) {
+func (s *State) beginCompileScope() (int, int, *Thread) {
+	savedNCcalls := s.nCcalls
+	th := s.cur()
+	var closeLevel int
+	if th != nil {
+		closeLevel = s.luaFrameTop(th)
+		th.nny++
+	}
+	return savedNCcalls, closeLevel, th
+}
+
+func (s *State) endCompileScope(th *Thread, savedNCcalls, closeLevel int, err error, materialize bool) error {
+	s.nCcalls = savedNCcalls
+	if th != nil {
+		if err != nil && !errors.Is(err, errCoroCloseSelf) {
+			if th.hasTBCAtOrAbove(s.arena, closeLevel) {
+				// Match ldo.c:1094 inside luaD_protectedparser (ldo.c:1183):
+				// close <close> variables and upvalues opened by a failing reader AFTER restoring L->nCcalls.
+				var (
+					lre    loadReaderLuaErr
+					le     *LuaError
+					errVal Value
+					isLRE  bool
+				)
+				errStatus := closeStatusFromErr(err)
+				if errors.As(err, &lre) {
+					errVal = lre.val
+					isLRE = true
+				} else if errors.As(err, &le) {
+					errVal = le.Val
+				} else {
+					errVal = s.runtimeErrorToValue(th, err)
+				}
+				closeRes := th.closeAllSync(s, closeLevel, errStatus, errVal)
+				if s.closeSelfPending {
+					err = errCoroCloseSelf
+				} else if closeRes.raised || closeRes.errVal != errVal || closeRes.status != errStatus {
+					if isLRE {
+						err = loadReaderLuaErr{val: closeRes.errVal, msg: s.FormatValue(closeRes.errVal)}
+					} else {
+						err = &LuaError{
+							Val:       closeRes.errVal,
+							xpHandled: true,
+							isMemErr:  closeRes.status == closeErrMem,
+							isErrErr:  closeRes.status == closeErrErr,
+						}
+					}
+				}
+			} else if th.openUpval != arena.NullRef {
+				th.closeUpvals(s, closeLevel)
+			}
+		}
+		th.nny--
+	}
+	if err != nil && (materialize || savedNCcalls == 0) {
+		return s.materializeLuaError(err)
+	}
+	return err
+}
+
+func (s *State) compileText(name, src string, r io.Reader, hasSkipOpt, skipHeader bool, checkMem func(int64) error) (*bytecode.Proto, error) {
+	cfg := compiler.Config{
+		CompatGlobal:     true,
+		SkipFileHeader:   skipHeader,
+		HasSkipHeaderOpt: hasSkipOpt,
+		CheckMem:         checkMem,
+		Recursion:        (*stateRecursion)(s),
+	}
+	if r != nil {
+		return cfg.CompileReader(name, r)
+	}
+	return cfg.Compile(name, src)
+}
+
+func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (res Value, err error) {
+	savedNCcalls, savedTop, th := s.beginCompileScope()
+	defer func() {
+		err = s.endCompileScope(th, savedNCcalls, savedTop, err, false)
+	}()
 	isBin := len(src) > 0 && src[0] == 0x1b
 	if isBin {
 		allowBin := strings.IndexByte(mode, 'b') >= 0
@@ -360,21 +447,18 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 	if !allowText {
 		return NilValue(), fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode)
 	}
-	if s.compilerFn == nil {
+	if s.customCompiler && s.compilerFn == nil {
 		return NilValue(), fmt.Errorf("text compiler not configured")
 	}
 	var p *bytecode.Proto
-	var err error
-	if s.compilerReaderFn != nil {
-		// Default compiler: preserve string fast path while honoring memLimit
-		// and exact Lua 5.5 file-header stripping policy (load(str) does NOT strip BOM/#!).
-		opts := []compiler.Option{compiler.SkipFileHeader(stripFileHeader)}
+	if !s.customCompiler {
+		// Default compiler: preserve string fast path while honoring memLimit,
+		// shared nCcalls recursion budget, and exact Lua 5.5 file-header policy.
+		var checkMem func(int64) error
 		if s.memLimit > 0 {
-			opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
-				return s.checkMem(n)
-			}))
+			checkMem = s.checkMem
 		}
-		p, err = compiler.Compile(chunkName, src, opts...)
+		p, err = s.compileText(chunkName, src, nil, true, stripFileHeader, checkMem)
 	} else {
 		p, err = s.compilerFn(chunkName, src)
 	}
@@ -414,7 +498,11 @@ func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, h
 	return s.loadChunkString(string(data), chunkName, mode, env, hasEnv, false)
 }
 
-func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (Value, error) {
+func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, hasEnv, stripFileHeader bool) (res Value, err error) {
+	savedNCcalls, savedTop, th := s.beginCompileScope()
+	defer func() {
+		err = s.endCompileScope(th, savedNCcalls, savedTop, err, false)
+	}()
 	br, ok := r.(*bufio.Reader)
 	if !ok {
 		br = bufio.NewReaderSize(r, 4096)
@@ -519,16 +607,12 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	if !allowText {
 		return NilValue(), fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode)
 	}
-	if s.compilerFn == nil {
+	if s.customCompiler && s.compilerFn == nil {
 		return NilValue(), fmt.Errorf("text compiler not configured")
 	}
 	var p *bytecode.Proto
-	if s.compilerReaderFn != nil {
-		opts := []compiler.Option{compiler.SkipFileHeader(false)}
-		if checkMem != nil {
-			opts = append(opts, compiler.WithMemoryCheck(checkMem))
-		}
-		p, err = s.compilerReaderFn(chunkName, br, opts...)
+	if !s.customCompiler {
+		p, err = s.compileText(chunkName, "", br, true, false, checkMem)
 		if err != nil {
 			return NilValue(), err
 		}
@@ -652,67 +736,70 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 }
 
 // CompileString compiles Lua 5.5.1 source text into a verified *bytecode.Proto while
-// honoring the State's memory limit.
-func (s *State) CompileString(name, src string) (*bytecode.Proto, error) {
-	var compileTempBytes int64
-	defer func() {
-		s.subTempMem(compileTempBytes)
-	}()
-	var opts []compiler.Option
-	if s.memLimit > 0 {
-		opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
-			if n <= compileTempBytes {
-				return nil
-			}
-			delta := n - compileTempBytes
-			if merr := s.addTempMem(delta); merr != nil {
-				return merr
-			}
-			compileTempBytes = n
-			return nil
-		}))
+// honoring the State's memory limit and shared nCcalls recursion budget.
+func (s *State) CompileString(name, src string) (proto *bytecode.Proto, err error) {
+	if s.memLimit == 0 {
+		savedNCcalls, savedTop, th := s.beginCompileScope()
+		defer func() {
+			err = s.endCompileScope(th, savedNCcalls, savedTop, err, true)
+		}()
+		return s.compileText(name, src, nil, false, false, nil)
 	}
-	return compiler.Compile(name, src, opts...)
+	return s.compileTextLimited(name, src, nil)
 }
 
 // CompileReader streams Lua 5.5.1 source text from r into a verified *bytecode.Proto while
-// honoring the State's memory limit.
-func (s *State) CompileReader(name string, r io.Reader) (*bytecode.Proto, error) {
+// honoring the State's memory limit and shared nCcalls recursion budget.
+func (s *State) CompileReader(name string, r io.Reader) (proto *bytecode.Proto, err error) {
 	if r == nil {
 		return nil, fmt.Errorf("cannot read %s: nil reader", name)
 	}
+	if s.memLimit == 0 {
+		savedNCcalls, savedTop, th := s.beginCompileScope()
+		defer func() {
+			err = s.endCompileScope(th, savedNCcalls, savedTop, err, true)
+		}()
+		return s.compileText(name, "", r, false, false, nil)
+	}
+	return s.compileTextLimited(name, "", r)
+}
+
+func (s *State) compileTextLimited(name, src string, r io.Reader) (proto *bytecode.Proto, err error) {
+	savedNCcalls, savedTop, th := s.beginCompileScope()
 	var compileTempBytes int64
 	defer func() {
-		s.subTempMem(compileTempBytes)
+		if compileTempBytes > 0 {
+			s.subTempMem(compileTempBytes)
+		}
+		err = s.endCompileScope(th, savedNCcalls, savedTop, err, true)
 	}()
-	var opts []compiler.Option
-	if s.memLimit > 0 {
-		opts = append(opts, compiler.WithMemoryCheck(func(n int64) error {
-			if n <= compileTempBytes {
-				return nil
-			}
-			delta := n - compileTempBytes
-			if merr := s.addTempMem(delta); merr != nil {
-				return merr
-			}
-			compileTempBytes = n
+	checkMem := func(n int64) error {
+		if n <= compileTempBytes {
 			return nil
-		}))
+		}
+		delta := n - compileTempBytes
+		if merr := s.addTempMem(delta); merr != nil {
+			return merr
+		}
+		compileTempBytes = n
+		return nil
 	}
-	return compiler.CompileReader(name, r, opts...)
+	return s.compileText(name, src, r, false, false, checkMem)
 }
 
 // LoadChunk loads a text or binary Lua 5.5.1 chunk from raw bytes, stripping UTF-8 BOM
 // and an initial '#' comment line per Lua 5.5 lauxlib.c:luaL_loadfilex.
 func (s *State) LoadChunk(data []byte, chunkName string) (Value, error) {
 	data = stripBOMAndShebang(data)
-	return s.loadChunkBytes(data, chunkName, "bt", NilValue(), false)
+	v, err := s.loadChunkBytes(data, chunkName, "bt", NilValue(), false)
+	return v, s.materializeLuaError(err)
 }
 
 // LoadTextChunk loads a text-only Lua 5.5.1 chunk from raw bytes without stripping BOM or '#'
 // (matching PUC-Rio luaL_loadbufferx(..., "t") used by lua.c -e, LUA_INIT, and REPL).
 func (s *State) LoadTextChunk(data []byte, chunkName string) (Value, error) {
-	return s.loadChunkBytes(data, chunkName, "t", NilValue(), false)
+	v, err := s.loadChunkBytes(data, chunkName, "t", NilValue(), false)
+	return v, s.materializeLuaError(err)
 }
 
 // LoadChunkReader streams a text or binary Lua 5.5.1 chunk from r without materializing
@@ -721,7 +808,8 @@ func (s *State) LoadChunkReader(r io.Reader, chunkName string) (Value, error) {
 	if r == nil {
 		return NilValue(), fmt.Errorf("cannot read %s: nil reader", chunkName)
 	}
-	return s.loadChunkReader(r, chunkName, "bt", NilValue(), false, true)
+	v, err := s.loadChunkReader(r, chunkName, "bt", NilValue(), false, true)
+	return v, s.materializeLuaError(err)
 }
 
 func stripBOMAndShebang(data []byte) []byte {
@@ -818,7 +906,7 @@ func nativeDoFile(s *State, args []Value) ([]Value, error) {
 	if res[0].IsNil() {
 		return nil, &LuaError{Val: res[1]}
 	}
-	return s.Call(res[0])
+	return s.callUnprotected(res[0])
 }
 
 // --- io library ---
@@ -3313,7 +3401,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 			}
 			return nil, errors.New(errs.String())
 		}
-		res, err := s.Call(searcher, StringValue(key))
+		res, err := s.callUnprotected(searcher, StringValue(key))
 		if err != nil {
 			return nil, err
 		}
@@ -3344,7 +3432,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 	stSlice = th.stackSlice(s.arena)
 	stSlice[baseTop+1] = loader
 	stSlice[baseTop+2] = extra
-	res, err := s.Call(loader, StringValue(key), extra)
+	res, err := s.callUnprotected(loader, StringValue(key), extra)
 	if err != nil {
 		return nil, err
 	}
@@ -3772,7 +3860,12 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 			if isMemError(err) {
 				return false, err
 			}
-			msg, jerr := s.joinStrings("error loading module '", name, "' from file '", cand, "':\n\t", err.Error())
+			errMsg := err.Error()
+			var le *LuaError
+			if errors.As(err, &le) {
+				errMsg = s.FormatValue(le.Val)
+			}
+			msg, jerr := s.joinStrings("error loading module '", name, "' from file '", cand, "':\n\t", errMsg)
 			if jerr != nil {
 				return false, jerr
 			}

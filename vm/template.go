@@ -424,8 +424,6 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		out:                   os.Stdout,
 		errOut:                os.Stderr,
 		startTime:             time.Now(),
-		compilerFn:            defaultCompileFunc,
-		compilerReaderFn:      defaultCompileReaderFunc,
 		builtinNext:           natives.descriptor(tmpl.builtinNext),
 		builtinIPairsIter:     natives.descriptor(tmpl.builtinIPairsIter),
 		builtinDebugGetInfo:   natives.descriptor(tmpl.builtinDebugGetInfo),

@@ -444,7 +444,7 @@ func TestPhase4LoadChunkICMemoryPreflightAccountsArenaRounding(t *testing.T) {
 	}
 	sb.WriteString("return n\n")
 
-	p, err := s.compilerFn("=ic_preflight", sb.String())
+	p, err := s.CompileString("=ic_preflight", sb.String())
 	if err != nil {
 		t.Fatal(err)
 	}
