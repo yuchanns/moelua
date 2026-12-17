@@ -247,6 +247,30 @@ type loadReaderLuaErr struct {
 
 func (e loadReaderLuaErr) Error() string { return e.msg }
 
+type syntaxErr struct {
+	err error
+}
+
+func (e syntaxErr) Error() string { return e.err.Error() }
+
+func (e syntaxErr) Unwrap() error { return e.err }
+
+// WrapSyntaxError classifies a binary chunk or load-mode error as ErrorSyntax (LUA_ERRSYNTAX)
+// without overriding an already-classified Lua error (such as ErrorMemory or ErrorFile).
+func WrapSyntaxError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := ErrorKindOf(err); ok {
+		return err
+	}
+	var lre loadReaderLuaErr
+	if errors.As(err, &lre) || errors.Is(err, errCoroCloseSelf) {
+		return err
+	}
+	return syntaxErr{err: err}
+}
+
 type loadFileReadErr struct {
 	err error
 }
@@ -255,16 +279,60 @@ func (e loadFileReadErr) Error() string { return e.err.Error() }
 
 func (e loadFileReadErr) Unwrap() error { return e.err }
 
-type fileErrReader struct {
-	r io.Reader
+// WrapFileError classifies a file open or read error as ErrorFile (LUA_ERRFILE).
+func WrapFileError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var fre loadFileReadErr
+	if errors.As(err, &fre) {
+		return err
+	}
+	return loadFileReadErr{err: err}
 }
 
-func (f fileErrReader) Read(p []byte) (int, error) {
-	n, err := f.r.Read(p)
+func bufferedReader(r io.Reader) *bufio.Reader {
+	if br, ok := r.(*bufio.Reader); ok {
+		return br
+	}
+	return bufio.NewReader(r)
+}
+
+// fileErrByteReader wraps a caller-owned *bufio.Reader without adding a second
+// buffer, preserving both ReadByte (used by bytecode.UndumpReaderWithLimit) and
+// unread trailing bytes while classifying non-EOF read errors as ErrorFile.
+type fileErrByteReader struct {
+	br *bufio.Reader
+}
+
+func (f fileErrByteReader) Read(p []byte) (int, error) {
+	n, err := f.br.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return n, loadFileReadErr{err: err}
+		return n, WrapFileError(err)
 	}
 	return n, err
+}
+
+func (f fileErrByteReader) ReadByte() (byte, error) {
+	b, err := f.br.ReadByte()
+	if err != nil && !errors.Is(err, io.EOF) {
+		return b, WrapFileError(err)
+	}
+	return b, err
+}
+
+// UndumpReader streams and verifies a Lua 5.5.1 binary chunk from r, classifying non-EOF
+// underlying read errors as ErrorFile and malformed/truncated bytecode as ErrorSyntax while
+// preserving caller-owned *bufio.Reader buffering.
+func UndumpReader(r io.Reader) (*bytecode.Proto, error) {
+	if r == nil {
+		return nil, WrapFileError(fmt.Errorf("undump: nil reader"))
+	}
+	p, err := bytecode.UndumpReader(fileErrByteReader{br: bufferedReader(r)})
+	if err != nil {
+		return nil, WrapSyntaxError(err)
+	}
+	return p, nil
 }
 
 // luaFuncReader adapts a Lua reader function passed to load(reader, ...) into a lazy,
@@ -331,10 +399,19 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 }
 
 func (s *State) undumpBytes(data []byte) (*bytecode.Proto, error) {
+	var (
+		p   *bytecode.Proto
+		err error
+	)
 	if s.memLimit > 0 {
-		return bytecode.UndumpWithLimit(data, s.checkMem)
+		p, err = bytecode.UndumpWithLimit(data, s.checkMem)
+	} else {
+		p, err = bytecode.Undump(data)
 	}
-	return bytecode.Undump(data)
+	if err != nil {
+		return nil, WrapSyntaxError(err)
+	}
+	return p, nil
 }
 
 // setChunkEnv updates a freshly loaded chunk's first upvalue (_ENV) in-place
@@ -390,7 +467,9 @@ func (s *State) endCompileScope(cs compileScope, err error, materialize bool) er
 				} else if errors.As(err, &le) {
 					errVal = le.Val
 				} else {
-					errVal = s.runtimeErrorToValue(th, err)
+					conv := s.convertRuntimeError(th, err, true)
+					errVal = conv.val
+					errStatus = conv.status
 				}
 				closeRes := th.closeAllSync(s, cs.closeLevel, errStatus, errVal)
 				if s.closeSelfPending {
@@ -402,8 +481,7 @@ func (s *State) endCompileScope(cs compileScope, err error, materialize bool) er
 						err = &LuaError{
 							Val:       closeRes.errVal,
 							xpHandled: true,
-							isMemErr:  closeRes.status == closeErrMem,
-							isErrErr:  closeRes.status == closeErrErr,
+							kind:      errorKindFromCloseStatus(closeRes.status),
 						}
 					}
 				}
@@ -449,7 +527,7 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 	if isBin {
 		allowBin := strings.IndexByte(mode, 'b') >= 0
 		if !allowBin {
-			return NilValue(), fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode)
+			return NilValue(), WrapSyntaxError(fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode))
 		}
 		p, err := s.undumpBytes(unsafe.Slice(unsafe.StringData(src), len(src)))
 		if err != nil {
@@ -466,7 +544,7 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 	}
 	allowText := strings.IndexByte(mode, 't') >= 0
 	if !allowText {
-		return NilValue(), fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode)
+		return NilValue(), WrapSyntaxError(fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode))
 	}
 	if s.customCompiler && s.compilerFn == nil {
 		return NilValue(), fmt.Errorf("text compiler not configured")
@@ -501,7 +579,7 @@ func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, h
 	if isBin {
 		allowBin := strings.IndexByte(mode, 'b') >= 0
 		if !allowBin {
-			return NilValue(), fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode)
+			return NilValue(), WrapSyntaxError(fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode))
 		}
 		p, err := s.undumpBytes(data)
 		if err != nil {
@@ -524,11 +602,10 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	defer func() {
 		err = s.endCompileScope(cs, err, false)
 	}()
-	br, ok := r.(*bufio.Reader)
-	if !ok {
-		br = bufio.NewReaderSize(r, 4096)
-	}
+	br := bufferedReader(r)
+	var streamReader io.Reader = br
 	if stripFileHeader {
+		streamReader = fileErrByteReader{br: br}
 		// Strip optional UTF-8 BOM (only peek 3 bytes if byte 0 == 0xEF).
 		b0, err := br.Peek(1)
 		if err != nil && !errors.Is(err, io.EOF) {
@@ -607,11 +684,11 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	if isBin {
 		allowBin := strings.IndexByte(mode, 'b') >= 0
 		if !allowBin {
-			return NilValue(), fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode)
+			return NilValue(), WrapSyntaxError(fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode))
 		}
-		p, uerr := bytecode.UndumpReaderWithLimit(br, checkMem)
+		p, uerr := bytecode.UndumpReaderWithLimit(streamReader, checkMem)
 		if uerr != nil {
-			return NilValue(), uerr
+			return NilValue(), WrapSyntaxError(uerr)
 		}
 		s.subTempMem(streamTempBytes)
 		streamTempBytes = 0
@@ -626,20 +703,20 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	}
 	allowText := strings.IndexByte(mode, 't') >= 0
 	if !allowText {
-		return NilValue(), fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode)
+		return NilValue(), WrapSyntaxError(fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode))
 	}
 	if s.customCompiler && s.compilerFn == nil {
 		return NilValue(), fmt.Errorf("text compiler not configured")
 	}
 	var p *bytecode.Proto
 	if !s.customCompiler {
-		p, err = s.compileText(chunkName, "", br, true, false, checkMem)
+		p, err = s.compileText(chunkName, "", streamReader, true, false, checkMem)
 		if err != nil {
 			return NilValue(), err
 		}
 	} else {
 		// Custom host compiler registered via SetCompiler: read bounded stream and delegate.
-		data, rerr := s.readBoundedStream(br)
+		data, rerr := s.readBoundedStream(streamReader)
 		if rerr != nil {
 			return NilValue(), rerr
 		}
@@ -827,7 +904,7 @@ func (s *State) LoadTextChunk(data []byte, chunkName string) (Value, error) {
 // the entire input buffer in memory, stripping UTF-8 BOM and an initial '#' comment line.
 func (s *State) LoadChunkReader(r io.Reader, chunkName string) (Value, error) {
 	if r == nil {
-		return NilValue(), fmt.Errorf("cannot read %s: nil reader", chunkName)
+		return NilValue(), WrapFileError(fmt.Errorf("cannot read %s: nil reader", chunkName))
 	}
 	v, err := s.loadChunkReader(r, chunkName, "bt", NilValue(), false, true)
 	return v, s.materializeLuaError(err)
@@ -881,7 +958,7 @@ func nativeLoadFile(s *State, args []Value) ([]Value, error) {
 			return []Value{NilValue(), s.internErrStr(fmt.Sprintf("cannot open %s", formatOSErr(err)))}, nil
 		}
 		defer f.Close()
-		r = fileErrReader{r: f}
+		r = f
 	}
 	hasEnv := len(args) >= 3
 	env := NilValue()
@@ -3829,7 +3906,7 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 			}
 			return false, errors.New(msg)
 		}
-		fn, err := s.LoadChunkReader(fileErrReader{r: f}, "@"+cand)
+		fn, err := s.LoadChunkReader(f, "@"+cand)
 		_ = f.Close()
 		if err != nil {
 			if errors.Is(err, errCoroCloseSelf) {

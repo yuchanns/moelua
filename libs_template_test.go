@@ -44,6 +44,15 @@ func TestWithLibsSubsets(t *testing.T) {
 		if len(res) != 1 || res[0].Int() != 42 {
 			t.Fatalf("DoString on LibNone = %v, want [42]", res)
 		}
+		badFn, err := s.DoString("return function() return (nil) + 1 end")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CallProtectedWithHandler(badFn[0], func(st *State, v Value) (Value, error) {
+			return st.NewString("libnone:" + st.FormatValue(v))
+		}); err == nil || !strings.HasPrefix(err.Error(), "libnone:") {
+			t.Fatalf("LibNone CallProtectedWithHandler failed: %v", err)
+		}
 	})
 
 	t.Run("LibSafe", func(t *testing.T) {
@@ -558,7 +567,7 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 					assert(eid == worker_id and scaled == 70)
 					local c1, c2 = bump(), bump()
 					assert(c1 == 1 and c2 == 2, "state mutation leaked across clones")
-					return util.combine(worker_id, sum), host.tag
+					return util.combine(worker_id, sum), host.tag, function() error("tmpl-boom", 0) end
 				`)
 				if err != nil {
 					s.Close()
@@ -569,9 +578,16 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 				want := wid + ":20600"
 				got0, _ := s.ToString(res[0])
 				got1, _ := s.ToString(res[1])
-				if len(res) != 2 || got0 != want || got1 != longConst {
+				if len(res) != 3 || got0 != want || got1 != longConst {
 					s.Close()
 					errCh <- errors.New("unexpected cloned state output: " + got0)
+					return
+				}
+				if _, err := s.CallProtected1WithHandler(res[2], func(st *State, v Value) (Value, error) {
+					return st.NewString(wid + ":" + st.FormatValue(v))
+				}); err == nil || err.Error() != wid+":tmpl-boom" {
+					s.Close()
+					errCh <- errors.New("template handler failed for " + wid)
 					return
 				}
 				s.Close()

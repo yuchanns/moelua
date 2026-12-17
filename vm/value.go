@@ -1,12 +1,14 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
 	"unsafe"
 
+	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/internal/arena"
 	"github.com/yuchanns/moelua/internal/luastdlib"
 )
@@ -129,24 +131,129 @@ func (an *ArenaNative) isCollectable() bool {
 	return an != nil && an.hdr.Flags&natFlagCollectable != 0
 }
 
-// LuaError wraps any Lua Value raised via error(v) so pcall/xpcall preserve non-string errors verbatim.
+// ErrorKind classifies Lua 5.5.1 errors (matching lua.h LUA_ERR* and lauxlib.h LUA_ERRFILE).
+type ErrorKind uint8
+
+const (
+	ErrorRuntime ErrorKind = iota + 1 // LUA_ERRRUN: runtime error (including call-depth overflow)
+	ErrorSyntax                       // LUA_ERRSYNTAX: syntax, binary chunk, or load mode error
+	ErrorMemory                       // LUA_ERRMEM: memory allocation failure (bypasses message handlers)
+	ErrorHandler                      // LUA_ERRERR: error while running a message handler (bypasses message handlers)
+	ErrorFile                         // LUA_ERRFILE: file open/read error
+)
+
+// String returns a concise name for k.
+func (k ErrorKind) String() string {
+	switch k {
+	case ErrorRuntime:
+		return "runtime"
+	case ErrorSyntax:
+		return "syntax"
+	case ErrorMemory:
+		return "memory"
+	case ErrorHandler:
+		return "handler"
+	case ErrorFile:
+		return "file"
+	default:
+		return "unknown"
+	}
+}
+
+// LuaError represents a Lua 5.5.1 error carrying an arbitrary Lua Value (table, number,
+// boolean, string, userdata, thread, closure, or nil) and its ErrorKind classification.
+//
+// GC Anchoring Rule: Error() returns a Go string materialized before escaping to Go and
+// remains safe across GC and State.Close(). Val follows the same GC Anchoring Rule as any
+// other Value returned to Go: it is valid immediately upon return, and callers that retain
+// a GC-managed Val across subsequent Lua allocations or CollectGarbage() must anchor it
+// with (*State).Ref / (*moelua.State).Pin.
 type LuaError struct {
 	Val         Value
-	cause       error  // underlying Go host error when unreplaced by xpcall handler or __close
-	msg         string // pre-formatted Go string cached when escaping to Go host (safe across GC / State.Close)
+	cause       error     // underlying Go host error when unreplaced by message handler or __close
+	msg         string    // pre-formatted Go string cached when escaping to Go host (safe across GC / State.Close)
+	kind        ErrorKind // 0 defaults to ErrorRuntime
 	hasMsg      bool
-	xpHandled   bool // true once an enclosing xpcall message handler has already run for this error
-	isMemErr    bool // true for LUA_ERRMEM allocation failures (bypass xpcall message handlers per Lua 5.5 §2.3)
-	isErrErr    bool // true for LUA_ERRERR stack overflow during error handling (bypass xpcall message handlers per ldo.c:215)
+	xpHandled   bool // true while an error is unwinding after its enclosing xpcall handler already ran
 	isCallDepth bool // true for call-depth overflow errors (matches compiler.ErrCStackOverflow via Unwrap)
 	onStack     bool // true when the error object already sits at th.stack[th.top-1] (ldebug.c:840-853)
 }
 
 func (e *LuaError) Error() string {
+	if e == nil {
+		return ""
+	}
 	if e.hasMsg {
 		return e.msg
 	}
 	return FormatValue(e.Val)
+}
+
+// Kind returns the Lua 5.5.1 error classification of e (defaulting to ErrorRuntime).
+func (e *LuaError) Kind() ErrorKind {
+	if e == nil || e.kind == 0 {
+		return ErrorRuntime
+	}
+	return e.kind
+}
+
+// Value returns the Lua error object carried by e (or NilValue if e is nil).
+func (e *LuaError) Value() Value {
+	if e == nil {
+		return NilValue()
+	}
+	return e.Val
+}
+
+func (e *LuaError) Unwrap() error {
+	if e == nil || e.xpHandled {
+		return nil
+	}
+	if e.cause != nil {
+		return e.cause
+	}
+	if e.isCallDepth {
+		return compiler.ErrCStackOverflow
+	}
+	return nil
+}
+
+// ErrorKindOf classifies err into its Lua 5.5.1 ErrorKind when applicable.
+func ErrorKindOf(err error) (ErrorKind, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var le *LuaError
+	if errors.As(err, &le) {
+		return le.Kind(), true
+	}
+	var se *compiler.SyntaxError
+	if errors.As(err, &se) {
+		return ErrorSyntax, true
+	}
+	var syne syntaxErr
+	if errors.As(err, &syne) {
+		return ErrorSyntax, true
+	}
+	var fre loadFileReadErr
+	if errors.As(err, &fre) {
+		return ErrorFile, true
+	}
+	if errors.Is(err, compiler.ErrCStackOverflow) {
+		return ErrorRuntime, true
+	}
+	return 0, false
+}
+
+func errorKindFromCloseStatus(st closeStatus) ErrorKind {
+	switch st {
+	case closeErrMem:
+		return ErrorMemory
+	case closeErrErr:
+		return ErrorHandler
+	default:
+		return ErrorRuntime
+	}
 }
 
 func NilValue() Value   { return Value{tag: tagNil} }
@@ -704,7 +811,7 @@ func (s *State) valueAddr(v Value) uintptr {
 	case tagLightUD, tagTokenLightUD:
 		return uintptr(v.bits)
 	case tagStaticNative:
-		return uintptr(unsafe.Pointer(s.natives.entries[v.staticNativeIdx()]))
+		return uintptr(unsafe.Pointer(s.asNative(v)))
 	case tagFrozenString:
 		if s.intern.frozenArena != nil {
 			return uintptr(s.intern.frozenArena.PtrFast(v.Ref()))

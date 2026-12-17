@@ -1006,9 +1006,9 @@ func (si *stringInterner) fixedErrorString(msg string) *LuaString {
 
 func (si *stringInterner) memError() *LuaError {
 	return &LuaError{
-		Val:      StringValue(si.fixedErrorString("not enough memory")),
-		msg:      "not enough memory",
-		hasMsg:   true,
-		isMemErr: true,
+		Val:    StringValue(si.fixedErrorString("not enough memory")),
+		msg:    "not enough memory",
+		hasMsg: true,
+		kind:   ErrorMemory,
 	}
 }
