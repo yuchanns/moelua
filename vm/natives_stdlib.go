@@ -56,16 +56,7 @@ func (s *State) capturesToValuesRooted(caps []luastdlib.CaptureVal, srcLen int, 
 	if s.memLimit > 0 && len(caps) > 1 {
 		th := s.cur()
 		savedTop := th.top
-		baseTop := savedTop
-		frames := th.framesSlice(s.arena)
-		for fi := range th.nframe {
-			cf := &frames[fi]
-			if cl := s.frameClosure(cf); cl != nil {
-				if end := cf.base + int(s.boundProtoOf(cl).maxStack); end > baseTop {
-					baseTop = end
-				}
-			}
-		}
+		baseTop := s.luaFrameTop(th)
 		if err := s.ensureStackWithRoots(th, baseTop+total+2, NilValue(), prefix); err != nil {
 			return nil, err
 		}
@@ -473,16 +464,7 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 	if s.memLimit > 0 && hasDynamicStr {
 		th := s.cur()
 		savedTop := th.top
-		baseTop := savedTop
-		frames := th.framesSlice(s.arena)
-		for fi := range th.nframe {
-			cf := &frames[fi]
-			if cl := s.frameClosure(cf); cl != nil {
-				if end := cf.base + int(s.boundProtoOf(cl).maxStack); end > baseTop {
-					baseTop = end
-				}
-			}
-		}
+		baseTop := s.luaFrameTop(th)
 		if err := th.ensureStack(s, baseTop+nOut+2); err != nil {
 			return nil, err
 		}

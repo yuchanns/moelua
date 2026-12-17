@@ -99,10 +99,10 @@ func (s *State) initDebugLib() *Table {
 	defer s.UnpinTemp(mark)
 	s.PinTemp(TableValue(dbg))
 
-	getInfo := s.registerFunc(dbg, "getinfo", intrNone, nativeDebugGetInfo)
-	traceback := s.registerFunc(dbg, "traceback", intrNone, nativeDebugTraceback)
-	getLocal := s.registerFunc(dbg, "getlocal", intrNone, nativeDebugGetLocal)
-	setLocal := s.registerFunc(dbg, "setlocal", intrNone, nativeDebugSetLocal)
+	s.registerFunc(dbg, "getinfo", intrNone, nativeDebugGetInfo)
+	s.registerFunc(dbg, "traceback", intrNone, nativeDebugTraceback)
+	s.registerFunc(dbg, "getlocal", intrNone, nativeDebugGetLocal)
+	s.registerFunc(dbg, "setlocal", intrNone, nativeDebugSetLocal)
 	s.registerFunc(dbg, "getupvalue", intrNone, nativeDebugGetUpvalue)
 	s.registerFunc(dbg, "setupvalue", intrNone, nativeDebugSetUpvalue)
 	s.registerFunc(dbg, "upvalueid", intrNone, nativeDebugUpvalueID)
@@ -112,17 +112,12 @@ func (s *State) initDebugLib() *Table {
 	s.registerFunc(dbg, "getregistry", intrNone, nativeDebugGetRegistry)
 	s.registerFunc(dbg, "getuservalue", intrNone, nativeDebugGetUserValue)
 	s.registerFunc(dbg, "setuservalue", intrNone, nativeDebugSetUserValue)
-	setHook := s.registerFunc(dbg, "sethook", intrNone, nativeDebugSetHook)
+	s.registerFunc(dbg, "sethook", intrNone, nativeDebugSetHook)
 	s.registerFunc(dbg, "gethook", intrNone, nativeDebugGetHook)
 	s.registerFunc(dbg, "debug", intrNone, nativeDebugDebug)
 	if s.memExceeded {
 		return nil
 	}
-	s.builtinDebugGetInfo = getInfo
-	s.builtinDebugTraceback = traceback
-	s.builtinDebugGetLocal = getLocal
-	s.builtinDebugSetLocal = setLocal
-	s.builtinDebugSetHook = setHook
 	return dbg
 }
 
@@ -179,26 +174,23 @@ func (s *State) syncHookKey(th *Thread, hookVal Value) error {
 	return ht.RawSet(s, ThreadValue(th), hookVal)
 }
 
-func (s *State) lookupLuaHook(th *Thread) Value {
+func (s *State) lookupLuaHookWithTable(th *Thread) (Value, Value) {
 	if th == nil {
-		return NilValue()
+		return NilValue(), NilValue()
 	}
 	key, ok := s.LookupString("_HOOKKEY")
 	if !ok {
-		return NilValue()
+		return NilValue(), NilValue()
 	}
 	if v := s.registry().RawGetStr(s, key); v.IsTable() {
-		return s.asTable(v).RawGet(s, ThreadValue(th))
+		return v, s.asTable(v).RawGet(s, ThreadValue(th))
 	}
-	return NilValue()
+	return NilValue(), NilValue()
 }
 
-func (s *State) topFrameIsNative(th *Thread, fn *NativeFunc) bool {
-	if fn == nil || th == nil || th.nframe <= 0 {
-		return false
-	}
-	top := &th.framesSlice(s.arena)[th.nframe-1]
-	return top.kind == frameNative && top.nativeFn.IsNative() && s.asNative(top.nativeFn) == fn
+func (s *State) lookupLuaHook(th *Thread) Value {
+	_, fn := s.lookupLuaHookWithTable(th)
+	return fn
 }
 
 func optThreadArg(s *State, args []Value) (*Thread, []Value) {
@@ -206,6 +198,78 @@ func optThreadArg(s *State, args []Value) (*Thread, []Value) {
 		return s.asThread(args[0]), args[1:]
 	}
 	return s.cur(), args
+}
+
+// findField searches tbl (recursively up to depth level) for a string-keyed entry
+// raw-equal to obj (matching PUC-Rio lauxlib.c:47-68).
+func (s *State) findField(tbl *Table, obj Value, level int) (string, bool) {
+	if level == 0 || tbl == nil {
+		return "", false
+	}
+	key := NilValue()
+	for {
+		k, v, err := tbl.Next(s, key)
+		if err != nil || k.IsNil() {
+			break
+		}
+		key = k
+		if k.IsString() {
+			kStr := s.asString(k).Str()
+			if s.RawEqual(obj, v) {
+				return kStr, true
+			}
+			if level > 1 && v.IsTable() {
+				if sub, ok := s.findField(s.asTable(v), obj, level-1); ok {
+					return kStr + "." + sub, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// findGlobalFuncName searches registry._LOADED (depth 2, stripping "_G.") for fn
+// (matching PUC-Rio lauxlib.c:74-93 pushglobalfuncname).
+func (s *State) findGlobalFuncName(fn Value) (string, bool) {
+	if fn.IsNil() {
+		return "", false
+	}
+	reg := s.registry()
+	if reg == nil {
+		return "", false
+	}
+	loadedKey, ok := s.LookupString("_LOADED")
+	if !ok {
+		return "", false
+	}
+	loadedVal := reg.RawGetStr(s, loadedKey)
+	if !loadedVal.IsTable() {
+		return "", false
+	}
+	name, found := s.findField(s.asTable(loadedVal), fn, 2)
+	if !found {
+		return "", false
+	}
+	// Match lauxlib.c:81-84 (pushglobalfuncname): stripping "_G." uses lua_pushstring
+	// (C-string NUL truncation), while module-qualified names keep the full Lua string.
+	if strings.HasPrefix(name, "_G.") {
+		return cStringPrefix(name[3:]), true
+	}
+	return name, true
+}
+
+func formatFuncNameWhat(name, namewhat string) string {
+	name = cStringPrefix(name)
+	switch namewhat {
+	case "metamethod":
+		return fmt.Sprintf(" in metamethod '%s'", name)
+	case "hook":
+		return " in hook '?'"
+	case "for iterator":
+		return " in for iterator 'for iterator'"
+	default:
+		return fmt.Sprintf(" in %s '%s'", namewhat, name)
+	}
 }
 
 // Traceback returns a Lua 5.5 formatted stack traceback for th (or the active thread
@@ -217,43 +281,21 @@ func (s *State) Traceback(th *Thread, msg string, level int) string {
 	if th == nil {
 		return ""
 	}
-	return s.formatTraceback(th, msg, msg != "", level, "")
+	return s.formatTraceback(th, msg, msg != "", level)
 }
 
-func (s *State) formatTraceback(th *Thread, msg string, hasMsg bool, level int, selfEntry string) string {
+func (s *State) formatTraceback(th *Thread, msg string, hasMsg bool, level int) string {
 	var sb strings.Builder
 	if hasMsg {
 		sb.WriteString(msg)
 		sb.WriteByte('\n')
 	}
 	sb.WriteString("stack traceback:")
-	if selfEntry != "" {
-		sb.WriteString(selfEntry)
-	}
 	if level < 0 {
 		return sb.String()
 	}
 	frames := th.framesSlice(s.arena)
 	var entries []string
-	if th != s.cur() {
-		if th.status == ThreadSuspended && !th.hookYielded {
-			name, namewhat := "yield", "field"
-			if th.nframe > 0 && frames[th.nframe-1].kind == frameLua {
-				if n, nw := s.funcNameFromCallerFrame(&frames[th.nframe-1]); nw != "" {
-					name, namewhat = n, nw
-				}
-			}
-			entries = append(entries, fmt.Sprintf("\n\t[C]: in %s '%s'", namewhat, name))
-		} else if th.status == ThreadDead && !th.errObj.IsNil() && th.lastErrNative.IsNative() {
-			name, namewhat := s.asNative(th.lastErrNative).Name, "function"
-			if th.nframe > 0 && frames[th.nframe-1].kind == frameLua {
-				if n, nw := s.funcNameFromCallerFrame(&frames[th.nframe-1]); nw != "" {
-					name, namewhat = n, nw
-				}
-			}
-			entries = append(entries, fmt.Sprintf("\n\t[C]: in %s '%s'", namewhat, name))
-		}
-	}
 	for i := th.nframe - 1; i >= 0; i-- {
 		cf := &frames[i]
 		if cf.topProtected {
@@ -261,36 +303,21 @@ func (s *State) formatTraceback(th *Thread, msg string, hasMsg bool, level int, 
 		}
 		if cf.kind != frameLua {
 			if name, namewhat := s.funcNameFromCall(th, i); namewhat != "" {
-				if namewhat == "metamethod" {
-					entries = append(entries, fmt.Sprintf("\n\t[C]: in metamethod '%s'", name))
-				} else if namewhat == "hook" {
-					entries = append(entries, "\n\t[C]: in hook '?'")
-				} else if namewhat == "for iterator" {
-					entries = append(entries, "\n\t[C]: in for iterator 'for iterator'")
-				} else {
-					entries = append(entries, fmt.Sprintf("\n\t[C]: in %s '%s'", namewhat, name))
-				}
+				entries = append(entries, "\n\t[C]:"+formatFuncNameWhat(name, namewhat))
 				continue
 			}
-			cname := ""
-			if cf.kind == framePCall {
-				cname = "pcall"
-			} else if cf.kind == frameXPCall {
-				cname = "xpcall"
-			} else if cf.kind == frameNative && cf.nativeFn.IsNative() {
-				cname = s.asNative(cf.nativeFn).Name
-			}
-			if cname != "" {
-				entries = append(entries, fmt.Sprintf("\n\t[C]: in function '%s'", cname))
+			if gname, ok := s.findGlobalFuncName(cf.nativeFn); ok {
+				entries = append(entries, fmt.Sprintf("\n\t[C]: in function '%s'", cStringPrefix(gname)))
 			} else {
 				entries = append(entries, "\n\t[C]: in ?")
 			}
 			continue
 		}
-		if s.frameClosure(cf) == nil {
+		cl := s.frameClosure(cf)
+		if cl == nil {
 			continue
 		}
-		p := s.boundProtoOf(s.frameClosure(cf)).proto
+		p := s.boundProtoOf(cl).proto
 		pc := cf.pc
 		if !cf.atCurrentPC && pc > 0 {
 			pc--
@@ -308,18 +335,14 @@ func (s *State) formatTraceback(th *Thread, msg string, hasMsg bool, level int, 
 		if line > 0 {
 			eb.WriteString(fmt.Sprintf("%d:", line))
 		}
-		if p.LineDefined == 0 {
+		// Match lauxlib.c:96-109 pushfuncname precedence:
+		// namewhat -> main chunk -> global func name -> <short_src:linedefined>.
+		if name, namewhat := s.funcNameFromCall(th, i); namewhat != "" {
+			eb.WriteString(formatFuncNameWhat(name, namewhat))
+		} else if p.LineDefined == 0 {
 			eb.WriteString(" in main chunk")
-		} else if name, namewhat := s.funcNameFromCall(th, i); namewhat != "" {
-			if namewhat == "metamethod" {
-				eb.WriteString(fmt.Sprintf(" in metamethod '%s'", name))
-			} else if namewhat == "hook" {
-				eb.WriteString(" in hook '?'")
-			} else if namewhat == "for iterator" {
-				eb.WriteString(" in for iterator 'for iterator'")
-			} else {
-				eb.WriteString(fmt.Sprintf(" in %s '%s'", namewhat, name))
-			}
+		} else if gname, ok := s.findGlobalFuncName(ClosureValue(cl)); ok {
+			eb.WriteString(fmt.Sprintf(" in function '%s'", cStringPrefix(gname)))
 		} else {
 			eb.WriteString(fmt.Sprintf(" in function <%s:%d>", ss, p.LineDefined))
 		}
@@ -365,39 +388,22 @@ func nativeDebugTraceback(s *State, args []Value) ([]Value, error) {
 		hasMsg = true
 	}
 	level := 1
-	explicitLevel := false
+	if th != s.cur() {
+		level = 0
+	}
 	if len(rest) >= 2 && !rest[1].IsNil() {
 		lv, ok := s.CoerceInt(rest[1])
 		if !ok {
 			return nil, fmt.Errorf("bad argument to 'traceback' (number expected)")
 		}
 		level = int(lv)
-		explicitLevel = true
-	}
-	if th != s.cur() && !explicitLevel {
-		level = 0
-	}
-	hasNativeTop := s.topFrameIsNative(th, s.builtinDebugTraceback)
-	includeSelf := th == s.cur() && level == 0 && !hasNativeTop
-	if th == s.cur() && level > 0 && !hasNativeTop {
-		level--
 	}
 	if hasMsg && s.memLimit > 0 {
 		if err := s.checkMem(int64(len(msg)) + 256); err != nil {
 			return nil, err
 		}
 	}
-	selfEntry := ""
-	if includeSelf {
-		selfEntry = "\n\t[C]: in field 'traceback'"
-		frames := th.framesSlice(s.arena)
-		if th.nframe > 0 && frames[th.nframe-1].kind == frameLua {
-			if n, nw := s.funcNameFromCallerFrame(&frames[th.nframe-1]); nw != "" {
-				selfEntry = fmt.Sprintf("\n\t[C]: in %s '%s'", nw, n)
-			}
-		}
-	}
-	tb := s.formatTraceback(th, msg, hasMsg, level, selfEntry)
+	tb := s.formatTraceback(th, msg, hasMsg, level)
 	ls, err := s.Intern(tb)
 	if err != nil {
 		return nil, err
@@ -452,7 +458,7 @@ func parseGetInfoWhat(what string) (uint8, error) {
 	return flags, nil
 }
 
-func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, ftransfer, ntransfer int64) (*Table, error) {
+func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, extraArgs, ftransfer, ntransfer int64) (*Table, error) {
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	s.PinTemp(cfunc)
@@ -509,7 +515,7 @@ func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, 
 		if err := s.rawSetStrVal(info, "istailcall", FalseValue()); err != nil {
 			return nil, err
 		}
-		if err := s.rawSetStrVal(info, "extraargs", IntValue(0)); err != nil {
+		if err := s.rawSetStrVal(info, "extraargs", IntValue(extraArgs)); err != nil {
 			return nil, err
 		}
 	}
@@ -532,12 +538,16 @@ func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, 
 func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 	th, rest := optThreadArg(s, args)
 	if len(rest) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'getinfo'")
+		return nil, s.badArgErr(1, "getinfo", "function or level expected")
 	}
 	flags := defaultGetInfoFlags
 	if len(rest) >= 2 && !rest[1].IsNil() {
 		if !rest[1].IsString() && !rest[1].IsNumber() {
-			return nil, fmt.Errorf("bad argument #2 to 'getinfo' (string expected, got %s)", s.objTypeName(rest[1]))
+			argNum := 2
+			if len(args) > len(rest) {
+				argNum = 3
+			}
+			return nil, s.typeArgErr(argNum, "getinfo", "string", rest[1], true)
 		}
 		var err error
 		flags, err = parseGetInfoWhat(s.FormatValue(rest[1]))
@@ -554,46 +564,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 	} else {
 		lv, ok := s.CoerceInt(rest[0])
 		if ok {
-			lvl := int(lv)
-			if th == s.cur() && lvl == 0 {
-				cfunc := NilValue()
-				if s.builtinDebugGetInfo != nil {
-					native1, err := s.NewNative(s.builtinDebugGetInfo)
-					if err != nil {
-						return nil, err
-					}
-					cfunc = native1
-				}
-				info, err := fillCFrameInfo(s, flags, cfunc, "getinfo", "field", 0, 0)
-				if err != nil {
-					return nil, err
-				}
-				return []Value{TableValue(info)}, nil
-			}
-			if th != s.cur() && th.status == ThreadSuspended && !th.hookYielded && lvl == 0 {
-				cfunc := NilValue()
-				if s.builtinCoroYield != nil {
-					native2, err := s.NewNative(s.builtinCoroYield)
-					if err != nil {
-						return nil, err
-					}
-					cfunc = native2
-				}
-				info, err := fillCFrameInfo(s, flags, cfunc, "yield", "field", 0, 0)
-				if err != nil {
-					return nil, err
-				}
-				return []Value{TableValue(info)}, nil
-			}
-			target := lvl
-			if (th == s.cur() && !s.topFrameIsNative(th, s.builtinDebugGetInfo)) ||
-				(th != s.cur() && th.status == ThreadSuspended && !th.hookYielded) {
-				target = lvl - 1
-			}
-			if target < 0 {
-				return []Value{NilValue()}, nil
-			}
-			cfIdx = s.visibleFrameAt(th, target)
+			cfIdx = s.visibleFrameAt(th, int(lv))
 			if cfIdx < 0 {
 				return []Value{NilValue()}, nil
 			}
@@ -605,28 +576,13 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 				}
 			}
 			if cf.kind != frameLua {
-				cfunc := cf.nativeFn
-				cname, namewhat := "", ""
-				if cfIdx > 0 && frames[cfIdx-1].kind == frameLua {
-					cname, namewhat = s.funcNameFromCall(th, cfIdx)
+				cname, namewhat := s.funcNameFromCall(th, cfIdx)
+				ft, nt := int64(0), int64(0)
+				if cf.isHooked {
+					ft = int64(th.ftransfer)
+					nt = int64(th.ntransfer)
 				}
-				if namewhat == "" && cname == "" {
-					if cf.kind == framePCall {
-						cname = "pcall"
-						namewhat = "global"
-					} else if cf.kind == frameXPCall {
-						cname = "xpcall"
-						namewhat = "global"
-					}
-				}
-				if cfunc.IsNil() {
-					if cf.kind == framePCall {
-						cfunc = s.GetGlobal("pcall")
-					} else if cf.kind == frameXPCall {
-						cfunc = s.GetGlobal("xpcall")
-					}
-				}
-				info, err := fillCFrameInfo(s, flags, cfunc, cname, namewhat, int64(cf.ftransfer), int64(cf.ntransfer))
+				info, err := fillCFrameInfo(s, flags, cf.nativeFn, cname, namewhat, int64(cf.extraArgs), ft, nt)
 				if err != nil {
 					return nil, err
 				}
@@ -726,9 +682,9 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 		}
 		if flags&infoFlagR != 0 {
 			ft, nt := int64(0), int64(0)
-			if cf != nil {
-				ft = int64(cf.ftransfer)
-				nt = int64(cf.ntransfer)
+			if cf != nil && cf.isHooked {
+				ft = int64(th.ftransfer)
+				nt = int64(th.ntransfer)
 			}
 			if err := s.rawSetStrVal(info, "ftransfer", IntValue(ft)); err != nil {
 				return nil, err
@@ -861,7 +817,7 @@ func opSetsA(op bytecode.OpCode) bool {
 		bytecode.OP_EQ, bytecode.OP_LT, bytecode.OP_LE, bytecode.OP_EQK, bytecode.OP_EQI,
 		bytecode.OP_LTI, bytecode.OP_LEI, bytecode.OP_GTI, bytecode.OP_GEI, bytecode.OP_TEST,
 		bytecode.OP_RETURN, bytecode.OP_RETURN0, bytecode.OP_RETURN1,
-		bytecode.OP_FORLOOP, bytecode.OP_FORPREP, bytecode.OP_TFORPREP, bytecode.OP_TFORCALL, bytecode.OP_TFORLOOP,
+		bytecode.OP_TFORPREP, bytecode.OP_TFORCALL,
 		bytecode.OP_SETLIST, bytecode.OP_ERRNNIL, bytecode.OP_VARARGPREP, bytecode.OP_EXTRAARG:
 		return false
 	default:
@@ -869,9 +825,12 @@ func opSetsA(op bytecode.OpCode) bool {
 	}
 }
 
-func findObjectName(p *bytecode.Proto, reg, lastpc int) (string, string) {
-	if name, ok := findLocalName(p, reg+1, lastpc); ok {
-		return name, "local"
+func findSetReg(p *bytecode.Proto, lastpc, reg int) int {
+	if lastpc < 0 || lastpc >= len(p.Code) {
+		return -1
+	}
+	if op := p.Code[lastpc].Op(); op == bytecode.OP_MMBIN || op == bytecode.OP_MMBINI || op == bytecode.OP_MMBINK {
+		lastpc--
 	}
 	setpc := -1
 	jmptarget := 0
@@ -912,104 +871,103 @@ func findObjectName(p *bytecode.Proto, reg, lastpc int) (string, string) {
 			}
 		}
 	}
-	if setpc < 0 {
-		return "", ""
+	return setpc
+}
+
+func constKeyName(p *bytecode.Proto, idx int) (string, string) {
+	if idx >= 0 && idx < len(p.Consts) && p.Consts[idx].Kind == bytecode.ConstString {
+		return p.Consts[idx].Str, "constant"
 	}
-	w := p.Code[setpc]
-	switch w.Op() {
-	case bytecode.OP_MOVE:
-		b := int(w.B())
-		if b < int(w.A()) {
-			return findObjectName(p, b, setpc)
-		}
-	case bytecode.OP_GETTABUP:
-		uvIdx := int(w.B())
-		kIdx := int(w.C())
-		if kIdx < len(p.Consts) && p.Consts[kIdx].Kind == bytecode.ConstString {
-			uvName := ""
+	return "?", ""
+}
+
+// basicGetObjName mirrors PUC-Rio ldebug.c:505-533 (basicgetobjname).
+func basicGetObjName(p *bytecode.Proto, pc, reg int) (name, kind string, setPC int) {
+	if localName, ok := findLocalName(p, reg+1, pc); ok {
+		return localName, "local", pc
+	}
+	setPC = findSetReg(p, pc, reg)
+	if setPC != -1 {
+		w := p.Code[setPC]
+		switch w.Op() {
+		case bytecode.OP_MOVE:
+			b := int(w.B())
+			if b < int(w.A()) {
+				return basicGetObjName(p, setPC, b)
+			}
+		case bytecode.OP_GETUPVAL:
+			uvIdx := int(w.B())
 			if uvIdx < len(p.Upvalues) {
-				uvName = p.Upvalues[uvIdx].Name
+				return upvalDiagName(p.Upvalues[uvIdx]), "upvalue", setPC
 			}
-			if uvName == "_ENV" {
-				return p.Consts[kIdx].Str, "global"
+			return "?", "upvalue", setPC
+		case bytecode.OP_LOADK:
+			n, k := constKeyName(p, w.Bx())
+			return n, k, setPC
+		case bytecode.OP_LOADKX:
+			if setPC+1 < len(p.Code) {
+				n, k := constKeyName(p, p.Code[setPC+1].Ax())
+				return n, k, setPC
 			}
-			return p.Consts[kIdx].Str, "field"
+			return "?", "", setPC
 		}
-	case bytecode.OP_GETTABLE, bytecode.OP_GETFIELD, bytecode.OP_GETI:
-		if w.Op() == bytecode.OP_GETFIELD {
-			kIdx := int(w.C())
-			if kIdx < len(p.Consts) && p.Consts[kIdx].Kind == bytecode.ConstString {
-				treg := int(w.B())
-				if ln, ok := findLocalName(p, treg+1, setpc); ok && ln == "_ENV" {
-					return p.Consts[kIdx].Str, "global"
-				}
-				return p.Consts[kIdx].Str, "field"
-			}
-		} else if w.Op() == bytecode.OP_GETI {
+	}
+	return "", "", setPC
+}
+
+// regKeyName mirrors PUC-Rio ldebug.c:539-543 (rname): returns the constant key name
+// or "?" whenever the key register is a local/expression rather than a string constant.
+func regKeyName(p *bytecode.Proto, pc, reg int) string {
+	name, kind, _ := basicGetObjName(p, pc, reg)
+	if kind == "constant" {
+		return name
+	}
+	return "?"
+}
+
+// envFieldKind mirrors PUC-Rio ldebug.c:550-563 (isEnv): reports "global" when the
+// indexed table is local or upvalue "_ENV", otherwise "field".
+func envFieldKind(p *bytecode.Proto, pc int, w bytecode.Instruction) string {
+	t := int(w.B())
+	var name string
+	if w.Op() == bytecode.OP_GETTABUP {
+		if t < len(p.Upvalues) {
+			name = upvalDiagName(p.Upvalues[t])
+		}
+	} else {
+		n, kind, _ := basicGetObjName(p, pc, t)
+		if kind == "local" || kind == "upvalue" {
+			name = n
+		}
+	}
+	if name == "_ENV" {
+		return "global"
+	}
+	return "field"
+}
+
+// findObjectName mirrors PUC-Rio ldebug.c:569-606 (getobjname).
+func findObjectName(p *bytecode.Proto, reg, lastpc int) (string, string) {
+	name, kind, setPC := basicGetObjName(p, lastpc, reg)
+	if kind != "" {
+		return name, kind
+	}
+	if setPC != -1 {
+		w := p.Code[setPC]
+		switch w.Op() {
+		case bytecode.OP_GETTABUP:
+			n, _ := constKeyName(p, int(w.C()))
+			return n, envFieldKind(p, setPC, w)
+		case bytecode.OP_GETTABLE, bytecode.OP_GETVARG:
+			return regKeyName(p, setPC, int(w.C())), envFieldKind(p, setPC, w)
+		case bytecode.OP_GETI:
 			return "integer index", "field"
-		} else if w.Op() == bytecode.OP_GETTABLE {
-			kReg := int(w.C())
-			for pc := setpc - 1; pc >= 0; pc-- {
-				kw := p.Code[pc]
-				if (kw.Op() == bytecode.OP_LOADK || kw.Op() == bytecode.OP_LOADKX) && int(kw.A()) == kReg {
-					idx := kw.Bx()
-					if kw.Op() == bytecode.OP_LOADKX && pc+1 < len(p.Code) {
-						idx = p.Code[pc+1].Ax()
-					}
-					if idx < len(p.Consts) && p.Consts[idx].Kind == bytecode.ConstString {
-						treg := int(w.B())
-						if ln, ok := findLocalName(p, treg+1, setpc); ok && ln == "_ENV" {
-							return p.Consts[idx].Str, "global"
-						}
-						if tregName, tregKind := findObjectName(p, treg, setpc); tregKind == "upvalue" && tregName == "_ENV" {
-							return p.Consts[idx].Str, "global"
-						}
-						return p.Consts[idx].Str, "field"
-					}
-					break
-				}
-				if opSetsA(kw.Op()) && int(kw.A()) == kReg {
-					break
-				}
-			}
-		}
-	case bytecode.OP_GETUPVAL:
-		uvIdx := int(w.B())
-		if uvIdx < len(p.Upvalues) {
-			return upvalDiagName(p.Upvalues[uvIdx]), "upvalue"
-		}
-	case bytecode.OP_GETVARG:
-		kReg := int(w.C())
-		for pc := setpc - 1; pc >= 0; pc-- {
-			kw := p.Code[pc]
-			if kw.Op() == bytecode.OP_LOADK && int(kw.A()) == kReg {
-				idx := kw.Bx()
-				if idx < len(p.Consts) && p.Consts[idx].Kind == bytecode.ConstString {
-					return p.Consts[idx].Str, "field"
-				}
-				break
-			}
-			if opSetsA(kw.Op()) && int(kw.A()) == kReg {
-				break
-			}
-		}
-		return "", ""
-	case bytecode.OP_LOADK:
-		idx := w.Bx()
-		if idx < len(p.Consts) && p.Consts[idx].Kind == bytecode.ConstString {
-			return p.Consts[idx].Str, "constant"
-		}
-	case bytecode.OP_LOADKX:
-		if setpc+1 < len(p.Code) {
-			idx := p.Code[setpc+1].Ax()
-			if idx < len(p.Consts) && p.Consts[idx].Kind == bytecode.ConstString {
-				return p.Consts[idx].Str, "constant"
-			}
-		}
-	case bytecode.OP_SELF:
-		kIdx := int(w.C())
-		if kIdx < len(p.Consts) && p.Consts[kIdx].Kind == bytecode.ConstString {
-			return p.Consts[kIdx].Str, "method"
+		case bytecode.OP_GETFIELD:
+			n, _ := constKeyName(p, int(w.C()))
+			return n, envFieldKind(p, setPC, w)
+		case bytecode.OP_SELF:
+			n, _ := constKeyName(p, int(w.C()))
+			return n, "method"
 		}
 	}
 	return "", ""
@@ -1031,7 +989,8 @@ func (s *State) funcNameFromCallerFrame(caller *callFrame) (string, string) {
 	w := p.Code[pc]
 	switch w.Op() {
 	case bytecode.OP_CALL, bytecode.OP_TAILCALL:
-		return findObjectName(p, int(w.A()), pc)
+		name, kind := findObjectName(p, int(w.A()), pc)
+		return cStringPrefix(name), kind
 	case bytecode.OP_TFORCALL:
 		return "for iterator", "for iterator"
 	case bytecode.OP_SELF, bytecode.OP_GETTABUP, bytecode.OP_GETTABLE, bytecode.OP_GETI, bytecode.OP_GETFIELD:
@@ -1068,41 +1027,42 @@ func (s *State) funcNameFromCall(th *Thread, cfIdx int) (string, string) {
 		return "", ""
 	}
 	frames := th.framesSlice(s.arena)
-	if frames[cfIdx].isHook {
-		return "?", "hook"
+	if frames[cfIdx].isTailCall {
+		return "", ""
 	}
-	if frames[cfIdx].isFinalizer {
-		return "__gc", "metamethod"
-	}
-	if cfIdx == 0 || frames[cfIdx].isTailCall {
+	if cfIdx == 0 {
+		if th.baseFinalizer {
+			return "__gc", "metamethod"
+		}
 		return "", ""
 	}
 	callerIdx := cfIdx - 1
-	if callerIdx < 0 || frames[callerIdx].kind != frameLua {
+	// Match PUC-Rio ldebug.c:661-668 (funcnamefromcall): inspect caller's CIST_HOOKED / CIST_FIN.
+	if frames[callerIdx].isHooked {
+		return "?", "hook"
+	}
+	if frames[callerIdx].isFinalizer {
+		return "__gc", "metamethod"
+	}
+	if frames[callerIdx].kind != frameLua {
 		return "", ""
 	}
 	return s.funcNameFromCallerFrame(&frames[callerIdx])
 }
 
+// frameLocalLimit returns the active stack slot count for frames[cfIdx]
+// (matching PUC-Rio ldebug.c:208: (ci == L->ci) ? L->top - base : ci->next->func - base).
 func frameLocalLimit(s *State, th *Thread, cfIdx int) int {
 	frames := th.framesSlice(s.arena)
 	cf := &frames[cfIdx]
-	limit := int(s.boundProtoOf(s.frameClosure(cf)).maxStack)
+	var limit int
 	if cfIdx+1 < th.nframe {
-		if nextLim := frames[cfIdx+1].funcIdx - cf.base; nextLim >= 0 && nextLim < limit {
-			limit = nextLim
-		}
-	} else if th != s.cur() && th.status == ThreadSuspended && !th.hookYielded {
-		if yLim := th.yieldDst - cf.base; yLim >= 0 && yLim < limit {
-			limit = yLim
-		}
-	} else if th == s.cur() {
-		if curLim := th.top - cf.base; curLim >= 0 && curLim < limit {
-			limit = curLim
-		}
+		limit = max(0, (frames[cfIdx+1].base-1)-cf.base)
+	} else {
+		limit = max(0, th.top-cf.base)
 	}
-	if cf.ntransfer > 0 {
-		if tLim := int(cf.ftransfer) + int(cf.ntransfer) - 1; tLim > limit {
+	if cf.kind == frameLua && cf.isHooked && th.ntransfer > 0 {
+		if tLim := th.ftransfer + th.ntransfer - 1; tLim > limit {
 			limit = tLim
 		}
 	}
@@ -1128,15 +1088,6 @@ func (s *State) visibleFrameAt(th *Thread, target int) int {
 		seen++
 	}
 	return -1
-}
-
-func resolveFrameIndex(s *State, th *Thread, lv int, self *NativeFunc) int {
-	target := lv
-	if (th == s.cur() && !s.topFrameIsNative(th, self)) ||
-		(th != s.cur() && th.status == ThreadSuspended && !th.hookYielded) {
-		target--
-	}
-	return s.visibleFrameAt(th, target)
 }
 
 func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
@@ -1169,28 +1120,15 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 	if !ok {
 		return nil, fmt.Errorf("bad argument #1 to 'getlocal' (function or level expected)")
 	}
-	if lv == 0 && th == s.cur() {
-		if idx < 1 || int(idx) > len(args) {
-			return []Value{NilValue()}, nil
-		}
-		str62, err := s.Intern("(C temporary)")
-		if err != nil {
-			return nil, err
-		}
-		return []Value{StringValue(str62), args[idx-1]}, nil
-	}
-	cfIdx := resolveFrameIndex(s, th, int(lv), s.builtinDebugGetLocal)
+	cfIdx := s.visibleFrameAt(th, int(lv))
 	if cfIdx < 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'getlocal' (level out of range)")
 	}
 	cf := &th.framesSlice(s.arena)[cfIdx]
 	stack := th.stackSlice(s.arena)
 	if cf.kind != frameLua {
-		maxSlot := int(cf.ntransfer)
-		if end := int(cf.ftransfer) + int(cf.ntransfer) - 1; end > maxSlot {
-			maxSlot = end
-		}
-		if idx < 1 || int(idx) > maxSlot || cf.base+int(idx)-1 >= len(stack) {
+		limit := frameLocalLimit(s, th, cfIdx)
+		if idx < 1 || idx > int64(limit) || cf.base+int(idx)-1 >= len(stack) {
 			return []Value{NilValue()}, nil
 		}
 		str63, err := s.Intern("(C temporary)")
@@ -1205,12 +1143,12 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 			return []Value{NilValue()}, nil
 		}
 		vi := -idx
-		if vi >= 1 && vi <= int64(cf.nextraargs) {
+		if vi >= 1 && vi <= int64(cf.nextraargs) && cf.base-1 >= cf.nextraargs {
 			str64, err := s.Intern("(vararg)")
 			if err != nil {
 				return nil, err
 			}
-			return []Value{StringValue(str64), stack[cf.base-cf.nextraargs+int(vi)-1]}, nil
+			return []Value{StringValue(str64), stack[cf.base-1-cf.nextraargs+int(vi)-1]}, nil
 		}
 		return []Value{NilValue()}, nil
 	}
@@ -1222,7 +1160,7 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 		pc--
 	}
 	limit := frameLocalLimit(s, th, cfIdx)
-	if idx > int64(limit) {
+	if idx > int64(limit) || cf.base+int(idx)-1 >= len(stack) {
 		return []Value{NilValue()}, nil
 	}
 	if name, ok := findLocalName(p, int(idx), pc); ok {
@@ -1249,18 +1187,15 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 	if !ok1 || !ok2 {
 		return nil, fmt.Errorf("bad arguments to 'setlocal'")
 	}
-	cfIdx := resolveFrameIndex(s, th, int(lv), s.builtinDebugSetLocal)
+	cfIdx := s.visibleFrameAt(th, int(lv))
 	if cfIdx < 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'setlocal' (level out of range)")
 	}
 	cf := &th.framesSlice(s.arena)[cfIdx]
 	stack := th.stackSlice(s.arena)
 	if cf.kind != frameLua {
-		maxSlot := int64(cf.ntransfer)
-		if end := int64(cf.ftransfer) + int64(cf.ntransfer) - 1; end > maxSlot {
-			maxSlot = end
-		}
-		if idx < 1 || idx > maxSlot || cf.base+int(idx)-1 >= len(stack) {
+		limit := frameLocalLimit(s, th, cfIdx)
+		if idx < 1 || idx > int64(limit) || cf.base+int(idx)-1 >= len(stack) {
 			return []Value{NilValue()}, nil
 		}
 		stack[cf.base+int(idx)-1] = rest[2]
@@ -1276,8 +1211,8 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 			return []Value{NilValue()}, nil
 		}
 		vi := -idx
-		if vi >= 1 && vi <= int64(cf.nextraargs) {
-			stack[cf.base-cf.nextraargs+int(vi)-1] = rest[2]
+		if vi >= 1 && vi <= int64(cf.nextraargs) && cf.base-1 >= cf.nextraargs {
+			stack[cf.base-1-cf.nextraargs+int(vi)-1] = rest[2]
 			str68, err := s.Intern("(vararg)")
 			if err != nil {
 				return nil, err
@@ -1287,7 +1222,7 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 		return []Value{NilValue()}, nil
 	}
 	limit := frameLocalLimit(s, th, cfIdx)
-	if idx < 1 || idx > int64(limit) {
+	if idx < 1 || idx > int64(limit) || cf.base+int(idx)-1 >= len(stack) {
 		return []Value{NilValue()}, nil
 	}
 	th.setLocalSlotValue(s, cf.base+int(idx)-1, rest[2])
@@ -1607,21 +1542,26 @@ func (s *State) SetHostHook(th *Thread, fn HostHookFunc, mask HookMask, count in
 	th.hookMask = mask
 	th.baseHookCount = count
 	th.hookCount = count
-	if !th.hookYielded {
-		idx := th.nframe - 1
-		frames := th.framesSlice(s.arena)
-		for th == s.cur() && idx >= 0 && frames[idx].kind == frameNative {
-			idx--
-		}
-		if idx >= 0 {
-			cf := &frames[idx]
-			if cf.kind == frameLua && !cf.atCurrentPC && cf.pc > 0 {
-				cf.dirty = true
-				cf.oldPC = cf.pc - 1
-			}
+	s.syncThreadHookOldPC(th)
+	return nil
+}
+
+func (s *State) syncThreadHookOldPC(th *Thread) {
+	if th.hookYielded {
+		return
+	}
+	idx := th.nframe - 1
+	frames := th.framesSlice(s.arena)
+	for th == s.cur() && idx >= 0 && frames[idx].kind == frameNative {
+		idx--
+	}
+	if idx >= 0 {
+		cf := &frames[idx]
+		if cf.kind == frameLua && !cf.atCurrentPC && cf.pc > 0 {
+			cf.dirty = true
+			cf.oldPC = cf.pc - 1
 		}
 	}
-	return nil
 }
 
 func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
@@ -1693,19 +1633,7 @@ func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 	th.hookMask = mask
 	th.baseHookCount = count
 	th.hookCount = count
-	if !th.hookYielded {
-		idx := th.nframe - 1
-		if th == s.cur() && s.topFrameIsNative(th, s.builtinDebugSetHook) {
-			idx--
-		}
-		if idx >= 0 {
-			cf := &th.framesSlice(s.arena)[idx]
-			if cf.kind == frameLua && !cf.atCurrentPC && cf.pc > 0 {
-				cf.dirty = true
-				cf.oldPC = cf.pc - 1
-			}
-		}
-	}
+	s.syncThreadHookOldPC(th)
 	return nil, nil
 }
 

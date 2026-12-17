@@ -756,8 +756,11 @@ end
 	hookSetup, err := s.LoadChunk([]byte(`
 HOOK_EVENTS = {}
 debug.sethook(function(ev)
-	local info = debug.getinfo(2, "n")
-	HOOK_EVENTS[#HOOK_EVENTS + 1] = ev .. ":" .. tostring(info and info.name)
+	local info = debug.getinfo(2, "nf")
+	if info and info.func == xpcall then
+		assert(info.name == nil and info.namewhat == "", "direct C/Go call to xpcall must not fabricate name/namewhat")
+		HOOK_EVENTS[#HOOK_EVENTS + 1] = ev .. ":xpcall"
+	end
 end, "cr")
 `), "=hook_setup")
 	if err != nil {

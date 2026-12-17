@@ -1314,22 +1314,35 @@ func (t *Table) insertKeyChecked(s *State, key, val Value) {
 	}
 }
 
+//go:noinline
+func (t *Table) storeNodeSlow(s *State, nd *hashNode, val Value) {
+	if val.tag == tagNil {
+		if nd.val.tag != tagNil {
+			nd.val = NilValue()
+			s.bumpDictGen(arena.AsSmall[tableHash](s.arena, t.storageRef))
+		}
+		return
+	}
+	wasNil := nd.val.tag == tagNil
+	nd.val = val
+	if val.tag >= tagFirstGC || (wasNil && nd.key.tag >= tagFirstGC) {
+		s.barrierBackRef(t.self)
+	}
+}
+
+func (t *Table) storeNode(s *State, nd *hashNode, val Value) {
+	if val.tag != tagNil && t.hdr.Mark&arena.MarkBlack == 0 {
+		nd.val = val
+	} else {
+		t.storeNodeSlow(s, nd, val)
+	}
+}
+
 func (t *Table) hashSetChecked(s *State, key, val Value) error {
 	if t.hasHash() {
 		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 		if slot, ok := h.findSlot(s, key, false); ok {
-			nd := &h.nodesSlice(s.arena)[slot]
-			if val.IsNil() {
-				if !nd.val.IsNil() {
-					nd.val = NilValue()
-					s.bumpDictGen(h)
-				}
-				return nil
-			}
-			nd.val = val
-			if t.hdr.IsBlack() && (nd.key.IsGCObject() || val.IsGCObject()) {
-				s.collector.BarrierBack(t.self)
-			}
+			t.storeNode(s, &h.nodesSlice(s.arena)[slot], val)
 			return nil
 		}
 	}
@@ -1754,8 +1767,8 @@ func (t *Table) RawGetStr(s *State, k *LuaString) Value {
 	return NilValue()
 }
 
-// RawSetStr stores a LuaString key -> val.
-func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
+//go:noinline
+func (t *Table) beforeSetStrSlow(s *State, k *LuaString, val Value) {
 	if t.isProto() {
 		s.onProtoMutate(t)
 		if k == s.intern.tms[TMIndex] || k == s.intern.tms[TMNewIndex] {
@@ -1767,6 +1780,17 @@ func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
 	if t.tmFlags != 0 && k.IsShort() {
 		t.tmFlags = 0
 	}
+}
+
+func (t *Table) beforeSetStr(s *State, k *LuaString, val Value) {
+	if t.hdr.Flags&tblFlagIsProto != 0 || t.tmFlags != 0 {
+		t.beforeSetStrSlow(s, k, val)
+	}
+}
+
+// RawSetStr stores a LuaString key -> val.
+func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
+	t.beforeSetStr(s, k, val)
 	if OptimizeEnabled && t.shapeRef != arena.NullRef {
 		if k.IsShort() {
 			sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
@@ -1789,26 +1813,14 @@ func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
 		}
 		return
 	}
-	if val.IsNil() {
-		// Delete via hashFindStrSlot directly so transient non-Arena long strings
-		// from State.LookupString never enter StringValue(k).
-		if slot, ok := t.hashFindStrSlot(s, k); ok {
-			h := arena.AsSmall[tableHash](s.arena, t.storageRef)
-			nd := &h.nodesSlice(s.arena)[slot]
-			if !nd.val.IsNil() {
-				nd.val = NilValue()
-				s.bumpDictGen(h)
-			}
-		}
-		return
-	}
+	// Look up via hashFindStrSlot directly so transient non-Arena long strings
+	// from State.LookupString never enter StringValue(k) on update/delete.
 	if slot, ok := t.hashFindStrSlot(s, k); ok {
 		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
-		nd := &h.nodesSlice(s.arena)[slot]
-		nd.val = val
-		if t.hdr.IsBlack() && (nd.key.IsGCObject() || val.IsGCObject()) {
-			s.collector.BarrierBack(t.self)
-		}
+		t.storeNode(s, &h.nodesSlice(s.arena)[slot], val)
+		return
+	}
+	if val.IsNil() {
 		return
 	}
 	t.insertNewKey(s, StringValue(k), val)
@@ -1938,16 +1950,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 	if t.hasHash() && (i < 1 || uint64(i-1) >= uint64(t.arrCap)) {
 		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 		if slot, ok := h.findIntSlot(s.arena, i); ok {
-			nd := &h.nodesSlice(s.arena)[slot]
-			if val.IsNil() {
-				if !nd.val.IsNil() {
-					nd.val = NilValue()
-					s.bumpDictGen(h)
-				}
-			} else {
-				nd.val = val
-				s.tableBarrier(t, val)
-			}
+			t.storeNode(s, &h.nodesSlice(s.arena)[slot], val)
 			return
 		}
 	}
@@ -2256,6 +2259,123 @@ func (t *Table) RawGet(s *State, key Value) Value {
 			}
 		}
 		return NilValue()
+	}
+}
+
+// trySetExistingStr updates an existing non-nil string key in place in a single lookup.
+// It returns (dictSlot, true) on hit (dictSlot >= 0 for hash hits, -1 for shape hits),
+// or (-1, false) when the key is absent or currently nil.
+func (t *Table) trySetExistingStr(s *State, k *LuaString, val Value) (int, bool) {
+	if OptimizeEnabled && t.shapeRef != arena.NullRef {
+		if !k.IsShort() {
+			return -1, false
+		}
+		sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
+		idx := sh.Lookup(s, k)
+		if idx < 0 {
+			return -1, false
+		}
+		sp := t.slotPtr(s.arena, int(idx))
+		if sp.IsNil() {
+			return -1, false
+		}
+		t.beforeSetStr(s, k, val)
+		*sp = val
+		s.tableBarrier(t, val)
+		return -1, true
+	}
+	slot, ok := t.hashFindStrSlot(s, k)
+	if !ok {
+		return -1, false
+	}
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
+	nd := &h.nodesSlice(s.arena)[slot]
+	if nd.val.IsNil() {
+		return -1, false
+	}
+	t.beforeSetStr(s, k, val)
+	t.storeNode(s, nd, val)
+	return slot, true
+}
+
+// trySetExistingInt updates an existing non-nil integer key in place in a single lookup.
+// On hit with an array promotion OOM it sets s.memExceeded and still returns true.
+func (t *Table) trySetExistingInt(s *State, i int64, val Value) bool {
+	if i >= 1 {
+		idx := uint64(i - 1)
+		if idx < uint64(t.arrLen) {
+			if (!OptimizeEnabled || t.arrKind == arrGeneric) && t.arrValPtr(s.arena, idx).IsNil() {
+				return false
+			}
+			t.RawSetInt(s, i, val)
+			return true
+		}
+		if idx < uint64(t.arrCap) {
+			return false
+		}
+	}
+	if !t.hasHash() {
+		return false
+	}
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
+	slot, ok := h.findIntSlot(s.arena, i)
+	if !ok {
+		return false
+	}
+	nd := &h.nodesSlice(s.arena)[slot]
+	if nd.val.IsNil() {
+		return false
+	}
+	if t.isProto() {
+		s.onProtoMutate(t)
+	}
+	t.storeNode(s, nd, val)
+	return true
+}
+
+func (t *Table) trySetExistingHash(s *State, key, val Value) bool {
+	if !t.hasHash() {
+		return false
+	}
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
+	slot, ok := h.findSlot(s, key, false)
+	if !ok {
+		return false
+	}
+	nd := &h.nodesSlice(s.arena)[slot]
+	if nd.val.IsNil() {
+		return false
+	}
+	if t.isProto() {
+		s.onProtoMutate(t)
+	}
+	t.storeNode(s, nd, val)
+	return true
+}
+
+// trySetExisting mirrors PUC-Rio luaV_fastset (hres == HOK): in a single lookup,
+// updates key in place if it already exists with a non-nil value and returns true.
+// Returns false when the key is absent, currently nil, or invalid (nil/NaN).
+func (t *Table) trySetExisting(s *State, key, val Value) bool {
+	switch {
+	case key.IsInt():
+		return t.trySetExistingInt(s, key.Int(), val)
+	case key.IsString():
+		_, ok := t.trySetExistingStr(s, s.asString(key), val)
+		return ok
+	case key.IsFloat():
+		f := key.Float()
+		if math.IsNaN(f) {
+			return false
+		}
+		if i, ok := FloatToIntExact(f); ok {
+			return t.trySetExistingInt(s, i, val)
+		}
+		return t.trySetExistingHash(s, key, val)
+	case key.IsNil():
+		return false
+	default:
+		return t.trySetExistingHash(s, key, val)
 	}
 }
 

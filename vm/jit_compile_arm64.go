@@ -1998,10 +1998,12 @@ func (c *a64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.LDRB(arm64.X11, arm64.X4, jitCFDirty)
 	lClean := c.a.NewLabel()
 	c.a.CBZ(arm64.X11, lClean)
-	for off := int32(0); off < 192; off += 16 {
+	for off := int32(0); off+16 <= jitCFSize; off += 16 {
 		c.a.STP(arm64.XZR, arm64.XZR, arm64.X4, off)
 	}
-	c.a.STR(arm64.XZR, arm64.X4, 192)
+	if jitCFSize%16 != 0 {
+		c.a.STR(arm64.XZR, arm64.X4, jitCFSize-8)
+	}
 	c.a.Bind(lClean)
 
 	// Fill missing params with nil if nargs < numParams
@@ -2049,6 +2051,7 @@ func (c *a64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.BCond(arm64.LE, lHFOK)
 	c.a.STR(arm64.X2, arm64.X12, jitThHighFrames)
 	c.a.Bind(lHFOK)
+	c.a.STR(arm64.X9, arm64.X12, jitThTop)
 	c.a.LDR(arm64.X3, arm64.X12, jitThHighStack)
 	lHSOK := c.a.NewLabel()
 	c.a.CMP(arm64.X9, arm64.X3)

@@ -159,8 +159,8 @@
 #define BP_MAXSTACK  129
 #define BP_ISVARARG  130
 
-// callFrame layout (sizeof == 200)
-#define CF_SIZE         200
+// callFrame layout (sizeof == 160)
+#define CF_SIZE         160
 #define CF_KIND         0
 #define CF_CLREF        4
 #define CF_VARARGTABREF 8
@@ -169,11 +169,11 @@
 #define CF_PC           32
 #define CF_NRESULTS     40
 #define CF_NEXTRAARGS   48
-#define CF_FINISH       96
-#define CF_DIRTY        176
-#define CF_ISTAILCALL   177
-#define CF_EXTRAARGS    183
-#define CF_OLDPC        184
+#define CF_FINISH       80
+#define CF_DIRTY        130
+#define CF_ISTAILCALL   131
+#define CF_EXTRAARGS    3
+#define CF_OLDPC        152
 #define FRAME_LUA       0
 #define FINISH_NONE     0
 

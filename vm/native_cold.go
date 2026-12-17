@@ -134,9 +134,7 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 					if c == 0 {
 						th.top = ev.base + int(a) + 1
 					} else if b == 0 {
-						if end := ev.base + int(ev.bp.maxStack); th.top < end {
-							th.top = end
-						}
+						th.top = ev.base + int(ev.bp.maxStack)
 					}
 					return pc, false, false, nil
 				}
@@ -148,6 +146,7 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 
 	case bytecode.OP_FORPREP:
 		ev.frames[ev.ci].pc = pc
+		th.top = ev.base + int(ev.bp.maxStack)
 		skip, serr := s.forPrepSlow(regs, a)
 		if serr != nil {
 			if s.handleError(th, entryDepth, serr) {

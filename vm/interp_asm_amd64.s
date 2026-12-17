@@ -2922,9 +2922,6 @@ op_CALL:
 	MOVUPS	X2, 112(DX)
 	MOVUPS	X2, 128(DX)
 	MOVUPS	X2, 144(DX)
-	MOVUPS	X2, 160(DX)
-	MOVUPS	X2, 176(DX)
-	MOVQ	$0, 192(DX)
 call_nf_clean:
 	// Fill missing params with nil: nargs = B - 1 < nparams
 	DECL	CX                          // nargs = B - 1
@@ -2971,6 +2968,7 @@ call_params_done:
 call_hf_ok:
 	MOVBLZX	BP_MAXSTACK(DI), CX
 	ADDQ	AX, CX                      // frameEnd = newBase + maxStack
+	MOVQ	CX, TH_TOP(DX)
 	CMPQ	CX, TH_HIGHSTACK(DX)
 	JLE	call_hs_ok
 	MOVQ	CX, TH_HIGHSTACK(DX)

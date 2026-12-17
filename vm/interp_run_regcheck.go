@@ -2,7 +2,6 @@
 
 //go:build moeluaregcheck
 
-
 package vm
 
 import (
@@ -807,7 +806,9 @@ reloadFrame:
 						if newCI+1 > th.highFrames {
 							th.highFrames = newCI + 1
 						}
-						if frameEnd := newBase + int(bp.maxStack); frameEnd > th.highStack {
+						frameEnd := newBase + int(bp.maxStack)
+						th.top = frameEnd
+						if frameEnd > th.highStack {
 							th.highStack = frameEnd
 						}
 						ev.ci = newCI
@@ -820,7 +821,7 @@ reloadFrame:
 						ev.base = newBase
 						pc = 0
 						winGen = th.stackGen
-	regs = windowIn(ev.stack, newBase)
+						regs = windowIn(ev.stack, newBase)
 						continue
 					}
 				}
@@ -831,9 +832,7 @@ reloadFrame:
 						if c == 0 {
 							th.top = ev.base + int(a) + 1
 						} else if b == 0 {
-							if end := ev.base + int(ev.bp.maxStack); th.top < end {
-								th.top = end
-							}
+							th.top = ev.base + int(ev.bp.maxStack)
 						}
 						continue
 					}
@@ -888,7 +887,7 @@ reloadFrame:
 				ev.base = cf.base
 				pc = cf.pc
 				winGen = th.stackGen
-	regs = windowIn(ev.stack, ev.base)
+				regs = windowIn(ev.stack, ev.base)
 				continue
 			}
 			goto reloadFrame
@@ -918,6 +917,7 @@ reloadFrame:
 
 		case bytecode.OP_FORPREP:
 			ev.frames[ev.ci].pc = pc
+			th.top = ev.base + int(ev.bp.maxStack)
 			skip, err := s.forPrepSlow(regs, a)
 			if err != nil {
 				if s.handleError(th, entryDepth, err) {
@@ -1006,7 +1006,7 @@ reloadFrame:
 		ev.frames = th.framesSlice(s.arena)
 		ev.stack = th.stackSlice(s.arena)
 		winGen = th.stackGen
-	regs = windowIn(ev.stack, ev.base)
+		regs = windowIn(ev.stack, ev.base)
 		continue
 
 	slowReload:

@@ -62,7 +62,7 @@ reloadFrame:
 			ev.frames = th.framesSlice(s.arena)
 			ev.stack = th.stackSlice(s.arena)
 			winGen = th.stackGen
-	regs = windowIn(ev.stack, ev.base)
+			regs = windowIn(ev.stack, ev.base)
 		}
 		w, nextPC := ev.insns.at(pc), pc+1
 		pc = nextPC
@@ -799,7 +799,9 @@ reloadFrame:
 						if newCI+1 > th.highFrames {
 							th.highFrames = newCI + 1
 						}
-						if frameEnd := newBase + int(bp.maxStack); frameEnd > th.highStack {
+						frameEnd := newBase + int(bp.maxStack)
+						th.top = frameEnd
+						if frameEnd > th.highStack {
 							th.highStack = frameEnd
 						}
 						ev.ci = newCI
@@ -813,7 +815,7 @@ reloadFrame:
 						pc = 0
 						ev.frames[newCI].dirty = true
 						ev.frames[newCI].oldPC = -1
-						if reload, err := s.fireCallHook(th, newCI, nargs, nparams, entryDepth); err != nil {
+						if reload, err := s.fireCallHook(th, nparams, entryDepth); err != nil {
 							return err
 						} else if reload {
 							goto reloadFrame
@@ -821,7 +823,7 @@ reloadFrame:
 						ev.frames = th.framesSlice(s.arena)
 						ev.stack = th.stackSlice(s.arena)
 						winGen = th.stackGen
-	regs = windowIn(ev.stack, newBase)
+						regs = windowIn(ev.stack, newBase)
 						continue
 					}
 				}
@@ -832,9 +834,7 @@ reloadFrame:
 						if c == 0 {
 							th.top = ev.base + int(a) + 1
 						} else if b == 0 {
-							if end := ev.base + int(ev.bp.maxStack); th.top < end {
-								th.top = end
-							}
+							th.top = ev.base + int(ev.bp.maxStack)
 						}
 						continue
 					}
@@ -869,6 +869,7 @@ reloadFrame:
 
 		case bytecode.OP_FORPREP:
 			ev.frames[ev.ci].pc = pc
+			th.top = ev.base + int(ev.bp.maxStack)
 			skip, err := s.forPrepSlow(regs, a)
 			if err != nil {
 				if s.handleError(th, entryDepth, err) {
@@ -953,11 +954,10 @@ reloadFrame:
 		ev.frames = th.framesSlice(s.arena)
 		ev.stack = th.stackSlice(s.arena)
 		winGen = th.stackGen
-	regs = windowIn(ev.stack, ev.base)
+		regs = windowIn(ev.stack, ev.base)
 		continue
 
 	slowReload:
 		goto reloadFrame
 	}
 }
-

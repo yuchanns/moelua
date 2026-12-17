@@ -2076,6 +2076,7 @@ func (c *x64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.Bind(lHFOK)
 	c.a.MOVZXBL(amd64.RAX, amd64.BaseDisp(amd64.R8, jitBPMaxStack))
 	c.a.ADDQ(amd64.RAX, amd64.RDI) // frameEnd
+	c.a.MOVQStore(amd64.BaseDisp(amd64.R9, jitThTop), amd64.RAX)
 	lHSOK := c.a.NewLabel()
 	c.a.CMPQMem(amd64.RAX, amd64.BaseDisp(amd64.R9, jitThHighStack))
 	c.a.JCC(amd64.LE, lHSOK)
