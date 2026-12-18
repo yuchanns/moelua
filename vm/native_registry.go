@@ -5,18 +5,25 @@ import (
 	"slices"
 )
 
-// nativeRegistry owns the descriptors referenced by State-local noscan Values.
-// Snapshot clones preserve indices while copying descriptors and allocation tables.
+// nativeRegistry owns immutable descriptors referenced by State-local noscan Values.
+// Frozen template registries are shared read-only across cloned States and detach
+// copy-on-write if a State registers additional static builtins after cloning.
 type nativeRegistry struct {
 	entries []*NativeFunc
 	byFunc  map[*NativeFunc]uint32
 	sqrtIdx uint32
 	absIdx  uint32
+	shared  bool
 }
 
 func (r *nativeRegistry) register(nf *NativeFunc) uint32 {
 	if idx, ok := r.byFunc[nf]; ok {
 		return idx
+	}
+	if r.shared {
+		r.entries = slices.Clone(r.entries)
+		r.byFunc = maps.Clone(r.byFunc)
+		r.shared = false
 	}
 	if len(r.entries) == 0 {
 		r.entries = []*NativeFunc{nil}
@@ -41,28 +48,10 @@ func (r *nativeRegistry) register(nf *NativeFunc) uint32 {
 	return idx
 }
 
-func (r *nativeRegistry) descriptor(nf *NativeFunc) *NativeFunc {
-	if nf == nil {
-		return nil
-	}
-	return r.entries[r.byFunc[nf]]
-}
-
-func (r *nativeRegistry) clone() nativeRegistry {
-	cloned := nativeRegistry{
-		entries: make([]*NativeFunc, len(r.entries)),
-		byFunc:  maps.Clone(r.byFunc),
-		sqrtIdx: r.sqrtIdx,
-		absIdx:  r.absIdx,
-	}
-	// One allocation gives the snapshot descriptors stable addresses.
-	descriptors := make([]NativeFunc, len(r.entries))
-	for idx := 1; idx < len(r.entries); idx++ {
-		nf := r.entries[idx]
-		descriptors[idx] = *nf
-		descriptors[idx].upvals = slices.Clone(nf.upvals)
-		cloned.entries[idx] = &descriptors[idx]
-		cloned.byFunc[&descriptors[idx]] = uint32(idx)
-	}
-	return cloned
+func (r *nativeRegistry) freeze() nativeRegistry {
+	frozen := *r
+	frozen.entries = slices.Clip(frozen.entries)
+	frozen.shared = len(frozen.entries) > 0
+	*r = nativeRegistry{}
+	return frozen
 }

@@ -287,7 +287,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 	b.closeJIT()
 	b.SetHost(nil)
 
-	natives := b.natives.clone()
+	natives := b.natives.freeze()
 	return &Template{
 		natives:           natives,
 		lastUpvalTokenID:  b.lastUpvalTokenID,
@@ -322,8 +322,8 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		twups:             b.twups,
 		warnOn:            b.warnOn,
 		immUpvalTokens:    cloneUpvalTokens(b.immUpvalTokens),
-		builtinNext:       natives.descriptor(b.builtinNext),
-		builtinIPairsIter: natives.descriptor(b.builtinIPairsIter),
+		builtinNext:       b.builtinNext,
+		builtinIPairsIter: b.builtinIPairsIter,
 	}, nil
 }
 
@@ -374,9 +374,8 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		}
 	}
 
-	natives := tmpl.natives.clone()
 	s := &State{
-		natives:          natives,
+		natives:          tmpl.natives,
 		lastUpvalTokenID: tmpl.lastUpvalTokenID,
 		arena:            a,
 		mainThreadRef:    tmpl.mainThreadRef,
@@ -412,8 +411,8 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		out:               os.Stdout,
 		errOut:            os.Stderr,
 		startTime:         time.Now(),
-		builtinNext:       natives.descriptor(tmpl.builtinNext),
-		builtinIPairsIter: natives.descriptor(tmpl.builtinIPairsIter),
+		builtinNext:       tmpl.builtinNext,
+		builtinIPairsIter: tmpl.builtinIPairsIter,
 	}
 	var goRefs *arena.GoRefs
 	if tmpl.hasMutableGoRefs {

@@ -2,6 +2,7 @@ package vm
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/yuchanns/moelua/compiler"
@@ -88,5 +89,47 @@ func TestStateNativeMathIndices(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNativeRegistryCopyOnWrite(t *testing.T) {
+	tmpl, err := BuildTemplate(LibBase, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := range 8 {
+		wg.Go(func() {
+			s := tmpl.Clone(true)
+			defer s.Close()
+			var runErr error
+			switch i % 4 {
+			case 0:
+				s.OpenLibs(LibMath | LibUTF8)
+				_, runErr = identityRun(s, `local n = 0; for _, cp in utf8.codes("hi") do n = n + cp end; assert(math.sqrt(81) == 9 and n == 209)`)
+			case 1:
+				s.OpenLibs(LibUTF8)
+				_, runErr = identityRun(s, `local n = 0; for _, cp in utf8.codes("ab") do n = n + cp end; assert(n == 195)`)
+			case 2:
+				s.OpenLibs(LibTable)
+				_, runErr = identityRun(s, `assert(table.concat({"x", "y"}) == "xy")`)
+			default:
+				tv := s.GetGlobal("type")
+				if got, nerr := s.NewNative(s.AsNative(tv)); nerr != nil || got != tv {
+					errCh <- fmt.Errorf("NewNative(type) = (%v, %v), want %v", got, nerr, tv)
+					return
+				}
+				_, runErr = identityRun(s, `local n = 0; for _, v in pairs({a = 1, b = 2}) do n = n + v end; for _, v in ipairs({3, 4}) do n = n + v end; assert(n == 10)`)
+			}
+			if runErr != nil {
+				errCh <- runErr
+			}
+		})
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
