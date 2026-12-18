@@ -1118,8 +1118,7 @@ func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, err
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	res, _, _, err := s.vm.CallProtected(fn, msgh, args...)
-	return res, err
+	return s.vm.CallProtected(fn, msgh, args...)
 }
 
 // CallProtected1 invokes fn(args...) in protected mode with optional Lua function message
