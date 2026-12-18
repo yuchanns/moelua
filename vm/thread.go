@@ -1236,6 +1236,31 @@ func (th *Thread) placeResults(s *State, dst int, res []Value, nresults int) err
 	return nil
 }
 
+func (th *Thread) placeSingleResult(s *State, dst int, rv Value, nresults int) error {
+	if nresults < 0 {
+		if err := s.ensureStackWithRoots(th, dst+1, rv, nil); err != nil {
+			return err
+		}
+		th.stackSlice(s.arena)[dst] = rv
+		th.top = dst + 1
+		th.noteStack(th.top)
+		return nil
+	}
+	if err := s.ensureStackWithRoots(th, dst+nresults+4, rv, nil); err != nil {
+		return err
+	}
+	stack := th.stackSlice(s.arena)
+	if nresults > 0 {
+		stack[dst] = rv
+		if nresults > 1 {
+			fillNil(stack[dst+1 : dst+nresults])
+		}
+	}
+	th.top = dst + nresults
+	th.noteStack(th.top)
+	return nil
+}
+
 // IsYieldable reports whether th can currently yield (matching PUC-Rio lua_isyieldable: th.nny == 0).
 func (th *Thread) IsYieldable() bool {
 	return th.nny == 0

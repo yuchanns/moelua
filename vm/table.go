@@ -1930,6 +1930,16 @@ func nextPow2ArrCap(need uint32) uint64 {
 	return uint64(1) << ceilLog2(need)
 }
 
+func (t *Table) arrGenericAllNonNil(a *arena.Arena) bool {
+	arr := t.arrValSlice(a)
+	for i := range arr {
+		if arr[i].IsNil() {
+			return false
+		}
+	}
+	return true
+}
+
 func (t *Table) writeGenericInCap(s *State, idx int64, val Value) {
 	oldLen := int(t.arrLen)
 	newLen := int(idx) + 1
@@ -1982,28 +1992,28 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 						s.memExceeded = true
 						return
 					}
-					switch kind {
-					case arrInt:
-						arena.SliceFast[int64](s.arena, aref, 0, 1)[0] = val.Int()
-					case arrFloat:
-						arena.SliceFast[float64](s.arena, aref, 0, 1)[0] = val.Float()
-					case arrBool:
-						arena.SliceFast[bool](s.arena, aref, 0, 1)[0] = val.IsTrue()
-					default:
-						arena.SliceFast[Value](s.arena, aref, 0, 1)[0] = val
-						s.tableBarrier(t, val)
-					}
 					t.arrRef = aref
 					t.arrLen = 1
 					t.arrCap = 1
 					t.arrKind = kind
+					switch kind {
+					case arrInt:
+						t.setArrIntAt(s.arena, 0, val.Int())
+					case arrFloat:
+						t.setArrFloatAt(s.arena, 0, val.Float())
+					case arrBool:
+						t.setArrBoolAt(s.arena, 0, val.IsTrue())
+					default:
+						*t.arrValPtr(s.arena, 0) = val
+						s.tableBarrier(t, val)
+					}
 					return
 				}
 			case arrInt:
 				n := int64(t.arrLen)
 				if idx < n {
 					if val.IsInt() {
-						t.arrIntSlice(s.arena)[idx] = val.Int()
+						t.setArrIntAt(s.arena, uint64(idx), val.Int())
 						return
 					}
 					if val.IsNil() && idx == n-1 {
@@ -2013,7 +2023,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					if !t.promoteArrToGeneric(s, val) {
 						return
 					}
-					t.arrValSlice(s.arena)[idx] = val
+					*t.arrValPtr(s.arena, uint64(idx)) = val
 					s.tableBarrier(t, val)
 					return
 				}
@@ -2023,7 +2033,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				if idx == n && val.IsInt() {
 					if uint32(n) < t.arrCap {
 						t.arrLen = uint32(n + 1)
-						t.arrIntSlice(s.arena)[idx] = val.Int()
+						t.setArrIntAt(s.arena, uint64(idx), val.Int())
 						return
 					}
 					if !t.hasHash() {
@@ -2045,10 +2055,10 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 							s.memExceeded = true
 							return
 						}
-						arena.SliceFast[int64](s.arena, newRef, 0, nc)[idx] = val.Int()
 						t.arrRef = newRef
 						t.arrLen = uint32(n + 1)
 						t.arrCap = uint32(nc)
+						t.setArrIntAt(s.arena, uint64(idx), val.Int())
 						return
 					}
 				} else if idx < int64(t.arrCap) {
@@ -2062,7 +2072,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				n := int64(t.arrLen)
 				if idx < n {
 					if val.IsFloat() {
-						t.arrFloatSlice(s.arena)[idx] = val.Float()
+						t.setArrFloatAt(s.arena, uint64(idx), val.Float())
 						return
 					}
 					if val.IsNil() && idx == n-1 {
@@ -2072,7 +2082,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					if !t.promoteArrToGeneric(s, val) {
 						return
 					}
-					t.arrValSlice(s.arena)[idx] = val
+					*t.arrValPtr(s.arena, uint64(idx)) = val
 					s.tableBarrier(t, val)
 					return
 				}
@@ -2082,7 +2092,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				if idx == n && val.IsFloat() {
 					if uint32(n) < t.arrCap {
 						t.arrLen = uint32(n + 1)
-						t.arrFloatSlice(s.arena)[idx] = val.Float()
+						t.setArrFloatAt(s.arena, uint64(idx), val.Float())
 						return
 					}
 					if !t.hasHash() {
@@ -2104,10 +2114,10 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 							s.memExceeded = true
 							return
 						}
-						arena.SliceFast[float64](s.arena, newRef, 0, nc)[idx] = val.Float()
 						t.arrRef = newRef
 						t.arrLen = uint32(n + 1)
 						t.arrCap = uint32(nc)
+						t.setArrFloatAt(s.arena, uint64(idx), val.Float())
 						return
 					}
 				} else if idx < int64(t.arrCap) {
@@ -2121,7 +2131,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				n := int64(t.arrLen)
 				if idx < n {
 					if val.IsBool() {
-						t.arrBoolSlice(s.arena)[idx] = val.IsTrue()
+						t.setArrBoolAt(s.arena, uint64(idx), val.IsTrue())
 						return
 					}
 					if val.IsNil() && idx == n-1 {
@@ -2131,7 +2141,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					if !t.promoteArrToGeneric(s, val) {
 						return
 					}
-					t.arrValSlice(s.arena)[idx] = val
+					*t.arrValPtr(s.arena, uint64(idx)) = val
 					s.tableBarrier(t, val)
 					return
 				}
@@ -2141,7 +2151,7 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				if idx == n && val.IsBool() {
 					if uint32(n) < t.arrCap {
 						t.arrLen = uint32(n + 1)
-						t.arrBoolSlice(s.arena)[idx] = val.IsTrue()
+						t.setArrBoolAt(s.arena, uint64(idx), val.IsTrue())
 						return
 					}
 					if !t.hasHash() {
@@ -2163,10 +2173,10 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 							s.memExceeded = true
 							return
 						}
-						arena.SliceFast[bool](s.arena, newRef, 0, nc)[idx] = val.IsTrue()
 						t.arrRef = newRef
 						t.arrLen = uint32(n + 1)
 						t.arrCap = uint32(nc)
+						t.setArrBoolAt(s.arena, uint64(idx), val.IsTrue())
 						return
 					}
 				} else if idx < int64(t.arrCap) {
@@ -2186,11 +2196,32 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 				if val.IsNil() {
 					return
 				}
-				if idx == n && idx < int64(t.arrCap) && !t.hasHash() {
-					t.arrLen = uint32(n + 1)
-					*t.arrValPtr(s.arena, uint64(idx)) = val
-					s.tableBarrier(t, val)
-					return
+				if idx == n && !t.hasHash() {
+					if idx < int64(t.arrCap) {
+						t.arrLen = uint32(n + 1)
+						*t.arrValPtr(s.arena, uint64(idx)) = val
+						s.tableBarrier(t, val)
+						return
+					}
+					if n > 0 && t.arrGenericAllNonNil(s.arena) {
+						ncU64 := nextPow2ArrCap(uint32(n + 1))
+						if ncU64 > uint64(arena.MaxAllocSize/int(unsafe.Sizeof(Value{}))) {
+							s.memExceeded = true
+							return
+						}
+						nc := int(ncU64)
+						newRef, err := s.reallocArenaWithRoots(t.arrRef, int(n)*int(unsafe.Sizeof(Value{})), nc*int(unsafe.Sizeof(Value{})), false, TableValue(t), val, NilValue())
+						if err != nil {
+							s.memExceeded = true
+							return
+						}
+						t.arrRef = newRef
+						t.arrLen = uint32(n + 1)
+						t.arrCap = uint32(nc)
+						*t.arrValPtr(s.arena, uint64(idx)) = val
+						s.tableBarrier(t, val)
+						return
+					}
 				}
 				if idx < int64(t.arrCap) {
 					t.writeGenericInCap(s, idx, val)

@@ -153,6 +153,34 @@ func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
 	if _, err := s.Call1(fns[4]); err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("Call1 error = %v, want boom", err)
 	}
+	// FastFn direct Call1: normal return, error propagation, and re-entrant Lua call.
+	fastFn, err := s.NewNative(&vm.NativeFunc{
+		Name: "fast_call1",
+		FastFn: func(st *vm.State, args []vm.Value) (vm.Value, error) {
+			if len(args) == 0 {
+				return vm.NilValue(), &vm.LuaError{Val: vm.IntValue(77)}
+			}
+			if len(args) == 2 && args[0].IsClosure() {
+				return st.Call1(args[0], args[1])
+			}
+			if len(args) == 2 {
+				return st.Call1(fns[0], args[0], args[1])
+			}
+			return vm.IntValue(args[0].Int() + 1), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.Call1(fastFn, vm.IntValue(41)); err != nil || v.Int() != 42 {
+		t.Fatalf("Call1(FastFn) = (%v, %v), want 42", v, err)
+	}
+	if v, err := s.Call1(fastFn, vm.IntValue(5), vm.IntValue(6)); err != nil || v.Int() != 21 {
+		t.Fatalf("Call1(FastFn re-entrant) = (%v, %v), want 21", v, err)
+	}
+	if _, err := s.Call1(fastFn); err == nil || !strings.Contains(err.Error(), "77") {
+		t.Fatalf("Call1(FastFn error) = %v, want 77", err)
+	}
 
 	// High-water cleanup must NOT retain a temporary table argument across Call1/Call!
 	var wp weak.Pointer[byte]

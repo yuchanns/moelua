@@ -1119,6 +1119,14 @@ func isErrErr(err error) bool {
 
 // ConsumeMemErr reports a deferred allocation error or a pending coroutine close.
 func (s *State) ConsumeMemErr() error {
+	if !s.memExceeded && !s.closeSelfPending {
+		return nil
+	}
+	return s.consumeMemErrSlow()
+}
+
+//go:noinline
+func (s *State) consumeMemErrSlow() error {
 	if s.closeSelfPending {
 		if s.nCcalls == 0 {
 			s.closeSelfPending = false
@@ -2828,12 +2836,125 @@ func (s *State) call1OnThreadMode(th *Thread, fn Value, args []Value, closeTBC b
 				return ret, retErr
 			}
 		}
+	} else if fn.IsNative() && !s.closeSelfPending && s.intrFlag == nil &&
+		s.nCcalls < maxCCalls-1 && th.hookMask == 0 && !th.inHook && !th.suppressHook {
+		nf := s.asNative(fn)
+		if nf.FastFn != nil && !s.hasFlatIntrinsicKind(nf.Intrinsic) {
+			entryDepth := th.nframe
+			savedTop := th.top
+			base := savedTop
+			if entryDepth > 0 {
+				base = s.luaFrameTop(th)
+			}
+			nargs := len(args)
+			need := base + 1 + nargs + 8
+			if need <= maxStackSlots && need+stackSlack <= th.stackLen && entryDepth < th.framesCap {
+				return s.call1FastNative(th, fn, args, base, savedTop, entryDepth, closeTBC)
+			}
+		}
 	}
 	res, err := s.callOnThreadMode(th, fn, args, closeTBC)
 	if err != nil || len(res) == 0 {
 		return NilValue(), err
 	}
 	return res[0], nil
+}
+
+func (s *State) call1FastNative(th *Thread, fn Value, args []Value, base, savedTop, entryDepth int, closeTBC bool) (Value, error) {
+	savedNCcalls := s.nCcalls
+	savedErrFunc := th.errFuncSlot
+	if closeTBC && savedErrFunc != 0 {
+		th.errFuncSlot = 0
+	}
+	s.nCcalls++
+	th.nny++
+
+	nargs := len(args)
+	stack := th.stackSlice(s.arena)
+	stack[base] = fn
+	if nargs > 0 {
+		copy(stack[base+1:base+1+nargs], args)
+	}
+	cleanupEnd := base + 1 + nargs
+
+	rv, err := s.callNativeFrameFast(th, fn, base, nargs, 1, 0)
+	if err == nil && s.closeSelfPending {
+		err = errCoroCloseSelf
+	}
+	if err != nil {
+		err = s.handleNativeCallError(th, err)
+		if closeTBC || (savedNCcalls == 0 && entryDepth == 0) {
+			err = s.finishHostBoundaryErr(th, savedNCcalls, base, entryDepth, err)
+		}
+	}
+	if err == nil && s.gcNeedsCheck() {
+		rv, cleanupEnd, err = s.call1FastNativeGCStep(th, base, cleanupEnd, rv)
+	}
+	if savedNCcalls == 0 && err != nil {
+		err = s.materializeLuaError(err)
+	}
+	if err != nil && !closeTBC && (savedNCcalls > 0 || entryDepth > 0) && !errors.Is(err, errCoroCloseSelf) {
+		s.releaseFrameCallDepthFrom(th, entryDepth)
+	} else {
+		if th.nframe > entryDepth {
+			s.unwindFramesTo(th, entryDepth)
+		}
+		st := th.stackSlice(s.arena)
+		if end := min(max(cleanupEnd, th.top, th.highStack), len(st)); base < end {
+			fillNil(st[base:end])
+		}
+		if th.highStack > base {
+			th.highStack = base
+		}
+		if hf := th.highFrames; hf > entryDepth {
+			if hf > entryDepth+1 || th.framesSlice(s.arena)[entryDepth].dirty {
+				fs := th.framesSlice(s.arena)
+				clear(fs[entryDepth:min(hf, len(fs))])
+			}
+			th.highFrames = entryDepth
+		}
+		th.top = savedTop
+		if err != nil && th.nframe == 0 && !th.inErrHandler {
+			th.shrinkStack(s)
+		}
+	}
+	th.nny--
+	s.nCcalls = savedNCcalls
+	if closeTBC && savedErrFunc != 0 {
+		th.errFuncSlot = savedErrFunc
+	}
+	if savedNCcalls == 0 {
+		s.closeSelfPending = false
+	}
+	if err != nil {
+		return NilValue(), err
+	}
+	return rv, nil
+}
+
+//go:noinline
+func (s *State) call1FastNativeGCStep(th *Thread, base, cleanupEnd int, rv Value) (Value, int, error) {
+	st := th.stackSlice(s.arena)
+	fillNil(st[base:min(cleanupEnd, len(st))])
+	th.top = base
+	if serr := s.ensureStackWithRoots(th, base+5, rv, nil); serr == nil {
+		th.stackSlice(s.arena)[base] = rv
+		if end := base + 1; end > cleanupEnd {
+			cleanupEnd = end
+		}
+		th.top = base + 1
+		s.gcCheckStep(th.top)
+		rv = th.stackSlice(s.arena)[base]
+	} else if !s.closeSelfPending {
+		mark := s.PinTempMark()
+		s.PinTemp(rv)
+		s.gcCheckStep(th.top)
+		s.UnpinTemp(mark)
+	}
+	if s.closeSelfPending {
+		return NilValue(), cleanupEnd, errCoroCloseSelf
+	}
+	return rv, cleanupEnd, nil
 }
 
 // call2Unprotected invokes fn(a, b) as an internal unprotected lua_call and returns its first
