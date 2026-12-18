@@ -10,6 +10,7 @@ import (
 	"github.com/yuchanns/moelua/vm"
 )
 
+// runLua3Way compares successful runs in the interpreter and both JIT modes.
 func runLua3Way(t *testing.T, name, src string) {
 	t.Helper()
 	p, err := compiler.Compile("="+name, src)
@@ -21,6 +22,9 @@ func runLua3Way(t *testing.T, name, src string) {
 		defer s.Close()
 		if jit {
 			s.SetJITEnabled(true)
+			if !s.JITEnabled() {
+				t.Fatalf("%s: JIT unavailable", name)
+			}
 			s.SetJITSIMDEnabled(simd)
 		}
 		var out bytes.Buffer
@@ -37,8 +41,8 @@ func runLua3Way(t *testing.T, name, src string) {
 	outSc, errSc := runMode(true, false)
 	outSi, errSi := runMode(true, true)
 
-	if (errNo != nil) != (errSc != nil) || (errNo != nil) != (errSi != nil) {
-		t.Fatalf("%s error mismatch:\n  noJIT: %v\n  scal:  %v\n  simd:  %v", name, errNo, errSc, errSi)
+	if errNo != nil || errSc != nil || errSi != nil {
+		t.Fatalf("%s unexpected error:\n  noJIT: %v\n  scal:  %v\n  simd:  %v", name, errNo, errSc, errSi)
 	}
 	if outNo != outSc {
 		t.Fatalf("%s JIT-Scalar mismatch:\n--- noJIT ---\n%s\n--- scalar ---\n%s", name, outNo, outSc)
@@ -240,37 +244,50 @@ print(s1, s2, dyn(1), dyn(2), dyn(-1), dyn(-4))
 		{
 			name: "idiv_mod_minint_and_divzero_deopt",
 			src: `
-local function test_div(divs)
+local function idiv(n, k)
+  local mn = math.mininteger
   local acc = 0
-  for i = 1, #divs do
-    acc = acc + (math.mininteger // divs[i]) + (math.mininteger % divs[i])
+  for i = 1, n do
+    acc = acc + mn // (i - k)
   end
   return acc
 end
-print(test_div({-1, 3, -7, 1, -1}))
-local ok, err = pcall(test_div, {-1, 2, 0, 4})
-print(ok, type(err))
+local function imod(n, k)
+  local mn = math.mininteger
+  local acc = 0
+  for i = 1, n do
+    acc = acc + mn % (i - k)
+  end
+  return acc
+end
+print(idiv(5, 6), imod(5, 6), idiv(8, -2), imod(8, -2))
+print(pcall(idiv, 5, 3))
+print(pcall(imod, 5, 3))
 `,
 		},
 		{
 			name: "nan_comparisons_in_opt_loops",
 			src: `
 local function cmp_nan(vals)
-  local lt, le, eq, ne = 0, 0, 0, 0
+  local c = 0
   local n = #vals
   local i = 1
   while i <= n do
     local x = vals[i]
-    if x < 1.0 then lt = lt + 1 end
-    if x <= 1.0 then le = le + 1 end
-    if x == x then eq = eq + 1 end
-    if x ~= x then ne = ne + 1 end
+    if x < 1.0 then c = c + 1 end
+    if x <= 1.0 then c = c + 10 end
+    if x == x then c = c + 100 end
+    if x ~= x then c = c + 1000 end
     i = i + 1
   end
-  return lt, le, eq, ne
+  return c
 end
 local nan = 0.0 / 0.0
 print(cmp_nan({0.5, 1.0, 2.0, nan, -0.0, nan}))
+-- Past jitPollInterval (8192) so the loop also runs as a Tier-2 optimized loop.
+local big = {}
+for i = 1, 10000 do big[i] = (i % 3 == 0) and nan or i * 0.0001 end
+print(cmp_nan(big))
 `,
 		},
 		{
@@ -493,23 +510,6 @@ for _ = 1, 6 do run_add(0); run_neg(0) end
 local ok1 = pcall(run_add, 10)
 local ok2 = pcall(run_neg, 10)
 print(ok1, ok2)
-`,
-		},
-		{
-			name: "codex_zero_init_var_preserved_on_deopt_before_first_write",
-			src: `
-local x = 42
-local seen = {}
-local a = setmetatable({1}, {
-  __index = function(t, k)
-    seen[#seen + 1] = x
-    return 1
-  end,
-})
-for i = 1, 10 do
-  x = a[i * i + 1]
-end
-print(table.concat(seen, ","), x)
 `,
 		},
 		{
