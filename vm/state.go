@@ -1182,20 +1182,6 @@ func (s *State) ToStringValue(v Value) (string, error) {
 	return str, nil
 }
 
-// TracebackFromNative formats a stack traceback from inside a native callback (skipping
-// self if it is the active top native frame, matching luaL_traceback(..., msg, 1)).
-func (s *State) TracebackFromNative(msg string, self *NativeFunc) string {
-	th := s.cur()
-	level := 0
-	if self != nil && th != nil && th.nframe > 0 {
-		top := &th.framesSlice(s.arena)[th.nframe-1]
-		if top.kind == frameNative && top.nativeFn.IsNative() && s.asNative(top.nativeFn) == self {
-			level = 1
-		}
-	}
-	return s.Traceback(th, msg, true, level)
-}
-
 // SetInterruptFlag attaches the CLI SIGINT flag to interpreter and JIT execution.
 func (s *State) SetInterruptFlag(flag *atomic.Bool) { s.intrFlag = flag }
 
@@ -2130,18 +2116,9 @@ func (s *State) Call1(fn Value, args ...Value) (Value, error) {
 
 // CallProtected invokes fn(args...) in protected mode with optional Lua function message
 // handler msgh (pass NilValue for no handler), analogous to PUC-Rio lua_pcall(L, nargs, LUA_MULTRET, ef).
-// Caught Lua errors are returned as (nil, le.Val, false, err) preserving *LuaError, its
-// ErrorKind, and underlying Go cause without swallowing errors; the 4-value tuple is a
-// transitional bridge until the standalone cmd/moelua module pins this core commit in Part 2.
-func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Value, bool, error) {
+func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, error) {
 	res, _, err := s.callProtected(fn, msgh, nil, false, args)
-	if err != nil {
-		if le, ok := err.(*LuaError); ok {
-			return nil, le.Val, false, err
-		}
-		return nil, NilValue(), false, err
-	}
-	return res, NilValue(), true, nil
+	return res, err
 }
 
 // CallProtected1 invokes fn(args...) in protected mode with optional Lua function message

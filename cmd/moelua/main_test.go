@@ -368,12 +368,16 @@ func TestCLIFlagsREPLAndStdinParity(t *testing.T) {
 			t.Fatalf("expected '(error object is a table value)' with stack traceback, got stderr=%q", stderr)
 		}
 
-		_, stderr2, err2 := run("", "", nil, "-E", "-e", `error(setmetatable({}, {__tostring=function() return {} end}))`)
-		if err2 == nil {
-			t.Fatalf("expected error exit for non-string __tostring result")
+		for _, expr := range []string{`return {}`, `return 123`} {
+			_, stderr2, err2 := run("", "", nil, "-E", "-e", `error(setmetatable({}, {__tostring=function() `+expr+` end}))`)
+			if err2 == nil || !strings.HasSuffix(stderr2, "(error object is a table value)\nstack traceback:\n\t[C]: in global 'error'\n\t(command line):1: in main chunk\n\t[C]: in ?\n") {
+				t.Fatalf("expr=%s: unexpected stderr=%q err=%v", expr, stderr2, err2)
+			}
 		}
-		if !strings.Contains(stderr2, "(error object is a table value)") || !strings.Contains(stderr2, "stack traceback:") {
-			t.Fatalf("expected '(error object is a table value)' with stack traceback, got stderr=%q", stderr2)
+		_, stderr3, err3 := run("", "", nil, "-E", "-e", `error(setmetatable({}, {__tostring=function() error("boom") end}))`)
+		wantThrow := "(command line):1: boom\nstack traceback:\n\t[C]: in global 'error'\n\t(command line):1: in function <(command line):1>\n\t[C]: in ?\n\t[C]: in global 'error'\n\t(command line):1: in main chunk\n\t[C]: in ?\n"
+		if err3 == nil || !strings.HasSuffix(stderr3, wantThrow) {
+			t.Fatalf("unexpected __tostring throw traceback:\ngot: %q\nwant suffix: %q", stderr3, wantThrow)
 		}
 	})
 
@@ -433,17 +437,6 @@ func TestCLIFlagsREPLAndStdinParity(t *testing.T) {
 		}
 		if strings.Contains(stderr, "stack traceback:") {
 			t.Fatalf("expected NO stack traceback when __tostring returns string, got stderr=%q", stderr)
-		}
-	})
-
-	// 21. __tostring returning a number does NOT qualify as LUA_TSTRING; falls back with traceback (lua.c:msghandler).
-	t.Run("msgh_tostring_number_falls_back_with_traceback", func(t *testing.T) {
-		_, stderr, err := run("", "", nil, "-E", "-e", `error(setmetatable({}, {__tostring=function() return 123 end}))`)
-		if err == nil {
-			t.Fatalf("expected non-zero exit")
-		}
-		if !strings.Contains(stderr, "(error object is a table value)") || !strings.Contains(stderr, "stack traceback:") {
-			t.Fatalf("expected '(error object is a table value)' with stack traceback, got stderr=%q", stderr)
 		}
 	})
 
@@ -703,11 +696,9 @@ func TestCLILua55ParityAuditRegressions(t *testing.T) {
 		if errTB == nil {
 			t.Fatalf("expected error exit")
 		}
-		if strings.Contains(stderrTB, "(cli)") || strings.Contains(stderrTB, "xpcall") {
-			t.Fatalf("traceback must not contain internal (cli)/xpcall frames:\n%s", stderrTB)
-		}
-		if !strings.Contains(stderrTB, "[C]: in global 'error'") || !strings.Contains(stderrTB, "[C]: in ?") {
-			t.Fatalf("expected [C]: in global 'error' and [C]: in ? in traceback:\n%s", stderrTB)
+		wantTB := "(command line):1: boom\nstack traceback:\n\t[C]: in global 'error'\n\t(command line):1: in main chunk\n\t[C]: in ?\n"
+		if !strings.HasSuffix(stderrTB, wantTB) {
+			t.Fatalf("unexpected CLI traceback:\ngot: %q\nwant suffix: %q", stderrTB, wantTB)
 		}
 	})
 

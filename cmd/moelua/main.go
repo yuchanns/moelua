@@ -186,39 +186,47 @@ func lMessage(progName, msg string) {
 	}
 }
 
-func luaToStringErr(s *vm.State, err error) string {
+func formatLuaError(s *vm.State, err error, nonString string) string {
 	var le *vm.LuaError
 	if errors.As(err, &le) {
 		if le.Val.IsString() || le.Val.IsNumber() {
 			return s.FormatValue(le.Val)
 		}
-		return "(null)"
+		return nonString
 	}
 	return err.Error()
-}
-
-func reportErrorValue(s *vm.State, v vm.Value) string {
-	if v.IsString() || v.IsNumber() {
-		return s.FormatValue(v)
-	}
-	return "(error message not a string)"
 }
 
 func reportError(s *vm.State, err error) string {
-	var le *vm.LuaError
-	if errors.As(err, &le) {
-		return reportErrorValue(s, le.Val)
+	return formatLuaError(s, err, "(error message not a string)")
+}
+
+// msghandler matches lua.c:142-154 (msghandler).
+func msghandler(s *vm.State, errVal vm.Value) (vm.Value, error) {
+	var msg string
+	if errVal.IsString() || errVal.IsNumber() {
+		msg = s.FormatValue(errVal)
+	} else {
+		if res, ok, err := s.Unprotected().CallToStringMeta(errVal); err != nil {
+			return vm.NilValue(), err
+		} else if ok && res.IsString() {
+			return res, nil
+		}
+		msg = fmt.Sprintf("(error object is a %s value)", errVal.TypeName())
 	}
-	return err.Error()
+	ls, err := s.Intern(s.Traceback(nil, msg, true, 1))
+	if err != nil {
+		return vm.NilValue(), err
+	}
+	return vm.StringValue(ls), nil
 }
 
 type cliState struct {
 	s        *vm.State
-	msgh     vm.Value
 	progName string
 }
 
-func newCLIState(noEnv, jit bool) (*cliState, error) {
+func newCLIState(noEnv, jit bool) *cliState {
 	var s *vm.State
 	if noEnv {
 		s = vm.NewStateNoEnv()
@@ -233,65 +241,15 @@ func newCLIState(noEnv, jit bool) (*cliState, error) {
 	s.SetWarnings(true)
 	// Match lua.c:754: stand-alone interpreter switches GC to generational mode at startup.
 	s.SetGCGenerational()
-
-	// Native message handler matching lua.c:142-154 (msghandler) without pushing a Lua wrapper frame.
-	var msghNF *vm.NativeFunc
-	msghNF = &vm.NativeFunc{
-		Name: "msghandler",
-		Fn: func(s *vm.State, args []vm.Value) ([]vm.Value, error) {
-			errVal := vm.NilValue()
-			if len(args) > 0 {
-				errVal = args[0]
-			}
-			var msg string
-			if errVal.IsString() || errVal.IsNumber() {
-				msg = s.FormatValue(errVal)
-			} else {
-				if mt := s.GetMetatableOf(errVal); mt != nil {
-					str1, err := s.Intern("__tostring")
-					if err != nil {
-						return nil, err
-					}
-					tm := mt.RawGetStr(s, str1)
-					if !tm.IsNil() {
-						r, err := s.Call(tm, errVal)
-						if err != nil {
-							return nil, err
-						}
-						if len(r) > 0 && r[0].IsString() {
-							return []vm.Value{r[0]}, nil
-						}
-					}
-				}
-				msg = fmt.Sprintf("(error object is a %s value)", errVal.TypeName())
-			}
-			tb := s.TracebackFromNative(msg, msghNF)
-			str2, err := s.Intern(tb)
-			if err != nil {
-				return nil, err
-			}
-			return []vm.Value{vm.StringValue(str2)}, nil
-		},
-	}
-	msgh, err := s.NewNative(msghNF)
-	if err != nil {
-		s.Close()
-		return nil, err
-	}
-	s.Ref(msgh)
-	return &cliState{s: s, msgh: msgh}, nil
+	return &cliState{s: s}
 }
 
 func (c *cliState) doCall(progName string, fn vm.Value, args ...vm.Value) ([]vm.Value, bool) {
 	disarm := armInterruptHandler(c.s)
 	defer disarm()
-	res, errVal, ok, callErr := c.s.CallProtected(fn, c.msgh, args...)
-	if callErr != nil {
-		lMessage(progName, reportError(c.s, callErr))
-		return nil, false
-	}
-	if !ok {
-		lMessage(progName, reportErrorValue(c.s, errVal))
+	res, err := c.s.CallProtectedWithHandler(fn, msghandler, args...)
+	if err != nil {
+		lMessage(progName, reportError(c.s, err))
 		return nil, false
 	}
 	return res, true
@@ -622,7 +580,7 @@ repl:
 			// Match lua.c:686-688: release caller temp roots before calling print.
 			s.UnpinTemp(mark)
 			if _, perr := s.Call(printFn, res...); perr != nil {
-				lMessage("", fmt.Sprintf("error calling 'print' (%s)", luaToStringErr(s, perr)))
+				lMessage("", fmt.Sprintf("error calling 'print' (%s)", formatLuaError(s, perr, "(null)")))
 			}
 		}
 	}
@@ -702,15 +660,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	c, err := newCLIState(flags.hasNoE, flags.hasJIT)
-	if err != nil {
-		lMessage(progName, err.Error())
-		os.Exit(1)
-	}
+	c := newCLIState(flags.hasNoE, flags.hasJIT)
 	c.progName = progName
 	s := c.s
 
-	// Match lua.c:785-792: invoke pmain via CallProtected (lua_pcall(L, 2, 1, 0)) passing
+	// Match lua.c:785-792: invoke pmain via CallProtected1 (lua_pcall(L, 2, 1, 0)) passing
 	// (argc, argv) and honoring the returned boolean (including Return hook mutations).
 	var argvToken uint64 = 1
 	if len(argv) > 0 {
@@ -734,19 +688,14 @@ func main() {
 		os.Exit(1)
 	}
 	pmainMark := s.PinTempMark()
-	res, errVal, callOK, callErr := s.CallProtected(pmainFn, vm.NilValue(), vm.IntValue(int64(len(argv))), vm.LightUDTokenValue(argvToken))
+	res, callErr := s.CallProtected1(pmainFn, vm.NilValue(), vm.IntValue(int64(len(argv))), vm.LightUDTokenValue(argvToken))
 	s.UnpinTemp(pmainMark)
 	if callErr != nil {
 		lMessage(c.progName, reportError(s, callErr))
 		s.Close()
 		os.Exit(1)
 	}
-	if !callOK {
-		lMessage(c.progName, reportErrorValue(s, errVal))
-		s.Close()
-		os.Exit(1)
-	}
-	result := len(res) > 0 && !res[0].IsFalsy()
+	result := !res.IsFalsy()
 
 	s.Close()
 	if !result {
