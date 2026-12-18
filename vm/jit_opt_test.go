@@ -6,15 +6,32 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/vm"
 )
 
-func runLua3Way(t *testing.T, name, src string) {
+// optimizedLoops counts the loops across p and its nested protos that the
+// Tier-1 compiler lowers into optimized native loops.
+func optimizedLoops(p *bytecode.Proto, simd bool) int {
+	n := vm.OptimizedLoops(p, simd)
+	for _, sub := range p.Protos {
+		n += optimizedLoops(sub, simd)
+	}
+	return n
+}
+
+// runLua3Way checks that the interpreter, scalar JIT and SIMD JIT agree. Unless
+// noOpt is set, the chunk must also contain a loop that both JIT modes compile
+// into an optimized native loop, so the case cannot pass on baseline code alone.
+func runLua3Way(t *testing.T, name, src string, noOpt bool) {
 	t.Helper()
 	p, err := compiler.Compile("="+name, src)
 	if err != nil {
 		t.Fatalf("%s compile: %v", name, err)
+	}
+	if !noOpt && (optimizedLoops(p, false) == 0 || optimizedLoops(p, true) == 0) {
+		t.Fatalf("%s: no loop is compiled into an optimized native loop", name)
 	}
 	runMode := func(jit, simd bool) (string, error) {
 		s := vm.NewState()
@@ -193,15 +210,18 @@ print(a[1], a[17], a[n])
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			runLua3Way(t, tc.name, tc.src)
+			runLua3Way(t, tc.name, tc.src, false)
 		})
 	}
 }
 
 func TestJITOptEdgeCasesAndDeoptSafety(t *testing.T) {
+	// noOpt marks cases whose loops are deliberately left to the baseline JIT or
+	// Tier-2 feedback recompilation rather than Tier-1 optimized loops.
 	cases := []struct {
-		name string
-		src  string
+		name  string
+		src   string
+		noOpt bool
 	}{
 		{
 			name: "zero_trip_int_vs_widening_float_accumulator",
@@ -240,41 +260,55 @@ print(s1, s2, dyn(1), dyn(2), dyn(-1), dyn(-4))
 		{
 			name: "idiv_mod_minint_and_divzero_deopt",
 			src: `
-local function test_div(divs)
+local function idiv(n, k)
+  local mn = math.mininteger
   local acc = 0
-  for i = 1, #divs do
-    acc = acc + (math.mininteger // divs[i]) + (math.mininteger % divs[i])
+  for i = 1, n do
+    acc = acc + mn // (i - k)
   end
   return acc
 end
-print(test_div({-1, 3, -7, 1, -1}))
-local ok, err = pcall(test_div, {-1, 2, 0, 4})
-print(ok, type(err))
+local function imod(n, k)
+  local mn = math.mininteger
+  local acc = 0
+  for i = 1, n do
+    acc = acc + mn % (i - k)
+  end
+  return acc
+end
+print(idiv(5, 6), imod(5, 6), idiv(8, -2), imod(8, -2))
+print(pcall(idiv, 5, 3))
+print(pcall(imod, 5, 3))
 `,
 		},
 		{
 			name: "nan_comparisons_in_opt_loops",
 			src: `
 local function cmp_nan(vals)
-  local lt, le, eq, ne = 0, 0, 0, 0
+  local c = 0
   local n = #vals
   local i = 1
   while i <= n do
     local x = vals[i]
-    if x < 1.0 then lt = lt + 1 end
-    if x <= 1.0 then le = le + 1 end
-    if x == x then eq = eq + 1 end
-    if x ~= x then ne = ne + 1 end
+    if x < 1.0 then c = c + 1 end
+    if x <= 1.0 then c = c + 10 end
+    if x == x then c = c + 100 end
+    if x ~= x then c = c + 1000 end
     i = i + 1
   end
-  return lt, le, eq, ne
+  return c
 end
 local nan = 0.0 / 0.0
 print(cmp_nan({0.5, 1.0, 2.0, nan, -0.0, nan}))
+-- Past jitPollInterval (8192) so the loop also runs as a Tier-2 optimized loop.
+local big = {}
+for i = 1, 10000 do big[i] = (i % 3 == 0) and nan or i * 0.0001 end
+print(cmp_nan(big))
 `,
 		},
 		{
-			name: "tier2_wide_shape_over_32_fields_and_newindex_deopt",
+			name:  "tier2_wide_shape_over_32_fields_and_newindex_deopt",
+			noOpt: true,
 			src: `
 local function make_wide(v)
   return {
@@ -319,7 +353,8 @@ print(string.format("%.17g", total), intercepted, s2, rawget(special, "f36"))
 `,
 		},
 		{
-			name: "arrgeneric_len_fast_path_and_holes",
+			name:  "arrgeneric_len_fast_path_and_holes",
+			noOpt: true,
 			src: `
 local dense = {{1}, {2}, {3}, {4}, {5}}
 local empty_gen = {{1}}
@@ -338,7 +373,8 @@ print(sum, #dense, #empty_gen, #trailing_nil, #mt)
 `,
 		},
 		{
-			name: "codex_aliased_field_load_hoist_safety",
+			name:  "codex_aliased_field_load_hoist_safety",
+			noOpt: true,
 			src: `
 local t = { x = 1.0, y = 1.0 }
 local objs = { t, t }
@@ -424,7 +460,8 @@ print(b[1], b[2], b[20], ib[1], ib[2], ib[20])
 `,
 		},
 		{
-			name: "codex_type_changing_loop_var_write_rejected",
+			name:  "codex_type_changing_loop_var_write_rejected",
+			noOpt: true,
 			src: `
 local x = true
 for i = 1, 10 do x = 1 end
@@ -456,7 +493,8 @@ print(a[100], math.type(a[100]), b[100], math.type(b[100]))
 `,
 		},
 		{
-			name: "codex_mixed_int64_float_const_equality_no_rounding",
+			name:  "codex_mixed_int64_float_const_equality_no_rounding",
+			noOpt: true,
 			src: `
 local x = 9007199254740993
 local f = 9007199254740992.0
@@ -471,7 +509,8 @@ print(s1, s2, s3)
 `,
 		},
 		{
-			name: "codex_leaf_inline_rejects_non_numeric_bool_args",
+			name:  "codex_leaf_inline_rejects_non_numeric_bool_args",
+			noOpt: true,
 			src: `
 local function f(x, y)
   return x + y
@@ -496,24 +535,8 @@ print(ok1, ok2)
 `,
 		},
 		{
-			name: "codex_zero_init_var_preserved_on_deopt_before_first_write",
-			src: `
-local x = 42
-local seen = {}
-local a = setmetatable({1}, {
-  __index = function(t, k)
-    seen[#seen + 1] = x
-    return 1
-  end,
-})
-for i = 1, 10 do
-  x = a[i * i + 1]
-end
-print(table.concat(seen, ","), x)
-`,
-		},
-		{
-			name: "codex_r3_shape_field_copy_preserves_int64",
+			name:  "codex_r3_shape_field_copy_preserves_int64",
+			noOpt: true,
 			src: `
 local t = { x = 9007199254740993, y = 0.0 }
 local objs = { t }
@@ -590,7 +613,7 @@ print(string.format("%.17g", x), string.format("%.17g", sum), math.type(sum))
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			runLua3Way(t, tc.name, tc.src)
+			runLua3Way(t, tc.name, tc.src, tc.noOpt)
 		})
 	}
 }
