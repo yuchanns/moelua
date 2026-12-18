@@ -122,9 +122,22 @@ func TestFastNativeFuncSemantics(t *testing.T) {
 		assert(x == 100 and y == 11)
 		local s2 = fast_add(pair(20, 22))
 		assert(s2 == 42)
-		-- Tailcall to FastFn
+		-- Tailcall to FastFn (nres == 1, 0, 2, MULTRET, error, and return hook)
 		local function tail(u, v) return fast_add(u, v) end
 		assert(tail(19, 23) == 42)
+		tail(1, 2)
+		local ta, tb = tail(10, 20)
+		assert(ta == 30 and tb == nil)
+		local tx, ty = pair(7, tail(8, 9))
+		assert(tx == 7 and ty == 17)
+		local function tailv(...) return fast_add(...) end
+		local tok, terr = pcall(tailv, 1)
+		assert(not tok and tostring(terr):find("need 2 args"))
+		local tev = {}
+		debug.sethook(function(ev) tev[#tev+1] = ev end, "r")
+		local tr = tail(4, 5)
+		debug.sethook()
+		assert(tr == 9 and #tev == 3)
 		-- Protected call (pcall) normal + error
 		local ok1, r1 = pcall(fast_add, 8, 9)
 		assert(ok1 and r1 == 17)

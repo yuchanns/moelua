@@ -1306,11 +1306,6 @@ func (t *Table) SetInt(i int64, val Value) error {
 	if !t.ready() {
 		return ErrStateClosed
 	}
-	// Root the table and value across any array/hash growth (emergency GC recount).
-	mark := t.state.vm.PinTempMark()
-	defer t.state.vm.UnpinTemp(mark)
-	t.state.vm.PinTemp(vm.TableValue(t.raw))
-	t.state.vm.PinTemp(val)
 	t.raw.RawSetInt(t.state.vm, i, val)
 	return t.state.vm.ConsumeMemErr()
 }

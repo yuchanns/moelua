@@ -1413,7 +1413,10 @@ func (s *State) setTableSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, r
 			return s.catchSlow(th, ev, false, s.ConsumeMemErr())
 		}
 		if !t.hasMeta() {
-			return s.catchSlow(th, ev, false, s.finishTableRawSet(th, ev, t, rb, val))
+			if err := s.finishTableRawSet(th, ev, t, rb, val); err != nil {
+				return s.catchSlow(th, ev, false, err)
+			}
+			return false, nil
 		}
 	}
 	pushed, err := s.finishSetYieldable(th, ev, ra, rb, val, NilValue())
@@ -2911,8 +2914,10 @@ func (s *State) markTBCSlot(th *Thread, ev *frameEnv, reg, pc int) error {
 
 //go:noinline
 func (s *State) coldOp(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruction, regs *[256]Value, entryDepth int) (coldAction, int, error) {
-	th.highStack = th.stackSize()
-	th.highFrames = th.framesLen()
+	if bytecode.OpCode(w&0x7f) != bytecode.OP_TAILCALL {
+		th.highStack = th.stackSize()
+		th.highFrames = th.framesLen()
+	}
 	act, newPC, err := s.coldOpImpl(th, ev, ipc, w, regs, entryDepth)
 	if err == nil && s.closeSelfPending {
 		err = errCoroCloseSelf
@@ -3651,6 +3656,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				}
 				th.top = newBase + int(p.MaxStackSize)
 			}
+			th.noteStack(max(th.top, srcStart+1+nargs))
 			cf = &th.framesSlice(s.arena)[ev.ci]
 			s.setFrameClosure(cf, callee)
 			cf.base = newBase
@@ -3732,7 +3738,17 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		nres := th.framesSlice(s.arena)[ev.ci].nresults
 		th.framesSlice(s.arena)[ev.ci].pc = pc
-		res, err := s.callNativeFrame(th, fn, srcStart, nargs, -1, extraDepth)
+		var (
+			res []Value
+			rv  Value
+			err error
+		)
+		isFast := nf.FastFn != nil
+		if isFast {
+			rv, err = s.callNativeFrameFast(th, fn, srcStart, nargs, -1, extraDepth)
+		} else {
+			res, err = s.callNativeFrame(th, fn, srcStart, nargs, -1, extraDepth)
+		}
 		if err != nil {
 			if errors.Is(err, errYieldSentinel) {
 				callerCF := &th.framesSlice(s.arena)[ev.ci]
@@ -3751,22 +3767,42 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		// Fire caller Lua frame's return hook before popping it (matching Lua 5.5 lvm.c OP_TAILCALL + OP_RETURN).
 		if th.hookMask&HookMaskRet != 0 && !th.inHook && !th.suppressHook {
-			if serr := s.ensureStackWithRoots(th, srcStart+len(res)+4, NilValue(), res); serr != nil {
-				return coldContinue, pc, serr
-			}
-			copy(th.stackSlice(s.arena)[srcStart:srcStart+len(res)], res)
-			if end := srcStart + len(res); th.top < end {
-				th.top = end
-			}
-			callerCF := &th.framesSlice(s.arena)[ev.ci]
-			if herr := s.fireHookTransfer(th, HookReturn, -1, s.luaFrameTop(th), srcStart-callerCF.base+1, len(res)); herr != nil {
-				return coldContinue, pc, herr
-			}
-			if len(res) > 0 {
-				copy(res, th.stackSlice(s.arena)[srcStart:srcStart+len(res)])
+			if isFast {
+				if serr := s.ensureStackWithRoots(th, srcStart+5, rv, nil); serr != nil {
+					return coldContinue, pc, serr
+				}
+				th.stackSlice(s.arena)[srcStart] = rv
+				if end := srcStart + 1; th.top < end {
+					th.top = end
+				}
+				callerCF := &th.framesSlice(s.arena)[ev.ci]
+				if herr := s.fireHookTransfer(th, HookReturn, -1, s.luaFrameTop(th), srcStart-callerCF.base+1, 1); herr != nil {
+					return coldContinue, pc, herr
+				}
+				rv = th.stackSlice(s.arena)[srcStart]
+			} else {
+				if serr := s.ensureStackWithRoots(th, srcStart+len(res)+4, NilValue(), res); serr != nil {
+					return coldContinue, pc, serr
+				}
+				copy(th.stackSlice(s.arena)[srcStart:srcStart+len(res)], res)
+				if end := srcStart + len(res); th.top < end {
+					th.top = end
+				}
+				th.noteStack(srcStart + len(res))
+				callerCF := &th.framesSlice(s.arena)[ev.ci]
+				if herr := s.fireHookTransfer(th, HookReturn, -1, s.luaFrameTop(th), srcStart-callerCF.base+1, len(res)); herr != nil {
+					return coldContinue, pc, herr
+				}
+				if len(res) > 0 {
+					copy(res, th.stackSlice(s.arena)[srcStart:srcStart+len(res)])
+				}
 			}
 		}
-		if err := th.placeResults(s, funcIdx, res, nres); err != nil {
+		if isFast {
+			if err := th.placeSingleResult(s, funcIdx, rv, nres); err != nil {
+				return coldContinue, pc, err
+			}
+		} else if err := th.placeResults(s, funcIdx, res, nres); err != nil {
 			return coldContinue, pc, err
 		}
 		th.nframe--

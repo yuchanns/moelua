@@ -101,7 +101,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 		a.RawSetInt(s, 1, IntValue(1))
 		checkDims("a[0]=1;a[1]=1", a, 1, 1)
 
-		// Specialized arrays follow exact 1<<ceilLog2 capacities.
+		// Specialized and generic arrays follow exact 1<<ceilLog2 capacities.
 		for _, tc := range []struct {
 			name string
 			val  func(int64) Value
@@ -110,6 +110,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 			{"int", func(i int64) Value { return IntValue(i) }, arrInt},
 			{"float", func(i int64) Value { return FloatValue(float64(i) + 0.5) }, arrFloat},
 			{"bool", func(i int64) Value { return BoolValue(i%2 == 0) }, arrBool},
+			{"generic", func(i int64) Value { sub, _ := s.NewTable(0, 0); return TableValue(sub) }, arrGeneric},
 		} {
 			tb, _ := s.NewTable(0, 0)
 			for i := int64(1); i <= 17; i++ {
@@ -120,6 +121,18 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 				}
 			}
 		}
+		// Generic array with nil holes at cap boundary must fall back to computesizes().
+		gh, _ := s.NewTable(0, 0)
+		for i := int64(1); i <= 4; i++ {
+			sub, _ := s.NewTable(0, 0)
+			gh.RawSetInt(s, i, TableValue(sub))
+		}
+		for i := int64(1); i <= 3; i++ {
+			gh.RawSetInt(s, i, NilValue())
+		}
+		sub5, _ := s.NewTable(0, 0)
+		gh.RawSetInt(s, 5, TableValue(sub5))
+		checkDims("generic nil-hole shrink", gh, 0, 2)
 
 		// Sparse shrink: 1..100 -> delete 5..95 -> a[129]=1 => (4, 8).
 		a, _ = s.NewTable(0, 0)
