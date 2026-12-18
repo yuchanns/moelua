@@ -1587,15 +1587,27 @@ func TestXPCallBypassesMessageHandlerOnAllocationError(t *testing.T) {
 		assert(err2 == "not enough memory", "expected raw 'not enough memory' from nested callback, got: " .. tostring(err2))
 		assert(not nested_called, "outer xpcall msgh must NOT be called for nested LUA_ERRMEM")
 
-		-- Contrast: explicit user error("not enough memory") IS LUA_ERRRUN and MUST invoke msgh!
-		local user_called = false
+		-- Per PUC-Rio lapi.c:1264-1265 (lua_error), an unprefixed error("not enough memory", 0)
+		-- matches G(L)->memerrmsg -> luaM_error (LUA_ERRMEM) and bypasses xpcall's handler.
+		local raw_mem_called = false
 		local ok3, err3 = xpcall(function()
 			error("not enough memory", 0)
+		end, function(e)
+			raw_mem_called = true
+			return "handled:" .. tostring(e)
+		end)
+		assert(not ok3 and not raw_mem_called and err3 == "not enough memory")
+
+		-- Contrast: level-1 error("not enough memory") carries a file:line prefix, so it does
+		-- not equal G(L)->memerrmsg and remains LUA_ERRRUN (invoking msgh).
+		local user_called = false
+		local ok4, err4 = xpcall(function()
+			error("not enough memory")
 		end, function(e)
 			user_called = true
 			return "handled:" .. tostring(e)
 		end)
-		assert(not ok3 and user_called and err3 == "handled:not enough memory")
+		assert(not ok4 and user_called and err4:find("^handled:xpcall_errmem:%d+: not enough memory$"), tostring(err4))
 	`), "=xpcall_errmem")
 	if err != nil {
 		t.Fatal(err)

@@ -1091,9 +1091,10 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 			}
 			// Materialize and root error BEFORE unwinding frames so VM errors in __close
 			// retain their failing file:line prefix (ldebug.c:luaG_addinfo).
-			res.errVal = s.runtimeErrorToValue(th, err)
+			conv := s.convertRuntimeError(th, err, true)
+			res.errVal = conv.val
 			setErrPin(res.errVal)
-			res.status = closeStatusFromErr(err)
+			res.status = conv.status
 			unwindCloseCall()
 			if le, ok := err.(*LuaError); ok && le.xpHandled {
 				res.raised = false
@@ -1365,23 +1366,6 @@ func (th *Thread) StatusString(s *State) string {
 		}
 		return "suspended"
 	}
-}
-
-// errorToLuaValue converts a Go error into a Lua Value, applying Lua 5.5's nil -> "<no error object>".
-func errorToLuaValue(s *State, err error) Value {
-	if err == nil {
-		return NilValue()
-	}
-	if le, ok := err.(*LuaError); ok {
-		if le.Val.IsNil() {
-			return StringValue(s.intern.fixedErrorString("<no error object>"))
-		}
-		return le.Val
-	}
-	if ls, ierr := s.Intern(err.Error()); ierr == nil {
-		return StringValue(ls)
-	}
-	return StringValue(s.intern.fixedErrorString("not enough memory"))
 }
 
 // deadError returns the pending failure status and live error value for a dead coroutine

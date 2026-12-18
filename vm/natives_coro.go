@@ -71,7 +71,10 @@ func (s *State) Resume(co *Thread, args ...Value) ([]Value, bool, error) {
 	}
 	if !ok {
 		if len(res) > 0 {
-			return nil, false, s.materializeLuaError(&LuaError{Val: res[0]})
+			return nil, false, s.materializeLuaError(&LuaError{
+				Val:  res[0],
+				kind: errorKindFromCloseStatus(s.lastResumeErrStatus),
+			})
 		}
 		return nil, false, fmt.Errorf("coroutine error")
 	}
@@ -115,9 +118,8 @@ func (s *State) CloseThread(co *Thread) error {
 		}
 		if closeRes.hasErr() {
 			return s.materializeLuaError(&LuaError{
-				Val:      closeRes.errVal,
-				isMemErr: closeRes.status == closeErrMem,
-				isErrErr: closeRes.status == closeErrErr,
+				Val:  closeRes.errVal,
+				kind: errorKindFromCloseStatus(closeRes.status),
 			})
 		}
 		return nil
@@ -178,7 +180,7 @@ func (s *State) popResumeCallerArgs(parent *Thread, callerKeep int) {
 }
 
 func (s *State) resumeThreadMode(co *Thread, args []Value, callerKeep int) (bool, []Value, error) {
-	s.lastResumeErrIsMem = false
+	s.lastResumeErrStatus = closeOK
 	parent := s.cur()
 	// Match PUC-Rio lcorolib.c:35-40 + lapi.c:109-123: check and grow target coroutine
 	// stack headroom BEFORE moving/popping caller arguments or checking coroutine status,
@@ -504,11 +506,12 @@ func (s *State) closeThreadSync(co *Thread) closeSyncResult {
 }
 
 func (s *State) failResume(co *Thread, err error) (bool, []Value, error) {
-	rawVal := s.rawRuntimeErrorToValue(co, err)
+	conv := s.convertRuntimeError(co, err, false)
+	rawVal := conv.val
 	ev := s.normalizeErrVal(rawVal)
-	errStatus := closeStatusFromErr(err)
+	errStatus := conv.status
 	s.discardAllThreadCallDepth(co)
-	s.lastResumeErrIsMem = errStatus == closeErrMem
+	s.lastResumeErrStatus = errStatus
 	co.status = ThreadDead
 	co.errStatus = errStatus
 	co.errOnStack = false
@@ -575,6 +578,7 @@ func (s *State) finishCoroCloseSelf(co *Thread) (bool, []Value, error) {
 	co.clearDeadRefs(s)
 	co.errOnStack = false
 	if closeRes.hasErr() {
+		s.lastResumeErrStatus = closeRes.status
 		co.errStatus = closeRes.status
 		if closeRes.status == closeErrMem {
 			co.errObj = NilValue()
@@ -759,7 +763,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				return nil, fmt.Errorf("too many results to resume")
 			}
 			if !ok {
-				errIsMem := s.lastResumeErrIsMem
+				errStatus := s.lastResumeErrStatus
 				var errVal Value
 				if len(res) > 0 {
 					errVal = res[0]
@@ -795,7 +799,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				if !wasActive && co.status == ThreadDead && co.errStatus != closeOK {
 					closeRes := s.closeThreadSync(co)
 					errVal = closeRes.errVal
-					errIsMem = closeRes.status == closeErrMem
+					errStatus = closeRes.status
 					if s.closeSelfPending {
 						return nil, errCoroCloseSelf
 					}
@@ -808,8 +812,8 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 						caller.noteStack(caller.top)
 					}
 				}
-				if errIsMem {
-					return nil, &LuaError{Val: errVal, isMemErr: true, onStack: hasWrapFrame}
+				if errStatus == closeErrMem {
+					return nil, &LuaError{Val: errVal, kind: ErrorMemory, onStack: hasWrapFrame}
 				}
 				if errVal.IsString() {
 					if where := s.errorWhere(1); where != "" {
@@ -822,6 +826,9 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 							return nil, ierr
 						}
 					}
+				}
+				if s.isMemErrString(errVal) {
+					return nil, &LuaError{Val: errVal, kind: ErrorMemory, onStack: hasWrapFrame}
 				}
 				return nil, &LuaError{Val: errVal, onStack: hasWrapFrame}
 			}

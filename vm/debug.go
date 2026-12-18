@@ -273,18 +273,15 @@ func formatFuncNameWhat(name, namewhat string) string {
 }
 
 // Traceback returns a Lua 5.5 formatted stack traceback for th (or the active thread
-// when th is nil), matching PUC-Rio luaL_traceback(L, L1, msg, level).
-func (s *State) Traceback(th *Thread, msg string, level int) string {
+// when th is nil), matching PUC-Rio luaL_traceback(L, L1, msg, level). When hasMsg is
+// true, msg and a newline are prepended even when msg is empty.
+func (s *State) Traceback(th *Thread, msg string, hasMsg bool, level int) string {
 	if th == nil {
 		th = s.cur()
 	}
 	if th == nil {
 		return ""
 	}
-	return s.formatTraceback(th, msg, msg != "", level)
-}
-
-func (s *State) formatTraceback(th *Thread, msg string, hasMsg bool, level int) string {
 	var sb strings.Builder
 	if hasMsg {
 		sb.WriteString(msg)
@@ -403,7 +400,7 @@ func nativeDebugTraceback(s *State, args []Value) ([]Value, error) {
 			return nil, err
 		}
 	}
-	tb := s.formatTraceback(th, msg, hasMsg, level)
+	tb := s.Traceback(th, msg, hasMsg, level)
 	ls, err := s.Intern(tb)
 	if err != nil {
 		return nil, err
@@ -576,6 +573,13 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 				}
 			}
 			if cf.kind != frameLua {
+				if flags&infoFlagF != 0 && cf.nativeFn == hostMsgHandlerVal {
+					if err := s.bindDebugHostMsgHandler(th, cfIdx); err != nil {
+						return nil, err
+					}
+					frames = th.framesSlice(s.arena)
+					cf = &frames[cfIdx]
+				}
 				cname, namewhat := s.funcNameFromCall(th, cfIdx)
 				ft, nt := int64(0), int64(0)
 				if cf.isHooked {

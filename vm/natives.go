@@ -125,16 +125,12 @@ func (s *State) formatDefaultToString(v Value) (string, error) {
 // Returns (NilValue(), nil) when v has no __tostring metamethod; otherwise
 // returns the metamethod's string or number result Value or an error.
 func (s *State) callToStringMM(v Value) (Value, error) {
-	tm := s.getTMByObj(v, TMToString)
-	if tm.IsNil() {
-		return NilValue(), nil
-	}
-	res, err := s.callUnprotected(tm, v)
-	if err != nil {
+	res, ok, err := s.Unprotected().CallToStringMeta(v)
+	if err != nil || !ok {
 		return NilValue(), err
 	}
-	if len(res) > 0 && (res[0].IsString() || res[0].IsNumber()) {
-		return res[0], nil
+	if res.IsString() || res.IsNumber() {
+		return res, nil
 	}
 	return NilValue(), fmt.Errorf("'__tostring' must return a string")
 }
@@ -272,7 +268,6 @@ func nativeError(s *State, args []Value) ([]Value, error) {
 	// Match lbaselib.c:119-123: for any string with level > 0, always push the
 	// concatenated where..msg onto slot 2 even when luaL_where(L, level) is empty.
 	if level > 0 && msgVal.IsString() {
-		errVal := msgVal
 		if where := s.errorWhere(level); where != "" {
 			msg := s.asString(msgVal).Str()
 			joined, err := s.joinStrings(where, msg)
@@ -283,20 +278,22 @@ func nativeError(s *State, args []Value) ([]Value, error) {
 			if err != nil {
 				return nil, err
 			}
-			errVal = StringValue(ls)
+			msgVal = StringValue(ls)
 		}
 		if th := s.cur(); th != nil && th.nframe > 0 {
 			frames := th.framesSlice(s.arena)
 			if cf := &frames[th.nframe-1]; cf.kind == frameNative {
-				if err := s.ensureStackWithRoots(th, cf.base+2+4, errVal, nil); err != nil {
+				if err := s.ensureStackWithRoots(th, cf.base+2+4, msgVal, nil); err != nil {
 					return nil, err
 				}
-				th.stackSlice(s.arena)[cf.base+1] = errVal
+				th.stackSlice(s.arena)[cf.base+1] = msgVal
 				th.top = cf.base + 2
 				th.noteStack(th.top)
 			}
 		}
-		return nil, &LuaError{Val: errVal, onStack: true}
+	}
+	if s.isMemErrString(msgVal) {
+		return nil, &LuaError{Val: msgVal, kind: ErrorMemory, onStack: true}
 	}
 	return nil, &LuaError{Val: msgVal, onStack: true}
 }

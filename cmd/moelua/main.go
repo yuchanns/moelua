@@ -287,15 +287,11 @@ func (c *cliState) doCall(progName string, fn vm.Value, args ...vm.Value) ([]vm.
 	defer disarm()
 	res, errVal, ok, callErr := c.s.CallProtected(fn, c.msgh, args...)
 	if callErr != nil {
-		lMessage(progName, c.s.FormatError(callErr))
+		lMessage(progName, reportError(c.s, callErr))
 		return nil, false
 	}
 	if !ok {
-		msg := "(error message not a string)"
-		if errVal.IsString() || errVal.IsNumber() {
-			msg = c.s.FormatValue(errVal)
-		}
-		lMessage(progName, msg)
+		lMessage(progName, reportErrorValue(c.s, errVal))
 		return nil, false
 	}
 	return res, true

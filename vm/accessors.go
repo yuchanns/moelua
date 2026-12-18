@@ -206,7 +206,7 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 
 func (s *State) nativeUpvalCount(fn Value) int {
 	if fn.IsStaticNative() {
-		nf := s.natives.entries[fn.staticNativeIdx()]
+		nf := s.asNative(fn)
 		if nf == nil {
 			return 0
 		}

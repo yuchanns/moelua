@@ -3,7 +3,6 @@ package bytecode
 import (
 	"bufio"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -30,9 +29,14 @@ const (
 	luaVLngStr = 0x14 // makevariant(4, 1)
 )
 
+type byteReadReader interface {
+	io.Reader
+	io.ByteReader
+}
+
 type loader struct {
-	data     []byte        // slice fast path (br == nil)
-	br       *bufio.Reader // streaming path (br != nil)
+	data     []byte         // slice fast path (br == nil)
+	br       byteReadReader // streaming path (br != nil)
 	off      int
 	strings  []string          // 1-indexed saved strings for Lua 5.5 deduplication
 	checkMem func(int64) error // optional incremental memory budget check
@@ -64,7 +68,7 @@ func UndumpReaderWithLimit(r io.Reader, checkMem func(int64) error) (*Proto, err
 	if r == nil {
 		return nil, fmt.Errorf("undump: nil reader")
 	}
-	br, ok := r.(*bufio.Reader)
+	br, ok := r.(byteReadReader)
 	if !ok {
 		br = bufio.NewReaderSize(r, 4096)
 	}
@@ -119,7 +123,7 @@ func (l *loader) readByte() (byte, error) {
 	}
 	b, err := l.br.ReadByte()
 	if err != nil {
-		if errors.Is(err, io.EOF) {
+		if err == io.EOF {
 			return 0, fmt.Errorf("undump: truncated chunk at offset %d", l.off)
 		}
 		return 0, err
@@ -147,7 +151,7 @@ func (l *loader) readBytes(n int) ([]byte, error) {
 		got, err := io.ReadFull(l.br, l.scratch[:n])
 		l.off += got
 		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return nil, fmt.Errorf("undump: truncated chunk reading %d bytes at offset %d", n, l.off)
 			}
 			return nil, err
@@ -166,7 +170,7 @@ func (l *loader) readBytes(n int) ([]byte, error) {
 		got, err := io.ReadFull(l.br, out)
 		l.off += got
 		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return nil, fmt.Errorf("undump: truncated chunk reading %d bytes at offset %d", n, l.off)
 			}
 			return nil, err
@@ -181,7 +185,7 @@ func (l *loader) readBytes(n int) ([]byte, error) {
 		got, err := io.ReadFull(l.br, chunk[:want])
 		l.off += got
 		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return nil, fmt.Errorf("undump: truncated chunk reading %d bytes at offset %d", n, l.off)
 			}
 			return nil, err
@@ -448,7 +452,7 @@ func (l *loader) readFunction() (*Proto, error) {
 			got, rerr := io.ReadFull(l.br, batchBuf[:cnt*4])
 			l.off += got
 			if rerr != nil {
-				if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+				if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 					return nil, fmt.Errorf("undump: truncated chunk reading %d instructions", ncode)
 				}
 				return nil, rerr
@@ -636,7 +640,7 @@ func (l *loader) readFunction() (*Proto, error) {
 				got, rerr := io.ReadFull(l.br, lbuf[:cnt])
 				l.off += got
 				if rerr != nil {
-					if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+					if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 						return nil, fmt.Errorf("undump: truncated chunk reading %d lineinfo bytes", nline)
 					}
 					return nil, rerr
@@ -687,7 +691,7 @@ func (l *loader) readFunction() (*Proto, error) {
 				got, rerr := io.ReadFull(l.br, abuf[:cnt*8])
 				l.off += got
 				if rerr != nil {
-					if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+					if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 						return nil, fmt.Errorf("undump: truncated chunk reading %d abslineinfo entries", nabs)
 					}
 					return nil, rerr

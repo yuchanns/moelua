@@ -49,15 +49,39 @@ const (
 // yieldable coroutine suspends the coroutine with zero yielded values.
 type HostHookFunc func(s *State, event HookEvent, line int) error
 
+// ErrorKind classifies Lua 5.5.1 errors (matching lua.h LUA_ERR* and lauxlib.h LUA_ERRFILE).
+type ErrorKind = vm.ErrorKind
+
+const (
+	ErrorRuntime ErrorKind = vm.ErrorRuntime // LUA_ERRRUN: runtime error (including call-depth overflow)
+	ErrorSyntax  ErrorKind = vm.ErrorSyntax  // LUA_ERRSYNTAX: syntax, binary chunk, or load mode error
+	ErrorMemory  ErrorKind = vm.ErrorMemory  // LUA_ERRMEM: memory allocation failure (bypasses message handlers)
+	ErrorHandler ErrorKind = vm.ErrorHandler // LUA_ERRERR: error while running a message handler (bypasses message handlers)
+	ErrorFile    ErrorKind = vm.ErrorFile    // LUA_ERRFILE: file open/read error
+)
+
+// LuaError represents a Lua 5.5.1 error carrying an arbitrary Lua Value and its ErrorKind.
+// Use errors.As(err, &le) to inspect le.Value() and le.Kind(), or ErrorKindOf(err) to classify
+// any Lua runtime, syntax, memory, handler, or file error.
+type LuaError = vm.LuaError
+
+// ErrorKindOf classifies err into its Lua 5.5.1 ErrorKind when applicable.
+func ErrorKindOf(err error) (ErrorKind, bool) { return vm.ErrorKindOf(err) }
+
+// MessageHandler transforms a Lua error value while the failing call stack is still live
+// (analogous to PUC-Rio lua_pcall's C message handler). Return the replacement Lua Value
+// (Nil normalizes to "<no error object>"), or return a non-nil error to raise inside error
+// handling (re-entering up to the C-call handler limit -> ErrorHandler).
+type MessageHandler func(s *State, err Value) (Value, error)
+
 // State is a single-goroutine Lua 5.5.1 execution environment.
 // Call Close when finished to flush open files and run remaining __gc finalizers in LIFO order.
 type State struct {
-	vm     *vm.State
-	closed bool
+	vm *vm.State
 }
 
 func (s *State) ready() bool {
-	return s != nil && !s.closed && s.vm != nil
+	return s != nil && s.vm != nil
 }
 
 // LibMask selects which Lua 5.5.1 standard libraries are opened in a State or Template,
@@ -379,9 +403,12 @@ func (s *State) Close() {
 	if !s.ready() {
 		return
 	}
-	s.vm.Close()
-	s.vm.SetHost(nil)
-	s.closed = true
+	raw := s.vm
+	raw.Close()
+	if raw.IsClosed() {
+		raw.SetHost(nil)
+		s.vm = nil
+	}
 }
 
 // SetOutput redirects print() output.
@@ -565,7 +592,7 @@ func CompileReader(name string, r io.Reader) (*Chunk, error) {
 func LoadChunk(binary []byte) (*Chunk, error) {
 	p, err := bytecode.Undump(binary)
 	if err != nil {
-		return nil, err
+		return nil, vm.WrapSyntaxError(err)
 	}
 	return &Chunk{proto: p}, nil
 }
@@ -573,7 +600,7 @@ func LoadChunk(binary []byte) (*Chunk, error) {
 // LoadChunkReader streams and verifies a PUC-Rio Lua 5.5.1 binary chunk from r without
 // materializing the full input buffer first.
 func LoadChunkReader(r io.Reader) (*Chunk, error) {
-	p, err := bytecode.UndumpReader(r)
+	p, err := vm.UndumpReader(r)
 	if err != nil {
 		return nil, err
 	}
@@ -848,7 +875,7 @@ func (s *State) Traceback(th *Thread, msg string, level int) string {
 		}
 		rawTh = th.raw
 	}
-	return s.vm.Traceback(rawTh, msg, level)
+	return s.vm.Traceback(rawTh, msg, msg != "", level)
 }
 
 // TestUserdata verifies that v is a userdata whose metatable matches the registry
@@ -1056,6 +1083,17 @@ func (s *State) ToString(v Value) (string, bool) {
 	return strings.Clone(s.vm.AsString(v).Str()), true
 }
 
+// Error wraps an arbitrary Lua Value v as a *LuaError to return from GoFunc / GoFunc1
+// callbacks (analogous to PUC-Rio lua_error). If v equals the State's memory error string
+// ("not enough memory"), it is classified as ErrorMemory and bypasses enclosing message
+// handlers per Lua 5.5.1 lapi.c:1264-1265.
+func (s *State) Error(v Value) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.Error(v)
+}
+
 // Call invokes a Lua function, GoFunc, or callable table/userdata with args.
 func (s *State) Call(fn Value, args ...Value) ([]Value, error) {
 	if !s.ready() {
@@ -1071,6 +1109,47 @@ func (s *State) Call1(fn Value, args ...Value) (Value, error) {
 		return vm.NilValue(), ErrStateClosed
 	}
 	return s.vm.Call1(fn, args...)
+}
+
+// CallProtected invokes fn(args...) in protected mode with optional Lua function message
+// handler msgh (pass Nil() for no handler), analogous to PUC-Rio lua_pcall(L, nargs, LUA_MULTRET, ef).
+// Caught Lua errors are returned as *LuaError carrying the Lua Value and ErrorKind.
+func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	res, _, _, err := s.vm.CallProtected(fn, msgh, args...)
+	return res, err
+}
+
+// CallProtected1 invokes fn(args...) in protected mode with optional Lua function message
+// handler msgh (pass Nil() for no handler) and returns its first result with zero
+// return-slice allocation, analogous to PUC-Rio lua_pcall(L, nargs, 1, ef).
+func (s *State) CallProtected1(fn Value, msgh Value, args ...Value) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.CallProtected1(fn, msgh, args...)
+}
+
+// CallProtectedWithHandler invokes fn(args...) in protected mode with an optional Go
+// MessageHandler (pass nil for no handler). The Go handler runs on a real native frame
+// while the failing call stack is still live and allocates zero Lua Arena/GoRefs slots.
+func (s *State) CallProtectedWithHandler(fn Value, msgh MessageHandler, args ...Value) ([]Value, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	return s.vm.CallProtectedWithHostHandler(fn, msgh, args...)
+}
+
+// CallProtected1WithHandler invokes fn(args...) in protected mode with an optional Go
+// MessageHandler (pass nil for no handler) and returns its first result with zero
+// return-slice allocation.
+func (s *State) CallProtected1WithHandler(fn Value, msgh MessageHandler, args ...Value) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.CallProtected1WithHostHandler(fn, msgh, args...)
 }
 
 // DoString compiles and executes a Lua 5.5.1 source snippet.
@@ -1114,7 +1193,7 @@ func (s *State) DoFile(path string) ([]Value, error) {
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("cannot open %s: %w", path, err)
+		return nil, vm.WrapFileError(fmt.Errorf("cannot open %s: %w", path, err))
 	}
 	defer f.Close()
 	return s.DoReader("@"+path, f)

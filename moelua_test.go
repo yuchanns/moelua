@@ -914,8 +914,8 @@ func TestStateCompileChecksStateAndMemoryLimit(t *testing.T) {
 		}
 		err := tc.fn(codeN(198))
 		var se *compiler.SyntaxError
-		if err == nil || err.Error() != "C stack overflow" || !errors.Is(err, compiler.ErrCStackOverflow) || errors.As(err, &se) {
-			t.Fatalf("%s(198) = (%T) %v, want bare ErrCStackOverflow", tc.name, err, err)
+		if kind, ok := moelua.ErrorKindOf(err); !ok || kind != moelua.ErrorRuntime || err.Error() != "C stack overflow" || !errors.Is(err, compiler.ErrCStackOverflow) || errors.As(err, &se) {
+			t.Fatalf("%s(198) = (%T, kind=%v/%v) %v, want bare ErrCStackOverflow (ErrorRuntime)", tc.name, err, kind, ok, err)
 		}
 	}
 

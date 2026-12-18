@@ -314,25 +314,28 @@ type State struct {
 	// (consumed synchronously by the unwinding caller without allocating a GoRefs slot).
 	uncaughtErr error
 
+	// Lazily allocated protected-call state (Go message handlers & topProtected error metadata).
+	prot *protCallState
+
 	// --- Scalar / noscan tail (no Go pointers beyond this point) ---
 	// Hot per-write/call/GC scalar fields kept adjacent in one 64-byte cache line.
-	memLimit           int64
-	nCcalls            int
-	curRef             arena.ObjRef // currently executing Thread (mainThread or resumed coroutine)
-	mainThreadRef      arena.ObjRef
-	registryRef        arena.ObjRef
-	twups              arena.ObjRef // intrusive head of threads with open upvalues (lstate.h:global_State.twups)
-	uncaughtErrThread  arena.ObjRef
-	memExceeded        bool
-	closeSelfPending   bool // coroutine.close on the running thread can unwind through a callback
-	preserveFramesInGC bool
-	lastResumeErrIsMem bool
-	warnOn             bool
-	pkgAllowOS         bool
-	applyEnvInSetup    bool
-	customCompiler     bool
-	openedLibs         LibMask
-	extraMemBytes      int64
+	memLimit            int64
+	nCcalls             int
+	curRef              arena.ObjRef // currently executing Thread (mainThread or resumed coroutine)
+	mainThreadRef       arena.ObjRef
+	registryRef         arena.ObjRef
+	twups               arena.ObjRef // intrusive head of threads with open upvalues (lstate.h:global_State.twups)
+	uncaughtErrThread   arena.ObjRef
+	memExceeded         bool
+	closeSelfPending    bool // coroutine.close on the running thread can unwind through a callback
+	preserveFramesInGC  bool
+	lastResumeErrStatus closeStatus
+	warnOn              bool
+	pkgAllowOS          bool
+	applyEnvInSetup     bool
+	customCompiler      bool
+	openedLibs          LibMask
+	extraMemBytes       int64
 
 	tempRootsBuf     [8]arena.ObjRef
 	typeMetaRefs     [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
@@ -388,7 +391,10 @@ func (s *State) asArenaNative(v Value) *ArenaNative {
 
 func (s *State) asNative(v Value) *NativeFunc {
 	if v.tag == tagStaticNative {
-		return s.natives.entries[v.staticNativeIdx()]
+		if idx := v.staticNativeIdx(); idx != 0 {
+			return s.natives.entries[idx]
+		}
+		return &hostMsgHandlerDesc
 	}
 	return s.asDynNative(v)
 }
@@ -618,6 +624,139 @@ func newBootstrapStateWithLibs(mask LibMask) *State {
 	return s
 }
 
+type protectedMsgHandler interface {
+	handleMessage(s *State, err Value) (Value, error)
+}
+
+type rawMsgHandler MessageHandler
+
+func (h rawMsgHandler) handleMessage(s *State, err Value) (Value, error) {
+	return h(s, err)
+}
+
+type hostMsgHandler[H any] func(H, Value) (Value, error)
+
+func (h hostMsgHandler[H]) handleMessage(s *State, err Value) (Value, error) {
+	host, _ := s.Host[H]()
+	return h(host, err)
+}
+
+type protHandlerSlot struct {
+	thread   arena.ObjRef
+	pcallIdx int
+	handler  protectedMsgHandler
+}
+
+func (h protHandlerSlot) callNative(s *State, args []Value) (Value, error) {
+	errVal := NilValue()
+	if len(args) > 0 {
+		errVal = args[0]
+	}
+	return h.handler.handleMessage(s, errVal)
+}
+
+// Reserved static native slot 0 dispatches host Go message handlers without
+// registering an entry in State.natives (stdlib entries start at index 1).
+var (
+	hostMsgHandlerDesc = NativeFunc{FastFn: nativeHostMsgHandler}
+	hostMsgHandlerVal  = staticNativeValue(0)
+)
+
+type protCallState struct {
+	handlersBuf  [4]protHandlerSlot
+	handlers     []protHandlerSlot
+	errCause     error
+	errKind      ErrorKind
+	errCallDepth bool
+}
+
+func (s *State) ensureProt() *protCallState {
+	if s.prot == nil {
+		s.prot = &protCallState{}
+	}
+	return s.prot
+}
+
+func (s *State) findProtHandler(th *Thread, cfIdx int) (protHandlerSlot, bool) {
+	if s.prot == nil || th == nil {
+		return protHandlerSlot{}, false
+	}
+	slots := s.prot.handlers
+	for j := len(slots) - 1; j >= 0; j-- {
+		if slots[j].thread == th.self && slots[j].pcallIdx < cfIdx {
+			return slots[j], true
+		}
+	}
+	return protHandlerSlot{}, false
+}
+
+// bindDebugHostMsgHandler lazily materializes a GC-managed NativeFunc bound to the
+// exact protected-call handler owning cfIdx when debug.getinfo("f") inspects a static
+// hostMsgHandler frame.
+func (s *State) bindDebugHostMsgHandler(th *Thread, cfIdx int) error {
+	slot, ok := s.findProtHandler(th, cfIdx)
+	if !ok {
+		return nil
+	}
+	frames := th.framesSlice(s.arena)
+	errSlot := frames[slot.pcallIdx].base + 1
+	visible := th.stackSlice(s.arena)[errSlot]
+	if visible == hostMsgHandlerVal {
+		bound, err := s.NewNative(&NativeFunc{
+			FastFn:      slot.callNative,
+			Collectable: true,
+		})
+		if err != nil {
+			return err
+		}
+		visible = bound
+		th.stackSlice(s.arena)[errSlot] = visible
+	}
+	cf := &th.framesSlice(s.arena)[cfIdx]
+	cf.nativeFn = visible
+	th.stackSlice(s.arena)[cf.funcIdx] = visible
+	return nil
+}
+
+// MessageHandler transforms a Lua error value while the failing call stack is still live
+// (analogous to PUC-Rio lua_pcall's C message handler). Return the replacement Lua Value
+// (NilValue normalizes to "<no error object>"), or return a non-nil error to raise inside
+// error handling (re-entering up to maxCCallsErrHandler -> ErrorHandler).
+type MessageHandler func(s *State, err Value) (Value, error)
+
+func nativeHostMsgHandler(s *State, args []Value) (Value, error) {
+	th := s.cur()
+	if th != nil && th.nframe > 0 {
+		if slot, ok := s.findProtHandler(th, th.nframe-1); ok {
+			return slot.callNative(s, args)
+		}
+	}
+	if len(args) > 0 {
+		return args[0], nil
+	}
+	return NilValue(), nil
+}
+
+func (s *State) isMemErrString(v Value) bool {
+	return v.IsString() && s.asString(v).Str() == "not enough memory"
+}
+
+// Error wraps an arbitrary Lua Value v as a *LuaError to return from Go callbacks
+// (matching PUC-Rio lapi.c:lua_error). If v equals the State's memory error string
+// ("not enough memory"), it is classified as ErrorMemory (LUA_ERRMEM) and bypasses
+// enclosing message handlers per lapi.c:1264-1265.
+func (s *State) Error(v Value) error {
+	if s.isMemErrString(v) {
+		return s.memError()
+	}
+	return &LuaError{
+		Val:    v,
+		msg:    s.FormatValue(v),
+		hasMsg: true,
+		kind:   ErrorRuntime,
+	}
+}
+
 //go:noinline
 func (s *State) memError() *LuaError {
 	return s.intern.memError()
@@ -625,28 +764,15 @@ func (s *State) memError() *LuaError {
 
 func isMemError(err error) bool {
 	le, ok := err.(*LuaError)
-	return ok && le.isMemErr
-}
-
-func (e *LuaError) Unwrap() error {
-	if e == nil || e.xpHandled {
-		return nil
-	}
-	if e.cause != nil {
-		return e.cause
-	}
-	if e.isCallDepth {
-		return compiler.ErrCStackOverflow
-	}
-	return nil
+	return ok && le.kind == ErrorMemory
 }
 
 func (s *State) errErrError() *LuaError {
 	return &LuaError{
-		Val:      StringValue(s.intern.fixedErrorString("error in error handling")),
-		msg:      "error in error handling",
-		hasMsg:   true,
-		isErrErr: true,
+		Val:    StringValue(s.intern.fixedErrorString("error in error handling")),
+		msg:    "error in error handling",
+		hasMsg: true,
+		kind:   ErrorHandler,
 	}
 }
 
@@ -715,22 +841,22 @@ func (s *State) applyActiveErrHandler(err error) (Value, error) {
 		return NilValue(), err
 	}
 	th := s.cur()
-	rawVal := s.rawRuntimeErrorToValue(th, err)
-	if isMemError(err) || isErrErr(err) {
-		return s.normalizeErrVal(rawVal), nil
+	conv := s.convertRuntimeError(th, err, false)
+	if conv.status == closeErrMem || conv.status == closeErrErr {
+		return s.normalizeErrVal(conv.val), nil
 	}
 	if le, ok := err.(*LuaError); ok && le.xpHandled {
-		return s.normalizeErrVal(rawVal), nil
+		return s.normalizeErrVal(conv.val), nil
 	}
 	if j := s.activeXPCallFrame(th); j >= 0 {
-		errVal, _, uerr := s.callXPCallHandler(th, s.xpcallErrFunc(th, j), rawVal, errIsOnStack(err))
+		errVal, _, uerr := s.callXPCallHandler(th, s.xpcallErrFunc(th, j), conv.val, errIsOnStack(err))
 		if uerr != nil {
 			s.closeSelfPending = true
 			return NilValue(), uerr
 		}
 		return errVal, nil
 	}
-	return s.normalizeErrVal(rawVal), nil
+	return s.normalizeErrVal(conv.val), nil
 }
 
 // handleNativeCallError runs the active xpcall message handler while the native
@@ -746,8 +872,11 @@ func (s *State) handleNativeCallError(th *Thread, err error) error {
 	if j < 0 {
 		return err
 	}
-	rawVal := s.rawRuntimeErrorToValue(th, err)
-	errVal, errSt, uerr := s.callXPCallHandler(th, s.xpcallErrFunc(th, j), rawVal, errIsOnStack(err))
+	conv := s.convertRuntimeError(th, err, false)
+	if conv.status == closeErrMem {
+		return s.memError()
+	}
+	errVal, errSt, uerr := s.callXPCallHandler(th, s.xpcallErrFunc(th, j), conv.val, errIsOnStack(err))
 	if uerr != nil {
 		s.closeSelfPending = true
 		return uerr
@@ -755,8 +884,7 @@ func (s *State) handleNativeCallError(th *Thread, err error) error {
 	return &LuaError{
 		Val:       errVal,
 		xpHandled: true,
-		isMemErr:  errSt == closeErrMem,
-		isErrErr:  errSt == closeErrErr,
+		kind:      errorKindFromCloseStatus(errSt),
 	}
 }
 
@@ -986,7 +1114,7 @@ func (s *State) releaseFrameCallDepthFrom(th *Thread, target int) {
 
 func isErrErr(err error) bool {
 	le, ok := err.(*LuaError)
-	return ok && le.isErrErr
+	return ok && le.kind == ErrorHandler
 }
 
 // ConsumeMemErr reports a deferred allocation error or a pending coroutine close.
@@ -1054,8 +1182,8 @@ func (s *State) ToStringValue(v Value) (string, error) {
 	return str, nil
 }
 
-// TracebackFromNative formats a Lua 5.5 stack traceback starting just below the given
-// native function when it is currently on top of the active call stack.
+// TracebackFromNative formats a stack traceback from inside a native callback (skipping
+// self if it is the active top native frame, matching luaL_traceback(..., msg, 1)).
 func (s *State) TracebackFromNative(msg string, self *NativeFunc) string {
 	th := s.cur()
 	level := 0
@@ -1065,7 +1193,7 @@ func (s *State) TracebackFromNative(msg string, self *NativeFunc) string {
 			level = 1
 		}
 	}
-	return s.formatTraceback(th, msg, true, level)
+	return s.Traceback(th, msg, true, level)
 }
 
 // SetInterruptFlag attaches the CLI SIGINT flag to interpreter and JIT execution.
@@ -1826,9 +1954,9 @@ func (s *State) UndumpAndLoad(chunk []byte) (*Closure, error) {
 
 // Unprotected exposes metamethod-invoking host operations that propagate Lua errors
 // directly to an enclosing CallProtected boundary without prematurely closing <close>
-// variables (matching PUC-Rio lua_getglobal, lua_setglobal, lua_len, and luaL_tolstring
-// inside a protected C entry such as lua.c:pmain). Callers must return any non-nil error
-// directly to the enclosing protected call without continuing Lua execution.
+// variables (matching PUC-Rio lua_getglobal, lua_setglobal, lua_len, luaL_tolstring, and
+// luaL_callmeta inside a protected C entry such as lua.c:pmain or msghandler). Callers must
+// return any non-nil error directly to the enclosing protected call without continuing Lua execution.
 type Unprotected struct {
 	s *State
 }
@@ -1848,6 +1976,22 @@ func (u Unprotected) TableLen(v Value) (int64, error) { return u.s.tableLen(v) }
 
 // ToStringValue formats v honoring `__tostring`/`__name` without closing pending `<close>` on error.
 func (u Unprotected) ToStringValue(v Value) (string, error) { return u.s.toStringValue(v) }
+
+// CallToStringMeta invokes v's `__tostring` metamethod via a single-result unprotected call
+// (matching lauxlib.c:luaL_callmeta(L, obj, "__tostring")); ok reports whether the metafield existed.
+func (u Unprotected) CallToStringMeta(v Value) (Value, bool, error) {
+	tm := u.s.getTMByObj(v, TMToString)
+	if tm.IsNil() {
+		return NilValue(), false, nil
+	}
+	var arg [1]Value
+	arg[0] = v
+	res, err := u.s.call1OnThreadMode(u.s.cur(), tm, arg[:], false)
+	if err != nil {
+		return NilValue(), true, err
+	}
+	return res, true, nil
+}
 
 type hostBoundary struct {
 	th           *Thread
@@ -1901,8 +2045,9 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 	}
 	// Materialize and root the error value BEFORE unwinding frames so VM errors retain
 	// their failing file:line prefix (ldebug.c:luaG_addinfo).
-	ev, modified := s.runtimeErrorToValuePrefixed(th, err)
-	status := closeStatusFromErr(err)
+	conv := s.convertRuntimeError(th, err, true)
+	ev, modified := conv.val, conv.modified
+	status := conv.status
 	mark := s.PinTempMark()
 	s.PinTemp(ev)
 	defer s.UnpinTemp(mark)
@@ -1911,7 +2056,11 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 	s.unwindFramesTo(th, entryDepth)
 	// Restore s.nCcalls before closing <close> vars (ldo.c:168 -> 1094).
 	s.nCcalls = savedNCcalls
-	replaced := false
+	replaced := status == closeErrMem && !isMemError(err)
+	if replaced {
+		xpHandled = false
+		isCallDepth = false
+	}
 	if th.hasTBCAtOrAbove(s.arena, closeLevel) {
 		closeRes := th.closeAllSync(s, closeLevel, status, ev)
 		if closeRes.raised || closeRes.errVal != ev || closeRes.status != status {
@@ -1954,10 +2103,8 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 	le := &LuaError{
 		Val:         ev,
 		cause:       cause,
-		xpHandled:   xpHandled,
-		isMemErr:    status == closeErrMem,
-		isErrErr:    status == closeErrErr,
-		isCallDepth: isCallDepth,
+		kind:        errorKindFromCloseStatus(status),
+		isCallDepth: isCallDepth && !replaced && !xpHandled,
 	}
 	_ = s.materializeLuaError(le)
 	return le
@@ -1981,21 +2128,163 @@ func (s *State) Call1(fn Value, args ...Value) (Value, error) {
 	return s.call1OnThreadMode(s.cur(), fn, args, true)
 }
 
-// CallProtected invokes fn(args...) in protected mode with message handler msgh
-// (analogous to lua_pcall with a C message handler, without pushing a Lua xpcall wrapper frame).
+// CallProtected invokes fn(args...) in protected mode with optional Lua function message
+// handler msgh (pass NilValue for no handler), analogous to PUC-Rio lua_pcall(L, nargs, LUA_MULTRET, ef).
+// Caught Lua errors are returned as (nil, le.Val, false, err) preserving *LuaError, its
+// ErrorKind, and underlying Go cause without swallowing errors; the 4-value tuple is a
+// transitional bridge until the standalone cmd/moelua module pins this core commit in Part 2.
 func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Value, bool, error) {
-	isXP := !msgh.IsNil()
+	res, _, err := s.callProtected(fn, msgh, nil, false, args)
+	if err != nil {
+		if le, ok := err.(*LuaError); ok {
+			return nil, le.Val, false, err
+		}
+		return nil, NilValue(), false, err
+	}
+	return res, NilValue(), true, nil
+}
+
+// CallProtected1 invokes fn(args...) in protected mode with optional Lua function message
+// handler msgh and returns its first result with zero return-slice allocation (analogous to
+// PUC-Rio lua_pcall(L, nargs, 1, ef)).
+func (s *State) CallProtected1(fn Value, msgh Value, args ...Value) (Value, error) {
+	_, first, err := s.callProtected(fn, msgh, nil, true, args)
+	return first, err
+}
+
+// CallProtectedWithHandler invokes fn(args...) in protected mode with an optional Go
+// MessageHandler (pass nil for no handler). The Go handler runs on a real native frame
+// with the failing call stack live and allocates zero Arena/GoRefs slots on entry.
+func (s *State) CallProtectedWithHandler(fn Value, msgh MessageHandler, args ...Value) ([]Value, error) {
+	var h protectedMsgHandler
+	if msgh != nil {
+		h = rawMsgHandler(msgh)
+	}
+	res, _, err := s.callProtected(fn, NilValue(), h, false, args)
+	return res, err
+}
+
+// CallProtected1WithHandler invokes fn(args...) in protected mode with an optional Go
+// MessageHandler and returns its first result with zero return-slice allocation.
+func (s *State) CallProtected1WithHandler(fn Value, msgh MessageHandler, args ...Value) (Value, error) {
+	var h protectedMsgHandler
+	if msgh != nil {
+		h = rawMsgHandler(msgh)
+	}
+	_, first, err := s.callProtected(fn, NilValue(), h, true, args)
+	return first, err
+}
+
+// CallProtectedWithHostHandler invokes fn(args...) in protected mode with an optional
+// typed host message handler whose receiver is obtained from s.Host[H]() with zero
+// hot-path allocations (used by high-level wrappers such as root package moelua.State).
+func (s *State) CallProtectedWithHostHandler[H any](fn Value, msgh func(H, Value) (Value, error), args ...Value) ([]Value, error) {
+	var h protectedMsgHandler
+	if msgh != nil {
+		h = hostMsgHandler[H](msgh)
+	}
+	res, _, err := s.callProtected(fn, NilValue(), h, false, args)
+	return res, err
+}
+
+// CallProtected1WithHostHandler invokes fn(args...) in protected mode with an optional
+// typed host message handler and returns its first result with zero hot-path allocations.
+func (s *State) CallProtected1WithHostHandler[H any](fn Value, msgh func(H, Value) (Value, error), args ...Value) (Value, error) {
+	var h protectedMsgHandler
+	if msgh != nil {
+		h = hostMsgHandler[H](msgh)
+	}
+	_, first, err := s.callProtected(fn, NilValue(), h, true, args)
+	return first, err
+}
+
+func (s *State) wrapProtectedErr(err error) error {
+	if err == nil || errors.Is(err, errCoroCloseSelf) {
+		return err
+	}
+	if le, ok := err.(*LuaError); ok {
+		var cause error
+		if !le.xpHandled {
+			cause = le.cause
+		}
+		out := &LuaError{
+			Val:         s.normalizeErrVal(le.Val),
+			cause:       cause,
+			kind:        le.Kind(),
+			isCallDepth: le.isCallDepth && !le.xpHandled,
+		}
+		return s.materializeLuaError(out)
+	}
+	conv := s.convertRuntimeError(s.cur(), err, true)
+	cause := err
+	if conv.status == closeErrMem {
+		cause = nil
+	}
+	out := &LuaError{
+		Val:   conv.val,
+		cause: cause,
+		kind:  errorKindFromCloseStatus(conv.status),
+	}
+	return s.materializeLuaError(out)
+}
+
+func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, single bool, args []Value) ([]Value, Value, error) {
+	if goMsgh == nil && !msgh.IsNil() && !msgh.IsFunction() {
+		return nil, NilValue(), fmt.Errorf("error handler must be a function (got %s)", s.objTypeName(msgh))
+	}
 	th := s.cur()
 	if s.nCcalls == 0 {
 		s.closeSelfPending = false
 	} else if s.closeSelfPending {
-		return nil, NilValue(), false, errCoroCloseSelf
+		return nil, NilValue(), errCoroCloseSelf
 	}
+	if goMsgh != nil {
+		p := s.ensureProt()
+		if p.handlers == nil {
+			p.handlers = p.handlersBuf[:0]
+		}
+		idx := len(p.handlers)
+		leavingInline := idx == len(p.handlersBuf) && cap(p.handlers) == len(p.handlersBuf)
+		p.handlers = append(p.handlers, protHandlerSlot{
+			thread:   th.self,
+			pcallIdx: th.nframe,
+			handler:  goMsgh,
+		})
+		if leavingInline {
+			clear(p.handlersBuf[:])
+		}
+		defer func() {
+			p.handlers[idx] = protHandlerSlot{}
+			p.handlers = p.handlers[:idx]
+		}()
+		msgh = hostMsgHandlerVal
+	}
+	isXP := !msgh.IsNil()
 	savedNCcalls := s.nCcalls
+	savedErrFunc := th.errFuncSlot
+	var (
+		prevProtKind      ErrorKind
+		prevProtCause     error
+		prevProtCallDepth bool
+	)
+	if p := s.prot; p != nil {
+		prevProtKind = p.errKind
+		prevProtCause = p.errCause
+		prevProtCallDepth = p.errCallDepth
+		p.errKind = ErrorRuntime
+		p.errCause = nil
+		p.errCallDepth = false
+	}
 	th.nny++
 	defer func() {
 		th.nny--
+		th.errFuncSlot = savedErrFunc
 		s.nCcalls = savedNCcalls
+		if p := s.prot; p != nil {
+			p.errKind = prevProtKind
+			p.errCause = prevProtCause
+			p.errCallDepth = prevProtCallDepth
+		}
 		if s.nCcalls == 0 {
 			s.closeSelfPending = false
 		}
@@ -2011,24 +2300,17 @@ func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Val
 		nargs = 1 + len(args)
 	}
 	if need < 0 || need > th.stackLen-stackSlack {
-		argOff := -1
-		if len(args) > 0 {
-			if oldStack := th.stackSlice(s.arena); slicesOverlapValues(args, oldStack) {
-				argOff = int((uintptr(unsafe.Pointer(&args[0])) - uintptr(unsafe.Pointer(&oldStack[0]))) / unsafe.Sizeof(Value{}))
-			}
-		}
 		mark := s.PinTempMark()
-		if s.memLimit > 0 && isXP {
+		if isXP && msgh.IsGCObject() {
 			s.PinTemp(msgh)
 		}
 		err := th.ensureStackWithRoots(s, need, fn, args)
 		s.UnpinTemp(mark)
 		if err != nil {
-			th.shrinkStack(s)
-			return nil, errorToLuaValue(s, err), false, nil
-		}
-		if argOff >= 0 {
-			args = th.stackSlice(s.arena)[argOff : argOff+len(args)]
+			if !th.inErrHandler {
+				th.shrinkStack(s)
+			}
+			return nil, NilValue(), s.wrapProtectedErr(err)
 		}
 	}
 	stack := th.stackSlice(s.arena)
@@ -2064,6 +2346,9 @@ func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Val
 					fillNil(stack[base:end])
 				}
 			}
+			if th.highStack > base {
+				th.highStack = base
+			}
 			if hf := min(th.highFrames, len(fslice)); entryDepth < hf {
 				clear(fslice[entryDepth:hf])
 				th.highFrames = entryDepth
@@ -2075,14 +2360,20 @@ func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Val
 		th.discardTBCAtOrAbove(s, base)
 		clearTop()
 	}
-	pushed, err := s.pushProtectedCallMode(th, base, nargs, -1, isXP, entryDepth, true, 0)
+	wantResults := -1
+	if single {
+		wantResults = 2
+	}
+	pushed, err := s.pushProtectedCallMode(th, base, nargs, wantResults, isXP, entryDepth, true, 0)
 	if err != nil {
 		if errors.Is(err, errCoroCloseSelf) {
-			return nil, NilValue(), false, err
+			return nil, NilValue(), err
 		}
 		discardFrame()
-		th.shrinkStack(s)
-		return nil, errorToLuaValue(s, err), false, nil
+		if !th.inErrHandler {
+			th.shrinkStack(s)
+		}
+		return nil, NilValue(), s.wrapProtectedErr(err)
 	}
 	if pushed {
 		runErr := s.runThread(th, entryDepth)
@@ -2094,24 +2385,26 @@ func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Val
 		}
 		if runErr != nil {
 			if errors.Is(runErr, errCoroCloseSelf) {
-				return nil, NilValue(), false, runErr
+				return nil, NilValue(), runErr
 			}
 			discardFrame()
-			th.shrinkStack(s)
-			return nil, errorToLuaValue(s, runErr), false, nil
+			if !th.inErrHandler {
+				th.shrinkStack(s)
+			}
+			return nil, NilValue(), s.wrapProtectedErr(runErr)
 		}
 	}
 	if s.gcNeedsCheck() {
 		s.gcCheckStep(th.top)
 		if s.closeSelfPending {
 			discardFrame()
-			return nil, NilValue(), false, errCoroCloseSelf
+			return nil, NilValue(), errCoroCloseSelf
 		}
 	}
 	nres := th.top - base
 	if nres <= 0 {
 		clearTop()
-		return nil, NilValue(), true, nil
+		return nil, NilValue(), nil
 	}
 	stack = th.stackSlice(s.arena)
 	if stack[base].IsFalsy() {
@@ -2119,9 +2412,36 @@ func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Val
 		if nres > 1 {
 			ev = stack[base+1]
 		}
+		kind := ErrorRuntime
+		var cause error
+		var isCallDepth bool
+		if p := s.prot; p != nil {
+			if p.errKind != 0 {
+				kind = p.errKind
+			}
+			cause = p.errCause
+			isCallDepth = p.errCallDepth
+		}
+		le := &LuaError{
+			Val:         ev,
+			cause:       cause,
+			kind:        kind,
+			isCallDepth: isCallDepth,
+		}
+		_ = s.materializeLuaError(le)
 		clearTop()
-		th.shrinkStack(s)
-		return nil, ev, false, nil
+		if !th.inErrHandler {
+			th.shrinkStack(s)
+		}
+		return nil, NilValue(), le
+	}
+	if single {
+		first := NilValue()
+		if nres > 1 {
+			first = stack[base+1]
+		}
+		clearTop()
+		return nil, first, nil
 	}
 	var res []Value
 	if nres > 1 {
@@ -2129,7 +2449,7 @@ func (s *State) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, Val
 		copy(res, stack[base+1:th.top])
 	}
 	clearTop()
-	return res, NilValue(), true, nil
+	return res, NilValue(), nil
 }
 
 func slicesOverlapValues(a, b []Value) bool {
@@ -2201,7 +2521,7 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 		fn, nargs, extraDepth, rerr = s.resolveCallChainOnStack(th, base, nargs)
 		if rerr != nil {
 			rerr = s.handleNativeCallError(th, rerr)
-			if closeTBC || savedNCcalls == 0 {
+			if closeTBC || (savedNCcalls == 0 && th.nframe == 0) {
 				st = th.stackSlice(s.arena)
 				if end := min(th.top, len(st)); base < end {
 					fillNil(st[base:end])
@@ -2238,7 +2558,7 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 			err error
 		)
 		defer func() {
-			if err != nil && !closeTBC && savedNCcalls > 0 && !errors.Is(err, errCoroCloseSelf) {
+			if err != nil && !closeTBC && (savedNCcalls > 0 || entryDepth > 0) && !errors.Is(err, errCoroCloseSelf) {
 				// Unprotected internal native lua_call: keep frames & stack intact for
 				// enclosing catching boundary, releasing frame-owned call-depth slots before
 				// the outer defer restores savedNCcalls.
@@ -2282,7 +2602,7 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 		}
 		if err != nil {
 			err = s.handleNativeCallError(th, err)
-			if closeTBC || savedNCcalls == 0 {
+			if closeTBC || (savedNCcalls == 0 && entryDepth == 0) {
 				err = s.finishHostBoundaryErr(th, savedNCcalls, base, entryDepth, err)
 			}
 		}
@@ -2425,7 +2745,7 @@ func (th *Thread) clearCallTop(s *State, funcIdx, entryDepth int) {
 }
 
 func (s *State) finishCallError(th *Thread, funcIdx, entryDepth, savedNCcalls int, err error, closeTBC bool) error {
-	if !closeTBC && savedNCcalls > 0 {
+	if !closeTBC && (savedNCcalls > 0 || entryDepth > 0) {
 		// Unprotected internal lua_call (sort comparator, metamethod, require, etc.):
 		// preserve frames, open upvalues, TBC vars, and stack top for the actual enclosing
 		// catching boundary, releasing frame-owned call-depth slots before the caller

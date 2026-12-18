@@ -229,6 +229,9 @@ func (s *State) gcMarkRoots(c *arena.Collector) {
 			c.MarkObject(ref)
 		}
 	}
+	if le, ok := s.uncaughtErr.(*LuaError); ok {
+		s.markValue(c, le.Val)
+	}
 }
 
 // isWeakCollectable reports whether v can be cleared from a weak table.
@@ -1148,10 +1151,11 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 			s.closeSelfPending = true
 			return
 		}
-		errStatus := closeStatusFromErr(err)
 		// Materialize and root error BEFORE unwinding frames so VM errors in __gc
 		// retain their failing file:line prefix (ldebug.c:luaG_addinfo).
-		ev := s.runtimeErrorToValue(th, err)
+		conv := s.convertRuntimeError(th, err, true)
+		ev := conv.val
+		errStatus := conv.status
 		mark := s.PinTempMark()
 		s.PinTemp(ev)
 		s.unwindFramesTo(th, savedNFrame)
@@ -1347,6 +1351,12 @@ func (s *State) collectEmergency() {
 	s.preserveFramesInGC = prev
 }
 
+// IsClosed reports whether Close has completed tearing down s (false while reentrant
+// Close calls are still draining __gc finalizers).
+func (s *State) IsClosed() bool {
+	return s == nil || s.collector == nil
+}
+
 // Close closes the State: closes remaining mainThread <close> variables, runs ALL remaining
 // __gc finalizers in strict LIFO order regardless of reachability (matching lua_close),
 // flushes/closes all open files, clears GoRefs, and releases all Arena pages back to Go.
@@ -1377,6 +1387,7 @@ func (s *State) Close() {
 		s.freeProtoIDs = nil
 		s.uncaughtErr = nil
 		s.uncaughtErrThread = arena.NullRef
+		s.prot = nil
 		if s.goRefs != nil {
 			s.goRefs.ClearAll()
 			s.goRefs.UnbindLedger()
