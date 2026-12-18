@@ -1379,6 +1379,8 @@ func (s *State) Close() {
 	if !wasInFin {
 		s.closeJIT()
 		s.natives = nativeRegistry{}
+		s.builtinNext = nil
+		s.builtinIPairsIter = nil
 		s.pinnedRefs = nil
 		s.tempRoots = nil
 		s.twups = arena.NullRef
