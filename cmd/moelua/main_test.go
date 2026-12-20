@@ -234,19 +234,25 @@ func TestCLIFlagsREPLAndStdinParity(t *testing.T) {
 		}
 	})
 
-	// 10. Script argument forwarding honors __len metamethod on `arg` (lua.c:pushargs).
+	// 10. Script argument forwarding honors __len, C int truncation, and luaL_checkstack(n+3) (lua.c:pushargs).
 	t.Run("script_args_honor_arg_len_metamethod", func(t *testing.T) {
 		dir := t.TempDir()
 		script := filepath.Join(dir, "echoargs.lua")
 		if err := os.WriteFile(script, []byte(`print(select("#", ...), ...)`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		out, stderr, err := run(dir, "", nil, "-e", `setmetatable(arg, {__len = function() return 1 end})`, script, "first", "second")
+		out, stderr, err := run(dir, "", nil, "-e", `setmetatable(arg, {__len = function() return (1<<32) + 1 end})`, script, "first", "second")
 		if err != nil {
 			t.Fatalf("err=%v stderr=%s", err, stderr)
 		}
 		if strings.TrimSpace(out) != "1\tfirst" {
 			t.Fatalf("expected '1\\tfirst', got %q", out)
+		}
+		if _, stderr, err := run(dir, "return\n", nil, "-E", "-e", `setmetatable(arg, {__len = function() return 999991 end})`, "-"); err != nil {
+			t.Fatalf("999991 args failed: err=%v stderr=%q", err, stderr)
+		}
+		if _, stderr, err := run(dir, "return\n", nil, "-E", "-e", `setmetatable(arg, {__len = function() return 999992 end})`, "-"); err == nil || !strings.Contains(stderr, "stack overflow (too many arguments to script)") {
+			t.Fatalf("999992 args want stack overflow (too many arguments to script), got err=%v stderr=%q", err, stderr)
 		}
 	})
 
