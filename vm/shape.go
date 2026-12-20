@@ -1069,14 +1069,7 @@ func (sr *shapeRegistry) withMetaSlow(s *State, shRef, metaRef arena.ObjRef, met
 			s.memExceeded = true
 			return shRef, false
 		}
-		mark := s.PinTempMark()
-		s.PinTemp(rootObj)
-		s.PinTemp(metaRoot)
-		s.pinTempRef(shRef)
-		s.pinTempRef(metaRef)
-		ran := s.mem.TryEmergencyGC()
-		s.UnpinTemp(mark)
-		if !ran {
+		if !s.tryEmergencyGCWithRefs(gcRefOf(rootObj), gcRefOf(metaRoot), shRef, metaRef, arena.NullRef) {
 			s.memExceeded = true
 			return shRef, false
 		}

@@ -43,19 +43,21 @@ func movePCallResults(st []Value, funcIdx, boolSlot, total, nres int) int {
 	if nres >= 0 {
 		cp = min(total, nres)
 	}
-	switch cp {
-	case 0:
-	case 1:
-		st[funcIdx] = st[boolSlot]
-	case 2:
-		st[funcIdx] = st[boolSlot]
-		st[funcIdx+1] = st[boolSlot+1]
-	case 3:
-		st[funcIdx] = st[boolSlot]
-		st[funcIdx+1] = st[boolSlot+1]
-		st[funcIdx+2] = st[boolSlot+2]
-	default:
-		copy(st[funcIdx:funcIdx+cp], st[boolSlot:boolSlot+cp])
+	if funcIdx != boolSlot {
+		switch cp {
+		case 0:
+		case 1:
+			st[funcIdx] = st[boolSlot]
+		case 2:
+			st[funcIdx] = st[boolSlot]
+			st[funcIdx+1] = st[boolSlot+1]
+		case 3:
+			st[funcIdx] = st[boolSlot]
+			st[funcIdx+1] = st[boolSlot+1]
+			st[funcIdx+2] = st[boolSlot+2]
+		default:
+			copy(st[funcIdx:funcIdx+cp], st[boolSlot:boolSlot+cp])
+		}
 	}
 	if nres < 0 {
 		return funcIdx + total
@@ -101,21 +103,22 @@ func (s *State) prepareLuaFrame(th *Thread, entryDepth int) (bool, error) {
 				if cf.topProtected || th.hookMask&HookMaskRet == 0 || th.inHook || th.suppressHook {
 					funcIdx := cf.funcIdx
 					nres := cf.nresults
-					boolSlot := cf.base
-					if cf.kind == frameXPCall {
-						boolSlot += 2
-					}
+					boolSlot := cf.pcallBoolSlot()
 					got := max(0, th.top-(boolSlot+1))
 					total := 1 + got
-					need := funcIdx + nres + 4
+					need := funcIdx + nres
 					if nres < 0 {
-						need = funcIdx + total + 4
+						need = funcIdx + total
 					}
 					if need <= th.stackLen-stackSlack {
+						st := th.stackSlice(s.arena)
+						if cf.topProtected {
+							st[funcIdx] = TrueValue()
+						}
 						s.releaseFrameCallDepthSlot(th, cf)
 						th.errFuncSlot = cf.prevErrFuncSlot
 						th.nframe = idx
-						th.top = movePCallResults(th.stackSlice(s.arena), funcIdx, boolSlot, total, nres)
+						th.top = movePCallResults(st, funcIdx, boolSlot, total, nres)
 						if idx <= entryDepth {
 							return true, nil
 						}
@@ -255,10 +258,7 @@ func (s *State) finishPCallReturn(th *Thread, entryDepth int) (bool, error) {
 	base := cf.base
 	nres := cf.nresults
 	topProtected := cf.topProtected
-	boolSlot := base
-	if cf.kind == frameXPCall {
-		boolSlot = base + 2
-	}
+	boolSlot := cf.pcallBoolSlot()
 	calleeStart := boolSlot + 1
 	prevErrFunc := cf.prevErrFuncSlot
 	got := max(0, th.top-calleeStart)
@@ -273,7 +273,7 @@ func (s *State) finishPCallReturn(th *Thread, entryDepth int) (bool, error) {
 		// Flip to frameNative before HookReturn so an error raised by HookReturn escapes
 		// to the outer frame while keeping pcall/xpcall visible on the traceback.
 		cf.kind = frameNative
-		if err := th.ensureStack(s, boolSlot+total+4); err != nil {
+		if err := th.ensureStack(s, boolSlot+total); err != nil {
 			return false, err
 		}
 		th.top = boolSlot + total
@@ -281,17 +281,21 @@ func (s *State) finishPCallReturn(th *Thread, entryDepth int) (bool, error) {
 			return false, herr
 		}
 	}
-	need := funcIdx + nres + 4
+	need := funcIdx + nres
 	if nres < 0 {
-		need = funcIdx + total + 4
+		need = funcIdx + total
 	}
 	if need > th.stackLen-stackSlack {
 		if err := th.ensureStack(s, need); err != nil {
 			return false, err
 		}
 	}
+	st := th.stackSlice(s.arena)
+	if topProtected {
+		st[funcIdx] = TrueValue()
+	}
 	th.nframe--
-	th.top = movePCallResults(th.stackSlice(s.arena), funcIdx, boolSlot, total, nres)
+	th.top = movePCallResults(st, funcIdx, boolSlot, total, nres)
 	return th.nframe <= entryDepth, nil
 }
 
@@ -302,12 +306,9 @@ func (s *State) finishPCallReturn(th *Thread, entryDepth int) (bool, error) {
 func (s *State) finishPCallError(th *Thread, catchIdx int, errVal Value) error {
 	cf := &th.framesSlice(s.arena)[catchIdx]
 	base := cf.base
-	calleeStart := base + 1
-	if cf.kind == frameXPCall {
-		calleeStart = base + 3
-	}
+	calleeStart := cf.pcallCalleeStart()
 	topProtected := cf.topProtected
-	if err := s.ensureStackWithRoots(th, calleeStart+3+4, errVal, nil); err != nil {
+	if err := s.ensureStackWithRoots(th, calleeStart+3, errVal, nil); err != nil {
 		return err
 	}
 	st := th.stackSlice(s.arena)
@@ -706,10 +707,7 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		th.errFuncSlot = 0
 	}
 	cf := &th.framesSlice(s.arena)[catchIdx]
-	calleeStart := cf.base + 1
-	if isXP {
-		calleeStart = cf.base + 3
-	}
+	calleeStart := cf.pcallCalleeStart()
 	th.closeUpvals(s, calleeStart)
 	// If inside a yieldable coroutine and TBC vars remain, close them yieldably via finishClose (locals.lua:1015)!
 	if th.nny == 0 && th.hasTBCAtOrAbove(calleeStart) {
@@ -1728,7 +1726,9 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 			}
 			if err != nil {
 				if err == errYieldSentinel || errors.Is(err, errYieldSentinel) {
-					th.scrubYieldArgs(s, funcIdx, nargs)
+					if th.yieldStart == 0 && th.yieldCount == 0 {
+						th.scrubYieldArgs(s, funcIdx, nargs)
+					}
 					return false, errYieldSentinel
 				}
 				return s.catchSlow(th, ev, false, err)
@@ -1810,7 +1810,9 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 		}
 		if err != nil {
 			if err == errYieldSentinel || errors.Is(err, errYieldSentinel) {
-				th.scrubYieldArgs(s, funcIdx, nargs)
+				if th.yieldStart == 0 && th.yieldCount == 0 {
+					th.scrubYieldArgs(s, funcIdx, nargs)
+				}
 				return false, errYieldSentinel
 			}
 			return s.catchSlow(th, ev, false, err)
@@ -1942,7 +1944,9 @@ func (s *State) enterNativeFrame(th *Thread, fn Value, funcIdx, nargs, nresults 
 
 func (s *State) finishNativeFrameErr(th *Thread, funcIdx, nargs int, err error) error {
 	if err == errYieldSentinel || errors.Is(err, errYieldSentinel) {
-		th.scrubYieldArgs(s, funcIdx, nargs)
+		if th.yieldStart == 0 && th.yieldCount == 0 {
+			th.scrubYieldArgs(s, funcIdx, nargs)
+		}
 		return errYieldSentinel
 	}
 	return err
@@ -2369,7 +2373,11 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 	cf.base = base
 	cf.funcIdx = funcIdx
 	cf.nresults = nresults
-	cf.nativeFn = st[funcIdx]
+	if topProtected {
+		cf.nativeFn = NilValue()
+	} else {
+		cf.nativeFn = st[funcIdx]
+	}
 	cf.extraArgs = extraDepth
 	cf.topProtected = topProtected
 	cf.prevErrFuncSlot = th.errFuncSlot
@@ -2409,12 +2417,18 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 			return false, s.badArgErr(1, "pcall", "value expected")
 		}
 	}
-	// Rearrange stack slots to exact PUC-Rio lbaselib.c:475-499 layout:
+	// Rearrange stack slots to exact PUC-Rio lbaselib.c:475-499 layout for Lua pcall/xpcall:
 	//   pcall:  [funcIdx: pcall,  base+0: true, base+1: f, base+2..: args]
 	//   xpcall: [funcIdx: xpcall, base+0: f,    base+1: msgh, base+2: true, base+3: f, base+4..: args]
+	// Host CallProtected/CallProtectedWithHandler (topProtected) already laid out the C lua_pcall
+	// frame directly at [funcIdx: true/msgh, base+0: f, base+1..: args].
 	var calleeIdx, calleeArgs int
-	if isXP {
-		if need := base + 2 + nargs + 4; need > th.stackLen-stackSlack {
+	if topProtected {
+		calleeIdx = base
+		calleeArgs = nargs - 1
+		th.top = base + nargs
+	} else if isXP {
+		if need := base + 2 + nargs; need > th.stackLen-stackSlack {
 			cf.kind = frameNative
 			if err := th.ensureStack(s, need); err != nil {
 				return false, err
@@ -2432,7 +2446,7 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 		calleeArgs = nargs - 2
 		th.top = base + 2 + nargs
 	} else {
-		if need := base + 1 + nargs + 4; need > th.stackLen-stackSlack {
+		if need := base + 1 + nargs; need > th.stackLen-stackSlack {
 			cf.kind = frameNative
 			if err := th.ensureStack(s, need); err != nil {
 				return false, err
@@ -4216,8 +4230,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		newFunc := oldBase + nactual
 		newBase := newFunc + 1
 		newTop := newBase + maxStack
-		if newTop+1 > th.stackLen-stackSlack {
-			if err := th.ensureStack(s, newTop+1); err != nil {
+		if newTop > th.stackLen-stackSlack {
+			if err := th.ensureStack(s, newTop); err != nil {
 				return coldContinue, pc, err
 			}
 			st = th.stackSlice(s.arena)

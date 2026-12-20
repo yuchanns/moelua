@@ -158,7 +158,10 @@ func TestHostHookYieldMultretAndPerturbedStack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	perturbPin := s.Pin(perturbFn[0])
+	perturbPin, err := s.Pin(perturbFn[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer perturbPin.Release()
 
 	if err := s.RegisterFunc("set_step1_hook", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -350,7 +353,11 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 				if len(args) == 0 || args[0].IsNil() {
 					return nil, st.SetHostHook(nil, 0, 0)
 				}
-				cbHandle = st.Pin(args[0])
+				var perr error
+				cbHandle, perr = st.Pin(args[0])
+				if perr != nil {
+					return nil, perr
+				}
 				return nil, st.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
 					eventValue, err := hs.NewString(ev.String())
 					if err != nil {
@@ -394,7 +401,10 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			coPin := s.Pin(co.Value())
+			coPin, err := s.Pin(co.Value())
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer coPin.Release()
 
 			var seenLines []int
@@ -418,7 +428,10 @@ func TestHostHookRemoteDebuggerPatternAndPCallYield(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cbPin := s.Pin(cb[0])
+			cbPin, err := s.Pin(cb[0])
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer cbPin.Release()
 
 			mustOK(t, co.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
@@ -785,10 +798,14 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 	ls := moelua.New(moelua.WithLibs(moelua.LibDebug))
 	fn, err := ls.DoString(`HITS = 0; debug.sethook(function() HITS = HITS + 1 end, "", 1); return function() local a = 1; return a + 41 end`)
 	mustOK(t, err)
-	defer ls.Pin(fn[0]).Release()
+	fnPin0, err := ls.Pin(fn[0])
+	mustOK(t, err)
+	defer fnPin0.Release()
 	th, err := ls.NewThread(fn[0])
 	mustOK(t, err)
-	defer ls.Pin(th.Value()).Release()
+	thPin0, err := ls.Pin(th.Value())
+	mustOK(t, err)
+	defer thPin0.Release()
 	ls.CollectGarbage()
 	ls.SetMemoryLimit(ls.MemoryUsage())
 	noop := func(*moelua.State, moelua.HookEvent, int) error { return nil }
@@ -831,7 +848,10 @@ func TestHostHookZeroAllocPerInvocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fnPin := s.Pin(fn[0])
+	fnPin, err := s.Pin(fn[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer fnPin.Release()
 
 	var hits int

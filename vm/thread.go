@@ -143,28 +143,49 @@ type callFrame struct {
 	oldPC       int // per-frame last traced PC (-1 = fresh frame)
 }
 
+func (cf *callFrame) pcallBoolSlot() int {
+	if cf.topProtected {
+		return cf.funcIdx
+	}
+	if cf.kind == frameXPCall {
+		return cf.base + 2
+	}
+	return cf.base
+}
+
+func (cf *callFrame) pcallCalleeStart() int {
+	return cf.pcallBoolSlot() + 1
+}
+
+func (cf *callFrame) xpcallErrSlot() int {
+	if cf.topProtected {
+		return cf.funcIdx
+	}
+	return cf.base + 1
+}
+
 // Thread is a zero-pointer (noscan, ptrdata == 0) Lua 5.5 coroutine / execution thread
 // stored in State.arena (ZERO Go goroutines, ZERO Go GC pointer scanning!).
 type Thread struct {
-	hdr          arena.WorkHeader // 12B: Kind=gcKindThread
-	self         arena.ObjRef     // 4B: own ObjRef inside State.arena
-	stackRef     arena.ObjRef     // 4B: raw Arena [stackLen]Value + [stackLen]uint16 TBC delta tail
-	framesRef    arena.ObjRef     // 4B: raw Arena []callFrame
-	openUpval    arena.ObjRef     // 4B: intrusive head of open upvalues (descending stackIdx, lstate.h:openupval)
-	yieldValsRef arena.ObjRef     // 4B: raw Arena []Value
+	hdr            arena.WorkHeader // 12B: Kind=gcKindThread
+	self           arena.ObjRef     // 4B: own ObjRef inside State.arena
+	stackRef       arena.ObjRef     // 4B: raw Arena [stackLen]Value + [stackLen]uint16 TBC delta tail
+	framesRef      arena.ObjRef     // 4B: raw Arena []callFrame
+	openUpval      arena.ObjRef     // 4B: intrusive head of open upvalues (descending stackIdx, lstate.h:openupval)
+	deferredStacks arena.ObjRef     // 4B: intrusive head of retired stackRefs awaiting nativeArgsDepth == 0
 
-	stackLen     int
-	top          int
-	highStack    int // high-water mark of written stack slots since last top-level clear
-	framesCap    int
-	nframe       int
-	highFrames   int          // high-water mark of written frame slots since last top-level clear
-	twups        arena.ObjRef // next Thread in State.twups; th.twups == th.self when not in list (lfunc.h:isintwups)
-	tbclist      int32        // highest active <close> stack slot index (tbcEmpty == -1 when empty; lfunc.c:tbclist)
-	yieldValsLen int32
-	yieldValsCap int32
-	errFuncSlot  uint32 // 1-based active frameXPCall index (0 = none; mirrors L->errfunc)
-	stackGen     uint32 // window generation counter for -tags moeluaregcheck verification
+	stackLen    int
+	top         int
+	highStack   int // high-water mark of written stack slots since last top-level clear
+	framesCap   int
+	nframe      int
+	highFrames  int          // high-water mark of written frame slots since last top-level clear
+	twups       arena.ObjRef // next Thread in State.twups; th.twups == th.self when not in list (lfunc.h:isintwups)
+	tbclist     int32        // highest active <close> stack slot index (tbcEmpty == -1 when empty; lfunc.c:tbclist)
+	yieldStart  int32        // start stack slot of pending in-stack yield values (0 when none)
+	yieldCount  int32        // count of pending in-stack yield values (0 when none)
+	errFuncSlot uint32       // 1-based active frameXPCall index (0 = none; mirrors L->errfunc)
+	stackGen    uint32       // window generation counter for -tags moeluaregcheck verification
 
 	baseHookCount int
 	hookCount     int
@@ -196,9 +217,12 @@ type Thread struct {
 	hook        Value          // active Lua debug hook function
 	hostHookRef arena.GoHandle // GoRefs handle for Go-level HostHookFunc (NullGoHandle if none)
 	// Active hook transfer range on this Thread (matching PUC-Rio lstate.h:L->transferinfo).
-	ftransfer int
-	ntransfer int
+	ftransfer        int
+	ntransfer        int
+	deferredStackLen int32 // Value slot count of head deferredStacks entry (0 when empty)
 }
+
+const _ = uint(256 - unsafe.Sizeof(Thread{})) // Thread stays inside the 256 B Arena slab class
 
 // Hook mask bits matching Lua 5.5 lua.h.
 const (
@@ -367,40 +391,48 @@ func (th *Thread) linkTwups(s *State) {
 	s.twups = th.self
 }
 
-func (th *Thread) yieldValsSlice(a *arena.Arena) []Value {
-	if th.yieldValsRef == arena.NullRef || th.yieldValsLen == 0 {
-		return nil
-	}
-	return arena.SliceFast[Value](a, th.yieldValsRef, 0, int(th.yieldValsLen))
+// pushDeferredStack links a retired stack buffer onto th's intrusive singly-linked
+// deferred-free list using the dead TBC delta tail at byte offset oldLen*sizeof(Value),
+// requiring zero allocations during both stack growth and GC stack shrinking.
+func (th *Thread) pushDeferredStack(a *arena.Arena, oldRef arena.ObjRef, oldLen int) {
+	meta := arena.SliceFast[uint32](a, oldRef, oldLen*int(unsafe.Sizeof(Value{})), 2)
+	meta[0] = uint32(th.deferredStacks)
+	meta[1] = uint32(th.deferredStackLen)
+	th.deferredStacks = oldRef
+	th.deferredStackLen = int32(oldLen)
 }
 
-func (th *Thread) setYieldVals(s *State, vals []Value) error {
-	if len(vals) == 0 {
-		th.yieldValsLen = 0
-		return nil
-	}
-	if len(vals) > int(th.yieldValsCap) {
-		newCap := max(int(th.yieldValsCap)*2, len(vals), 4)
-		ref, err := s.reallocArenaWithRootSlice(th.yieldValsRef, 0, newCap*int(unsafe.Sizeof(Value{})), false, ThreadValue(th), NilValue(), vals)
-		if err != nil {
-			return err
-		}
-		th.yieldValsRef = ref
-		th.yieldValsCap = int32(newCap)
-	}
-	dst := arena.SliceFast[Value](s.arena, th.yieldValsRef, 0, int(th.yieldValsCap))
-	copy(dst[:len(vals)], vals)
-	th.yieldValsLen = int32(len(vals))
-	return nil
+func deferredStackNext(a *arena.Arena, ref arena.ObjRef, oldLen int) (arena.ObjRef, int) {
+	meta := arena.SliceFast[uint32](a, ref, oldLen*int(unsafe.Sizeof(Value{})), 2)
+	return arena.ObjRef(meta[0]), int(int32(meta[1]))
 }
 
-func (th *Thread) freeYieldVals(a *arena.Arena) {
-	if th.yieldValsRef != arena.NullRef {
-		a.Free(th.yieldValsRef)
-		th.yieldValsRef = arena.NullRef
+func (th *Thread) freeDeferredStacks(a *arena.Arena) {
+	for ref, n := th.deferredStacks, int(th.deferredStackLen); ref != arena.NullRef; {
+		next, nextLen := deferredStackNext(a, ref, n)
+		a.Free(ref)
+		ref, n = next, nextLen
 	}
-	th.yieldValsLen = 0
-	th.yieldValsCap = 0
+	th.deferredStacks = arena.NullRef
+	th.deferredStackLen = 0
+}
+
+func (th *Thread) deferredStacksAuxBytes(a *arena.Arena) int64 {
+	var total int64
+	for ref, n := th.deferredStacks, int(th.deferredStackLen); ref != arena.NullRef; {
+		next, nextLen := deferredStackNext(a, ref, n)
+		total += int64(a.SlotSize(ref))
+		ref, n = next, nextLen
+	}
+	return total
+}
+
+func (th *Thread) finishYieldPop(s *State, start, count int) {
+	if count > 0 {
+		th.scrubYieldArgs(s, start-1, count)
+	} else if !th.hookYielded && start > 0 {
+		th.top = start
+	}
 }
 
 // scrubYieldArgs pops a yielded native call's argument slots (th.top = funcIdx + 1) and
@@ -495,7 +527,7 @@ func (th *Thread) ensureFrameCapWithRoots(s *State, need int, extra Value, args 
 		th.nframe*int(unsafe.Sizeof(callFrame{})),
 		newCap*int(unsafe.Sizeof(callFrame{})),
 		true,
-		ThreadValue(th), extra, args,
+		ThreadValue(th), extra, NilValue(), args,
 	)
 	if err != nil {
 		return err
@@ -522,6 +554,10 @@ func (th *Thread) nextStackLen(need int) int {
 }
 
 func (th *Thread) ensureStackWithRoots(s *State, need int, extra Value, args []Value) error {
+	return th.ensureStackWithRoots2(s, need, extra, NilValue(), args)
+}
+
+func (th *Thread) ensureStackWithRoots2(s *State, need int, extra1, extra2 Value, args []Value) error {
 	if need >= 0 && need <= th.stackLen-stackSlack {
 		return nil
 	}
@@ -533,15 +569,15 @@ func (th *Thread) ensureStackWithRoots(s *State, need int, extra Value, args []V
 	if need < 0 || need > maxStackSlots {
 		// Stack overflow (ldo.c:382-388): expand to ERRORSTACKSIZE so an xpcall
 		// message handler has stackErrSpace headroom before unwinding.
-		if err := th.growStackToWithRoots(s, errorStackLimit, extra, args); err != nil {
+		if err := th.growStackToWithRoots(s, errorStackLimit, extra1, extra2, args); err != nil {
 			return err
 		}
 		return fmt.Errorf("stack overflow")
 	}
-	return th.growStackToWithRoots(s, th.nextStackLen(need), extra, args)
+	return th.growStackToWithRoots(s, th.nextStackLen(need), extra1, extra2, args)
 }
 
-func (th *Thread) growStackToWithRoots(s *State, newSize int, extra Value, args []Value) error {
+func (th *Thread) growStackToWithRoots(s *State, newSize int, extra1, extra2 Value, args []Value) error {
 	if newSize <= th.stackLen {
 		return nil
 	}
@@ -561,13 +597,13 @@ func (th *Thread) growStackToWithRoots(s *State, newSize int, extra Value, args 
 			stackBytesForSlots(oldLen),
 			stackBytesForSlots(newSize),
 			false,
-			ThreadValue(th), extra, args,
+			ThreadValue(th), extra1, extra2, args,
 		)
 	} else {
 		newRef, err = s.allocArenaWithRootSlice(
 			stackBytesForSlots(newSize),
 			false,
-			ThreadValue(th), extra, args,
+			ThreadValue(th), extra1, extra2, args,
 		)
 	}
 	if err != nil {
@@ -595,7 +631,7 @@ func (th *Thread) growStackToWithRoots(s *State, newSize int, extra Value, args 
 	th.stackLen = actualSize
 	th.stackGen++
 	if th.nativeArgsDepth != 0 && oldRef != arena.NullRef {
-		s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
+		th.pushDeferredStack(s.arena, oldRef, oldLen)
 	}
 	return nil
 }
@@ -629,6 +665,10 @@ func (th *Thread) checkStackAt(top, n int) bool {
 // checks maxStackSlots and grows the backing stack (preserving roots) without raising an
 // error on overflow or OOM.
 func (s *State) checkGrowStack(th *Thread, n int, roots []Value) bool {
+	return s.checkGrowStackRooted(th, n, NilValue(), roots)
+}
+
+func (s *State) checkGrowStackRooted(th *Thread, n int, extra Value, roots []Value) bool {
 	top := max(th.top, 0)
 	if n >= 0 && th.stackLen-stackSlack-top > n {
 		return true
@@ -642,13 +682,20 @@ func (s *State) checkGrowStack(th *Thread, n int, roots []Value) bool {
 	if top+n < 40 && (th.status == ThreadDead || (th.status == ThreadOK && th.nframe == 0 && top+n < th.stackLen)) {
 		return true
 	}
-	return th.growStackToWithRoots(s, th.nextStackLen(top+n), NilValue(), roots) == nil
+	return th.growStackToWithRoots(s, th.nextStackLen(top+n), extra, NilValue(), roots) == nil
+}
+
+func stackOverflowErr(msg string) error {
+	if msg != "" {
+		return fmt.Errorf("stack overflow (%s)", msg)
+	}
+	return fmt.Errorf("stack overflow")
 }
 
 // checkStackErr mirrors PUC-Rio lauxlib.c:luaL_checkstack.
 func (th *Thread) checkStackErr(n int64, msg string) error {
-	if n > math.MaxInt32 || !th.checkStack(int(n)) {
-		return fmt.Errorf("stack overflow (%s)", msg)
+	if n < 0 || n > math.MaxInt32 || !th.checkStack(int(n)) {
+		return stackOverflowErr(msg)
 	}
 	return nil
 }
@@ -765,7 +812,7 @@ func (th *Thread) shrinkStackWithKeep(s *State, keepEnd int) {
 					}
 					th.stackGen++
 					if oldRef != arena.NullRef {
-						s.deferredStackFrees = append(s.deferredStackFrees, deferredStackFree{owner: th.self, ref: oldRef, len: oldLen})
+						th.pushDeferredStack(a, oldRef, oldLen)
 					}
 				}
 			}
@@ -794,33 +841,53 @@ func (th *Thread) shrinkStackWithKeep(s *State, keepEnd int) {
 // those threads finish their own borrowed native calls.
 func (th *Thread) finishNativeArgs(s *State, res []Value) []Value {
 	th.nativeArgsDepth--
-	if th.nativeArgsDepth == 0 && len(s.deferredStackFrees) > 0 {
+	if th.nativeArgsDepth == 0 && th.deferredStacks != arena.NullRef {
 		return th.finishNativeArgsSlow(s, res)
+	}
+	return res
+}
+
+func cloneValues(src []Value) []Value {
+	cp := make([]Value, len(src))
+	copy(cp, src)
+	return cp
+}
+
+// detachIfAliased copies res into an independent Go slice when it overlaps either th's
+// live stack (when checkCurrent is true) or any deferred retired stack awaiting
+// nativeArgsDepth == 0. Keeps the no-overlap and single-value paths allocation-free.
+func (th *Thread) detachIfAliased(a *arena.Arena, res []Value, checkCurrent bool) []Value {
+	if len(res) == 0 {
+		return res
+	}
+	if checkCurrent && slicesOverlapValues(res, th.stackSlice(a)) {
+		return cloneValues(res)
+	}
+	if th.deferredStacks != arena.NullRef {
+		return th.detachFromDeferred(a, res)
+	}
+	return res
+}
+
+//go:noinline
+func (th *Thread) detachFromDeferred(a *arena.Arena, res []Value) []Value {
+	for ref, n := th.deferredStacks, int(th.deferredStackLen); ref != arena.NullRef; {
+		next, nextLen := deferredStackNext(a, ref, n)
+		if slicesOverlapValues(res, arena.SliceFast[Value](a, ref, 0, n)) {
+			return cloneValues(res)
+		}
+		ref, n = next, nextLen
 	}
 	return res
 }
 
 //go:noinline
 func (th *Thread) finishNativeArgsSlow(s *State, res []Value) []Value {
+	a := s.arena
 	if len(res) > 0 {
-		for _, df := range s.deferredStackFrees {
-			if df.owner == th.self && slicesOverlapValues(res, arena.SliceFast[Value](s.arena, df.ref, 0, df.len)) {
-				cp := make([]Value, len(res))
-				copy(cp, res)
-				res = cp
-				break
-			}
-		}
+		res = th.detachFromDeferred(a, res)
 	}
-	keep := s.deferredStackFrees[:0]
-	for _, df := range s.deferredStackFrees {
-		if df.owner == th.self {
-			s.arena.Free(df.ref)
-		} else {
-			keep = append(keep, df)
-		}
-	}
-	s.deferredStackFrees = keep
+	th.freeDeferredStacks(a)
 	return res
 }
 
@@ -1046,25 +1113,29 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 	}
 	prevCurRef := s.curRef
 	var prevStatus ThreadStatus
-	pinMark := s.PinTempMark()
+	savedCallerRef := th.callerRef
 	if prevCurRef != arena.NullRef && prevCurRef != th.self {
 		prevCur := arena.AsSmall[Thread](s.arena, prevCurRef)
 		prevStatus = prevCur.status
 		prevCur.status = ThreadNormal
-		s.pinTempRef(prevCurRef)
+		// Anchor the suspended caller directly in th.callerRef (marked by gcTraverseThread)
+		// so switching threads during cleanup never depends on growing tempRoots.
+		th.callerRef = prevCurRef
 	}
 	s.curRef = th.self
 	savedTop := th.top
-	errSlot := s.pushTempRootSlot(res.errVal)
+	errMark := s.errRootMark()
+	s.setErrRoot(errMark, res.errVal)
 	defer func() {
 		if th.top > savedTop {
 			th.top = savedTop
 		}
 		s.curRef = prevCurRef
 		if prevCurRef != arena.NullRef && prevCurRef != th.self {
+			th.callerRef = savedCallerRef
 			arena.AsSmall[Thread](s.arena, prevCurRef).status = prevStatus
 		}
-		s.UnpinTemp(pinMark)
+		s.popErrRoots(errMark)
 	}()
 	dirtyEnd := 0
 	for int(th.tbclist) >= level {
@@ -1156,7 +1227,7 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 			}
 			conv := s.convertRuntimeError(th, err, true)
 			res.errVal = conv.val
-			s.setTempRootSlot(errSlot, res.errVal)
+			s.setErrRoot(errMark, res.errVal)
 			res.status = conv.status
 			if conv.status == closeErrRun && !closeXPHandled {
 				res.cause = closeCause
@@ -1343,7 +1414,7 @@ func (th *Thread) clearDeadRefs(s *State) {
 	a := s.arena
 	if th.self != s.mainThreadRef {
 		if th.stackRef != arena.NullRef {
-			if th.stackLen > 8 {
+			if th.stackLen > 8 && th.nativeArgsDepth == 0 {
 				if sref, ok := s.tryReallocArenaNoGC(th.stackRef, 0, stackBytesForSlots(1), false); ok {
 					arena.SliceFast[Value](a, sref, 0, 1)[0] = NilValue()
 					arena.SliceFast[uint16](a, sref, int(unsafe.Sizeof(Value{})), 1)[0] = 0
@@ -1380,7 +1451,8 @@ func (th *Thread) clearDeadRefs(s *State) {
 	th.highStack = 0
 	th.highFrames = 0
 	th.tbclist = tbcEmpty
-	th.freeYieldVals(a)
+	th.yieldStart = 0
+	th.yieldCount = 0
 	th.clearCloseScope()
 	th.hookYielded = false
 	th.setUncaughtErr(s, nil)
@@ -1412,7 +1484,8 @@ func (th *Thread) clearUnusedRefs(s *State) {
 	}
 	th.highStack = liveTop
 	th.highFrames = th.nframe
-	th.freeYieldVals(a)
+	th.yieldStart = 0
+	th.yieldCount = 0
 	th.hookYielded = false
 	th.setUncaughtErr(s, nil)
 }

@@ -119,13 +119,7 @@ func (s *State) checkMemWithRoots(delta int64, roots []Value) error {
 
 //go:noinline
 func (s *State) checkMemRootedSlow(delta int64, roots []Value) error {
-	mark := s.PinTempMark()
-	for _, v := range roots {
-		s.PinTemp(v)
-	}
-	ran := s.mem.TryEmergencyGC()
-	s.UnpinTemp(mark)
-	if !ran || !s.mem.CanFit(delta) {
+	if !s.tryEmergencyGCWithRoots(NilValue(), NilValue(), NilValue(), roots) || !s.mem.CanFit(delta) {
 		return s.memError()
 	}
 	return nil
@@ -171,11 +165,11 @@ func (s *State) allocArenaWithRoots(size int, zero bool, r1, r2, r3 Value) (aren
 	return s.allocArenaRootedSlow(size, zero, r1, r2, r3, nil)
 }
 
-func (s *State) allocArenaWithRootSlice(size int, zero bool, r1, r2 Value, extra []Value) (arena.ObjRef, error) {
+func (s *State) allocArenaWithRootSlice(size int, zero bool, r1, r2, r3 Value, extra []Value) (arena.ObjRef, error) {
 	if s.memLimit <= 0 {
 		return s.allocArena(size, zero)
 	}
-	return s.allocArenaRootedSlow(size, zero, r1, r2, NilValue(), extra)
+	return s.allocArenaRootedSlow(size, zero, r1, r2, r3, extra)
 }
 
 //go:noinline
@@ -185,18 +179,15 @@ func (s *State) allocArenaRootedSlow(size int, zero bool, r1, r2, r3 Value, extr
 		return arena.NullRef, s.memError()
 	}
 	if !s.mem.CanFit(liveDelta + metaDelta) {
-		mark := s.PinTempMark()
-		s.PinTemp(r1)
-		s.PinTemp(r2)
-		s.PinTemp(r3)
-		for _, v := range extra {
-			s.PinTemp(v)
+		if !s.tryEmergencyGCWithRoots(r1, r2, r3, extra) {
+			return arena.NullRef, s.memError()
 		}
-		ref, err := s.allocArena(size, zero)
-		s.UnpinTemp(mark)
-		return ref, err
 	}
-	return s.allocArena(size, zero)
+	ref, ok := s.tryAllocArenaNoGC(size, zero)
+	if !ok {
+		return arena.NullRef, s.memError()
+	}
+	return ref, nil
 }
 
 func (s *State) reallocArena(oldRef arena.ObjRef, oldUsed, newSize int, zeroTail bool) (arena.ObjRef, error) {
@@ -227,7 +218,7 @@ func (s *State) reallocArenaWithRoots(oldRef arena.ObjRef, oldUsed, newSize int,
 	return s.reallocArenaRootedSlow(oldRef, oldUsed, newSize, zeroTail, r1, r2, r3, nil)
 }
 
-func (s *State) reallocArenaWithRootSlice(oldRef arena.ObjRef, oldUsed, newSize int, zeroTail bool, r1, r2 Value, extra []Value) (arena.ObjRef, error) {
+func (s *State) reallocArenaWithRootSlice(oldRef arena.ObjRef, oldUsed, newSize int, zeroTail bool, r1, r2, r3 Value, extra []Value) (arena.ObjRef, error) {
 	if s.memLimit <= 0 {
 		ref, err := s.arena.Realloc(oldRef, oldUsed, newSize, zeroTail)
 		if err != nil {
@@ -235,7 +226,7 @@ func (s *State) reallocArenaWithRootSlice(oldRef arena.ObjRef, oldUsed, newSize 
 		}
 		return ref, nil
 	}
-	return s.reallocArenaRootedSlow(oldRef, oldUsed, newSize, zeroTail, r1, r2, NilValue(), extra)
+	return s.reallocArenaRootedSlow(oldRef, oldUsed, newSize, zeroTail, r1, r2, r3, extra)
 }
 
 //go:noinline
@@ -245,18 +236,15 @@ func (s *State) reallocArenaRootedSlow(oldRef arena.ObjRef, oldUsed, newSize int
 		return arena.NullRef, s.memError()
 	}
 	if !s.mem.CanFitRealloc(liveDelta + metaDelta) {
-		mark := s.PinTempMark()
-		s.PinTemp(r1)
-		s.PinTemp(r2)
-		s.PinTemp(r3)
-		for _, v := range extra {
-			s.PinTemp(v)
+		if !s.tryEmergencyGCWithRoots(r1, r2, r3, extra) {
+			return arena.NullRef, s.memError()
 		}
-		ref, err := s.reallocArena(oldRef, oldUsed, newSize, zeroTail)
-		s.UnpinTemp(mark)
-		return ref, err
 	}
-	return s.reallocArena(oldRef, oldUsed, newSize, zeroTail)
+	ref, ok := s.tryReallocArenaNoGC(oldRef, oldUsed, newSize, zeroTail)
+	if !ok {
+		return arena.NullRef, s.memError()
+	}
+	return ref, nil
 }
 
 func (s *State) allocGC(size int, kind uint8) (arena.ObjRef, error) {
@@ -267,6 +255,15 @@ func (s *State) allocGC(size int, kind uint8) (arena.ObjRef, error) {
 	return ref, nil
 }
 
+func (s *State) tryAllocGCNoGC(size int, kind uint8) (arena.ObjRef, bool) {
+	if s.memLimit > 0 {
+		s.mem.EnterStopEmergency()
+		defer s.mem.LeaveStopEmergency()
+	}
+	ref, err := s.collector.Alloc(size, kind)
+	return ref, err == nil
+}
+
 func (s *State) allocGCWithRoots(size int, kind uint8, r1, r2, r3 Value) (arena.ObjRef, error) {
 	if s.memLimit > 0 {
 		liveDelta, metaDelta, ok := s.arena.AllocCost(size)
@@ -274,14 +271,15 @@ func (s *State) allocGCWithRoots(size int, kind uint8, r1, r2, r3 Value) (arena.
 			return arena.NullRef, s.memError()
 		}
 		if !s.mem.CanFit(liveDelta + metaDelta) {
-			mark := s.PinTempMark()
-			s.PinTemp(r1)
-			s.PinTemp(r2)
-			s.PinTemp(r3)
-			ref, err := s.allocGC(size, kind)
-			s.UnpinTemp(mark)
-			return ref, err
+			if !s.tryEmergencyGCWithRoots(r1, r2, r3, nil) {
+				return arena.NullRef, s.memError()
+			}
 		}
+		ref, ok := s.tryAllocGCNoGC(size, kind)
+		if !ok {
+			return arena.NullRef, s.memError()
+		}
+		return ref, nil
 	}
 	return s.allocGC(size, kind)
 }
@@ -350,16 +348,7 @@ func (s *State) beginReplaceTx(newSizes []int, oldRefs []arena.ObjRef, extraNeed
 	if err != errReserveNeedGC {
 		return arena.ReserveTx{}, s.memError()
 	}
-	mark := s.PinTempMark()
-	s.PinTemp(r1)
-	s.PinTemp(r2)
-	s.PinTemp(r3)
-	for _, v := range extra {
-		s.PinTemp(v)
-	}
-	ran := s.mem.TryEmergencyGC()
-	s.UnpinTemp(mark)
-	if !ran {
+	if !s.tryEmergencyGCWithRoots(r1, r2, r3, extra) {
 		return arena.ReserveTx{}, s.memError()
 	}
 	tx, err = s.tryBeginReplaceNoGC(newSizes, oldRefs, extraNeed, extraCredit, goRefsCount)
@@ -376,10 +365,12 @@ func (s *State) allocGoRefWithRoot(v any, root Value) (arena.GoHandle, error) {
 			return arena.NullGoHandle, s.memError()
 		}
 		if metaDelta > 0 && !s.mem.CanFit(metaDelta) {
-			mark := s.PinTempMark()
-			s.PinTemp(root)
+			if !s.tryEmergencyGCWithRoots(root, NilValue(), NilValue(), nil) {
+				return arena.NullGoHandle, s.memError()
+			}
+			s.mem.EnterStopEmergency()
 			h, err := s.goRefs.Alloc(v)
-			s.UnpinTemp(mark)
+			s.mem.LeaveStopEmergency()
 			if err != nil {
 				return arena.NullGoHandle, s.memError()
 			}
@@ -400,8 +391,10 @@ func (s *State) rawSetStrVal(t *Table, key string, val Value) error {
 	var mark int
 	if pinned {
 		mark = s.PinTempMark()
-		s.PinTemp(TableValue(t))
-		s.PinTemp(val)
+		if err := s.PinTemp(TableValue(t), val); err != nil {
+			s.UnpinTemp(mark)
+			return err
+		}
 	}
 	k, err := s.Intern(key)
 	if pinned {
@@ -421,7 +414,10 @@ func (s *State) rawSetStrStr(t *Table, key, val string) error {
 	var mark int
 	if pinned {
 		mark = s.PinTempMark()
-		s.PinTemp(TableValue(t))
+		if err := s.PinTemp(TableValue(t)); err != nil {
+			s.UnpinTemp(mark)
+			return err
+		}
 	}
 	k, err := s.Intern(key)
 	if err != nil {
@@ -431,7 +427,10 @@ func (s *State) rawSetStrStr(t *Table, key, val string) error {
 		return err
 	}
 	if pinned {
-		s.PinTemp(StringValue(k))
+		if err := s.PinTemp(StringValue(k)); err != nil {
+			s.UnpinTemp(mark)
+			return err
+		}
 	}
 	v, err := s.Intern(val)
 	if pinned {

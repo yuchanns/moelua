@@ -182,7 +182,10 @@ func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			callerRef := s.Ref(caller)
+			callerRef, err := s.Ref(caller)
+			if err != nil {
+				t.Fatal(err)
+			}
 			s.SetMemoryLimit(64 << 20)
 			s.CollectFull()
 			baseMem = s.MemoryUsage()
@@ -489,7 +492,10 @@ func TestDebugGetInfoRootsInfoTableAcrossActivelinesMemLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	callerRef := s.Ref(caller)
+	callerRef, err := s.Ref(caller)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Unref(callerRef)
 
 	s.SetMemoryLimit(64 << 20)
@@ -1612,7 +1618,10 @@ func TestXPCallBypassesMessageHandlerOnAllocationError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clRef := s.Ref(cl)
+	clRef, err := s.Ref(cl)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Unref(clRef)
 	s.SetMemoryLimit(64 << 20)
 	s.CollectFull()

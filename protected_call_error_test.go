@@ -120,7 +120,10 @@ func TestErrorKindClassification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	memPin := s.Pin(memStr)
+	memPin, err := s.Pin(memStr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer memPin.Release()
 	goMemFn, err := s.NewFunc("raise_mem", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		return nil, s.Error(memPin.Value())
@@ -128,7 +131,10 @@ func TestErrorKindClassification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	goMemPin := s.Pin(goMemFn)
+	goMemPin, err := s.Pin(goMemFn)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer goMemPin.Release()
 	msghCalled := false
 	_, err = s.CallProtectedWithHandler(goMemPin.Value(), func(s *moelua.State, v moelua.Value) (moelua.Value, error) {
@@ -157,7 +163,10 @@ func TestErrorKindClassification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	goBigPin := s.Pin(goBigErrFn)
+	goBigPin, err := s.Pin(goBigErrFn)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer goBigPin.Release()
 	s.CollectGarbage()
 	s.SetMemoryLimit(s.MemoryUsage() + 4096)
@@ -192,7 +201,10 @@ func TestErrorKindClassification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	closeErrPin := s.Pin(closeErrFn[0])
+	closeErrPin, err := s.Pin(closeErrFn[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer closeErrPin.Release()
 	closeCalls := 0
 	_, err = s.CallProtected1WithHandler(closeErrPin.Value(), func(s *moelua.State, v moelua.Value) (moelua.Value, error) {
@@ -232,13 +244,19 @@ func TestLuaValueErrorsAndPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tblPin := s.Pin(tbl.Value())
+	tblPin, err := s.Pin(tbl.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer tblPin.Release()
 	ud, err := s.NewUserdata("payload")
 	if err != nil {
 		t.Fatal(err)
 	}
-	udPin := s.Pin(ud)
+	udPin, err := s.Pin(ud)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer udPin.Release()
 	raiseVal, err := s.NewFunc("raise_val", func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		return nil, s.Error(args[0])
@@ -246,7 +264,10 @@ func TestLuaValueErrorsAndPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raiseValPin := s.Pin(raiseVal)
+	raiseValPin, err := s.Pin(raiseVal)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer raiseValPin.Release()
 
 	var le *moelua.LuaError
@@ -275,7 +296,10 @@ func TestLuaValueErrorsAndPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raiseSentinelPin := s.Pin(raiseSentinel)
+	raiseSentinelPin, err := s.Pin(raiseSentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer raiseSentinelPin.Release()
 	_, err = s.CallProtected(raiseSentinelPin.Value(), moelua.Nil())
 	if !errors.Is(err, sentinel) || !errors.As(err, &le) {
@@ -291,7 +315,10 @@ func TestLuaValueErrorsAndPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	innerFailPin := s.Pin(innerFail[0])
+	innerFailPin, err := s.Pin(innerFail[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer innerFailPin.Release()
 	rethrowGo, err := s.NewFunc("rethrow", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		_, err := s.CallProtectedWithHandler(innerFailPin.Value(), prefixHandler("innerH:"))
@@ -315,7 +342,10 @@ func TestCallProtectedAndMessageHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fnPin := s.Pin(fn[0])
+	fnPin, err := s.Pin(fn[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer fnPin.Release()
 	fnV := fnPin.Value()
 	if _, err := s.CallProtected(fnV, moelua.Int(1), moelua.Int(3), moelua.Int(4)); err == nil || !strings.Contains(err.Error(), "error handler") {
@@ -332,7 +362,10 @@ func TestCallProtectedAndMessageHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fastPin := s.Pin(fastAddFn)
+	fastPin, err := s.Pin(fastAddFn)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer fastPin.Release()
 	fastV := fastPin.Value()
 	a, b := moelua.Int(10), moelua.Int(20)
@@ -373,7 +406,10 @@ func TestCallProtectedAndMessageHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	failPin := s.Pin(failChunk[0])
+	failPin, err := s.Pin(failChunk[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer failPin.Release()
 	_, err = s.CallProtectedWithHandler(failPin.Value(), func(s *moelua.State, v moelua.Value) (moelua.Value, error) {
 		return s.NewString(s.Traceback(nil, s.FormatValue(v), 1))
@@ -432,7 +468,10 @@ func TestCallProtectedAndMessageHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hookInnerPin := s.Pin(hookInner[0])
+	hookInnerPin, err := s.Pin(hookInner[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer hookInnerPin.Release()
 	var hookErr error
 	hookFired := false
@@ -453,6 +492,46 @@ func TestCallProtectedAndMessageHandler(t *testing.T) {
 	var hookLE *moelua.LuaError
 	if err != nil || outerRet.Int() != 3 || !errors.As(hookErr, &hookLE) || hookLE.Value().Int() != 84 {
 		t.Fatalf("CallProtected1WithHandler in hook => outer=(%v,%v) inner=%v", outerRet, err, hookErr)
+	}
+
+	// Nested Go message handlers beyond inline [4] budget metadata, enforce SetMemoryLimit,
+	// and shrink back to the inline buffer on unwind.
+	var baseMeta, peakMeta int64
+	var oomErr error
+	var nestFn moelua.Value
+	nestFn, err = s.NewFunc1("nest_prot", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
+		depth := int(args[0].Int())
+		if depth == 5 {
+			peakMeta = st.MemoryStats().Metadata
+			return moelua.Int(int64(depth)), nil
+		}
+		if depth == 4 && oomErr == nil {
+			st.CollectGarbage()
+			baseMeta = st.MemoryStats().Metadata
+			st.SetMemoryLimit(st.MemoryUsage())
+			_, oomErr = st.CallProtected1WithHandler(nestFn, noopMsgh, moelua.Int(5))
+			st.SetMemoryLimit(0)
+		}
+		return st.CallProtected1WithHandler(nestFn, noopMsgh, moelua.Int(int64(depth+1)))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestPin, err := s.Pin(nestFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nestPin.Release()
+	nestOut, err := s.CallProtected1WithHandler(nestPin.Value(), noopMsgh, moelua.Int(1))
+	if err != nil || nestOut.Int() != 5 {
+		t.Fatalf("nested CallProtected1WithHandler = (%v, %v), want (5, nil)", nestOut, err)
+	}
+	assertErrorKind(t, "5th nested Go handler OOM", oomErr, moelua.ErrorMemory)
+	if peakMeta <= baseMeta {
+		t.Fatalf("expected Metadata growth on 5th nested Go handler: base=%d peak=%d", baseMeta, peakMeta)
+	}
+	if afterMeta := s.MemoryStats().Metadata; afterMeta >= peakMeta {
+		t.Fatalf("expected Metadata shrink after nested Go handler unwind: peak=%d after=%d", peakMeta, afterMeta)
 	}
 
 	// Reentrant Close() inside a Go __gc finalizer must not clear the wrapper before outer Close finishes,
@@ -564,14 +643,17 @@ func TestProtectedCallAndLuaErrorGCAnchoring(t *testing.T) {
 	}
 
 	// 3. Go callback forwarding its live stack-backed args slice into a nested CallProtected
-	// that triggers stack growth preserves every forwarded argument (nativeArgsDepth/deferredStackFrees).
+	// that triggers stack growth preserves every forwarded argument (nativeArgsDepth/deferredStacks).
 	sFwd := moelua.New()
 	defer sFwd.Close()
 	innerSum, err := sFwd.DoString(`return function(...) local n = select("#", ...); return n, select(1, ...), select(n, ...) end`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	innerPin := sFwd.Pin(innerSum[0])
+	innerPin, err := sFwd.Pin(innerSum[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer innerPin.Release()
 	if err := sFwd.RegisterFunc("fwd_pcall", func(st *moelua.State, callArgs []moelua.Value) ([]moelua.Value, error) {
 		return st.CallProtected(innerPin.Value(), moelua.Nil(), callArgs...)

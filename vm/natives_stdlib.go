@@ -188,7 +188,9 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		strVal = StringValue(ls)
 		str = ls.Str()
 		if s.memLimit > 0 {
-			s.PinTemp(strVal)
+			if err := s.PinTemp(strVal); err != nil {
+				return nil, err
+			}
 		}
 	}
 	var patVal Value
@@ -202,7 +204,9 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		patVal = StringValue(ls)
 		pat = ls.Str()
 		if s.memLimit > 0 {
-			s.PinTemp(patVal)
+			if err := s.PinTemp(patVal); err != nil {
+				return nil, err
+			}
 		}
 	}
 	var tx arena.ReserveTx
@@ -781,7 +785,10 @@ func nativeUTF8Codes(s *State, args []Value) ([]Value, error) {
 		strVal = StringValue(ls)
 		if s.memLimit > 0 {
 			mark = s.PinTempMark()
-			s.PinTemp(strVal)
+			if err := s.PinTemp(strVal); err != nil {
+				s.UnpinTemp(mark)
+				return nil, err
+			}
 			pinned = true
 		}
 	}

@@ -257,12 +257,6 @@ const (
 	ridxMainThread = 3 // LUA_RIDX_MAINTHREAD
 )
 
-type deferredStackFree struct {
-	owner arena.ObjRef
-	ref   arena.ObjRef
-	len   int
-}
-
 // State is a single-goroutine Lua 5.5.1 execution state (multiple States share immutable Protos
 // and frozen stdlib strings, while each State owns an independent noscan Arena & Lua 5.5 Collector).
 type State struct {
@@ -277,12 +271,9 @@ type State struct {
 	protos       []*boundProto
 	freeProtoIDs []uint32
 
-	// Auxiliary GC tracking list for deferred stack frees.
-	deferredStackFrees []deferredStackFree
-
-	// Host-pinned references (analog of luaL_ref) & transient GC roots.
-	pinnedRefs map[int]Value
-	tempRoots  []arena.ObjRef
+	// Stack-chained transient roots for OOM GC steps, plus non-failing error-unwind roots.
+	gcRoot        *gcRootNode
+	errRootsExtra *[]arena.ObjRef
 
 	out       io.Writer
 	errOut    io.Writer
@@ -337,7 +328,9 @@ type State struct {
 	openedLibs          LibMask
 	extraMemBytes       int64
 
-	tempRootsBuf     [8]arena.ObjRef
+	pins             pinTable        // noscan Arena-backed persistent host pins (State.Ref / moelua.Pin)
+	tempRoots        tempRootStack   // inline 8-slot noscan temp roots with budgeted Arena overflow
+	errRootsInline   [4]arena.ObjRef // inline noscan non-failing error roots for synchronous close/unwind
 	nextCloseScopeID uint64
 	nextCloseSlotSeq uint64
 	typeMetaRefs     [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
@@ -348,6 +341,7 @@ type State struct {
 	stdinRef         arena.ObjRef
 	stdoutRef        arena.ObjRef
 	stderrRef        arena.ObjRef
+	errRootsLen      int32
 	protoEpoch       uint64
 	nextDictGen      uint64
 	stdinInput       Value
@@ -355,7 +349,6 @@ type State struct {
 	defaultOutput    Value
 	lastUpvalTokenID uint64
 	gcSavedTop       int
-	nextRefID        int
 	fsSearchers      int
 	rng              [4]uint64    // Lua 5.5 xoshiro256** PRNG state
 	childExecDepth   atomic.Int32 // >0 while os.execute child process is running (ignores CLI SIGINT)
@@ -590,7 +583,6 @@ func newBootstrapStateWithLibs(mask LibMask) *State {
 		arena:     a,
 		goRefs:    goRefs,
 		intern:    newBootstrapStringInterner(),
-		nextRefID: 1,
 		out:       os.Stdout,
 		errOut:    os.Stderr,
 		startTime: time.Now(),
@@ -672,11 +664,71 @@ type protCallState struct {
 	errCallDepth bool
 }
 
+const protHandlerSlotBytes = int64(unsafe.Sizeof(protHandlerSlot{}))
+
 func (s *State) ensureProt() *protCallState {
 	if s.prot == nil {
 		s.prot = &protCallState{}
 	}
 	return s.prot
+}
+
+func (s *State) pushProtHandler(slot protHandlerSlot, fn Value, args []Value) (int, error) {
+	p := s.ensureProt()
+	if p.handlers == nil {
+		p.handlers = p.handlersBuf[:0]
+	}
+	idx := len(p.handlers)
+	if idx < cap(p.handlers) {
+		p.handlers = p.handlers[:idx+1]
+		p.handlers[idx] = slot
+		return idx, nil
+	}
+	return s.pushProtHandlerSlow(p, slot, fn, args)
+}
+
+//go:noinline
+func (s *State) pushProtHandlerSlow(p *protCallState, slot protHandlerSlot, fn Value, args []Value) (int, error) {
+	oldCap := cap(p.handlers)
+	leavingInline := oldCap == len(p.handlersBuf)
+	newCap := max(oldCap*2, len(p.handlersBuf)*2)
+	delta := int64(newCap) * protHandlerSlotBytes
+	if !leavingInline {
+		delta = int64(newCap-oldCap) * protHandlerSlotBytes
+	}
+	if s.memLimit > 0 && !s.mem.CanFit(delta) {
+		if !s.tryEmergencyGCWithRoots(fn, NilValue(), NilValue(), args) || !s.mem.CanFit(delta) {
+			return -1, s.memError()
+		}
+	}
+	next := make([]protHandlerSlot, len(p.handlers)+1, newCap)
+	copy(next, p.handlers)
+	idx := len(p.handlers)
+	next[idx] = slot
+	if leavingInline {
+		clear(p.handlersBuf[:])
+	}
+	p.handlers = next
+	s.mem.AdjustMetadata(delta)
+	return idx, nil
+}
+
+func (s *State) popProtHandler(idx int) {
+	p := s.prot
+	if p == nil || idx < 0 || idx >= len(p.handlers) {
+		return
+	}
+	p.handlers[idx] = protHandlerSlot{}
+	if cap(p.handlers) > len(p.handlersBuf) && idx <= len(p.handlersBuf) {
+		oldCap := cap(p.handlers)
+		copy(p.handlersBuf[:idx], p.handlers[:idx])
+		p.handlers = p.handlersBuf[:idx]
+		if !s.IsClosed() {
+			s.mem.AdjustMetadata(-int64(oldCap) * protHandlerSlotBytes)
+		}
+		return
+	}
+	p.handlers = p.handlers[:idx]
 }
 
 func (s *State) findProtHandler(th *Thread, cfIdx int) (protHandlerSlot, bool) {
@@ -701,7 +753,7 @@ func (s *State) bindDebugHostMsgHandler(th *Thread, cfIdx int) error {
 		return nil
 	}
 	frames := th.framesSlice(s.arena)
-	errSlot := frames[slot.pcallIdx].base + 1
+	errSlot := frames[slot.pcallIdx].xpcallErrSlot()
 	visible := th.stackSlice(s.arena)[errSlot]
 	if visible == hostMsgHandlerVal {
 		bound, err := s.NewNative(&NativeFunc{
@@ -798,10 +850,10 @@ func (s *State) activeXPCallFrame(th *Thread) int {
 	return idx
 }
 
-// xpcallErrFunc reads the live message handler from slot 2 (base+1) of an active frameXPCall
-// (matching PUC-Rio lbaselib.c:497 where errfunc points at stack index 2 of xpcall).
+// xpcallErrFunc reads the live message handler from an active frameXPCall
+// (funcIdx for host CallProtectedWithHandler, base+1 for Lua xpcall per lbaselib.c:497).
 func (s *State) xpcallErrFunc(th *Thread, idx int) Value {
-	return th.stackSlice(s.arena)[th.framesSlice(s.arena)[idx].base+1]
+	return th.stackSlice(s.arena)[th.framesSlice(s.arena)[idx].xpcallErrSlot()]
 }
 
 func (s *State) luaFrameLinePrefix(cf *callFrame) (string, bool) {
@@ -1143,6 +1195,18 @@ func (s *State) consumeMemErrSlow() error {
 	return nil
 }
 
+// CheckStack ensures the active thread's stack has at least n extra slots above top
+// (matching PUC-Rio lauxlib.c:luaL_checkstack / lapi.c:lua_checkstack), growing the
+// stack if needed and returning "stack overflow (<msg>)" (or "stack overflow" if msg == "")
+// on overflow or memory exhaustion.
+func (s *State) CheckStack(n int64, msg string) error {
+	th := s.cur()
+	if th == nil || n < 0 || n > math.MaxInt32 || !s.checkGrowStack(th, int(n), nil) {
+		return stackOverflowErr(msg)
+	}
+	return nil
+}
+
 // ensureStackWithRoots grows th.stack to hold need slots while rooting extra and args
 // across any emergency GC triggered when s.memLimit > 0. Zero overhead when stack fits.
 func (s *State) ensureStackWithRoots(th *Thread, need int, extra Value, args []Value) error {
@@ -1305,7 +1369,7 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 		}
 		return nil
 	}
-	ref, err := s.reallocArenaWithRootSlice(u.gcRefsRef, 0, len(refs)*int(unsafe.Sizeof(Value{})), false, UserdataValue(u), NilValue(), refs)
+	ref, err := s.reallocArenaWithRootSlice(u.gcRefsRef, 0, len(refs)*int(unsafe.Sizeof(Value{})), false, UserdataValue(u), NilValue(), NilValue(), refs)
 	if err != nil {
 		return err
 	}
@@ -1470,13 +1534,19 @@ func (s *State) PreloadTable() *Table {
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(StringValue(key))
+	if err := s.PinTemp(StringValue(key)); err != nil {
+		s.memExceeded = true
+		return nil
+	}
 	t, err := s.NewTable(0, 4)
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
-	s.PinTemp(TableValue(t))
+	if err := s.PinTemp(TableValue(t)); err != nil {
+		s.memExceeded = true
+		return nil
+	}
 	reg.RawSetStr(s, key, TableValue(t))
 	if s.memExceeded {
 		return nil
@@ -2036,9 +2106,9 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 	// Materialize and root the error value BEFORE unwinding frames so VM errors retain
 	// their failing file:line prefix (ldebug.c:luaG_addinfo).
 	p := s.prepareCloseError(th, err)
-	mark := s.PinTempMark()
-	s.PinTemp(p.ev)
-	defer s.UnpinTemp(mark)
+	errMark := s.errRootMark()
+	defer s.popErrRoots(errMark)
+	s.setErrRoot(errMark, p.ev)
 
 	// Unwind frames back to entryDepth before closing (ldo.c:1092).
 	s.unwindFramesTo(th, entryDepth)
@@ -2053,7 +2123,7 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 			th.clearCallTop(s, closeLevel, entryDepth)
 			return errCoroCloseSelf
 		}
-		s.PinTemp(p.ev)
+		s.setErrRoot(errMark, p.ev)
 	} else if th.openUpval != arena.NullRef {
 		th.closeUpvals(s, closeLevel)
 	}
@@ -2187,24 +2257,15 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 		return nil, NilValue(), errCoroCloseSelf
 	}
 	if goMsgh != nil {
-		p := s.ensureProt()
-		if p.handlers == nil {
-			p.handlers = p.handlersBuf[:0]
-		}
-		idx := len(p.handlers)
-		leavingInline := idx == len(p.handlersBuf) && cap(p.handlers) == len(p.handlersBuf)
-		p.handlers = append(p.handlers, protHandlerSlot{
+		idx, herr := s.pushProtHandler(protHandlerSlot{
 			thread:   th.self,
 			pcallIdx: th.nframe,
 			handler:  goMsgh,
-		})
-		if leavingInline {
-			clear(p.handlersBuf[:])
+		}, fn, args)
+		if herr != nil {
+			return nil, NilValue(), s.wrapProtectedErr(herr)
 		}
-		defer func() {
-			p.handlers[idx] = protHandlerSlot{}
-			p.handlers = p.handlers[:idx]
-		}()
+		defer s.popProtHandler(idx)
 		msgh = hostMsgHandlerVal
 	}
 	isXP := !msgh.IsNil()
@@ -2239,22 +2300,10 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 	}()
 	savedTop := th.top
 	base := s.luaFrameTop(th)
-	var need, nargs int
-	if isXP {
-		need = base + 5 + len(args)
-		nargs = 2 + len(args)
-	} else {
-		need = base + 3 + len(args)
-		nargs = 1 + len(args)
-	}
+	need := base + 2 + len(args)
+	nargs := 1 + len(args)
 	if need < 0 || need > th.stackLen-stackSlack {
-		mark := s.PinTempMark()
-		if isXP && msgh.IsGCObject() {
-			s.PinTemp(msgh)
-		}
-		err := th.ensureStackWithRoots(s, need, fn, args)
-		s.UnpinTemp(mark)
-		if err != nil {
+		if err := th.ensureStackWithRoots2(s, need, fn, msgh, args); err != nil {
 			if !th.inErrHandler {
 				th.shrinkStack(s)
 			}
@@ -2262,15 +2311,14 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 		}
 	}
 	stack := th.stackSlice(s.arena)
-	stack[base] = NilValue()
-	stack[base+1] = fn
 	if isXP {
-		stack[base+2] = msgh
-		copy(stack[base+3:base+3+len(args)], args)
+		stack[base] = msgh
 	} else {
-		copy(stack[base+2:base+2+len(args)], args)
+		stack[base] = TrueValue()
 	}
-	th.top = base + 1 + nargs
+	stack[base+1] = fn
+	copy(stack[base+2:base+2+len(args)], args)
+	th.top = need
 	setupEnd := need
 	th.noteStack(setupEnd)
 	entryDepth := th.nframe
@@ -2554,10 +2602,8 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 				err = s.finishHostBoundaryErr(th, savedNCcalls, base, entryDepth, err)
 			}
 		}
-		if err == nil && len(res) > 0 && slicesOverlapValues(res, th.stackSlice(s.arena)) {
-			cp := make([]Value, len(res))
-			copy(cp, res)
-			res = cp
+		if err == nil && len(res) > 0 {
+			res = th.detachIfAliased(s.arena, res, true)
 		}
 		if err == nil && s.gcNeedsCheck() {
 			st := th.stackSlice(s.arena)
@@ -2572,12 +2618,7 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 					th.top = base + len(res)
 					s.gcCheckStep(th.top)
 				} else if !s.closeSelfPending {
-					mark := s.PinTempMark()
-					for _, v := range res {
-						s.PinTemp(v)
-					}
-					s.gcCheckStep(th.top)
-					s.UnpinTemp(mark)
+					s.gcCheckStepWithRootSlice(th.top, res)
 				}
 			} else {
 				s.gcCheckStep(th.top)
@@ -2909,10 +2950,7 @@ func (s *State) call1FastNativeGCStep(th *Thread, base, cleanupEnd int, rv Value
 		s.gcCheckStep(th.top)
 		rv = th.stackSlice(s.arena)[base]
 	} else if !s.closeSelfPending {
-		mark := s.PinTempMark()
-		s.PinTemp(rv)
-		s.gcCheckStep(th.top)
-		s.UnpinTemp(mark)
+		s.gcCheckStepWithRootVal(th.top, rv)
 	}
 	if s.closeSelfPending {
 		return NilValue(), cleanupEnd, errCoroCloseSelf
@@ -3120,12 +3158,16 @@ func (s *State) getGlobalMM(name string) (Value, error) {
 	env := s.globalEnvValue()
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(env)
+	if err := s.PinTemp(env); err != nil {
+		return NilValue(), err
+	}
 	key, err := s.Intern(name)
 	if err != nil {
 		return NilValue(), err
 	}
-	s.PinTemp(StringValue(key))
+	if err := s.PinTemp(StringValue(key)); err != nil {
+		return NilValue(), err
+	}
 	return s.tableGetStrAny(env, key)
 }
 
@@ -3242,13 +3284,16 @@ func (s *State) setGlobalMM(name string, val Value) error {
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	// The environment and caller-owned value must survive key allocation and callbacks.
-	s.PinTemp(env)
-	s.PinTemp(val)
+	if err := s.PinTemp(env, val); err != nil {
+		return err
+	}
 	key, err := s.Intern(name)
 	if err != nil {
 		return err
 	}
-	s.PinTemp(StringValue(key))
+	if err := s.PinTemp(StringValue(key)); err != nil {
+		return err
+	}
 	return s.tableSetStr(env, key, val)
 }
 

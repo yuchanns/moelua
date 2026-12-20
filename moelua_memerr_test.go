@@ -64,21 +64,25 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 		}
 		// Keep tb and mt temporarily rooted while creating filler, then unpin them to simulate
 		// a caller holding Go-only Value handles right before SetMetatable.
-		hTB := s.Pin(tb.Value())
-		hMT := s.Pin(mt.Value())
+		hs, err := s.PinAll(tb.Value(), mt.Value())
+		if err != nil {
+			t.Fatal(err)
+		}
 		fillToMargin(t, s, 64)
-		hTB.Release()
-		hMT.Release()
+		hs[0].Release()
+		hs[1].Release()
 
 		err = s.SetMetatable(tb.Value(), mt)
 		if err == nil {
 			// If it succeeded, live bytes including tb and mt must still fit within limit!
-			h1 := s.Pin(tb.Value())
-			h2 := s.Pin(mt.Value())
+			hs2, err2 := s.PinAll(tb.Value(), mt.Value())
+			if err2 != nil {
+				t.Fatalf("PinAll failed after SetMetatable: %v", err2)
+			}
 			s.CollectGarbage()
 			usage := s.MemoryUsage()
-			h1.Release()
-			h2.Release()
+			hs2[0].Release()
+			hs2[1].Release()
 			if usage > limit {
 				t.Fatalf("SetMetatable bypassed memory limit: usage=%d > limit=%d", usage, limit)
 			}
@@ -95,9 +99,15 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			t.Fatal(err)
 		}
 		callee := res[0]
-		hFn := s.Pin(callee)
+		hFn, err := s.Pin(callee)
+		if err != nil {
+			t.Fatal(err)
+		}
 		tb := buildHeavyTable(t, s)
-		hTB := s.Pin(tb.Value())
+		hTB, err := s.Pin(tb.Value())
+		if err != nil {
+			t.Fatal(err)
+		}
 		fillToMargin(t, s, 256)
 		hFn.Release()
 		hTB.Release()
@@ -108,12 +118,14 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			args[i] = moelua.Nil()
 		}
 		if _, err := s.Call(callee, args...); err == nil {
-			h1 := s.Pin(callee)
-			h2 := s.Pin(tb.Value())
+			hs, perr := s.PinAll(callee, tb.Value())
+			if perr != nil {
+				t.Fatalf("PinAll failed after Call: %v", perr)
+			}
 			s.CollectGarbage()
 			usage := s.MemoryUsage()
-			h1.Release()
-			h2.Release()
+			hs[0].Release()
+			hs[1].Release()
 			if usage > limit {
 				t.Fatalf("Call bypassed memory limit across stack growth: usage=%d > limit=%d", usage, limit)
 			}
@@ -123,7 +135,10 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 
 		// Also test Thread.Resume with unpinned heavy arg across stack growth.
 		// Pin tb across NewThread (which only sees callee) and release right before Resume.
-		hTB2 := s.Pin(tb.Value())
+		hTB2, err := s.Pin(tb.Value())
+		if err != nil {
+			t.Fatal(err)
+		}
 		co, err := s.NewThread(callee)
 		hTB2.Release()
 		if err != nil {
@@ -133,7 +148,10 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			return
 		}
 		if _, _, err := co.Resume(args...); err == nil {
-			h1 := s.Pin(tb.Value())
+			h1, err1 := s.Pin(tb.Value())
+			if err1 != nil {
+				t.Fatalf("Pin failed after Resume: %v", err1)
+			}
 			s.CollectGarbage()
 			usage := s.MemoryUsage()
 			h1.Release()
@@ -351,7 +369,11 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 				lim := s.MemoryUsage() + 5000
 				s.SetMemoryLimit(lim)
 				if th, err := s.NewThread(rets[0]); err == nil {
-					return lim, s.Pin(th.Value())
+					h, perr := s.Pin(th.Value())
+					if perr != nil {
+						t.Fatalf("NewThread succeeded but Pin failed: %v", perr)
+					}
+					return lim, h
 				}
 				return lim, nil
 			}},
@@ -361,13 +383,20 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 					t.Fatal(err)
 				}
 				mt := s.TableOf(rets[0])
-				pin := s.Pin(rets[0])
+				pin, err := s.Pin(rets[0])
+				if err != nil {
+					t.Fatal(err)
+				}
 				s.CollectGarbage()
 				pin.Release()
 				lim := s.MemoryUsage() + 32
 				s.SetMemoryLimit(lim)
 				if u, err := s.NewUserdataWithMeta(struct{}{}, mt); err == nil {
-					return lim, s.Pin(u)
+					h, perr := s.Pin(u)
+					if perr != nil {
+						t.Fatalf("NewUserdataWithMeta succeeded but Pin failed: %v", perr)
+					}
+					return lim, h
 				}
 				return lim, nil
 			}},

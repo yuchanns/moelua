@@ -147,8 +147,8 @@ func TestMemLimitOPTBCAndSyncCloseAtFullLimit(t *testing.T) {
 		relax()
 		assert(not ok and type(err) == "table" and err.tag == "replaced_gc_err" and sawTag == "replaced_gc_err")
 	`)
-	if s.pinnedRefs != nil {
-		t.Fatalf("closeAllSync created pinnedRefs map")
+	if s.pins.ref != arena.NullRef {
+		t.Fatalf("closeAllSync created pinTable")
 	}
 }
 
@@ -170,7 +170,10 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewNative: %v", err)
 		}
-		pin := s.Ref(fn)
+		pin, err := s.Ref(fn)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Unref(pin)
 
 		// Tight limit: allocating 1024 * 8 = 8192 bytes for upvalIDsRef must fail with OOM.
@@ -195,7 +198,10 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewUserdata: %v", err)
 		}
-		pin := s.Ref(udVal)
+		pin, err := s.Ref(udVal)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Unref(pin)
 		ud := s.asUserdata(udVal)
 
@@ -354,10 +360,12 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 	s := NewState()
 	defer s.Close()
 	for _, imm := range []Value{NilValue(), BoolValue(true), IntValue(42), FloatValue(3.14)} {
-		s.PinTemp(imm)
+		if err := s.PinTemp(imm); err != nil {
+			t.Fatalf("PinTemp(%v): %v", imm, err)
+		}
 	}
-	if s.pinnedRefs != nil || len(s.tempRoots) != 0 {
-		t.Fatalf("fresh state root anomaly: pinnedRefs=%v len=%d", s.pinnedRefs != nil, len(s.tempRoots))
+	if s.pins.ref != arena.NullRef || s.tempRoots.len != 0 || s.tempRoots.ref != arena.NullRef {
+		t.Fatalf("fresh state root anomaly: pinsRef=%v len=%d ref=%v", s.pins.ref, s.tempRoots.len, s.tempRoots.ref)
 	}
 	newTagged := func(tag int64) *Table {
 		tb, _ := s.NewTable(0, 2)
@@ -372,15 +380,15 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 		s.SetMemoryLimit(s.MemoryUsage() + 1)
 	}
 
-	// 1. First trigger + retry success: unrooted table, key, value stay live with pinnedRefs == nil.
+	// 1. First trigger + retry success: unrooted table, key, value stay live with zero pinTable or tempRoot spill.
 	tbl, valTbl := newTagged(1), newTagged(4242)
 	keyLS, _ := s.Intern(strings.Repeat("k", 96))
 	armPressure(32)
 	if err := s.checkMemWithRoots(512, []Value{TableValue(tbl), StringValue(keyLS), TableValue(valTbl)}); err != nil {
 		t.Fatalf("first-trigger checkMemWithRoots retry failed: %v", err)
 	}
-	if s.pinnedRefs != nil || len(s.tempRoots) != 0 || cap(s.tempRoots) != len(s.tempRootsBuf) {
-		t.Fatalf("first-trigger root state: pinnedRefs=%v len=%d cap=%d", s.pinnedRefs != nil, len(s.tempRoots), cap(s.tempRoots))
+	if s.pins.ref != arena.NullRef || s.tempRoots.len != 0 || s.tempRoots.ref != arena.NullRef {
+		t.Fatalf("first-trigger root state: pinsRef=%v len=%d ref=%v", s.pins.ref, s.tempRoots.len, s.tempRoots.ref)
 	}
 	s.SetMemoryLimit(0)
 	tbl.RawSetStr(s, keyLS, TableValue(valTbl))
@@ -388,7 +396,8 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 		t.Fatalf("table/key/value corrupted after emergency GC: %v", got)
 	}
 
-	// 2. Nested > inline tempRootsBuf (12 unrooted tables) across stack/frame/native retry fail & success.
+	// 2. Nested > inline tempRoots (12 unrooted tables) across stack/frame/native retry fail & success,
+	// plus direct PinTemp spill budget enforcement and shrink back to inline on UnpinTemp.
 	s.CollectFull()
 	roots := make([]Value, 12)
 	for i := range roots {
@@ -396,7 +405,9 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 	}
 	outerMark := s.PinTempMark()
 	for i := range 6 {
-		s.PinTemp(roots[i])
+		if err := s.PinTemp(roots[i]); err != nil {
+			t.Fatalf("PinTemp[%d]: %v", i, err)
+		}
 	}
 	th := s.mainThread()
 	s.SetMemoryLimit(s.MemoryUsage() + 1)
@@ -416,8 +427,8 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 	if _, err := s.NewNative(&NativeFunc{Name: "pinned_upvals", Collectable: true, upvals: roots[6:], Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}); err != nil {
 		t.Fatalf("NewNative upvals retry: %v", err)
 	}
-	if s.pinnedRefs != nil || len(s.tempRoots) != 6 {
-		t.Fatalf("root stack corrupted: pinnedRefs=%v len=%d", s.pinnedRefs != nil, len(s.tempRoots))
+	if s.pins.ref != arena.NullRef || s.tempRoots.len != 6 {
+		t.Fatalf("root stack corrupted: pinsRef=%v len=%d", s.pins.ref, s.tempRoots.len)
 	}
 	for i, rv := range roots {
 		if !s.arena.IsLive(rv.Ref()) || s.asTable(rv).RawGetInt(s, 1).Int() != int64(100+i) {
@@ -425,11 +436,48 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 		}
 	}
 
-	// 3. Outer exit restores len=0, shrinks spilled slice back to inline buf, and releases roots.
+	// 2b. Direct PinTemp spill past 8 inline slots keeps all operands rooted across emergency GC,
+	// enforces SetMemoryLimit, and releases the Arena block on UnpinTemp.
 	s.SetMemoryLimit(0)
+	spillMark := s.PinTempMark()
+	if err := s.PinTemp(roots[6], roots[7]); err != nil {
+		t.Fatalf("PinTemp[6..7]: %v", err)
+	}
+	s.CollectFull()
+	for i := 8; i < len(roots); i++ {
+		roots[i] = TableValue(newTagged(int64(100 + i)))
+	}
+	s.SetMemoryLimit(s.MemoryUsage())
+	if err := s.PinTemp(roots[8:]...); !isMemError(err) || s.tempRoots.len != 8 || s.tempRoots.ref != arena.NullRef {
+		t.Fatalf("expected PinTemp spill OOM at 0 headroom: err=%v len=%d ref=%v", err, s.tempRoots.len, s.tempRoots.ref)
+	}
+	s.SetMemoryLimit(0)
+	for i := 8; i < len(roots); i++ {
+		if !s.arena.IsLive(roots[i].Ref()) || s.asTable(roots[i]).RawGetInt(s, 1).Int() != int64(100+i) {
+			t.Fatalf("root[%d] collected during PinTemp spill OOM emergency GC", i)
+		}
+	}
+	if err := s.PinTemp(roots[8:]...); err != nil {
+		t.Fatalf("PinTemp[8..11] spill: %v", err)
+	}
+	if s.tempRoots.ref == arena.NullRef || s.tempRoots.len != 12 {
+		t.Fatalf("expected spilled tempRoots in Arena: ref=%v len=%d", s.tempRoots.ref, s.tempRoots.len)
+	}
+	s.CollectFull()
+	for i, rv := range roots {
+		if !s.arena.IsLive(rv.Ref()) || s.asTable(rv).RawGetInt(s, 1).Int() != int64(100+i) {
+			t.Fatalf("spilled root[%d] lost across CollectFull", i)
+		}
+	}
+	s.UnpinTemp(spillMark)
+	if s.tempRoots.ref != arena.NullRef || s.tempRoots.len != 6 {
+		t.Fatalf("expected UnpinTemp(6) to free spilled Arena buffer: ref=%v len=%d", s.tempRoots.ref, s.tempRoots.len)
+	}
+
+	// 3. Outer exit restores len=0, keeps inline storage, and releases roots.
 	s.UnpinTemp(outerMark)
-	if len(s.tempRoots) != 0 || cap(s.tempRoots) != len(s.tempRootsBuf) {
-		t.Fatalf("UnpinTemp(0) shrink: len=%d cap=%d", len(s.tempRoots), cap(s.tempRoots))
+	if s.tempRoots.len != 0 || s.tempRoots.ref != arena.NullRef {
+		t.Fatalf("UnpinTemp(0) shrink: len=%d ref=%v", s.tempRoots.len, s.tempRoots.ref)
 	}
 	s.CollectFull()
 	for i, rv := range roots {
@@ -468,7 +516,7 @@ func TestStateAllocLedgerLongStringsAndStats(t *testing.T) {
 		}
 	}
 
-	var pins []int
+	var pins []PinRef
 	lengths := []int{4000, arena.MaxSmallSize + 1, arena.MaxSmallSize + 2, arena.MaxSmallSize + 3, arena.MaxSmallSize + 4}
 	sawLargeMeta := false
 	for i, n := range lengths {
@@ -490,7 +538,12 @@ func TestStateAllocLedgerLongStringsAndStats(t *testing.T) {
 		if err != nil || s.MemoryUsage() != base+liveD+metaD {
 			t.Fatalf("case %d exact-fit mismatch: err=%v used=%d", i, err, s.MemoryUsage())
 		}
-		pins = append(pins, s.Ref(StringValue(ls)))
+		s.SetMemoryLimit(0)
+		p, perr := s.Ref(StringValue(ls))
+		if perr != nil {
+			t.Fatalf("case %d Ref: %v", i, perr)
+		}
+		pins = append(pins, p)
 		checkStats("longstr")
 	}
 	if !sawLargeMeta {
@@ -511,7 +564,10 @@ func TestStateAllocLedgerLongStringsAndStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tblPin := s.Ref(TableValue(tbl))
+	tblPin, err := s.Ref(TableValue(tbl))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Unref(tblPin)
 	for i := int64(1); i <= 8; i++ {
 		tbl.RawSetInt(s, i, IntValue(i*10))
@@ -553,7 +609,7 @@ func TestPR07ArenaIndexAndGoRefsLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var udPins []int
+	var udPins []PinRef
 	fillToGoRefBoundary := func() {
 		for {
 			if d, ok := s.goRefs.AllocCost(); ok && d > 0 {
@@ -561,14 +617,18 @@ func TestPR07ArenaIndexAndGoRefsLifecycle(t *testing.T) {
 			}
 			v, err := s.NewUserdata("fill", 0)
 			must(err)
-			udPins = append(udPins, s.Ref(v))
+			p, perr := s.Ref(v)
+			must(perr)
+			udPins = append(udPins, p)
 		}
 	}
 
 	// 1. Real SetUserdataData(nil->non-nil) OOM + joint ReserveTx NewUserdata 1B-short/exact-fit.
 	nilUD, err := s.NewUserdata(nil, 0)
 	must(err)
-	udPins = append(udPins, s.Ref(nilUD))
+	nilPin, err := s.Ref(nilUD)
+	must(err)
+	udPins = append(udPins, nilPin)
 	fillToGoRefBoundary()
 
 	goMetaD, ok := s.goRefs.AllocCost()
@@ -591,10 +651,12 @@ func TestPR07ArenaIndexAndGoRefsLifecycle(t *testing.T) {
 	if err != nil || s.goRefs.MetadataBytes() != baseGoMeta+goMetaD || s.MemoryUsage() != base+udLiveD+udMetaD+goMetaD {
 		t.Fatalf("exact-fit NewUserdata: err=%v goMeta=%d used=%d", err, s.goRefs.MetadataBytes(), s.MemoryUsage())
 	}
-	udPins = append(udPins, s.Ref(vExact))
+	s.SetMemoryLimit(0)
+	exactPin, err := s.Ref(vExact)
+	must(err)
+	udPins = append(udPins, exactPin)
 
 	// Emergency GC must reclaim a dead userdata's GoRef slot without growing GoRefs.
-	s.SetMemoryLimit(0)
 	fillToGoRefBoundary()
 	goMetaBeforeReuse := s.goRefs.MetadataBytes()
 	s.Unref(udPins[len(udPins)-1])
@@ -603,7 +665,10 @@ func TestPR07ArenaIndexAndGoRefsLifecycle(t *testing.T) {
 	if v, err := s.NewUserdata("reused", 0); err != nil || s.goRefs.MetadataBytes() != goMetaBeforeReuse {
 		t.Fatalf("emergency GC slot reuse: err=%v goMeta %d->%d", err, goMetaBeforeReuse, s.goRefs.MetadataBytes())
 	} else {
-		udPins = append(udPins, s.Ref(v))
+		s.SetMemoryLimit(0)
+		p, perr := s.Ref(v)
+		must(perr)
+		udPins = append(udPins, p)
 	}
 	s.SetMemoryLimit(0)
 	for _, p := range udPins {
@@ -617,43 +682,64 @@ func TestPR07ArenaIndexAndGoRefsLifecycle(t *testing.T) {
 	anchorUD, err := s.NewUserdata("anchor", 0)
 	must(err)
 	anchorStrRef, anchorUDRef := anchorStr.self, anchorUD.Ref()
-	anchorPin1, anchorPin2 := s.Ref(StringValue(anchorStr)), s.Ref(anchorUD)
+	anchorPin1, err := s.Ref(StringValue(anchorStr))
+	must(err)
+	anchorPin2, err := s.Ref(anchorUD)
+	must(err)
 	defer s.Unref(anchorPin1)
 	defer s.Unref(anchorPin2)
 
-	var spikePins []int
+	var spikePins []PinRef
 	for i := range 80 {
 		u, err := s.NewUserdata(i, 0)
 		must(err)
-		spikePins = append(spikePins, s.Ref(u))
+		p, perr := s.Ref(u)
+		must(perr)
+		spikePins = append(spikePins, p)
 	}
 	for i := range 24 {
 		ls, err := s.Intern(strings.Repeat(string(rune('a'+i%26)), arena.MaxSmallSize+128+i))
 		must(err)
-		spikePins = append(spikePins, s.Ref(StringValue(ls)))
+		p, perr := s.Ref(StringValue(ls))
+		must(perr)
+		spikePins = append(spikePins, p)
 	}
 	for _, p := range spikePins {
 		s.Unref(p)
 	}
 	peakGoMeta := s.goRefs.MetadataBytes()
+	peakPinCap := s.pins.cap
 	peakPageCap, peakLargeCap := cap(s.arena.PagePtrs()), cap(s.arena.LargeSpans())
 
 	s.collectEmergency()
-	if cap(s.arena.PagePtrs()) != peakPageCap || cap(s.arena.LargeSpans()) != peakLargeCap || s.goRefs.MetadataBytes() != peakGoMeta {
-		t.Fatalf("emergency GC shrunk: pages %d->%d large %d->%d goMeta %d->%d",
-			peakPageCap, cap(s.arena.PagePtrs()), peakLargeCap, cap(s.arena.LargeSpans()), peakGoMeta, s.goRefs.MetadataBytes())
+	if cap(s.arena.PagePtrs()) != peakPageCap || cap(s.arena.LargeSpans()) != peakLargeCap || s.goRefs.MetadataBytes() != peakGoMeta || s.pins.cap != peakPinCap {
+		t.Fatalf("emergency GC shrunk: pages %d->%d large %d->%d goMeta %d->%d pins %d->%d",
+			peakPageCap, cap(s.arena.PagePtrs()), peakLargeCap, cap(s.arena.LargeSpans()), peakGoMeta, s.goRefs.MetadataBytes(), peakPinCap, s.pins.cap)
 	}
-	s.CollectFull() // arms 1-cycle idle
+	s.CollectFull() // arms 1-cycle idle for Arena/GoRefs and shrinks pinTable
 	usageBeforeShrink := s.MemoryUsage()
-	s.CollectFull() // reclaims high-water capacity
-	if cap(s.arena.LargeSpans()) >= peakLargeCap || s.goRefs.MetadataBytes() >= peakGoMeta || s.MemoryUsage() >= usageBeforeShrink {
-		t.Fatalf("CollectFull did not shrink: large %d->%d goRefs %d->%d usage %d->%d",
-			peakLargeCap, cap(s.arena.LargeSpans()), peakGoMeta, s.goRefs.MetadataBytes(), usageBeforeShrink, s.MemoryUsage())
+	s.CollectFull() // reclaims high-water Arena/GoRefs capacity
+	if cap(s.arena.LargeSpans()) >= peakLargeCap || s.goRefs.MetadataBytes() >= peakGoMeta || s.pins.cap >= peakPinCap || s.MemoryUsage() >= usageBeforeShrink {
+		t.Fatalf("CollectFull did not shrink: large %d->%d goRefs %d->%d pins %d->%d usage %d->%d",
+			peakLargeCap, cap(s.arena.LargeSpans()), peakGoMeta, s.goRefs.MetadataBytes(), peakPinCap, s.pins.cap, usageBeforeShrink, s.MemoryUsage())
 	}
-	if s.asString(s.pinnedRefs[anchorPin1]).self != anchorStrRef || s.asUserdata(s.pinnedRefs[anchorPin2]).self != anchorUDRef {
+	lookupPinned := func(ref PinRef) (Value, bool) {
+		idx, gen := splitPinRef(ref)
+		if idx == 0 || idx > s.pins.used || s.pins.ref == arena.NullRef {
+			return NilValue(), false
+		}
+		sl := arena.SliceFast[pinSlot](s.arena, s.pins.ref, 0, int(s.pins.used))[idx-1]
+		if sl.nextFree != pinSlotLive || sl.gen != gen {
+			return NilValue(), false
+		}
+		return sl.val, true
+	}
+	av1, ok1 := lookupPinned(anchorPin1)
+	av2, ok2 := lookupPinned(anchorPin2)
+	if !ok1 || !ok2 || s.asString(av1).self != anchorStrRef || s.asUserdata(av2).self != anchorUDRef {
 		t.Fatal("live ObjRef identity changed across shrink")
 	}
-	if payload, ok := s.UserdataData[string](s.asUserdata(s.pinnedRefs[anchorPin2])); !ok || payload != "anchor" {
+	if payload, ok := s.UserdataData[string](s.asUserdata(av2)); !ok || payload != "anchor" {
 		t.Fatalf("anchor payload corrupted: (%q, %v)", payload, ok)
 	}
 
@@ -789,7 +875,11 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 	s.SetMemoryLimit(0)
 
 	// Fill to minStrBuckets live pinned dynamic short strings, then trigger grow failure.
-	pins := []int{s.Ref(StringValue(ls0))}
+	p0, err := s.Ref(StringValue(ls0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := []PinRef{p0}
 	keys := []string{firstKey}
 	ptrs := []*LuaString{ls0}
 	for len(keys) < minStrBuckets {
@@ -798,7 +888,11 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pins = append(pins, s.Ref(StringValue(ls)))
+		p, perr := s.Ref(StringValue(ls))
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		pins = append(pins, p)
 		keys = append(keys, k)
 		ptrs = append(ptrs, ls)
 	}
@@ -821,7 +915,12 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 	if s.intern.bucketsRef != oldRef || len(s.intern.buckets) != oldLen {
 		t.Fatalf("grow failure did not keep old buckets: ref %v->%v len %d->%d", oldRef, s.intern.bucketsRef, oldLen, len(s.intern.buckets))
 	}
-	pins = append(pins, s.Ref(StringValue(overLS)))
+	s.SetMemoryLimit(0)
+	pOver, err := s.Ref(StringValue(overLS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins = append(pins, pOver)
 	keys = append(keys, overKey)
 	ptrs = append(ptrs, overLS)
 	for i, k := range keys {
@@ -947,7 +1046,10 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 			fs.Close()
 			t.Fatalf("%s call load: %v", tc.name, err)
 		}
-		pin := fs.Ref(cl)
+		pin, err := fs.Ref(cl)
+		if err != nil {
+			t.Fatalf("%s Ref: %v", tc.name, err)
+		}
 		fs.CollectFull()
 		before := fs.MemoryUsage()
 		fs.SetMemoryLimit(before)

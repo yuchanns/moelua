@@ -214,9 +214,18 @@ func (l *Ledger) TryEmergencyGC() bool {
 	if !l.CanEmergencyGC() {
 		return false
 	}
+	return l.RunEmergencyGC(l.emGC.CollectEmergency)
+}
+
+// RunEmergencyGC invokes fn under emergency-GC reentrancy suppression if allowed.
+// fn does not escape.
+func (l *Ledger) RunEmergencyGC(fn func()) bool {
+	if !l.CanEmergencyGC() || fn == nil {
+		return false
+	}
 	l.stopEm++
-	defer func() { l.stopEm-- }()
-	l.emGC.CollectEmergency()
+	fn()
+	l.stopEm--
 	return true
 }
 
@@ -426,6 +435,14 @@ func (l *Ledger) AdjustLive(delta int64, adjustDebt bool) {
 	}
 	if adjustDebt && l.collector != nil {
 		l.collector.AdjustDebt(delta)
+	}
+}
+
+// AdjustMetadata records a direct VM metadata byte delta (without advancing GC debt,
+// matching applyDelta so Collector debt tracks LuaBytes 1:1).
+func (l *Ledger) AdjustMetadata(delta int64) {
+	if delta != 0 {
+		l.applyDelta(0, delta, false)
 	}
 }
 

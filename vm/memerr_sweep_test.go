@@ -202,11 +202,14 @@ func TestMemErrSweepVM(t *testing.T) {
 					if len(res) > 0 {
 						val = res[0]
 					}
-					// Root result via Ref before verifying post-GC live bytes stay <= limit.
-					refID := s.Ref(val)
+					// Root result via PinTemp (inline slot) before verifying post-GC live bytes stay <= limit.
+					mark := s.PinTempMark()
+					if err := s.PinTemp(val); err != nil {
+						t.Fatal(err)
+					}
 					s.CollectFull()
 					after := s.MemoryUsage()
-					s.Unref(refID)
+					s.UnpinTemp(mark)
 					if after > limit {
 						s.Close()
 						t.Fatalf("delta=%d: succeeded with post-GC MemoryUsage=%d > limit=%d", delta, after, limit)
@@ -461,7 +464,10 @@ func TestPackAndVarargHashAccounting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clRef := s.Ref(cl)
+	clRef, err := s.Ref(cl)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Unref(clRef)
 	s.SetMemoryLimit(64 * 1024 * 1024)
 	s.CollectFull()

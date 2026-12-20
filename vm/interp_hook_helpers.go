@@ -361,15 +361,16 @@ func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
 	}
 
 	p := s.prepareCloseError(th, err)
-	mark := s.PinTempMark()
-	s.PinTemp(p.ev)
-	defer s.UnpinTemp(mark)
+	errMark := s.errRootMark()
+	defer s.popErrRoots(errMark)
+	s.setErrRoot(errMark, p.ev)
 
 	closeRes := th.closeAllSync(s, hookBase, p.status, p.ev)
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
 	p.applyCloseResult(closeRes)
+	s.setErrRoot(errMark, p.ev)
 	if s.closeSelfPending {
 		return errCoroCloseSelf
 	}
@@ -398,7 +399,8 @@ func (s *State) finishHostHookErr(th *Thread, event HookEvent, savedTop, savedNF
 			return &LuaError{Val: StringValue(str)}
 		}
 		th.hookYielded = true
-		th.clearYieldVals()
+		th.yieldStart = 0
+		th.yieldCount = 0
 		return errYieldSentinel
 	}
 	// Preserve th.top and live failing frames above savedNFrame when a host hook

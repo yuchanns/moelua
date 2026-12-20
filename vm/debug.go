@@ -97,7 +97,10 @@ func (s *State) initDebugLib() *Table {
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(TableValue(dbg))
+	if err := s.PinTemp(TableValue(dbg)); err != nil {
+		s.memExceeded = true
+		return nil
+	}
 
 	s.registerFunc(dbg, "getinfo", intrNone, nativeDebugGetInfo)
 	s.registerFunc(dbg, "traceback", intrNone, nativeDebugTraceback)
@@ -134,7 +137,9 @@ func (s *State) getOrCreateHookTable() (*Table, error) {
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(StringValue(key))
+	if err := s.PinTemp(StringValue(key)); err != nil {
+		return nil, err
+	}
 	ht := s.NewDictTable(4)
 	if ht == nil {
 		if err := s.ConsumeMemErr(); err != nil {
@@ -142,7 +147,9 @@ func (s *State) getOrCreateHookTable() (*Table, error) {
 		}
 		return nil, s.memError()
 	}
-	s.PinTemp(TableValue(ht))
+	if err := s.PinTemp(TableValue(ht)); err != nil {
+		return nil, err
+	}
 	str1, err := s.Intern("k")
 	if err != nil {
 		return nil, err
@@ -165,8 +172,9 @@ func (s *State) syncHookKey(th *Thread, hookVal Value) error {
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(ThreadValue(th))
-	s.PinTemp(hookVal)
+	if err := s.PinTemp(ThreadValue(th), hookVal); err != nil {
+		return err
+	}
 	ht, err := s.getOrCreateHookTable()
 	if err != nil {
 		return err
@@ -458,12 +466,16 @@ func parseGetInfoWhat(what string) (uint8, error) {
 func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, extraArgs, ftransfer, ntransfer int64) (*Table, error) {
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(cfunc)
+	if err := s.PinTemp(cfunc); err != nil {
+		return nil, err
+	}
 	info, err := s.NewTable(0, 10)
 	if err != nil {
 		return nil, err
 	}
-	s.PinTemp(TableValue(info))
+	if err := s.PinTemp(TableValue(info)); err != nil {
+		return nil, err
+	}
 	nups := int64(s.nativeUpvalueCountVal(cfunc))
 	if flags&infoFlagS != 0 {
 		if err := s.rawSetStrStr(info, "what", "C"); err != nil {
@@ -599,12 +611,16 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(fn)
+	if err := s.PinTemp(fn); err != nil {
+		return nil, err
+	}
 	info, err := s.NewTable(0, 12)
 	if err != nil {
 		return nil, err
 	}
-	s.PinTemp(TableValue(info))
+	if err := s.PinTemp(TableValue(info)); err != nil {
+		return nil, err
+	}
 	if fn.IsClosure() {
 		p := s.boundProtoOf(s.asClosure(fn)).proto
 		if flags&infoFlagS != 0 {
@@ -1670,7 +1686,10 @@ func nativeDebugGetHook(s *State, args []Value) ([]Value, error) {
 	var mark int
 	if pinned {
 		mark = s.PinTempMark()
-		s.PinTemp(hookVal)
+		if err := s.PinTemp(hookVal); err != nil {
+			s.UnpinTemp(mark)
+			return nil, err
+		}
 	}
 	str76, err := s.Intern(sb.String())
 	if pinned {
