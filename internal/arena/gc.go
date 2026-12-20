@@ -692,11 +692,14 @@ func (c *Collector) clearGrayLists() {
 	c.weak, c.allWeak, c.ephemeron = NullRef, NullRef, NullRef
 }
 
-func (c *Collector) restartCollection() {
+func (c *Collector) restartCollection(markExtra func(*Collector)) {
 	c.clearGrayLists()
 	c.gcMarked = 0
 	if c.cb.MarkRoots != nil {
 		c.cb.MarkRoots(c)
+	}
+	if markExtra != nil {
+		markExtra(c)
 	}
 	c.markBeingFnz()
 }
@@ -805,7 +808,7 @@ func (c *Collector) clearWeak(head, stop ObjRef, clearTable func(*Collector, Obj
 	}
 }
 
-func (c *Collector) atomic() {
+func (c *Collector) atomic(markExtra func(*Collector)) {
 	pending := c.grayAgain
 	c.grayAgain = NullRef
 	c.state = GCSAtomic
@@ -813,6 +816,9 @@ func (c *Collector) atomic() {
 		c.cb.MarkAtomicRoots(c)
 	} else if c.cb.MarkRoots != nil {
 		c.cb.MarkRoots(c)
+	}
+	if markExtra != nil {
+		markExtra(c)
 	}
 	c.propagateAll()
 	if c.cb.RemarkUpvalues != nil {
@@ -1241,7 +1247,7 @@ func (c *Collector) youngCollection() {
 	c.markOld(c.finobj, c.finobjrold)
 	c.markOld(c.tobefnz, NullRef)
 
-	c.atomic()
+	c.atomic(nil)
 
 	// Sweep nursery [allgc..survival) and survival [survival..old1).
 	c.state = GCSSwpAllGC
@@ -1272,11 +1278,11 @@ func (c *Collector) youngCollection() {
 	}
 }
 
-func (c *Collector) singleStep(fast bool) int64 {
+func (c *Collector) singleStep(fast bool, markExtra func(*Collector)) int64 {
 	var res int64
 	switch c.state {
 	case GCSPause:
-		c.restartCollection()
+		c.restartCollection(markExtra)
 		c.state = GCSPropagate
 		res = 1
 	case GCSPropagate:
@@ -1287,7 +1293,7 @@ func (c *Collector) singleStep(fast bool) int64 {
 			res = c.propagateOne()
 		}
 	case GCSEnterAtomic:
-		c.atomic()
+		c.atomic(markExtra)
 		if c.checkMajorMinor() {
 			res = stepRes2Minor
 		} else {
@@ -1321,9 +1327,9 @@ func (c *Collector) singleStep(fast bool) int64 {
 	return res
 }
 
-func (c *Collector) runUntilState(target GCState, fast bool) {
+func (c *Collector) runUntilState(target GCState, fast bool, markExtra func(*Collector)) {
 	for c.state != target {
-		c.singleStep(fast)
+		c.singleStep(fast, markExtra)
 	}
 }
 
@@ -1332,7 +1338,7 @@ func (c *Collector) incStep(stepSize int64) bool {
 	fast := work2Do == 0
 	finishedCycle := false
 	for {
-		stres := c.singleStep(fast)
+		stres := c.singleStep(fast, nil)
 		if stres == stepRes2Minor {
 			return true
 		}
@@ -1358,10 +1364,10 @@ func (c *Collector) incStep(stepSize int64) bool {
 	return finishedCycle
 }
 
-func (c *Collector) enterGen() {
-	c.runUntilState(GCSPause, true)
-	c.runUntilState(GCSPropagate, true)
-	c.atomic()
+func (c *Collector) enterGen(markExtra func(*Collector)) {
+	c.runUntilState(GCSPause, true, markExtra)
+	c.runUntilState(GCSPropagate, true, markExtra)
+	c.atomic(markExtra)
 	c.atomic2Gen()
 	c.setMinorDebt()
 }
@@ -1389,7 +1395,7 @@ func (c *Collector) setModeLocked(newMode GCMode) {
 	if newMode == ModeIncremental {
 		c.minor2Inc(ModeIncremental)
 	} else {
-		c.enterGen()
+		c.enterGen(nil)
 	}
 }
 
@@ -1461,6 +1467,12 @@ func (c *Collector) StepBytes(stepBytes int64) bool {
 // GCSTPGC/GCSTPCLS). When emergency is true, finalizers and cache shrinking are
 // suppressed so allocation recovery never re-enters Lua code.
 func (c *Collector) Full(emergency bool) bool {
+	return c.FullWithRoots(emergency, nil)
+}
+
+// FullWithRoots behaves like Full while also invoking markExtra during root marking
+// without retaining markExtra on Collector so caller-owned root slices never heap-escape.
+func (c *Collector) FullWithRoots(emergency bool, markExtra func(*Collector)) bool {
 	if c.inGC || c.closing || (c.inFinalizer && !emergency) {
 		return false
 	}
@@ -1475,25 +1487,25 @@ func (c *Collector) Full(emergency bool) bool {
 	switch c.mode {
 	case ModeGenMinor:
 		c.minor2Inc(ModeIncremental)
-		c.enterGen()
+		c.enterGen(markExtra)
 	case ModeIncremental:
-		c.fullInc()
+		c.fullInc(markExtra)
 	case ModeGenMajor:
 		c.mode = ModeIncremental
-		c.fullInc()
+		c.fullInc(markExtra)
 		c.mode = ModeGenMajor
 	}
 	return true
 }
 
-func (c *Collector) fullInc() {
+func (c *Collector) fullInc(markExtra func(*Collector)) {
 	if c.keepInvariant() {
 		// Turn existing black objects back to white before starting a fresh cycle.
 		c.enterSweep()
 	}
-	c.runUntilState(GCSPause, true)
-	c.runUntilState(GCSCallFin, true)
-	c.runUntilState(GCSPause, true)
+	c.runUntilState(GCSPause, true, markExtra)
+	c.runUntilState(GCSCallFin, true, markExtra)
+	c.runUntilState(GCSPause, true, markExtra)
 	c.setPause()
 }
 

@@ -148,15 +148,15 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			return nil, err
 		}
 		b.compactOpenFiles()
-		if len(b.openFiles) > 0 {
+		if n := len(b.openFiles); n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s); close files before finalizing template", len(b.openFiles))
+			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s); close files before finalizing template", n)
 		}
-		if len(b.pinnedRefs) > 0 || len(b.tempRoots) > 0 {
+		if n := b.pinnedRootCount(); n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s); release pins before finalizing template", len(b.pinnedRefs)+len(b.tempRoots))
+			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s); release pins before finalizing template", n)
 		}
-		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle || th.tbclist != tbcEmpty || th.topScopeID != 0) {
+		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle || th.tbclist != tbcEmpty || th.topScopeID != 0 || th.deferredStacks != arena.NullRef) {
 			b.Close()
 			return nil, fmt.Errorf("moelua: template setup left active call frames, close scopes, or debug hooks")
 		}
@@ -172,15 +172,15 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		b.SetMemoryLimit(0)
 		b.goRefs.Shrink()
 		b.compactOpenFiles()
-		if len(b.openFiles) > 0 {
+		if n := len(b.openFiles); n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s) after GC", len(b.openFiles))
+			return nil, fmt.Errorf("moelua: template setup left %d open file handle(s) after GC", n)
 		}
-		if len(b.pinnedRefs) > 0 || len(b.tempRoots) > 0 {
+		if n := b.pinnedRootCount(); n > 0 {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s) after GC", len(b.pinnedRefs)+len(b.tempRoots))
+			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s) after GC", n)
 		}
-		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle || th.tbclist != tbcEmpty || th.topScopeID != 0) {
+		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle || th.tbclist != tbcEmpty || th.topScopeID != 0 || th.deferredStacks != arena.NullRef) {
 			b.Close()
 			return nil, fmt.Errorf("moelua: template setup left active call frames, close scopes, or debug hooks after GC")
 		}
@@ -407,7 +407,6 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		twups:             tmpl.twups,
 		warnOn:            tmpl.warnOn,
 		immUpvalTokens:    cloneUpvalTokens(tmpl.immUpvalTokens),
-		nextRefID:         1,
 		out:               os.Stdout,
 		errOut:            os.Stderr,
 		startTime:         time.Now(),
@@ -586,7 +585,6 @@ func collectReachableFrozenLongs(b *State, snap arena.CollectorSnapshot) []arena
 				}
 				visit(th.errObj)
 				visit(th.hook)
-				visitSlice(th.yieldValsSlice(a))
 				stack := th.stackSlice(a)
 				if lim > len(stack) {
 					lim = len(stack)

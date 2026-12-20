@@ -258,8 +258,11 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 		if err != nil {
 			t.Fatalf("exact-fit NewTable failed: %v", err)
 		}
-		pin := s.Ref(TableValue(tbl))
-		defer s.Unref(pin)
+		mark := s.PinTempMark()
+		if err := s.PinTemp(TableValue(tbl)); err != nil {
+			t.Fatalf("PinTemp: %v", err)
+		}
+		defer s.UnpinTemp(mark)
 		if st := s.MemoryStats(); st.Used() != base+need || st.Reserved != 0 {
 			t.Fatalf("exact-fit stats mismatch: %+v", st)
 		}
@@ -276,7 +279,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 
 		// Hash grow (4 -> 8) and shrink-to-hash (array 8 -> hash 4) OOM rollback.
 		ht, _ := s.NewTable(0, 0)
-		htPin := s.Ref(TableValue(ht))
+		htPin, err := s.Ref(TableValue(ht))
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Unref(htPin)
 		for i := int64(-4); i < 0; i++ {
 			ht.RawSetInt(s, i, IntValue(-i))
@@ -294,7 +300,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 		s.SetMemoryLimit(0)
 
 		stbl, _ := s.NewTable(0, 0)
-		stPin := s.Ref(TableValue(stbl))
+		stPin, err := s.Ref(TableValue(stbl))
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Unref(stPin)
 		for i := int64(1); i <= 8; i++ {
 			stbl.RawSetInt(s, i, IntValue(i))
@@ -319,12 +328,15 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 				s.collector.SetMode(arena.ModeGenMinor)
 			}
 			tbl, _ := s.NewTable(0, 0)
-			tblPin := s.Ref(TableValue(tbl))
 			k1, _ := s.NewTable(0, 0)
 			k2, _ := s.Intern(strings.Repeat("deadkey_", 16))
 			k3, _ := s.NewTable(0, 0)
 			k1Val, k2Val, k3Val := TableValue(k1), StringValue(k2), TableValue(k3)
-			k1Pin, k2Pin, k3Pin := s.Ref(k1Val), s.Ref(k2Val), s.Ref(k3Val)
+			pins, err := s.RefAll(TableValue(tbl), k1Val, k2Val, k3Val)
+			if err != nil {
+				t.Fatalf("gen=%v: RefAll: %v", gen, err)
+			}
+			tblPin, k1Pin, k2Pin, k3Pin := pins[0], pins[1], pins[2], pins[3]
 			_ = tbl.RawSet(s, k1Val, IntValue(1))
 			_ = tbl.RawSet(s, k2Val, IntValue(2))
 			_ = tbl.RawSet(s, k3Val, IntValue(3))
@@ -487,7 +499,10 @@ func benchTableLua(b *testing.B, name, src string) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	ref := s.Ref(cl)
+	ref, err := s.Ref(cl)
+	if err != nil {
+		b.Fatal(err)
+	}
 	defer s.Unref(ref)
 	b.ResetTimer()
 	for b.Loop() {

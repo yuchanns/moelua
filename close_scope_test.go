@@ -35,7 +35,10 @@ func TestCloseScopeAndCloseSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mkPin := s.Pin(mkRes[0])
+	mkPin, err := s.Pin(mkRes[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer mkPin.Release()
 
 	register := func(sc *moelua.CloseScope, id int64) moelua.CloseSlot {
@@ -246,7 +249,10 @@ func TestCloseReplacementPreservesGoCause(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fnPin := s.Pin(fn[0])
+	fnPin, err := s.Pin(fn[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer fnPin.Release()
 
 	checkReplaced := func(label string, got error) {
@@ -273,7 +279,10 @@ func TestCloseReplacementPreservesGoCause(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bad := s.Pin(okRes[1])
+	bad, err := s.Pin(okRes[1])
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer bad.Release()
 
 	scKeep := s.OpenCloseScope()

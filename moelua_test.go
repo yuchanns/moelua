@@ -90,7 +90,10 @@ func TestPublicAPIPinHandleGCAnchoring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("setup failed: %v", err)
 	}
-	h := s.Pin(res[0])
+	h, err := s.Pin(res[0])
+	if err != nil {
+		t.Fatalf("Pin failed: %v", err)
+	}
 
 	// Object is unreachable from Lua globals, ONLY anchored by Go Handle h!
 	s.CollectGarbage()
@@ -101,7 +104,7 @@ func TestPublicAPIPinHandleGCAnchoring(t *testing.T) {
 		t.Fatalf("handle value mismatch")
 	}
 
-	// Releasing handle allows GC to clear weak table and fire __gc finalizer!
+	// Releasing handle allows GC to clear weak table, fire __gc finalizer, and reclaim pin table!
 	h.Release()
 	h.Release() // idempotent
 	if !h.Value().IsNil() {
@@ -110,6 +113,41 @@ func TestPublicAPIPinHandleGCAnchoring(t *testing.T) {
 	s.CollectGarbage()
 	if _, err := s.DoString(`assert(weak[1] == nil and finalized == true)`); err != nil {
 		t.Fatalf("released value should be collected: %v", err)
+	}
+
+	// Pin/PinAll enforce SetMemoryLimit with typed ErrorMemory and keep batches rooted across growth.
+	s.CollectGarbage()
+	s.SetMemoryLimit(s.MemoryUsage())
+	if hOOM, err := s.Pin(moelua.Int(1)); hOOM != nil {
+		t.Fatalf("expected nil handle on Pin OOM, got %v err=%v", hOOM, err)
+	} else if kind, ok := moelua.ErrorKindOf(err); !ok || kind != moelua.ErrorMemory {
+		t.Fatalf("expected ErrorMemory on Pin OOM, got %v", err)
+	}
+	if hs, err := s.PinAll(moelua.Int(1), moelua.Int(2)); hs != nil {
+		t.Fatalf("expected nil handles on PinAll OOM, got %v err=%v", hs, err)
+	} else if kind, ok := moelua.ErrorKindOf(err); !ok || kind != moelua.ErrorMemory {
+		t.Fatalf("expected ErrorMemory on PinAll OOM, got %v", err)
+	}
+	s.SetMemoryLimit(0)
+	if _, err := s.NewString(strings.Repeat("z", 8192)); err != nil {
+		t.Fatal(err)
+	}
+	pair, err := s.DoString(`return {11}, {42}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetMemoryLimit(s.MemoryUsage())
+	hs, err := s.PinAll(pair...)
+	s.SetMemoryLimit(0)
+	if err != nil || len(hs) != 2 {
+		t.Fatalf("PinAll under reclaimable limit failed: hs=%v err=%v", hs, err)
+	}
+	s.CollectGarbage()
+	if s.TableOf(hs[0].Value()).GetInt(1).Int() != 11 || s.TableOf(hs[1].Value()).GetInt(1).Int() != 42 {
+		t.Fatalf("PinAll lost batch values across emergency GC")
+	}
+	for _, ph := range hs {
+		ph.Release()
 	}
 }
 
@@ -308,8 +346,11 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	if v, err := nilState.GetGlobal("x"); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("GetGlobal on nil state: %v, %v", v, err)
 	}
-	if nilState.TableOf(moelua.Nil()) != nil || nilState.Pin(moelua.Nil()) != nil {
-		t.Fatalf("expected nil handle/table from nil State")
+	if nilState.TableOf(moelua.Nil()) != nil {
+		t.Fatalf("expected nil table from nil State")
+	}
+	if h, err := nilState.Pin(moelua.Nil()); h != nil || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("Pin on nil State = (%v, %v), want (nil, ErrStateClosed)", h, err)
 	}
 	if v, err := nilState.NewString("x"); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("String on nil state: %v, %v", v, err)
@@ -357,9 +398,15 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = tbl.SetString("k", moelua.Int(7))
-	h := s.Pin(tbl.Value())
+	h, err := s.Pin(tbl.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.Close()
 	s.Close() // idempotent
+	if h2, err := s.Pin(moelua.Int(1)); h2 != nil || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("Pin on closed State = (%v, %v), want (nil, ErrStateClosed)", h2, err)
+	}
 
 	if s.Raw() != nil {
 		t.Fatalf("expected nil Raw() after Close")

@@ -1006,14 +1006,20 @@ func (s *State) initIOLib() *Table {
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(TableValue(fileMT))
+	if err := s.PinTemp(TableValue(fileMT)); err != nil {
+		s.memExceeded = true
+		return nil
+	}
 
 	fileMethods, err := s.NewTable(0, 10)
 	if err != nil {
 		s.memExceeded = true
 		return nil
 	}
-	s.PinTemp(TableValue(fileMethods))
+	if err := s.PinTemp(TableValue(fileMethods)); err != nil {
+		s.memExceeded = true
+		return nil
+	}
 
 	s.registerFunc(fileMethods, "read", intrNone, nativeFileRead)
 	s.registerFunc(fileMethods, "write", intrNone, nativeFileWrite)
@@ -1050,21 +1056,33 @@ func (s *State) initIOLib() *Table {
 		s.memExceeded = true
 		return nil
 	}
-	s.PinTemp(stdinUD)
+	if err := s.PinTemp(stdinUD); err != nil {
+		s.fileMetaRef = prevFileMeta
+		s.memExceeded = true
+		return nil
+	}
 	stdoutUD, err := s.newFileUD(&luaFile{f: os.Stdout, isStd: true})
 	if err != nil {
 		s.fileMetaRef = prevFileMeta
 		s.memExceeded = true
 		return nil
 	}
-	s.PinTemp(stdoutUD)
+	if err := s.PinTemp(stdoutUD); err != nil {
+		s.fileMetaRef = prevFileMeta
+		s.memExceeded = true
+		return nil
+	}
 	stderrUD, err := s.newFileUD(&luaFile{f: os.Stderr, isStd: true})
 	if err != nil {
 		s.fileMetaRef = prevFileMeta
 		s.memExceeded = true
 		return nil
 	}
-	s.PinTemp(stderrUD)
+	if err := s.PinTemp(stderrUD); err != nil {
+		s.fileMetaRef = prevFileMeta
+		s.memExceeded = true
+		return nil
+	}
 	if s.memExceeded {
 		s.fileMetaRef = prevFileMeta
 		return nil
@@ -1076,7 +1094,11 @@ func (s *State) initIOLib() *Table {
 		s.fileMetaRef = prevFileMeta
 		return nil
 	}
-	s.PinTemp(TableValue(ioTbl))
+	if err := s.PinTemp(TableValue(ioTbl)); err != nil {
+		s.memExceeded = true
+		s.fileMetaRef = prevFileMeta
+		return nil
+	}
 	str3, err := s.Intern("stdin")
 	if err != nil {
 		s.memExceeded = true
@@ -2555,7 +2577,10 @@ func (s *State) initOSLib() *Table {
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(TableValue(osTbl))
+	if err := s.PinTemp(TableValue(osTbl)); err != nil {
+		s.memExceeded = true
+		return nil
+	}
 	s.registerFunc(osTbl, "clock", intrNone, nativeOSClock)
 	s.registerFunc(osTbl, "time", intrNone, nativeOSTime)
 	s.registerFunc(osTbl, "difftime", intrNone, nativeOSDiffTime)
@@ -2820,7 +2845,9 @@ func nativeOSDate(s *State, args []Value) ([]Value, error) {
 		if err != nil {
 			return nil, err
 		}
-		s.PinTemp(TableValue(tbl))
+		if err := s.PinTemp(TableValue(tbl)); err != nil {
+			return nil, err
+		}
 		str16, err := s.Intern("year")
 		if err != nil {
 			return nil, err
@@ -3242,7 +3269,9 @@ func nativeSearcherPreload(s *State, args []Value) ([]Value, error) {
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(StringValue(key))
+	if err := s.PinTemp(StringValue(key)); err != nil {
+		return nil, err
+	}
 	preloadVal, err := s.registryField("_PRELOAD")
 	if err != nil {
 		return nil, err
@@ -3262,7 +3291,9 @@ func nativeSearcherPreload(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(ls)}, nil
 	}
-	s.PinTemp(v)
+	if err := s.PinTemp(v); err != nil {
+		return nil, err
+	}
 	str27, err := s.Intern(":preload:")
 	if err != nil {
 		return nil, err
@@ -3299,7 +3330,9 @@ func nativeSearcherLua(s *State, args []Value) ([]Value, error) {
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(StringValue(fnameLS))
+	if err := s.PinTemp(StringValue(fnameLS)); err != nil {
+		return nil, err
+	}
 	res, err := nativeLoadFile(s, []Value{StringValue(fnameLS)})
 	if err != nil {
 		return nil, err
@@ -3400,7 +3433,9 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(StringValue(key))
+	if err := s.PinTemp(StringValue(key)); err != nil {
+		return nil, err
+	}
 	loadedVal, err := s.registryField("_LOADED")
 	if err != nil {
 		return nil, err
@@ -3737,7 +3772,10 @@ func nativePackageLoadLib(s *State, args []Value) ([]Value, error) {
 	var mark int
 	if pinned {
 		mark = s.PinTempMark()
-		s.PinTemp(StringValue(str28))
+		if err := s.PinTemp(StringValue(str28)); err != nil {
+			s.UnpinTemp(mark)
+			return nil, err
+		}
 	}
 	str29, err := s.Intern("absent")
 	if pinned {
@@ -3784,7 +3822,10 @@ func (s *State) AddFS(fsys fs.FS) {
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(searcher)
+	if err := s.PinTemp(searcher); err != nil {
+		_ = s.ConsumeMemErr()
+		return
+	}
 	n := st.Len(s)
 	pos := min(int64(2+s.fsSearchers), n+1)
 	if pos < 1 {
@@ -3832,7 +3873,9 @@ func (s *State) AddSearcher(fn *NativeFunc) error {
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	s.PinTemp(v)
+	if err := s.PinTemp(v); err != nil {
+		return err
+	}
 	st.RawSetInt(s, st.Len(s)+1, v)
 	return s.ConsumeMemErr()
 }
@@ -3943,7 +3986,10 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 			return false, errors.New(msg)
 		}
 		mark := s.PinTempMark()
-		s.PinTemp(fn)
+		if err := s.PinTemp(fn); err != nil {
+			s.UnpinTemp(mark)
+			return false, err
+		}
 		candStr, ierr := s.Intern(cand)
 		s.UnpinTemp(mark)
 		if ierr != nil {

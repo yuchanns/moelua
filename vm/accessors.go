@@ -81,10 +81,6 @@ func (th *Thread) setCallerThread(_ *State, c *Thread) {
 	th.callerRef = c.self
 }
 
-func (th *Thread) clearYieldVals() { th.yieldValsLen = 0 }
-func (th *Thread) onSuspend()      {}
-func (th *Thread) onResume()       {}
-
 // --- callFrame accessors ---
 
 func (s *State) frameClosure(cf *callFrame) *Closure {

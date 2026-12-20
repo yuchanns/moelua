@@ -25,7 +25,9 @@ func newGCGraph(t *testing.T, width int, old bool) gcGraph {
 		return tab
 	}
 	root := table(width)
-	s.Ref(TableValue(root))
+	if _, err := s.Ref(TableValue(root)); err != nil {
+		t.Fatal(err)
+	}
 	g := gcGraph{state: s, children: make([]*Table, width)}
 	for i := range g.children {
 		child := table(1)
@@ -113,7 +115,8 @@ func TestCloseMarkedUpvalue(t *testing.T) {
 	th.top = 1
 	uv := th.findOrCreateUpval(s, 0)
 	ref := uv.self
-	s.tempRoots = append(s.tempRoots, ref)
+	s.tempRoots.inline[0] = ref
+	s.tempRoots.len = 1
 	s.collector.SetParam(arena.ParamMinorMajor, 0, true)
 	s.collector.SetMode(arena.ModeGenMinor)
 	child, err := s.NewTable(0, 0)

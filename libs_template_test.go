@@ -625,8 +625,8 @@ func TestNewTemplateErrorPaths(t *testing.T) {
 			_, err = s.DoString(`leaked = assert(io.open(p, "w"))`)
 			return err
 		}, WithLibs(LibBase|LibIO))
-		if err == nil || !strings.Contains(err.Error(), "open file") {
-			t.Fatalf("expected open file error, got %v", err)
+		if err == nil || !strings.Contains(err.Error(), "left 1 open file handle(s)") {
+			t.Fatalf("expected 'left 1 open file handle(s)' error, got %v", err)
 		}
 	})
 
@@ -636,11 +636,13 @@ func TestNewTemplateErrorPaths(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			_ = s.Pin(pinnedTable.Value())
+			if _, err := s.Pin(pinnedTable.Value()); err != nil {
+				return err
+			}
 			return nil
 		}, WithLibs(LibSafe))
-		if err == nil || !strings.Contains(err.Error(), "pinned") {
-			t.Fatalf("expected pinned handle error, got %v", err)
+		if err == nil || !strings.Contains(err.Error(), "left 1 pinned Handle(s)") {
+			t.Fatalf("expected 'left 1 pinned Handle(s)' error, got %v", err)
 		}
 	})
 

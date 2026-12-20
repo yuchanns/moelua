@@ -468,7 +468,9 @@ func (s *State) AddSearcher(name string, fn GoFunc) error {
 	}
 	mark := s.vm.PinTempMark()
 	defer s.vm.UnpinTemp(mark)
-	s.vm.PinTemp(v)
+	if err := s.vm.PinTemp(v); err != nil {
+		return err
+	}
 	return s.vm.AddSearcher(s.vm.AsNative(v))
 }
 
@@ -490,20 +492,26 @@ func (s *State) Preload(name string, loader GoFunc) error {
 			return err
 		}
 		// Root the interned name across the loader allocation (emergency GC recount).
-		s.vm.PinTemp(vm.StringValue(ls))
+		if err := s.vm.PinTemp(vm.StringValue(ls)); err != nil {
+			return err
+		}
 		v, err = s.NewFunc(name, loader)
 		if err != nil {
 			return err
 		}
 		// Root the newly created loader across PreloadTable().RawSetStr (emergency GC recount).
-		s.vm.PinTemp(v)
+		if err := s.vm.PinTemp(v); err != nil {
+			return err
+		}
 	} else {
 		var ok bool
 		ls, ok = s.vm.LookupString(name)
 		if !ok {
 			return nil
 		}
-		s.vm.PinTemp(vm.StringValue(ls))
+		if err := s.vm.PinTemp(vm.StringValue(ls)); err != nil {
+			return err
+		}
 	}
 	if pt := s.vm.PreloadTable(); pt != nil {
 		pt.RawSetStr(s.vm, ls, v)
@@ -636,10 +644,11 @@ func (c *Chunk) Proto() *bytecode.Proto {
 // Value is a tagged Lua 5.5 value.
 //
 // GC Anchoring Rule: Go variables holding a Value pointing to a Lua table, closure,
-// userdata, or coroutine are invisible to MoeLua's per-State Lua GC tracer.
+// userdata, string, or coroutine are invisible to MoeLua's per-State Lua GC tracer.
 // If a Go value must stay alive across Lua execution or CollectGarbage() without
-// being stored in Lua globals/tables, anchor it with (*State).Pin(v) and call
-// (*Handle).Release() when done.
+// being stored in Lua globals/tables, anchor it with (*State).Pin(v) (or (*State).PinAll(vals...)
+// when anchoring multiple unpinned values together so pin-table growth under SetMemoryLimit
+// keeps the whole batch reachable) and call (*Handle).Release() when done.
 type Value = vm.Value
 
 // Nil returns the Lua nil value.
@@ -691,14 +700,18 @@ func (s *State) NewUserdataWithMeta(data any, mt *Table) (Value, error) {
 		if mt.state != s {
 			return vm.NilValue(), fmt.Errorf("moelua: metatable belongs to another State")
 		}
-		s.vm.PinTemp(vm.TableValue(mt.raw))
+		if err := s.vm.PinTemp(vm.TableValue(mt.raw)); err != nil {
+			return vm.NilValue(), err
+		}
 	}
 	u, err := s.NewUserdata(data)
 	if err != nil {
 		return vm.NilValue(), err
 	}
 	if mt != nil {
-		s.vm.PinTemp(u)
+		if err := s.vm.PinTemp(u); err != nil {
+			return vm.NilValue(), err
+		}
 		s.vm.SetMetatableOf(u, mt.raw)
 		if err := s.vm.ConsumeMemErr(); err != nil {
 			return vm.NilValue(), err
@@ -725,9 +738,6 @@ func (s *State) SetMetatable(v Value, mt *Table) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
-	mark := s.vm.PinTempMark()
-	defer s.vm.UnpinTemp(mark)
-	s.vm.PinTemp(v)
 	var rawMT *vm.Table
 	if mt != nil {
 		if !mt.ready() {
@@ -737,7 +747,15 @@ func (s *State) SetMetatable(v Value, mt *Table) error {
 			return fmt.Errorf("moelua: metatable belongs to another State")
 		}
 		rawMT = mt.raw
-		s.vm.PinTemp(vm.TableValue(rawMT))
+	}
+	mark := s.vm.PinTempMark()
+	defer s.vm.UnpinTemp(mark)
+	if rawMT != nil {
+		if err := s.vm.PinTemp(v, vm.TableValue(rawMT)); err != nil {
+			return err
+		}
+	} else if err := s.vm.PinTemp(v); err != nil {
+		return err
 	}
 	s.vm.SetMetatableOf(v, rawMT)
 	return s.vm.ConsumeMemErr()
@@ -763,17 +781,23 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 	// Root the interned name across the metatable allocation and insertions (emergency GC recount).
 	mark := s.vm.PinTempMark()
 	defer s.vm.UnpinTemp(mark)
-	s.vm.PinTemp(vm.StringValue(key))
+	if err := s.vm.PinTemp(vm.StringValue(key)); err != nil {
+		return nil, false, err
+	}
 	mt, err := s.vm.NewTable(0, 4)
 	if err != nil {
 		return nil, false, err
 	}
-	s.vm.PinTemp(vm.TableValue(mt))
+	if err := s.vm.PinTemp(vm.TableValue(mt)); err != nil {
+		return nil, false, err
+	}
 	nameKey, err := s.vm.Intern("__name")
 	if err != nil {
 		return nil, false, err
 	}
-	s.vm.PinTemp(vm.StringValue(nameKey))
+	if err := s.vm.PinTemp(vm.StringValue(nameKey)); err != nil {
+		return nil, false, err
+	}
 	mt.RawSetStr(s.vm, nameKey, vm.StringValue(key))
 	if err := s.vm.ConsumeMemErr(); err != nil {
 		return nil, false, err
@@ -896,25 +920,64 @@ func (s *State) TestUserdata[T any](v Value, name string) (T, bool) {
 // While pinned, MoeLua's per-State Lua GC treats the referenced value as a live root.
 type Handle struct {
 	state *State
-	id    int
+	id    vm.PinRef
 	val   Value
 }
 
+func (s *State) pinInit(h *Handle, v Value) error {
+	if s == nil || s.vm == nil {
+		return ErrStateClosed
+	}
+	id, err := s.vm.Ref(v)
+	if err != nil {
+		return err
+	}
+	h.state = s
+	h.id = id
+	h.val = v
+	return nil
+}
+
 // Pin anchors v as a live GC root in s until Release is called.
-func (s *State) Pin(v Value) *Handle {
-	if !s.ready() {
-		return nil
+// Returns ErrStateClosed if s is nil or closed, or a typed ErrorMemory error if growing
+// the State's pin table exceeds its configured memory limit.
+// When anchoring multiple unpinned values together (such as multi-return results from
+// DoString or Call) under SetMemoryLimit, use PinAll so the entire batch stays rooted
+// across any pin-table growth.
+func (s *State) Pin(v Value) (h *Handle, err error) {
+	var hh Handle
+	if err = s.pinInit(&hh, v); err == nil {
+		h = &hh
 	}
-	return &Handle{
-		state: s,
-		id:    s.vm.Ref(v),
-		val:   v,
+	return
+}
+
+// PinAll anchors every value in vals as a live GC root in s atomically before any
+// pin-table growth can trigger emergency GC, returning one Handle per value.
+// On failure, no handles are retained and ErrStateClosed or a typed ErrorMemory error is returned.
+func (s *State) PinAll(vals ...Value) ([]*Handle, error) {
+	if s == nil || s.vm == nil {
+		return nil, ErrStateClosed
 	}
+	if len(vals) == 0 {
+		return nil, nil
+	}
+	ids, err := s.vm.RefAll(vals...)
+	if err != nil {
+		return nil, err
+	}
+	backing := make([]Handle, len(ids))
+	out := make([]*Handle, len(ids))
+	for i, id := range ids {
+		backing[i] = Handle{state: s, id: id, val: vals[i]}
+		out[i] = &backing[i]
+	}
+	return out, nil
 }
 
 // Value returns the anchored Lua Value (or Nil if already released or state closed).
 func (h *Handle) Value() Value {
-	if h == nil || h.id == 0 || !h.state.ready() {
+	if h == nil || h.id == vm.NullPinRef || !h.state.ready() {
 		return vm.NilValue()
 	}
 	return h.val
@@ -923,14 +986,10 @@ func (h *Handle) Value() Value {
 // Release unpins the reference so the Lua value may be collected when otherwise unreachable.
 // Calling Release multiple times is safe and idempotent.
 func (h *Handle) Release() {
-	if h == nil || h.id == 0 {
-		return
-	}
-	if h.state.ready() {
+	if h != nil && h.id != vm.NullPinRef {
 		h.state.vm.Unref(h.id)
+		h.id = vm.NullPinRef
 	}
-	h.id = 0
-	h.val = vm.NilValue()
 }
 
 // CloseSlot identifies an active to-be-closed resource slot registered in a CloseScope.
@@ -1305,12 +1364,12 @@ func (t *Table) Set(key, val Value) error {
 	if !t.ready() {
 		return ErrStateClosed
 	}
-	// Root the table and operands across any array/hash growth (emergency GC recount).
+	// Root the table and operands atomically across any tempRoots spill or array/hash growth.
 	mark := t.state.vm.PinTempMark()
 	defer t.state.vm.UnpinTemp(mark)
-	t.state.vm.PinTemp(vm.TableValue(t.raw))
-	t.state.vm.PinTemp(key)
-	t.state.vm.PinTemp(val)
+	if err := t.state.vm.PinTemp(vm.TableValue(t.raw), key, val); err != nil {
+		return err
+	}
 	if err := t.raw.RawSet(t.state.vm, key, val); err != nil {
 		_ = t.state.vm.ConsumeMemErr()
 		return err
@@ -1361,19 +1420,23 @@ func (t *Table) SetString(key string, val Value) error {
 		if !ok {
 			return nil
 		}
-		t.state.vm.PinTemp(vm.TableValue(t.raw))
-		t.state.vm.PinTemp(vm.StringValue(ls))
+		if err := t.state.vm.PinTemp(vm.TableValue(t.raw), vm.StringValue(ls)); err != nil {
+			return err
+		}
 	} else {
-		// Root val and t (possibly held only by Go) across key allocation so an emergency GC
-		// triggered by Intern recounts them against the memory limit.
-		t.state.vm.PinTemp(val)
-		t.state.vm.PinTemp(vm.TableValue(t.raw))
+		// Root val and t (possibly held only by Go) atomically across key allocation so an
+		// emergency GC triggered by tempRoots spill or Intern recounts both operands.
+		if err := t.state.vm.PinTemp(val, vm.TableValue(t.raw)); err != nil {
+			return err
+		}
 		var err error
 		ls, err = t.state.vm.Intern(key)
 		if err != nil {
 			return err
 		}
-		t.state.vm.PinTemp(vm.StringValue(ls))
+		if err := t.state.vm.PinTemp(vm.StringValue(ls)); err != nil {
+			return err
+		}
 	}
 	t.raw.RawSetStr(t.state.vm, ls, val)
 	return t.state.vm.ConsumeMemErr()
@@ -1429,7 +1492,9 @@ func (t *Table) ForEach(fn func(key, val Value) error) error {
 	v := t.state.vm
 	mark := v.PinTempMark()
 	defer v.UnpinTemp(mark)
-	v.PinTemp(vm.TableValue(t.raw))
+	if err := v.PinTemp(vm.TableValue(t.raw)); err != nil {
+		return err
+	}
 	iterMark := v.PinTempMark()
 	pinnedIter := false
 	k := vm.NilValue()
@@ -1445,12 +1510,10 @@ func (t *Table) ForEach(fn func(key, val Value) error) error {
 			v.UnpinTemp(iterMark)
 			pinnedIter = false
 		}
-		if nk.IsGCObject() {
-			v.PinTemp(nk)
-			pinnedIter = true
-		}
-		if nv.IsGCObject() {
-			v.PinTemp(nv)
+		if nk.IsGCObject() || nv.IsGCObject() {
+			if err := v.PinTemp(nk, nv); err != nil {
+				return err
+			}
 			pinnedIter = true
 		}
 		if err := fn(nk, nv); err != nil {
@@ -1489,7 +1552,9 @@ func (s *State) NewThread(fn Value) (*Thread, error) {
 	}
 	mark := s.vm.PinTempMark()
 	defer s.vm.UnpinTemp(mark)
-	s.vm.PinTemp(fn)
+	if err := s.vm.PinTemp(fn); err != nil {
+		return nil, err
+	}
 	raw, err := s.vm.NewThread(fn)
 	if err != nil {
 		return nil, err

@@ -1654,17 +1654,11 @@ func (t *Table) setAbsentShortStrLimited(s *State, sh *Shape, k *LuaString, val 
 			s.memExceeded = true
 			return arena.NullRef
 		}
-		mark := s.PinTempMark()
-		s.PinTemp(TableValue(t))
-		s.PinTemp(StringValue(k))
-		s.PinTemp(val)
-		s.pinTempRef(sh.self)
+		var metaRef arena.ObjRef
 		if sh.isMetaProxy() {
-			s.pinTempRef(sh.metaRef)
+			metaRef = sh.metaRef
 		}
-		ran := s.mem.TryEmergencyGC()
-		s.UnpinTemp(mark)
-		if !ran {
+		if !s.tryEmergencyGCWithRefs(t.self, gcRefOf(StringValue(k)), gcRefOf(val), sh.self, metaRef) {
 			s.memExceeded = true
 			return arena.NullRef
 		}

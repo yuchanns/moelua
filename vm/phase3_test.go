@@ -2270,7 +2270,10 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		clRef := s.Ref(cl)
+		clRef, err := s.Ref(cl)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Unref(clRef)
 		s.SetMemoryLimit(1 << 20)
 		s.CollectFull()
@@ -3861,7 +3864,10 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		clFailRef := s.Ref(clFail)
+		clFailRef, err := s.Ref(clFail)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Unref(clFailRef)
 		// Pin memory limit tightly below current usage + shape allocation cost.
 		s.CollectFull()
@@ -3909,7 +3915,10 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		clDbgFailRef := s.Ref(clDbgFail)
+		clDbgFailRef, err := s.Ref(clDbgFail)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Unref(clDbgFailRef)
 		s.CollectFull()
 		s.SetMemoryLimit(s.MemoryUsage() + 1)
@@ -5196,7 +5205,7 @@ func TestCodexReviewRound30VMRegressions(t *testing.T) {
 func TestCodexReviewRound32VMRegressions(t *testing.T) {
 	t.Run("close_clears_pinned_refs", func(t *testing.T) {
 		s := NewState()
-		var id int
+		var id PinRef
 		var wp weak.Pointer[byte]
 		func() {
 			buf := make([]byte, 1<<20)
@@ -5205,12 +5214,15 @@ func TestCodexReviewRound32VMRegressions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			id = s.Ref(ud)
+			id, err = s.Ref(ud)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}()
 		s.Close()
 		s.Unref(id) // safe no-op after Close
-		if len(s.pinnedRefs) != 0 {
-			t.Fatalf("expected pinnedRefs cleared on Close, got %d entries", len(s.pinnedRefs))
+		if s.pins.live != 0 || s.pins.ref != arena.NullRef {
+			t.Fatalf("expected pins cleared on Close, got live=%d ref=%v", s.pins.live, s.pins.ref)
 		}
 		for range 10 {
 			runtime.GC()
