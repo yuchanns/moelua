@@ -661,7 +661,7 @@ func engines() []engine {
 func TestOutputs(t *testing.T) {
 	if _, err := os.Stat(*oLua); err != nil {
 		if _, lookErr := exec.LookPath(*oLua); lookErr != nil {
-			t.Skipf("reference C Lua binary %q not found (run 'make build/lua55_o2' at repo root): %v", *oLua, err)
+			t.Fatalf("reference C Lua binary %q not found (run 'make build/lua55_o2' at repo root): %v", *oLua, err)
 		}
 	}
 	for _, p := range programs() {
