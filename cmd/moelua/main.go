@@ -319,7 +319,9 @@ func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool
 
 func (c *cliState) pushArgs(fn vm.Value) ([]vm.Value, error) {
 	// Match lua.c:251-261 (pushargs): unprotected inside pmain (caught by lua_pcall in main).
-	c.s.PinTemp(fn)
+	if err := c.s.PinTemp(fn); err != nil {
+		return nil, err
+	}
 	u := c.s.Unprotected()
 	argVal, gerr := u.GetGlobalMM("arg")
 	if gerr != nil {
@@ -328,21 +330,26 @@ func (c *cliState) pushArgs(fn vm.Value) ([]vm.Value, error) {
 	if !argVal.IsTable() {
 		return nil, fmt.Errorf("'arg' is not a table")
 	}
-	c.s.PinTemp(argVal)
-	n, lerr := u.TableLen(argVal)
+	if err := c.s.PinTemp(argVal); err != nil {
+		return nil, err
+	}
+	rawLen, lerr := u.TableLen(argVal)
 	if lerr != nil {
 		return nil, lerr
 	}
-	if n > 1_000_000 {
-		return nil, fmt.Errorf("too many arguments to script")
+	// Match lua.c:255-256: C int truncation of luaL_len and luaL_checkstack(L, n + 3, ...),
+	// accounting for fn and arg held in Go variables instead of on the Lua stack (+2 slots).
+	n := int32(rawLen)
+	if err := c.s.CheckStack(int64(n)+5, "too many arguments to script"); err != nil {
+		return nil, err
 	}
 	if n <= 0 {
 		return nil, nil
 	}
 	argTbl := c.s.AsTable(argVal)
 	args := make([]vm.Value, n)
-	for i := int64(1); i <= n; i++ {
-		args[i-1] = argTbl.RawGetInt(c.s, i)
+	for i := int32(1); i <= n; i++ {
+		args[i-1] = argTbl.RawGetInt(c.s, int64(i))
 	}
 	return args, nil
 }
@@ -375,11 +382,15 @@ func (c *cliState) doLibrary(progName, spec string) (bool, error) {
 	if len(res) > 0 {
 		val = res[0]
 	}
+	mark := c.s.PinTempMark()
+	if err := c.s.PinTemp(val); err != nil {
+		return false, err
+	}
 	if serr := u.SetGlobalMM(globName, val); serr != nil {
-		// setGlobalMM unpins val on return; keep it rooted until CallProtected(pmainFn) finishes __close.
-		c.s.PinTemp(val)
+		// Keep val rooted until CallProtected(pmainFn) finishes __close.
 		return false, serr
 	}
+	c.s.UnpinTemp(mark)
 	return true, nil
 }
 
@@ -462,7 +473,9 @@ func getPrompt(s *vm.State, firstLine bool) (string, error) {
 	// Match lua.c:559 / lauxlib.c:913-918: keep v rooted across __tostring and on error unwind
 	// until CallProtected(pmainFn) finishes __close; release immediately on success.
 	mark := s.PinTempMark()
-	s.PinTemp(v)
+	if err := s.PinTemp(v); err != nil {
+		return "", err
+	}
 	p, serr := u.ToStringValue(v)
 	if serr != nil {
 		return "", serr
@@ -568,8 +581,8 @@ repl:
 		}
 		if len(res) > 0 {
 			mark := s.PinTempMark()
-			for _, v := range res {
-				s.PinTemp(v)
+			if err := s.PinTemp(res...); err != nil {
+				return err
 			}
 			// Match lua.c:685: lua_getglobal(L, "print") runs unprotected outside lua_pcall.
 			// On lookup error, keep res rooted until CallProtected(pmainFn) finishes __close.
