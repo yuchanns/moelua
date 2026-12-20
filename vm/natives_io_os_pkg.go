@@ -451,7 +451,7 @@ func (s *State) endCompileScope(cs compileScope, err error, materialize bool) er
 	if th != nil {
 		if err != nil && !errors.Is(err, errCoroCloseSelf) {
 			s.unwindFramesTo(th, cs.savedNFrame)
-			if th.hasTBCAtOrAbove(s.arena, cs.closeLevel) {
+			if th.hasTBCAtOrAbove(cs.closeLevel) {
 				// Match ldo.c:1094 inside luaD_protectedparser (ldo.c:1183):
 				// close <close> variables and upvalues opened by a failing reader AFTER restoring L->nCcalls.
 				var (
@@ -478,10 +478,18 @@ func (s *State) endCompileScope(cs compileScope, err error, materialize bool) er
 					if isLRE {
 						err = loadReaderLuaErr{val: closeRes.errVal, msg: s.FormatValue(closeRes.errVal)}
 					} else {
+						var cause error
+						var isCallDepth bool
+						if closeRes.raised && closeRes.status == closeErrRun {
+							cause = closeRes.cause
+							isCallDepth = closeRes.isCallDepth
+						}
 						err = &LuaError{
-							Val:       closeRes.errVal,
-							xpHandled: true,
-							kind:      errorKindFromCloseStatus(closeRes.status),
+							Val:         closeRes.errVal,
+							cause:       cause,
+							xpHandled:   !closeRes.raised,
+							kind:        errorKindFromCloseStatus(closeRes.status),
+							isCallDepth: isCallDepth,
 						}
 					}
 				}

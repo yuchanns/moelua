@@ -198,7 +198,7 @@ func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
 	base := s.MemoryUsage()
 	live, meta, ok := s.arena.AllocBatchCost(
 		int(unsafe.Sizeof(Thread{})),
-		128*int(unsafe.Sizeof(Value{})),
+		stackBytesForSlots(defaultStackSlots),
 		defaultFrameCap*int(unsafe.Sizeof(callFrame{})),
 	)
 	if !ok {
@@ -307,19 +307,19 @@ func TestDeadCoroutineReleasesAuxiliaryArenaBuffers(t *testing.T) {
 	if deadCo.openUpval != arena.NullRef {
 		t.Fatalf("completed coroutine retained openUpval=%v", deadCo.openUpval)
 	}
-	if deadCo.tbcRef != arena.NullRef || deadCo.tbcCap != 0 {
-		t.Fatalf("completed coroutine retained tbcRef=%v cap=%d", deadCo.tbcRef, deadCo.tbcCap)
-	}
-	if deadCo.syncCloseRef != arena.NullRef || deadCo.syncCloseCap != 0 {
-		t.Fatalf("completed coroutine retained syncCloseRef=%v cap=%d", deadCo.syncCloseRef, deadCo.syncCloseCap)
+	if deadCo.tbclist != tbcEmpty {
+		t.Fatalf("completed coroutine retained tbclist=%d", deadCo.tbclist)
 	}
 
 	errCo := s.asThread(res[1])
 	if errCo.yieldValsRef != arena.NullRef || errCo.yieldValsCap != 0 {
 		t.Fatalf("errored coroutine retained yieldValsRef=%v cap=%d", errCo.yieldValsRef, errCo.yieldValsCap)
 	}
+	if errCo.tbclist == tbcEmpty {
+		t.Fatalf("errored coroutine should keep pending tbclist before coroutine.close")
+	}
 
-	// Closing the errored coroutine must also release its remaining TBC/syncClose buffers and close upvalues.
+	// Closing the errored coroutine must also clear its TBC chain and close upvalues.
 	closeCl, err := s.LoadChunk([]byte(`
 		local ok, err = coroutine.close(ERR_CO)
 		assert(not ok and string.find(tostring(err), "boom", 1, true))
@@ -331,8 +331,64 @@ func TestDeadCoroutineReleasesAuxiliaryArenaBuffers(t *testing.T) {
 	if _, err := s.Call(closeCl); err != nil {
 		t.Fatalf("close_err_co failed: %v", err)
 	}
-	if errCo.tbcRef != arena.NullRef || errCo.openUpval != arena.NullRef || errCo.syncCloseRef != arena.NullRef {
-		t.Fatalf("closed errored coroutine retained aux buffers/upvals: tbc=%v openUpval=%v syncClose=%v",
-			errCo.tbcRef, errCo.openUpval, errCo.syncCloseRef)
+	if errCo.tbclist != tbcEmpty || errCo.openUpval != arena.NullRef {
+		t.Fatalf("closed errored coroutine retained tbclist=%d openUpval=%v", errCo.tbclist, errCo.openUpval)
+	}
+}
+
+// TestInStackTBCDeltaChainDummyNodesAndShrink verifies PUC-Rio lfunc.c dummy-node links
+// across gaps exceeding 65535 stack slots and confirms active-thread stack shrinking
+// preserves live TBC deltas while reclaiming oversized stack memory.
+func TestInStackTBCDeltaChainDummyNodesAndShrink(t *testing.T) {
+	s := NewState()
+	defer s.Close()
+
+	th := s.mainThread()
+	const (
+		idx0 = 0
+		idx1 = 1
+		idx2 = tbcMaxDelta + 500    // requires 1 dummy node
+		idx3 = 2*tbcMaxDelta + 1000 // requires another dummy node
+	)
+	if err := th.ensureStack(s, idx3+4); err != nil {
+		t.Fatalf("ensureStack: %v", err)
+	}
+	st := th.stackSlice(s.arena)
+	for _, idx := range []int{idx0, idx1, idx2, idx3} {
+		st[idx] = IntValue(int64(idx))
+		th.linkTBC(s.arena, idx)
+	}
+	th.top = idx3 + 1
+
+	// Pop top two across dummy nodes, leaving idx1 and idx0 active.
+	if got := th.popTBC(s.arena); got != idx3 {
+		t.Fatalf("pop 1 = %d, want %d", got, idx3)
+	}
+	if got := th.popTBC(s.arena); got != idx2 {
+		t.Fatalf("pop 2 = %d, want %d", got, idx2)
+	}
+	if int(th.tbclist) != idx1 {
+		t.Fatalf("tbclist after popping dummy-chained slots = %d, want %d", th.tbclist, idx1)
+	}
+
+	// Shrink oversized active stack while idx0 and idx1 are still active at exact full limit.
+	th.top = idx1 + 1
+	beforeLen := th.stackLen
+	beforeBytes := s.arena.SlotSize(th.stackRef)
+	s.SetMemoryLimit(s.MemoryUsage())
+	th.shrinkStack(s)
+	s.SetMemoryLimit(0)
+	if th.stackLen >= beforeLen || s.arena.SlotSize(th.stackRef) >= beforeBytes {
+		t.Fatalf("expected active stack shrink with live TBC: len %d->%d bytes %d->%d",
+			beforeLen, th.stackLen, beforeBytes, s.arena.SlotSize(th.stackRef))
+	}
+	if got := th.popTBC(s.arena); got != idx1 {
+		t.Fatalf("post-shrink pop 1 = %d, want %d", got, idx1)
+	}
+	if got := th.popTBC(s.arena); got != idx0 {
+		t.Fatalf("post-shrink pop 2 = %d, want %d", got, idx0)
+	}
+	if th.tbclist != tbcEmpty {
+		t.Fatalf("tbclist = %d after draining all slots, want %d", th.tbclist, tbcEmpty)
 	}
 }

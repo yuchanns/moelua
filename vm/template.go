@@ -156,9 +156,9 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			b.Close()
 			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s); release pins before finalizing template", len(b.pinnedRefs)+len(b.tempRoots))
 		}
-		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle) {
+		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle || th.tbclist != tbcEmpty || th.topScopeID != 0) {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left active call frames or debug hooks")
+			return nil, fmt.Errorf("moelua: template setup left active call frames, close scopes, or debug hooks")
 		}
 		// Clear the setup memory limit and normalize GC to incremental mode before collecting
 		// temporary setup garbage so CollectorSnapshot starts cleanly in GCSPause.
@@ -180,9 +180,9 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			b.Close()
 			return nil, fmt.Errorf("moelua: template setup left %d pinned Handle(s) after GC", len(b.pinnedRefs)+len(b.tempRoots))
 		}
-		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle) {
+		if th := b.cur(); th != nil && (th.nframe != 0 || th.hookMask != 0 || th.hostHookRef != arena.NullGoHandle || th.tbclist != tbcEmpty || th.topScopeID != 0) {
 			b.Close()
-			return nil, fmt.Errorf("moelua: template setup left active call frames or debug hooks after GC")
+			return nil, fmt.Errorf("moelua: template setup left active call frames, close scopes, or debug hooks after GC")
 		}
 	}
 
@@ -587,7 +587,6 @@ func collectReachableFrozenLongs(b *State, snap arena.CollectorSnapshot) []arena
 				visit(th.errObj)
 				visit(th.hook)
 				visitSlice(th.yieldValsSlice(a))
-				visitSlice(th.syncCloseSlice(a))
 				stack := th.stackSlice(a)
 				if lim > len(stack) {
 					lim = len(stack)
@@ -599,6 +598,14 @@ func collectReachableFrozenLongs(b *State, snap arena.CollectorSnapshot) []arena
 						visit(stack[idx])
 					}
 					uvRef = uv.openNext()
+				}
+				if maxTBC := int(th.tbclist); maxTBC >= lim {
+					deltas := th.tbcDeltas(a)
+					for idx := maxTBC; idx >= lim; idx = prevTBC(deltas, idx) {
+						if idx < len(stack) {
+							visit(stack[idx])
+						}
+					}
 				}
 			case gcKindProto:
 				ap := arena.AsSmall[ArenaProto](a, ref)

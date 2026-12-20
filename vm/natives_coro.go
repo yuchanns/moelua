@@ -36,7 +36,7 @@ func (s *State) NewThread(fn Value) (*Thread, error) {
 	if !fn.IsFunction() {
 		return nil, fmt.Errorf("bad argument #1 to 'NewThread' (function expected)")
 	}
-	co, err := s.newThreadWithRoot(128, defaultFrameCap, fn)
+	co, err := s.newThreadWithRoot(defaultStackSlots, defaultFrameCap, fn)
 	if err != nil {
 		return nil, err
 	}
@@ -117,10 +117,7 @@ func (s *State) CloseThread(co *Thread) error {
 			return errCoroCloseSelf
 		}
 		if closeRes.hasErr() {
-			return s.materializeLuaError(&LuaError{
-				Val:  closeRes.errVal,
-				kind: errorKindFromCloseStatus(closeRes.status),
-			})
+			return s.closeErrToLuaError(closeRes)
 		}
 		return nil
 	default:
@@ -136,7 +133,7 @@ func nativeCoroCreate(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, fmt.Errorf("bad argument #1 to 'create' (function expected, got %s)", got)
 	}
-	co, err := s.newThreadWithRoot(128, defaultFrameCap, args[0])
+	co, err := s.newThreadWithRoot(defaultStackSlots, defaultFrameCap, args[0])
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +302,10 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, callerKeep int) (bool
 				co.clearDeadRefs(s)
 				return true, out, nil
 			}
-			res, err := s.callNativeFrame(co, fn, 0, len(args), -1, 0)
+			res, pushed, err := s.callNativeFrame(co, fn, 0, len(args), -1, 0, 0)
+			if pushed {
+				goto runCoro
+			}
 			if errors.Is(err, errYieldSentinel) {
 				co.status = ThreadSuspended
 				return true, s.takeYieldVals(co), nil
@@ -492,6 +492,7 @@ func (s *State) closeThreadSync(co *Thread) closeSyncResult {
 	co.hookYielded = false
 	s.discardAllThreadCallDepth(co)
 	co.nframe = 0
+	co.clearCloseScope()
 	co.errFuncSlot = 0
 	co.nny++
 	closeRes := co.closeAllSync(s, 0, initStatus, errVal)
@@ -511,6 +512,7 @@ func (s *State) failResume(co *Thread, err error) (bool, []Value, error) {
 	ev := s.normalizeErrVal(rawVal)
 	errStatus := conv.status
 	s.discardAllThreadCallDepth(co)
+	co.clearCloseScope()
 	s.lastResumeErrStatus = errStatus
 	co.status = ThreadDead
 	co.errStatus = errStatus
@@ -566,6 +568,7 @@ func (s *State) finishCoroCloseSelf(co *Thread) (bool, []Value, error) {
 	// the live nCcalls from the coroutine.close() call site into __close.
 	s.discardAllThreadCallDepth(co)
 	co.nframe = 0
+	co.clearCloseScope()
 	co.errFuncSlot = 0
 	if liveNCcalls > 0 {
 		s.nCcalls = liveNCcalls
@@ -720,7 +723,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 	if s.memLimit > 0 {
 		sizes := [5]int{
 			int(unsafe.Sizeof(Thread{})),
-			128 * int(unsafe.Sizeof(Value{})),
+			stackBytesForSlots(defaultStackSlots),
 			defaultFrameCap * int(unsafe.Sizeof(callFrame{})),
 			int(unsafe.Sizeof(ArenaNative{})),
 			int(unsafe.Sizeof(Value{})),
@@ -732,7 +735,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 		}
 		defer tx.Release(&s.mem)
 	}
-	co, err := s.newThreadInTx(&tx, 128, defaultFrameCap)
+	co, err := s.newThreadInTx(&tx, defaultStackSlots, defaultFrameCap)
 	if err != nil {
 		return nil, err
 	}

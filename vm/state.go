@@ -338,6 +338,8 @@ type State struct {
 	extraMemBytes       int64
 
 	tempRootsBuf     [8]arena.ObjRef
+	nextCloseScopeID uint64
+	nextCloseSlotSeq uint64
 	typeMetaRefs     [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
 	shapes           shapeRegistry
 	stringMetaRef    arena.ObjRef
@@ -2031,48 +2033,27 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 	if err == nil || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
 		return err
 	}
-	var xpHandled, isCallDepth bool
-	origLE, isDirectLE := err.(*LuaError)
-	if isDirectLE {
-		xpHandled = origLE.xpHandled
-		isCallDepth = origLE.isCallDepth
-	}
 	// Materialize and root the error value BEFORE unwinding frames so VM errors retain
 	// their failing file:line prefix (ldebug.c:luaG_addinfo).
-	conv := s.convertRuntimeError(th, err, true)
-	ev, modified := conv.val, conv.modified
-	status := conv.status
+	p := s.prepareCloseError(th, err)
 	mark := s.PinTempMark()
-	s.PinTemp(ev)
+	s.PinTemp(p.ev)
 	defer s.UnpinTemp(mark)
 
 	// Unwind frames back to entryDepth before closing (ldo.c:1092).
 	s.unwindFramesTo(th, entryDepth)
 	// Restore s.nCcalls before closing <close> vars (ldo.c:168 -> 1094).
 	s.nCcalls = savedNCcalls
-	replaced := status == closeErrMem && !isMemError(err)
-	if replaced {
-		xpHandled = false
-		isCallDepth = false
-	}
-	if th.hasTBCAtOrAbove(s.arena, closeLevel) {
-		closeRes := th.closeAllSync(s, closeLevel, status, ev)
-		if closeRes.raised || closeRes.errVal != ev || closeRes.status != status {
-			replaced = true
-		}
-		if closeRes.raised {
-			xpHandled = false
-			isCallDepth = false
-		}
+	if th.hasTBCAtOrAbove(closeLevel) {
+		closeRes := th.closeAllSync(s, closeLevel, p.status, p.ev)
+		p.applyCloseResult(closeRes)
 		if s.closeSelfPending {
 			th.closeUpvals(s, closeLevel)
 			s.unwindFramesTo(th, entryDepth)
 			th.clearCallTop(s, closeLevel, entryDepth)
 			return errCoroCloseSelf
 		}
-		ev = closeRes.errVal
-		status = closeRes.status
-		s.PinTemp(ev)
+		s.PinTemp(p.ev)
 	} else if th.openUpval != arena.NullRef {
 		th.closeUpvals(s, closeLevel)
 	}
@@ -2083,25 +2064,7 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 	}
 	// Preserve unreplaced Go host errors (so wrapped Go error chains survive Call/Call1
 	// and nested calls intact) and always cache human-readable text on LuaError returning to Go.
-	if !replaced && !isDirectLE && !modified {
-		return err
-	}
-	var cause error
-	if !replaced && !xpHandled {
-		if !isDirectLE {
-			cause = err
-		} else {
-			cause = origLE.cause
-		}
-	}
-	le := &LuaError{
-		Val:         ev,
-		cause:       cause,
-		kind:        errorKindFromCloseStatus(status),
-		isCallDepth: isCallDepth && !replaced && !xpHandled,
-	}
-	_ = s.materializeLuaError(le)
-	return le
+	return s.finalizeCloseError(&p, err, false)
 }
 
 // Call invokes a Lua closure or native function on the current Thread and returns its results.
@@ -2583,7 +2546,7 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 				}
 			}
 		} else {
-			res, err = s.callNativeFrame(th, fn, base, nargs, -1, extraDepth)
+			res, _, err = s.callNativeFrame(th, fn, base, nargs, -1, extraDepth, -1)
 		}
 		if err != nil {
 			err = s.handleNativeCallError(th, err)
@@ -2877,7 +2840,7 @@ func (s *State) call1FastNative(th *Thread, fn Value, args []Value, base, savedT
 	}
 	cleanupEnd := base + 1 + nargs
 
-	rv, err := s.callNativeFrameFast(th, fn, base, nargs, 1, 0)
+	rv, _, err := s.callNativeFrameFast(th, fn, base, nargs, 1, 0, -1)
 	if err == nil && s.closeSelfPending {
 		err = errCoroCloseSelf
 	}
