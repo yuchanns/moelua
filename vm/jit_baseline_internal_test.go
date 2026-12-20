@@ -36,11 +36,12 @@ func TestJITCompilesAllBenchScripts(t *testing.T) {
 		}
 		var walk func(p *bytecode.Proto)
 		walk = func(p *bytecode.Proto) {
-			_, bp, err := s.bindProtoWithCache(p, nil, nil)
+			cl, err := s.Load(p)
 			if err != nil {
-				t.Errorf("%s proto bindProto failed: %v", entry.Name(), err)
+				t.Errorf("%s proto Load failed: %v", entry.Name(), err)
 				return
 			}
+			bp := s.boundProtoOf(cl)
 			jf, err := compileBaselineNative(bp, nil)
 			if err != nil {
 				t.Errorf("%s proto (lines %d-%d, %d insns) failed JIT compile: %v",

@@ -1,7 +1,9 @@
 package vm
 
 import (
+	"bufio"
 	"errors"
+	"io"
 
 	"github.com/yuchanns/moelua/internal/arena"
 )
@@ -79,18 +81,273 @@ func (s *State) subExtraMem(delta int64) {
 	}
 }
 
-func (s *State) addTempMem(delta int64) error {
-	if delta <= 0 {
+func (s *State) subTempMem(delta int64) {
+	s.mem.SubTemporary(delta)
+}
+
+// tempMemTracker accounts transient Go scratch buffers (compile/undump/dump/load/file-read)
+// against State.mem.Temporary and releases them deterministically via defer.
+type tempMemTracker struct {
+	held int64
+}
+
+func (t *tempMemTracker) set(s *State, total int64) error {
+	return t.setWithRoots(s, total, nil)
+}
+
+func (t *tempMemTracker) setWithRoots(s *State, total int64, roots []Value) error {
+	if total < 0 {
+		return s.memError()
+	}
+	delta := total - t.held
+	if delta == 0 {
 		return nil
 	}
-	if !s.mem.AddTemporary(delta) {
+	if delta > 0 {
+		if err := s.checkMemWithRoots(delta, roots); err != nil {
+			return err
+		}
+		s.mem.AddTemporaryUnchecked(delta)
+	} else {
+		s.subTempMem(-delta)
+	}
+	t.held = total
+	return nil
+}
+
+func (t *tempMemTracker) setNoGC(s *State, total int64) bool {
+	if total < 0 {
+		return false
+	}
+	delta := total - t.held
+	if delta == 0 {
+		return true
+	}
+	if delta > 0 {
+		if s.memLimit > 0 && !s.mem.CanFit(delta) {
+			return false
+		}
+		s.mem.AddTemporaryUnchecked(delta)
+	} else {
+		s.subTempMem(-delta)
+	}
+	t.held = total
+	return true
+}
+
+func (t *tempMemTracker) add(s *State, delta int64) error {
+	return t.addWithRoots(s, delta, nil)
+}
+
+func (t *tempMemTracker) addWithRoots(s *State, delta int64, roots []Value) error {
+	if delta < 0 {
 		return s.memError()
+	}
+	if delta == 0 {
+		return nil
+	}
+	if err := s.checkMemWithRoots(delta, roots); err != nil {
+		return err
+	}
+	s.mem.AddTemporaryUnchecked(delta)
+	t.held += delta
+	return nil
+}
+
+func (t *tempMemTracker) addUnchecked(s *State, delta int64) {
+	if delta <= 0 {
+		return
+	}
+	s.mem.AddTemporaryUnchecked(delta)
+	t.held += delta
+}
+
+func (t *tempMemTracker) sub(s *State, delta int64) {
+	if delta <= 0 || t.held == 0 {
+		return
+	}
+	if delta > t.held {
+		delta = t.held
+	}
+	s.subTempMem(delta)
+	t.held -= delta
+}
+
+func (t *tempMemTracker) release(s *State) {
+	if t.held > 0 {
+		s.subTempMem(t.held)
+		t.held = 0
+	}
+}
+
+// tempByteBuf manages a byte staging buffer whose exact backing capacity is budgeted in
+// State.mem.Temporary before each growth (shared by I/O reads, stream loading, and dump).
+type tempByteBuf struct {
+	buf       []byte
+	temp      *tempMemTracker
+	roots     []Value
+	baseBytes int64
+	maxLen    int
+}
+
+func (b *tempByteBuf) syncTemp(s *State) error {
+	return b.temp.setWithRoots(s, b.baseBytes+int64(cap(b.buf)), b.roots)
+}
+
+func (b *tempByteBuf) grow(s *State, extra, minCap int) error {
+	if extra <= 0 {
+		return nil
+	}
+	if b.maxLen > 0 && int64(extra) > int64(b.maxLen)-int64(len(b.buf)) {
+		return s.memError()
+	}
+	need := len(b.buf) + extra
+	if need <= cap(b.buf) {
+		return nil
+	}
+	newCap := max(cap(b.buf)*2, need, minCap)
+	if b.maxLen > 0 && newCap > b.maxLen {
+		newCap = b.maxLen
+	}
+	if err := b.temp.setWithRoots(s, b.baseBytes+int64(newCap), b.roots); err != nil {
+		return err
+	}
+	next := make([]byte, len(b.buf), newCap)
+	copy(next, b.buf)
+	b.buf = next
+	return nil
+}
+
+func (b *tempByteBuf) appendBytes(s *State, p []byte, minCap int) error {
+	if len(p) == 0 {
+		return nil
+	}
+	if err := b.grow(s, len(p), minCap); err != nil {
+		return err
+	}
+	b.buf = append(b.buf, p...)
+	return nil
+}
+
+func (b *tempByteBuf) appendString(s *State, str string, minCap int) error {
+	if len(str) == 0 {
+		return nil
+	}
+	if err := b.grow(s, len(str), minCap); err != nil {
+		return err
+	}
+	b.buf = append(b.buf, str...)
+	return nil
+}
+
+type bytePeeker interface {
+	Peek(int) ([]byte, error)
+}
+
+var _ bytePeeker = (*bufio.Reader)(nil)
+
+// readFrom streams directly into b.buf[len:cap] until EOF or limit bytes (limit < 0 reads all),
+// bounding each growth step so large fixed reads against short/truncated streams never over-allocate.
+func (b *tempByteBuf) readFrom(s *State, r io.Reader, limit int64, initCap int) error {
+	const maxStep = 32768
+	rem := limit
+	for limit < 0 || rem > 0 {
+		if b.maxLen > 0 && len(b.buf) >= b.maxLen {
+			var probe [1]byte
+			n, err := r.Read(probe[:])
+			if n > 0 {
+				return s.memError()
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		avail := cap(b.buf) - len(b.buf)
+		if avail == 0 {
+			if bp, ok := r.(bytePeeker); ok {
+				if peek, perr := bp.Peek(1); len(peek) == 0 && perr != nil {
+					if errors.Is(perr, io.EOF) {
+						return nil
+					}
+					return perr
+				}
+			}
+			step := maxStep
+			if limit < 0 && cap(b.buf) > 0 {
+				// Double buffer capacity up to maxStep (4K -> 8K -> 16K -> 32K -> 64K...)
+				// instead of jumping +32 KiB immediately on small boundary reads.
+				step = min(cap(b.buf), maxStep)
+			}
+			if limit >= 0 && rem < int64(step) {
+				step = int(rem)
+			}
+			if cap(b.buf) == 0 && initCap > 0 && initCap < step {
+				step = initCap
+			}
+			if b.maxLen > 0 && step > b.maxLen-len(b.buf) {
+				step = b.maxLen - len(b.buf)
+			}
+			if err := b.grow(s, step, initCap); err != nil {
+				return err
+			}
+			avail = cap(b.buf) - len(b.buf)
+		}
+		want := min(avail, maxStep)
+		if limit >= 0 && int64(want) > rem {
+			want = int(rem)
+		}
+		cur := len(b.buf)
+		n, err := r.Read(b.buf[cur : cur+want])
+		if n > 0 {
+			b.buf = b.buf[:cur+n]
+			if limit >= 0 {
+				rem -= int64(n)
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (s *State) subTempMem(delta int64) {
-	s.mem.SubTemporary(delta)
+func (s *State) commitMetadataInTx(tx *arena.ReserveTx, delta int64) error {
+	if delta <= 0 {
+		s.mem.AdjustMetadata(delta)
+		return nil
+	}
+	if tx != nil && tx.Active() {
+		if !s.mem.CommitTxMetadata(tx, delta) {
+			return s.memError()
+		}
+		return nil
+	}
+	if err := s.checkMem(delta); err != nil {
+		return err
+	}
+	s.mem.AdjustMetadata(delta)
+	return nil
+}
+
+func (s *State) commitMetadataWithRoots(delta int64, r1, r2 Value, extra []Value) error {
+	if delta <= 0 {
+		s.mem.AdjustMetadata(delta)
+		return nil
+	}
+	if s.memLimit > 0 && !s.mem.CanFit(delta) {
+		if !s.tryEmergencyGCWithRoots(r1, r2, NilValue(), extra) || !s.mem.CanFit(delta) {
+			return s.memError()
+		}
+	}
+	s.mem.AdjustMetadata(delta)
+	return nil
 }
 
 // checkMem verifies that allocating delta bytes stays within s.memLimit, running at

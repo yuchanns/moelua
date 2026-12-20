@@ -42,6 +42,11 @@ type Region struct {
 	cleanup runtime.Cleanup
 }
 
+// RoundUpPage rounds n up to the OS executable mapping page size.
+func RoundUpPage(n int) int {
+	return roundUpPage(n)
+}
+
 func roundUpPage(n int) int {
 	ps := os.Getpagesize()
 	if ps <= 0 {

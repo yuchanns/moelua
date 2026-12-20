@@ -10,6 +10,7 @@ import (
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/internal/arena"
 	"github.com/yuchanns/moelua/internal/jit/call"
+	"github.com/yuchanns/moelua/internal/jit/execmem"
 )
 
 // protoHasLoop reports whether p contains any numeric/generic loop or backward branch.
@@ -31,15 +32,17 @@ func protoHasLoop(p *bytecode.Proto) bool {
 
 // getOrCompileJIT returns the compiled jitFunc for bp if already compiled or once
 // its hotness threshold is reached. Returns nil while the function remains cold or
-// if compilation fails/is skipped.
-func (j *jitState) getOrCompileJIT(bp *boundProto) *jitFunc {
+// if compilation fails/is skipped (including memory-limit pressure).
+func (j *jitState) getOrCompileJIT(s *State, bp *boundProto) *jitFunc {
 	idx := bp.protoIdx
-	j.ensureIdx(idx)
+	if !j.ensureIdx(s, idx) {
+		return nil
+	}
 	if f := j.funcs[idx]; f != nil {
 		if f.proto == bp.proto {
 			return f
 		}
-		j.invalidateProto(idx)
+		j.invalidateProto(s, idx)
 	}
 	if j.entries[idx] == jitEntrySkip {
 		return nil
@@ -49,15 +52,24 @@ func (j *jitState) getOrCompileJIT(bp *boundProto) *jitFunc {
 	if h < jitCompileThreshold && !protoHasLoop(bp.proto) {
 		return nil
 	}
+	if s != nil && s.memLimit > 0 && !s.mem.CanFit(jitFuncStructBytes) {
+		return nil
+	}
 	f, err := getOrCompileSharedTier1(bp, !j.disableSIMD)
 	if err != nil || f == nil || len(f.pcEntries) == 0 {
 		j.entries[idx] = jitEntrySkip
 		return nil
 	}
 	f.tier = 1
+	owned := f.ownedBytes()
+	if s != nil && s.memLimit > 0 && !s.mem.CanFit(owned) {
+		f.free()
+		return nil
+	}
 	j.funcs[idx] = f
 	j.entries[idx] = f.pcEntries[0]
 	j.pcTables[idx] = uintptr(unsafe.Pointer(&f.pcEntries[0]))
+	j.adjustMeta(s, owned)
 	return f
 }
 
@@ -71,13 +83,20 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 	if old == nil || old.tier >= 2 || !old.hasFeedbackQ {
 		return old
 	}
-	fb := collectJITFeedback(s, cl, bp, regs, !j.disableSIMD)
-	f2, err := compileBaselineNative(bp, fb)
-	if err != nil || f2 == nil || len(f2.pcEntries) == 0 {
-		old.tier = 2 // avoid retrying
-		return old
+	pcTableBytes := int64(len(bp.proto.Code)) * int64(unsafe.Sizeof(uintptr(0)))
+	baseOwn := jitFuncStructBytes + jitCodeStructBytes + pcTableBytes
+	oldOwn := old.ownedBytes()
+	if s.memLimit > 0 {
+		// Pre-check minimum Tier-2 cost (exclusive 1-page executable region + jitCode + pcEntries)
+		// before collecting feedback or compiling native machine code.
+		minDelta := baseOwn + int64(execmem.RoundUpPage(1)) - oldOwn
+		if minDelta > 0 && !s.mem.CanFit(minDelta) {
+			old.hasFeedbackQ = false
+			return old
+		}
 	}
-	f2.tier = 2
+	fb := collectJITFeedback(s, cl, bp, regs, !j.disableSIMD)
+	var depShapes []arena.ObjRef
 	if len(fb.FieldICs) > 0 {
 		deps := make([]arena.ObjRef, 0, len(fb.FieldICs))
 		for _, ff := range fb.FieldICs {
@@ -86,8 +105,9 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 				deps = append(deps, shRef)
 			}
 		}
-		f2.depShapes = deps
+		depShapes = slices.Clip(deps)
 	}
+	var depCallees []uint32
 	if len(fb.InlineCalls) > 0 {
 		deps := make([]uint32, 0, len(fb.InlineCalls))
 		for _, it := range fb.InlineCalls {
@@ -95,7 +115,35 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 				deps = append(deps, it.ProtoIdx)
 			}
 		}
-		f2.depCallees = deps
+		depCallees = slices.Clip(deps)
+	}
+	depBytes := int64(cap(depShapes))*int64(unsafe.Sizeof(arena.ObjRef(0))) +
+		int64(cap(depCallees))*int64(unsafe.Sizeof(uint32(0)))
+	var canPublish func(regionBytes int64) bool
+	if s.memLimit > 0 {
+		minDelta := baseOwn + int64(execmem.RoundUpPage(1)) + depBytes - oldOwn
+		if minDelta > 0 && !s.mem.CanFit(minDelta) {
+			old.hasFeedbackQ = false
+			return old
+		}
+		canPublish = func(regionBytes int64) bool {
+			delta := baseOwn + regionBytes + depBytes - oldOwn
+			return delta <= 0 || s.mem.CanFit(delta)
+		}
+	}
+	f2, err := compileBaselineNativeWithBudget(bp, fb, canPublish)
+	if err != nil || f2 == nil || len(f2.pcEntries) == 0 {
+		old.hasFeedbackQ = false // avoid retrying while preserving Tier-1 ownership accounting
+		return old
+	}
+	f2.tier = 2
+	f2.depShapes = depShapes
+	f2.depCallees = depCallees
+	netDelta := f2.ownedBytes() - oldOwn
+	if s.memLimit > 0 && netDelta > 0 && !s.mem.CanFit(netDelta) {
+		f2.free()
+		old.hasFeedbackQ = false
+		return old
 	}
 	if old.hasDeps() && j.tier2DepCount > 0 {
 		j.tier2DepCount--
@@ -106,6 +154,7 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 	j.funcs[idx] = f2
 	j.entries[idx] = f2.pcEntries[0]
 	j.pcTables[idx] = uintptr(unsafe.Pointer(&f2.pcEntries[0]))
+	j.adjustMeta(s, netDelta)
 	old.free()
 	return f2
 }
@@ -176,7 +225,7 @@ reloadFrame:
 			goto reloadFrame
 		}
 	}
-	jf = s.jit.getOrCompileJIT(ev.bp)
+	jf = s.jit.getOrCompileJIT(s, ev.bp)
 	if jf != nil && jf.tier == 1 && jf.hasFeedbackQ {
 		idx := ev.bp.protoIdx
 		s.jit.hotness[idx]++
@@ -389,7 +438,7 @@ reloadFrame:
 		ev.stack = th.stackSlice(s.arena)
 		regs = windowIn(ev.stack, ev.base)
 		if jf == nil || jf.proto != ev.bp.proto {
-			jf = s.jit.getOrCompileJIT(ev.bp)
+			jf = s.jit.getOrCompileJIT(s, ev.bp)
 		}
 	}
 }

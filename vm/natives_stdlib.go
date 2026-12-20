@@ -158,6 +158,33 @@ type gmatchState struct {
 	srcLen int
 }
 
+const gmatchStateBytes = int64(unsafe.Sizeof(gmatchState{})) + int64(unsafe.Sizeof(luastdlib.GMatchIter{}))
+
+var gmatchIterDesc = NativeFunc{
+	Name:        "gmatch_iter",
+	NumUpvals:   3,
+	Collectable: true,
+	Fn:          nativeGMatchIter,
+}
+
+func nativeGMatchIter(s *State, _ []Value) ([]Value, error) {
+	var gs *gmatchState
+	if uv, ok := s.nativeUpvalGet(s.currentNativeVal(), 2); ok && uv.IsUserdata() {
+		gs, _ = s.UserdataData[*gmatchState](s.asUserdata(uv))
+	}
+	if gs == nil {
+		return nil, fmt.Errorf("bad gmatch iterator state")
+	}
+	caps, ok, err := gs.it.Next()
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, nil
+	}
+	return s.capturesToValuesRooted(caps, gs.srcLen)
+}
+
 func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 	str, err := s.checkStringArg(args, 0, "gmatch")
 	if err != nil {
@@ -218,7 +245,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 			3 * int(unsafe.Sizeof(Value{})),
 		}
 		var err error
-		tx, err = s.beginReplaceTx(sizes[:], nil, 0, 0, 2, strVal, patVal, NilValue(), nil)
+		tx, err = s.beginReplaceTx(sizes[:], nil, gmatchStateBytes, 0, 2, strVal, patVal, NilValue(), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -232,38 +259,30 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 	if uerr != nil {
 		return nil, uerr
 	}
-	if err := s.setUserdataGCRefsInTx(&tx, s.asUserdata(stateUD), []Value{strVal, patVal}); err != nil {
+	rollbackGMatchUD := func(subExtra bool) {
+		u := s.asUserdata(stateUD)
+		if !u.dataRef.IsNull() {
+			s.goRefs.Free(u.dataRef)
+			u.dataRef = arena.NullGoHandle
+		}
+		if subExtra {
+			s.subExtraMem(gmatchStateBytes)
+		}
+	}
+	if err := s.addExtraMemInTx(&tx, gmatchStateBytes, true); err != nil {
+		rollbackGMatchUD(false)
 		return nil, err
 	}
-	var selfVal Value
-	fn := &NativeFunc{
-		Name:        "gmatch_iter",
-		NumUpvals:   3,
-		Collectable: true,
-		upvals:      []Value{strVal, patVal, stateUD},
-		Fn: func(s *State, _ []Value) ([]Value, error) {
-			var gs *gmatchState
-			if uv, ok := s.nativeUpvalGet(selfVal, 2); ok && uv.IsUserdata() {
-				gs, _ = s.UserdataData[*gmatchState](s.asUserdata(uv))
-			}
-			if gs == nil {
-				return nil, fmt.Errorf("bad gmatch iterator state")
-			}
-			caps, ok, err := gs.it.Next()
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				return nil, nil
-			}
-			return s.capturesToValuesRooted(caps, gs.srcLen)
-		},
+	if err := s.setUserdataGCRefsInTx(&tx, s.asUserdata(stateUD), []Value{strVal, patVal}); err != nil {
+		rollbackGMatchUD(true)
+		return nil, err
 	}
-	val, nerr := s.allocArenaNativeInTx(&tx, fn)
+	upvals := [3]Value{strVal, patVal, stateUD}
+	val, nerr := s.allocArenaNativeWithUpvalsInTx(&tx, &gmatchIterDesc, upvals[:])
 	if nerr != nil {
+		rollbackGMatchUD(true)
 		return nil, nerr
 	}
-	selfVal = val
 	return []Value{val}, nil
 }
 
@@ -839,85 +858,23 @@ func nativeUTF8Offset(s *State, args []Value) ([]Value, error) {
 	return []Value{IntValue(start), IntValue(end)}, nil
 }
 
-func estimateDumpBytes(p *bytecode.Proto, strip bool) int64 {
-	seen := make(map[string]struct{})
-	total := int64(41) // Lua 5.5 header + root upvalue count
-	addStr := func(str string) {
-		if _, ok := seen[str]; ok {
-			total += 3
-			return
-		}
-		seen[str] = struct{}{}
-		total += int64(len(str)) + 3
-	}
-	var walk func(fn *bytecode.Proto)
-	walk = func(fn *bytecode.Proto) {
-		if fn == nil {
-			return
-		}
-		total += 16 + int64(len(fn.Code))*4 + int64(len(fn.Upvalues))*3
-		for _, c := range fn.Consts {
-			switch c.Kind {
-			case bytecode.ConstInt, bytecode.ConstFloat:
-				total += 9
-			case bytecode.ConstString:
-				addStr(c.Str)
-			default:
-				total++
-			}
-		}
-		if !strip && !fn.NoSource {
-			addStr(fn.Source)
-		} else {
-			total += 2
-		}
-		if !strip {
-			total += int64(len(fn.LineInfo)) + int64(len(fn.AbsLineInfo))*8
-			for _, lv := range fn.LocVars {
-				if lv.Name != "" {
-					addStr(lv.Name)
-				} else {
-					total += 2
-				}
-				total += 4
-			}
-			for _, uv := range fn.Upvalues {
-				if uv.Name != "" {
-					addStr(uv.Name)
-				} else {
-					total += 2
-				}
-			}
-		}
-		for _, sub := range fn.Protos {
-			walk(sub)
-		}
-	}
-	walk(p)
-	return total
-}
-
 type limitedStringWriter struct {
-	sb        strings.Builder
-	checkSize func(int64) error
+	s   *State
+	buf tempByteBuf
 }
 
 func (w *limitedStringWriter) Write(p []byte) (int, error) {
-	if w.checkSize != nil {
-		if err := w.checkSize(int64(w.sb.Len() + len(p))); err != nil {
-			return 0, err
-		}
+	if err := w.buf.appendBytes(w.s, p, 256); err != nil {
+		return 0, err
 	}
-	return w.sb.Write(p)
+	return len(p), nil
 }
 
-func (w *limitedStringWriter) WriteString(s string) (int, error) {
-	if w.checkSize != nil {
-		if err := w.checkSize(int64(w.sb.Len() + len(s))); err != nil {
-			return 0, err
-		}
+func (w *limitedStringWriter) WriteString(str string) (int, error) {
+	if err := w.buf.appendString(w.s, str, 256); err != nil {
+		return 0, err
 	}
-	return w.sb.WriteString(s)
+	return len(str), nil
 }
 
 func nativeStringDump(s *State, args []Value) ([]Value, error) {
@@ -929,21 +886,35 @@ func nativeStringDump(s *State, args []Value) ([]Value, error) {
 	if s.closeSelfPending {
 		return nil, errCoroCloseSelf
 	}
-	var checkSize func(int64) error
+	var temp tempMemTracker
+	defer temp.release(s)
+	roots := args[:1]
+	w := limitedStringWriter{
+		s: s,
+		buf: tempByteBuf{
+			temp:   &temp,
+			roots:  roots,
+			maxLen: maxLuaStringLen,
+		},
+	}
+	var checkDumpMem func(int64) error
 	if s.memLimit > 0 {
-		est := estimateDumpBytes(p, strip)
-		if err := s.checkMem(est + 48); err != nil {
-			return nil, err
-		}
-		checkSize = func(n int64) error {
-			return s.checkMem(n + 48)
+		checkDumpMem = func(n int64) error {
+			w.buf.baseBytes = n
+			return w.buf.syncTemp(s)
 		}
 	}
-	w := limitedStringWriter{checkSize: checkSize}
-	if err := bytecode.DumpTo(&w, p, strip); err != nil {
+	if err := bytecode.DumpToWithLimit(&w, p, strip, checkDumpMem); err != nil {
 		return nil, err
 	}
-	ls, err := s.Intern(w.sb.String())
+	// Dumper scratch (4 KiB flush buffer + dedup map) is now unreachable; keep cap(w.buf.buf)
+	// in Temporary until s.Intern copies the dumped bytes into State.arena.
+	w.buf.baseBytes = 0
+	if err := w.buf.syncTemp(s); err != nil {
+		return nil, err
+	}
+	b := w.buf.buf
+	ls, err := s.Intern(unsafe.String(unsafe.SliceData(b), len(b)))
 	if err != nil {
 		return nil, err
 	}

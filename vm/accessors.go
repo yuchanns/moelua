@@ -237,17 +237,38 @@ func (s *State) nativeUpvalSet(fn Value, idx int, val Value) bool {
 	return true
 }
 
+func immUpvalTokensMetaBytes(m map[uint32][]uint64) int64 {
+	if len(m) == 0 {
+		return 0
+	}
+	var total int64
+	for _, ids := range m {
+		total += goMapEntryMetaBytes + int64(cap(ids))*int64(unsafe.Sizeof(uint64(0)))
+	}
+	return total
+}
+
 func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
 	if fn.IsDynNative() {
 		return s.asArenaNative(fn).upvalID(s, fn, idx)
 	}
 	n := s.nativeUpvalCount(fn)
 	sidx := fn.staticNativeIdx()
-	if s.immUpvalTokens == nil {
-		s.immUpvalTokens = make(map[uint32][]uint64)
-	}
-	ids := s.immUpvalTokens[sidx]
+	ids, exists := s.immUpvalTokens[sidx]
 	if len(ids) < n {
+		delta := int64(n-cap(ids)) * int64(unsafe.Sizeof(uint64(0)))
+		if delta < 0 {
+			delta = 0
+		}
+		if !exists {
+			delta += goMapEntryMetaBytes
+		}
+		if err := s.commitMetadataWithRoots(delta, fn, NilValue(), nil); err != nil {
+			return 0, err
+		}
+		if s.immUpvalTokens == nil {
+			s.immUpvalTokens = make(map[uint32][]uint64)
+		}
 		grown := make([]uint64, n)
 		copy(grown, ids)
 		ids = grown

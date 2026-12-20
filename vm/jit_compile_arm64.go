@@ -118,6 +118,10 @@ type a64Baseline struct {
 }
 
 func compileBaselineNative(bp *boundProto, fb *ir.Feedback) (*jitFunc, error) {
+	return compileBaselineNativeWithBudget(bp, fb, nil)
+}
+
+func compileBaselineNativeWithBudget(bp *boundProto, fb *ir.Feedback, canPublish func(regionBytes int64) bool) (*jitFunc, error) {
 	code := bp.proto.Code
 	n := len(code)
 	if n == 0 {
@@ -193,6 +197,9 @@ func compileBaselineNative(bp *boundProto, fb *ir.Feedback) (*jitFunc, error) {
 	bytes, err := c.a.Finish()
 	if err != nil {
 		return nil, err
+	}
+	if canPublish != nil && !canPublish(int64(execmem.RoundUpPage(len(bytes)))) {
+		return nil, fmt.Errorf("jit/arm64: tier-2 memory budget exceeded")
 	}
 	reg, err := execmem.Publish(bytes)
 	if err != nil {

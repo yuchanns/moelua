@@ -749,6 +749,101 @@ func nativeCoroIsYieldable(s *State, args []Value) ([]Value, error) {
 	return []Value{BoolValue(th.IsYieldable())}, nil
 }
 
+var coroWrapDesc = NativeFunc{
+	Name:        "coroutine.wrap",
+	NumUpvals:   1,
+	Collectable: true,
+	Fn:          nativeCoroWrapIter,
+}
+
+func nativeCoroWrapIter(s *State, callArgs []Value) ([]Value, error) {
+	uv, okUV := s.nativeUpvalGet(s.currentNativeVal(), 0)
+	if !okUV || !uv.IsThread() {
+		got := "no value"
+		if okUV {
+			got = s.objTypeName(uv)
+		}
+		return nil, fmt.Errorf("thread expected, got %s", got)
+	}
+	co := s.asThread(uv)
+	wasActive := co == s.cur() || co.status == ThreadNormal
+	ok, res, uerr := s.resumeThreadMode(co, callArgs, resumeWrap)
+	if uerr != nil {
+		return nil, uerr
+	}
+	if !ok {
+		errStatus := s.lastResumeErrStatus
+		var errVal Value
+		if len(res) > 0 {
+			errVal = res[0]
+		} else {
+			str10, err := s.Intern("error in wrapped coroutine")
+			if err != nil {
+				return nil, err
+			}
+			errVal = StringValue(str10)
+		}
+		// Match lcorolib.c:35-38,48-52,77-90 (auxresume + luaB_auxwrap):
+		// 1) push initial error above caller.top (preserving un-moved args when
+		//    lua_checkstack(co, narg) rejected before lua_xmove);
+		// 2) if co errored (stat != LUA_OK && stat != LUA_YIELD), lua_closethread(co, L)
+		//    closes TBC vars and lua_xmove(co, L, 1) pushes the post-close error next;
+		// 3) luaL_where + lua_concat replaces top slot before lua_error(L) (onStack: true).
+		caller := s.cur()
+		var wrapTop int
+		hasWrapFrame := false
+		if caller != nil && caller.nframe > 0 {
+			frames := caller.framesSlice(s.arena)
+			if cf := &frames[caller.nframe-1]; cf.kind == frameNative {
+				hasWrapFrame = true
+				wrapTop = caller.top
+				if err := s.ensureStackWithRoots(caller, wrapTop+2+4, errVal, nil); err != nil {
+					return nil, err
+				}
+				caller.stackSlice(s.arena)[wrapTop] = errVal
+				caller.top = wrapTop + 1
+				caller.noteStack(caller.top)
+			}
+		}
+		if !wasActive && co.status == ThreadDead && co.errStatus != closeOK {
+			closeRes := s.closeThreadSync(co)
+			errVal = closeRes.errVal
+			errStatus = closeRes.status
+			if s.closeSelfPending {
+				return nil, errCoroCloseSelf
+			}
+			if hasWrapFrame {
+				if err := s.ensureStackWithRoots(caller, wrapTop+2+4, errVal, nil); err != nil {
+					return nil, err
+				}
+				caller.stackSlice(s.arena)[wrapTop+1] = errVal
+				caller.top = wrapTop + 2
+				caller.noteStack(caller.top)
+			}
+		}
+		if errStatus == closeErrMem {
+			return nil, &LuaError{Val: errVal, kind: ErrorMemory, onStack: hasWrapFrame}
+		}
+		if errVal.IsString() {
+			if where := s.errorWhere(1); where != "" {
+				if ls, ierr := s.Intern(where + s.asString(errVal).Str()); ierr == nil {
+					errVal = StringValue(ls)
+					if hasWrapFrame && caller.top > wrapTop {
+						caller.stackSlice(s.arena)[caller.top-1] = errVal
+					}
+				} else {
+					return nil, ierr
+				}
+			}
+		}
+		if s.isMemErrString(errVal) {
+			return nil, &LuaError{Val: errVal, kind: ErrorMemory, onStack: hasWrapFrame}
+		}
+		return nil, &LuaError{Val: errVal, onStack: hasWrapFrame}
+	}
+	return res, nil
+}
+
 func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || !args[0].IsFunction() {
 		got := "no value"
@@ -779,105 +874,11 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 	}
 	co.stackSlice(s.arena)[0] = args[0]
 	co.top = 1
-	var selfVal Value
-	wrapper := &NativeFunc{
-		Name:        "coroutine.wrap",
-		NumUpvals:   1,
-		Collectable: true,
-		upvals:      []Value{ThreadValue(co)},
-		Fn: func(s *State, callArgs []Value) ([]Value, error) {
-			uv, okUV := s.nativeUpvalGet(selfVal, 0)
-			if !okUV || !uv.IsThread() {
-				got := "no value"
-				if okUV {
-					got = s.objTypeName(uv)
-				}
-				return nil, fmt.Errorf("thread expected, got %s", got)
-			}
-			co := s.asThread(uv)
-			wasActive := co == s.cur() || co.status == ThreadNormal
-			ok, res, uerr := s.resumeThreadMode(co, callArgs, resumeWrap)
-			if uerr != nil {
-				return nil, uerr
-			}
-			if !ok {
-				errStatus := s.lastResumeErrStatus
-				var errVal Value
-				if len(res) > 0 {
-					errVal = res[0]
-				} else {
-					str10, err := s.Intern("error in wrapped coroutine")
-					if err != nil {
-						return nil, err
-					}
-					errVal = StringValue(str10)
-				}
-				// Match lcorolib.c:35-38,48-52,77-90 (auxresume + luaB_auxwrap):
-				// 1) push initial error above caller.top (preserving un-moved args when
-				//    lua_checkstack(co, narg) rejected before lua_xmove);
-				// 2) if co errored (stat != LUA_OK && stat != LUA_YIELD), lua_closethread(co, L)
-				//    closes TBC vars and lua_xmove(co, L, 1) pushes the post-close error next;
-				// 3) luaL_where + lua_concat replaces top slot before lua_error(L) (onStack: true).
-				caller := s.cur()
-				var wrapTop int
-				hasWrapFrame := false
-				if caller != nil && caller.nframe > 0 {
-					frames := caller.framesSlice(s.arena)
-					if cf := &frames[caller.nframe-1]; cf.kind == frameNative {
-						hasWrapFrame = true
-						wrapTop = caller.top
-						if err := s.ensureStackWithRoots(caller, wrapTop+2+4, errVal, nil); err != nil {
-							return nil, err
-						}
-						caller.stackSlice(s.arena)[wrapTop] = errVal
-						caller.top = wrapTop + 1
-						caller.noteStack(caller.top)
-					}
-				}
-				if !wasActive && co.status == ThreadDead && co.errStatus != closeOK {
-					closeRes := s.closeThreadSync(co)
-					errVal = closeRes.errVal
-					errStatus = closeRes.status
-					if s.closeSelfPending {
-						return nil, errCoroCloseSelf
-					}
-					if hasWrapFrame {
-						if err := s.ensureStackWithRoots(caller, wrapTop+2+4, errVal, nil); err != nil {
-							return nil, err
-						}
-						caller.stackSlice(s.arena)[wrapTop+1] = errVal
-						caller.top = wrapTop + 2
-						caller.noteStack(caller.top)
-					}
-				}
-				if errStatus == closeErrMem {
-					return nil, &LuaError{Val: errVal, kind: ErrorMemory, onStack: hasWrapFrame}
-				}
-				if errVal.IsString() {
-					if where := s.errorWhere(1); where != "" {
-						if ls, ierr := s.Intern(where + s.asString(errVal).Str()); ierr == nil {
-							errVal = StringValue(ls)
-							if hasWrapFrame && caller.top > wrapTop {
-								caller.stackSlice(s.arena)[caller.top-1] = errVal
-							}
-						} else {
-							return nil, ierr
-						}
-					}
-				}
-				if s.isMemErrString(errVal) {
-					return nil, &LuaError{Val: errVal, kind: ErrorMemory, onStack: hasWrapFrame}
-				}
-				return nil, &LuaError{Val: errVal, onStack: hasWrapFrame}
-			}
-			return res, nil
-		},
-	}
-	val, err := s.allocArenaNativeInTx(&tx, wrapper)
+	upvals := [1]Value{ThreadValue(co)}
+	val, err := s.allocArenaNativeWithUpvalsInTx(&tx, &coroWrapDesc, upvals[:])
 	if err != nil {
 		return nil, err
 	}
-	selfVal = val
 	return []Value{val}, nil
 }
 

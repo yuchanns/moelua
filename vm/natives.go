@@ -20,6 +20,9 @@ func (s *State) registerFunc(tbl *Table, name string, intr uint8, fn func(*State
 		return nil
 	}
 	val := s.allocStaticNative(&NativeFunc{Name: name, Fn: fn, Intrinsic: intr})
+	if val.IsNil() {
+		return nil
+	}
 	str1, err := s.Intern(name)
 	if err != nil {
 		s.memExceeded = true

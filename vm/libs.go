@@ -593,7 +593,9 @@ func (s *State) initBaseLib() {
 	s.registerFunc(env, "collectgarbage", intrNone, nativeCollectGarbage)
 
 	s.builtinNext = s.registerFunc(env, "next", intrNext, nativeNext)
-	s.builtinIPairsIter = s.asNative(s.allocStaticNative(&NativeFunc{Name: "ipairs_iter", Fn: nativeIPairsIter, Intrinsic: intrIPairsIter}))
+	if v := s.allocStaticNative(&NativeFunc{Name: "ipairs_iter", Fn: nativeIPairsIter, Intrinsic: intrIPairsIter}); !v.IsNil() {
+		s.builtinIPairsIter = s.asNative(v)
+	}
 	s.registerFunc(env, "pairs", intrPairs, nil)
 	s.registerFunc(env, "ipairs", intrNone, nativeIPairs)
 

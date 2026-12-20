@@ -1183,6 +1183,52 @@ func TestDeleteLongStringKeyViaLookupString(t *testing.T) {
 	}
 }
 
+func TestChunkBorrowedVsDoStringOwned(t *testing.T) {
+	payload := strings.Repeat("Q", 64*1024)
+	src := `return function() return "` + payload + `" end`
+	ch, err := moelua.Compile("=shared", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := moelua.New()
+	defer s.Close()
+	s.CollectGarbage()
+	base := s.MemoryUsage()
+
+	loadFn, err := s.Load(ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn1, err := s.Call1(loadFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := s.Pin(fn1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	borrowedDelta := s.MemoryUsage() - base
+	p1.Release()
+	s.CollectGarbage()
+
+	res2, err := s.DoString(src)
+	if err != nil || len(res2) != 1 {
+		t.Fatalf("DoString: (%v, %v)", res2, err)
+	}
+	p2, err := s.Pin(res2[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ownedDelta := s.MemoryUsage() - base; ownedDelta <= borrowedDelta+int64(len(payload))/2 {
+		t.Fatalf("owned delta (%d) did not exceed borrowed delta (%d)", ownedDelta, borrowedDelta)
+	}
+	p2.Release()
+	s.CollectGarbage()
+	if st := s.MemoryStats(); st.Temporary != 0 || st.Reserved != 0 {
+		t.Fatalf("residual stats: %+v", st)
+	}
+}
+
 func BenchmarkTableSet(b *testing.B) {
 	s := moelua.New()
 	defer s.Close()

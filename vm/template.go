@@ -203,8 +203,12 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		}
 		if lf.w != nil {
 			_ = lf.flushWriter()
-			b.subExtraMem(int64(lf.w.Size()))
 		}
+		if freed := lf.memBytes(); freed > 0 {
+			b.subExtraMem(freed)
+		}
+		lf.r = nil
+		lf.w = nil
 		b.goRefs.Set(u.dataRef, nil)
 		return ref
 	}
@@ -216,6 +220,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 	// (such as *gmatchState) and recording whether Clone() must clone per-State payloads.
 	hasMutableGoRefs := false
 	hasHostHook := false
+	var clonedGMatchCount int64
 	tmplGoRefs := b.goRefs.CloneWith(func(v any) any {
 		switch x := v.(type) {
 		case HostHookFunc:
@@ -226,6 +231,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			if x == nil {
 				return nil
 			}
+			clonedGMatchCount++
 			return &gmatchState{
 				it:     x.it.CloneDetached(),
 				srcLen: x.srcLen,
@@ -235,11 +241,15 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 			if x != nil && x.isStd {
 				if x.w != nil {
 					_ = x.flushWriter()
-					b.subExtraMem(int64(x.w.Size()))
 				}
+				if freed := x.memBytes(); freed > 0 {
+					b.subExtraMem(freed)
+				}
+				x.r = nil
+				x.w = nil
 				return &luaFile{f: x.f, isStd: true}
 			}
-			return &luaFile{closed: true}
+			return closedLuaFile
 		default:
 			return v
 		}
@@ -250,20 +260,26 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 	}
 
 	// Capture surviving boundProto descriptors (non-empty when setup defined Lua closures).
+	// Shared *bytecode.Proto values are owned immutably by the Template, so each cloned State
+	// only accounts its per-State boundProto wrapper (boundProtoStructBytes) rather than
+	// double-counting the shared bytecode across clones.
 	var protos []*tmplProtoDesc
+	var liveProtoCount int64
 	if len(b.protos) > 1 {
 		protos = make([]*tmplProtoDesc, len(b.protos))
 		for i := 1; i < len(b.protos); i++ {
 			if bp := b.protos[i]; bp != nil {
+				liveProtoCount++
 				protos[i] = &tmplProtoDesc{
 					proto:    bp.proto,
 					arenaRef: bp.arenaRef,
 					protoIdx: bp.protoIdx,
-					goBytes:  bp.goBytes,
+					goBytes:  boundProtoStructBytes,
 				}
 			}
 		}
 	}
+	tmplExtraMemBytes := liveProtoCount*boundProtoStructBytes + clonedGMatchCount*gmatchStateBytes
 
 	gcSnap := b.collector.Snapshot()
 	liveLongs := collectReachableFrozenLongs(b, gcSnap)
@@ -315,7 +331,7 @@ func BuildTemplate(mask LibMask, setup func(*State) error) (*Template, error) {
 		fsSearchers:       b.fsSearchers,
 		protoEpoch:        b.protoEpoch,
 		nextDictGen:       b.nextDictGen,
-		extraMemBytes:     b.extraMemBytes,
+		extraMemBytes:     tmplExtraMemBytes,
 		protos:            protos,
 		freeProtoIDs:      slices.Clone(b.freeProtoIDs),
 		shapes:            b.shapes,
@@ -429,7 +445,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 				if x != nil && x.isStd {
 					return &luaFile{f: x.f, isStd: true}
 				}
-				return &luaFile{closed: true}
+				return closedLuaFile
 			default:
 				return v
 			}
@@ -439,7 +455,7 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 	}
 	s.goRefs = goRefs
 
-	s.mem.Init(a.AllocBytes()+tmpl.extraMemBytes, a.MetadataBytes()+goRefs.MetadataBytes())
+	s.mem.Init(a.AllocBytes()+tmpl.extraMemBytes, a.MetadataBytes()+goRefs.MetadataBytes()+s.vmMetadataBytes())
 	a.BindLedger(&s.mem)
 	goRefs.BindLedger(&s.mem)
 	s.mem.BindEmergencyGC(s)
@@ -460,9 +476,6 @@ func (tmpl *Template) Clone(noEnv bool) *State {
 		if std.ref != arena.NullRef {
 			goRefs.Set(arena.AsSmall[Userdata](a, std.ref).dataRef, &luaFile{f: std.f, isStd: true})
 		}
-	}
-	if tmpl.stdinRef != arena.NullRef {
-		s.stdinInput = userdataRefValue(tmpl.stdinRef)
 	}
 	s.defaultInput = tmpl.defaultInput
 	s.defaultOutput = tmpl.defaultOutput
@@ -532,7 +545,6 @@ func collectReachableFrozenLongs(b *State, snap arena.CollectorSnapshot) []arena
 			visit(v)
 		}
 	}
-	visit(b.stdinInput)
 	visit(b.defaultInput)
 	visit(b.defaultOutput)
 	a := b.arena
