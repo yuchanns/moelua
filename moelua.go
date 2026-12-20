@@ -1,7 +1,6 @@
 package moelua
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -14,7 +13,7 @@ import (
 )
 
 // ErrStateClosed is returned when operations are attempted on a nil or closed State/Table.
-var ErrStateClosed = errors.New("moelua: state is closed")
+var ErrStateClosed = vm.ErrStateClosed
 
 // ErrHookYield may be returned from a HostHookFunc during a HookLine or HookCount
 // event on a yieldable coroutine to suspend execution with zero yielded values
@@ -932,6 +931,32 @@ func (h *Handle) Release() {
 	}
 	h.id = 0
 	h.val = vm.NilValue()
+}
+
+// CloseSlot identifies an active to-be-closed resource slot registered in a CloseScope.
+type CloseSlot = vm.CloseSlot
+
+// CloseScope manages Go-scoped to-be-closed Lua resources backed by the active thread's
+// in-stack TBC delta chain (the Go equivalent of Lua 5.5 lua_toclose / lua_closeslot).
+// Nested scopes on the same frame must be closed in strict LIFO order (matching defer);
+// any unclosed resources on a returning native frame or debug hook are closed on frame exit.
+//
+// Typical usage:
+//
+//	sc := s.OpenCloseScope()
+//	defer func() { err = sc.Close(err) }()
+//	slot, err := sc.ToClose(resource)
+//	...
+//	if err := sc.CloseSlot(slot); err != nil { ... }
+type CloseScope = vm.CloseScope
+
+// OpenCloseScope opens a lexical Go host scope for to-be-closed Lua resources on the
+// currently executing thread.
+func (s *State) OpenCloseScope() CloseScope {
+	if !s.ready() {
+		return CloseScope{}
+	}
+	return s.vm.OpenCloseScope()
 }
 
 // GoFunc is a Go function callable from Lua.

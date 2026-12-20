@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
 )
@@ -152,14 +153,8 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		if th.framesRef != arena.NullRef {
 			total += int64(a.SlotSize(th.framesRef))
 		}
-		if th.tbcRef != arena.NullRef {
-			total += int64(a.SlotSize(th.tbcRef))
-		}
 		if th.yieldValsRef != arena.NullRef {
 			total += int64(a.SlotSize(th.yieldValsRef))
-		}
-		if th.syncCloseRef != arena.NullRef {
-			total += int64(a.SlotSize(th.syncCloseRef))
 		}
 		return total
 	case gcKindProto:
@@ -633,9 +628,6 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	for _, yv := range th.yieldValsSlice(a) {
 		s.markValue(c, yv)
 	}
-	for _, ce := range th.syncCloseSlice(a) {
-		s.markValue(c, ce)
-	}
 
 	stack := th.stackSlice(a)
 	lim := th.top
@@ -661,11 +653,11 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 			uvRef = uv.openNext()
 		}
 	}
-	maxTBCIdx := -1
-	if tbc := th.tbcSlice(a); len(tbc) > 0 {
-		maxTBCIdx = int(tbc[len(tbc)-1])
-		for _, idx := range tbc {
-			if int(idx) >= lim && int(idx) < len(stack) {
+	maxTBCIdx := int(th.tbclist)
+	if maxTBCIdx >= lim {
+		deltas := th.tbcDeltas(a)
+		for idx := maxTBCIdx; idx >= lim; idx = prevTBC(deltas, idx) {
+			if idx < len(stack) {
 				s.markValue(c, stack[idx])
 			}
 		}
@@ -682,10 +674,11 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 		// and shrink oversized live-thread stacks/frames on non-emergency cycles
 		// (matching lgc.c:traversethread, ldo.c:luaD_shrinkstack, lstate.c:luaE_shrinkCI).
 		if th.self != s.curRef && th.self != s.mainThreadRef &&
-			th.status == ThreadDead && th.nframe == 0 && th.top == 0 && th.openUpval == arena.NullRef && th.tbcLen == 0 {
+			th.status == ThreadDead && th.nframe == 0 && th.top == 0 && th.openUpval == arena.NullRef && th.tbclist < 0 {
 			if th.stackLen > 8 && th.stackRef != arena.NullRef {
-				if sref, ok := s.tryReallocArenaNoGC(th.stackRef, 0, 16, false); ok {
+				if sref, ok := s.tryReallocArenaNoGC(th.stackRef, 0, stackBytesForSlots(1), false); ok {
 					arena.SliceFast[Value](a, sref, 0, 1)[0] = NilValue()
+					arena.SliceFast[uint16](a, sref, int(unsafe.Sizeof(Value{})), 1)[0] = 0
 					th.stackRef = sref
 					th.stackLen = 1
 					th.highStack = 1
@@ -704,18 +697,8 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 				th.framesCap = 0
 				th.highFrames = 0
 			}
-			if th.tbcRef != arena.NullRef {
-				a.Free(th.tbcRef)
-				th.tbcRef = arena.NullRef
-				th.tbcCap = 0
-			}
 			if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 {
 				th.freeYieldVals(a)
-			}
-			if th.syncCloseRef != arena.NullRef && th.syncCloseLen == 0 {
-				a.Free(th.syncCloseRef)
-				th.syncCloseRef = arena.NullRef
-				th.syncCloseCap = 0
 			}
 		} else if !c.IsEmergency() && !th.inErrHandler {
 			if th.yieldValsRef != arena.NullRef && th.yieldValsLen == 0 && th.yieldValsCap > 16 {
@@ -728,8 +711,8 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 			if maxOpenUpvalIdx+1 > keepEnd {
 				keepEnd = maxOpenUpvalIdx + 1
 			}
-			if tbc := th.tbcSlice(a); len(tbc) > 0 && int(tbc[len(tbc)-1])+1 > keepEnd {
-				keepEnd = int(tbc[len(tbc)-1]) + 1
+			if maxTBCIdx+1 > keepEnd {
+				keepEnd = maxTBCIdx + 1
 			}
 			th.shrinkStackWithKeep(s, keepEnd)
 		}
@@ -1014,14 +997,8 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		if th.framesRef != arena.NullRef {
 			a.Free(th.framesRef)
 		}
-		if th.tbcRef != arena.NullRef {
-			a.Free(th.tbcRef)
-		}
 		if th.yieldValsRef != arena.NullRef {
 			a.Free(th.yieldValsRef)
-		}
-		if th.syncCloseRef != arena.NullRef {
-			a.Free(th.syncCloseRef)
 		}
 		if s.uncaughtErrThread == ref {
 			s.uncaughtErr = nil
@@ -1159,7 +1136,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 		mark := s.PinTempMark()
 		s.PinTemp(ev)
 		s.unwindFramesTo(th, savedNFrame)
-		if th.hasTBCAtOrAbove(s.arena, closeLevel) {
+		if th.hasTBCAtOrAbove(closeLevel) {
 			closeRes := th.closeAllSync(s, closeLevel, errStatus, ev)
 			if s.closeSelfPending {
 				s.UnpinTemp(mark)

@@ -178,9 +178,26 @@ func (s *State) fireHookTransfer(th *Thread, event HookEvent, line, top int, ftr
 		// Per PUC-Rio ldo.c:441-470 (luaD_hook): C/host hooks run directly without
 		// incrementing nCcalls (unlike ldblib.c:337 hookf which invokes a Lua hook
 		// via lua_call), while protecting the active Lua frame's register window.
+		savedScope := th.saveCloseScope()
 		th.inHook = true
 		th.top = top
+		hookBase := max(s.luaFrameTop(th), int(th.tbclist)+1)
 		err := hfn(s, th, event, line)
+		if s.IsClosed() {
+			return ErrStateClosed
+		}
+		th.restoreCloseScope(savedScope)
+		if th.hasTBCAtOrAbove(hookBase) && (err == nil || errors.Is(err, ErrHookYield) || th.nframe <= savedNFrame) {
+			err = s.closeHostHookTBC(th, hookBase, err)
+			if s.IsClosed() {
+				return ErrStateClosed
+			}
+		} else if th.top > hookBase && (err == nil || errors.Is(err, ErrHookYield) || th.nframe <= savedNFrame) {
+			st := th.stackSlice(s.arena)
+			if end := min(th.top, len(st)); hookBase < end {
+				fillNil(st[hookBase:end])
+			}
+		}
 		if err == nil && !s.closeSelfPending {
 			th.top = savedTop
 			th.inHook = false
@@ -302,6 +319,61 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err e
 		th.top = savedTop
 	}
 	return err
+}
+
+// closeHostHookTBC closes any to-be-closed slots registered by a Go HostHookFunc
+// above hookBase before the hook restores th.top to savedTop (matching ldo.c:441-470
+// where C hooks share the hooked frame without a separate return frame).
+//
+//go:noinline
+func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
+	if s.closeSelfPending || errors.Is(err, errCoroCloseSelf) {
+		return err
+	}
+	savedNCcalls := s.nCcalls
+	savedErrFunc := th.errFuncSlot
+	th.errFuncSlot = 0
+	th.nny++
+	defer func() {
+		if s.IsClosed() {
+			return
+		}
+		th.nny--
+		th.errFuncSlot = savedErrFunc
+		s.nCcalls = savedNCcalls
+		if savedNCcalls == 0 {
+			s.closeSelfPending = false
+		}
+	}()
+
+	if err == nil || errors.Is(err, ErrHookYield) {
+		closeRes := th.closeAllSync(s, hookBase, closeOK, NilValue())
+		if s.IsClosed() {
+			return ErrStateClosed
+		}
+		if s.closeSelfPending {
+			return errCoroCloseSelf
+		}
+		if closeRes.hasErr() {
+			return s.closeErrToLuaError(closeRes)
+		}
+		return err
+	}
+
+	p := s.prepareCloseError(th, err)
+	mark := s.PinTempMark()
+	s.PinTemp(p.ev)
+	defer s.UnpinTemp(mark)
+
+	closeRes := th.closeAllSync(s, hookBase, p.status, p.ev)
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	p.applyCloseResult(closeRes)
+	if s.closeSelfPending {
+		return errCoroCloseSelf
+	}
+	return s.finalizeCloseError(&p, err, true)
 }
 
 //go:noinline

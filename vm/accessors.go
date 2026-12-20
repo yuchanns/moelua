@@ -53,22 +53,17 @@ func (th *Thread) framesLen() int { return th.framesCap }
 func (th *Thread) stackSize() int { return th.stackLen }
 
 func (th *Thread) popTBCAtOrAbove(a *arena.Arena, level int) (int, bool) {
-	if th.tbcLen <= 0 {
+	if int(th.tbclist) < level {
 		return 0, false
 	}
-	idx := int(th.tbcSlice(a)[th.tbcLen-1])
-	if idx < level {
-		return 0, false
-	}
-	th.tbcLen--
-	return idx, true
+	return th.popTBC(a), true
 }
 
-func (th *Thread) topTBCIndex(a *arena.Arena) (int, bool) {
-	if th.tbcLen <= 0 {
+func (th *Thread) topTBCIndex() (int, bool) {
+	if th.tbclist < 0 {
 		return 0, false
 	}
-	return int(th.tbcSlice(a)[th.tbcLen-1]), true
+	return int(th.tbclist), true
 }
 
 func (th *Thread) callerThread(s *State) *Thread {

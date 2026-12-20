@@ -69,16 +69,17 @@ func TestMemLimitFindOrCreateUpvalAndOPClosure(t *testing.T) {
 	`)
 }
 
-// TestMemLimitOPTBCPreservesMemError verifies that markTBC growing tbcRef and
-// pushSyncCloseErr enforce SetMemoryLimit and preserve "not enough memory"
-// without overwriting it or creating pinnedRefs on fallback.
-func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
+// TestMemLimitOPTBCAndSyncCloseAtFullLimit verifies that in-stack TBC marking and
+// closing allocate zero Arena bytes at exact full memory limit: OP_TBC succeeds,
+// full-memory pcall error(17, 0) preserves 17 (both with and without <close>), and
+// replaced GC error tables remain rooted without creating pinnedRefs.
+func TestMemLimitOPTBCAndSyncCloseAtFullLimit(t *testing.T) {
 	bindLimitHelpers := func(st *State) {
 		st.SetGlobal("tighten", st.allocStaticNative(&NativeFunc{
 			Name: "tighten",
 			Fn: func(s *State, _ []Value) ([]Value, error) {
 				s.CollectFull()
-				s.SetMemoryLimit(s.MemoryUsage() + 8)
+				s.SetMemoryLimit(s.MemoryUsage())
 				return nil, nil
 			},
 		}))
@@ -94,36 +95,43 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 	s := NewState()
 	defer s.Close()
 	bindLimitHelpers(s)
-	runMemLimitLua(t, s, "direct_op_tbc_oom", `
-		local closer = setmetatable({}, { __close = function() end })
+
+	// 1. No-<close> full-memory pcall error(17, 0) must preserve 17 (never allocate syncCloseRef).
+	runMemLimitLua(t, s, "full_mem_pcall_no_tbc", `
 		local ok, err = pcall(function()
+			tighten()
+			error(17, 0)
+		end)
+		relax()
+		assert(not ok and err == 17, "expected error 17, got: " .. tostring(err))
+	`)
+
+	// 2. OP_TBC and synchronous close at exact 0-byte headroom allocate zero Arena bytes
+	// and preserve error 17 across all 5 <close> variables.
+	runMemLimitLua(t, s, "full_mem_op_tbc_and_close", `
+		local closed = 0
+		local sawErr = 0
+		local closer = setmetatable({}, {
+			__close = function(_, e)
+				closed = closed + 1
+				if e == 17 then sawErr = sawErr + 1 end
+			end,
+		})
+		local ok, err = pcall(function()
+			tighten()
 			local c1 <close> = closer
 			local c2 <close> = closer
 			local c3 <close> = closer
 			local c4 <close> = closer
-			tighten()
 			local c5 <close> = closer
-			return c5
+			error(17, 0)
 		end)
 		relax()
-		assert(not ok and err == "not enough memory", "OP_TBC must preserve 'not enough memory', got: " .. tostring(err))
+		assert(not ok and err == 17, "expected error 17, got: " .. tostring(err))
+		assert(closed == 5 and sawErr == 5, "expected 5 closes seeing 17, got " .. closed .. "/" .. sawErr)
 	`)
 
-	th := s.mainThread()
-	s.CollectFull()
-	for range 4 {
-		if slot := th.pushSyncCloseErr(s, NilValue()); slot < 0 {
-			t.Fatalf("expected initial 4 syncCloseErr slots to succeed")
-		}
-	}
-	defer th.popSyncCloseErr(s, 0)
-	s.SetMemoryLimit(s.MemoryUsage() + 8)
-	if slot := th.pushSyncCloseErr(s, NilValue()); slot >= 0 || !s.memExceeded {
-		t.Fatalf("expected pushSyncCloseErr OOM, got slot=%d memExceeded=%v", slot, s.memExceeded)
-	}
-	s.SetMemoryLimit(0)
-	s.memExceeded = false
-
+	// 3. Replaced error table inside __close remains GC-rooted across outer __close without pinnedRefs.
 	runMemLimitLua(t, s, "fallback_err_pin", `
 		local sawTag
 		local ok, err = pcall(function()
@@ -140,7 +148,7 @@ func TestMemLimitOPTBCPreservesMemError(t *testing.T) {
 		assert(not ok and type(err) == "table" and err.tag == "replaced_gc_err" and sawTag == "replaced_gc_err")
 	`)
 	if s.pinnedRefs != nil {
-		t.Fatalf("closeAllSync fallback created pinnedRefs map")
+		t.Fatalf("closeAllSync created pinnedRefs map")
 	}
 }
 

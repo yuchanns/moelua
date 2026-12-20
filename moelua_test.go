@@ -398,6 +398,16 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	if err := tbl.ForEach(func(_, _ moelua.Value) error { return nil }); !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("expected ErrStateClosed on closed Table.ForEach, got %v", err)
 	}
+	closedSc := s.OpenCloseScope()
+	if _, err := closedSc.ToClose(moelua.Nil()); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed CloseScope.ToClose, got %v", err)
+	}
+	if err := closedSc.CloseSlot(moelua.CloseSlot{}); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed CloseScope.CloseSlot, got %v", err)
+	}
+	if err := closedSc.Close(nil); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed CloseScope.Close, got %v", err)
+	}
 }
 
 func TestMetatablesAndTypedUserdata(t *testing.T) {
