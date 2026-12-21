@@ -17,9 +17,19 @@ var (
 type MemoryStats = arena.MemoryStats
 
 // SetMemoryLimit sets a per-State VM memory limit in bytes (<= 0 disables the limit).
-// Allocations exceeding the limit trigger at most one emergency GC cycle (without
+// Enforcement checks MemoryStats.Budget() (Live + Metadata + Reserved + Temporary);
+// allocations exceeding the limit trigger at most one emergency GC cycle (without
 // running __gc finalizers) before raising a recoverable Lua "not enough memory" error.
+// Lowering the limit below current MemoryUsage() takes effect on subsequent allocations
+// without immediately failing or forcing a collection.
 func (s *State) SetMemoryLimit(limit int64) {
+	if s.IsClosed() {
+		return
+	}
+	s.setMemoryLimit(limit)
+}
+
+func (s *State) setMemoryLimit(limit int64) {
 	if limit < 0 {
 		limit = 0
 	}
@@ -28,14 +38,30 @@ func (s *State) SetMemoryLimit(limit int64) {
 	s.memExceeded = false
 }
 
+// MemoryLimit returns the configured per-State VM memory limit in bytes (0 if unlimited or closed).
+func (s *State) MemoryLimit() int64 {
+	if s.IsClosed() {
+		return 0
+	}
+	return s.mem.Limit()
+}
+
 // MemoryUsage returns the current VM-accounted occupied memory in bytes in O(1)
 // (Live + Metadata + Temporary, excluding unmaterialized Reserved bytes).
+// Compare with GCCount / collectgarbage("count"), which report LuaBytes (Live + Temporary)
+// without internal Arena/VM metadata, and MemoryLimit, which bounds MemoryStats.Budget().
 func (s *State) MemoryUsage() int64 {
+	if s.IsClosed() {
+		return 0
+	}
 	return s.mem.Used()
 }
 
 // MemoryStats returns the O(1) four-category memory accounting breakdown for this State.
 func (s *State) MemoryStats() MemoryStats {
+	if s.IsClosed() {
+		return MemoryStats{}
+	}
 	return s.mem.Stats()
 }
 
@@ -87,8 +113,27 @@ func (s *State) subTempMem(delta int64) {
 
 // tempMemTracker accounts transient Go scratch buffers (compile/undump/dump/load/file-read)
 // against State.mem.Temporary and releases them deterministically via defer.
+// When external is true (luaL_Buffer scratch boxes), allocations are budgeted against
+// MemoryLimit and Temporary without advancing Collector GC debt (matching lauxlib.c:resizebox).
 type tempMemTracker struct {
-	held int64
+	held     int64
+	external bool
+}
+
+func (t *tempMemTracker) addAccount(s *State, delta int64) {
+	if t.external {
+		s.mem.AddExternalTemporaryUnchecked(delta)
+	} else {
+		s.mem.AddTemporaryUnchecked(delta)
+	}
+}
+
+func (t *tempMemTracker) subAccount(s *State, delta int64) {
+	if t.external {
+		s.mem.SubExternalTemporary(delta)
+	} else {
+		s.subTempMem(delta)
+	}
 }
 
 func (t *tempMemTracker) set(s *State, total int64) error {
@@ -107,9 +152,9 @@ func (t *tempMemTracker) setWithRoots(s *State, total int64, roots []Value) erro
 		if err := s.checkMemWithRoots(delta, roots); err != nil {
 			return err
 		}
-		s.mem.AddTemporaryUnchecked(delta)
+		t.addAccount(s, delta)
 	} else {
-		s.subTempMem(-delta)
+		t.subAccount(s, -delta)
 	}
 	t.held = total
 	return nil
@@ -127,9 +172,9 @@ func (t *tempMemTracker) setNoGC(s *State, total int64) bool {
 		if s.memLimit > 0 && !s.mem.CanFit(delta) {
 			return false
 		}
-		s.mem.AddTemporaryUnchecked(delta)
+		t.addAccount(s, delta)
 	} else {
-		s.subTempMem(-delta)
+		t.subAccount(s, -delta)
 	}
 	t.held = total
 	return true
@@ -149,7 +194,7 @@ func (t *tempMemTracker) addWithRoots(s *State, delta int64, roots []Value) erro
 	if err := s.checkMemWithRoots(delta, roots); err != nil {
 		return err
 	}
-	s.mem.AddTemporaryUnchecked(delta)
+	t.addAccount(s, delta)
 	t.held += delta
 	return nil
 }
@@ -158,7 +203,7 @@ func (t *tempMemTracker) addUnchecked(s *State, delta int64) {
 	if delta <= 0 {
 		return
 	}
-	s.mem.AddTemporaryUnchecked(delta)
+	t.addAccount(s, delta)
 	t.held += delta
 }
 
@@ -169,13 +214,13 @@ func (t *tempMemTracker) sub(s *State, delta int64) {
 	if delta > t.held {
 		delta = t.held
 	}
-	s.subTempMem(delta)
+	t.subAccount(s, delta)
 	t.held -= delta
 }
 
 func (t *tempMemTracker) release(s *State) {
 	if t.held > 0 {
-		s.subTempMem(t.held)
+		t.subAccount(s, t.held)
 		t.held = 0
 	}
 }
@@ -653,7 +698,7 @@ func (s *State) rawSetStrVal(t *Table, key string, val Value) error {
 			return err
 		}
 	}
-	k, err := s.Intern(key)
+	k, err := s.InternKey(key)
 	if pinned {
 		s.UnpinTemp(mark)
 	}
@@ -676,7 +721,7 @@ func (s *State) rawSetStrStr(t *Table, key, val string) error {
 			return err
 		}
 	}
-	k, err := s.Intern(key)
+	k, err := s.InternKey(key)
 	if err != nil {
 		if pinned {
 			s.UnpinTemp(mark)

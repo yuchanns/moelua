@@ -1,10 +1,16 @@
 package arena
 
 import (
+	"errors"
 	"math"
 	"math/bits"
 	"unsafe"
 )
+
+// ErrGCStopped is returned when GC control is invoked while the collector is internally
+// stopped (during GC work, a __gc finalizer, or State.Close teardown), matching PUC-Rio
+// lapi.c:lua_gc returning -1 under GCSTPGC | GCSTPCLS.
+var ErrGCStopped = errors.New("moelua: GC control unavailable while collector is internally stopped")
 
 // GCState identifies the current phase of the incremental Lua 5.5.1 GC state machine
 // (matching third_party/lua/lgc.h).
@@ -63,9 +69,10 @@ const (
 )
 
 const (
-	stepRes2Pause int64 = -3
-	stepResAtomic int64 = -2
-	stepRes2Minor int64 = -1
+	stepResAborted int64 = -4
+	stepRes2Pause  int64 = -3
+	stepResAtomic  int64 = -2
+	stepRes2Minor  int64 = -1
 )
 
 // CodeGCParam encodes a GC parameter matching Lua 5.5.1 lobject.c:luaO_codeparam
@@ -114,12 +121,8 @@ func ApplyGCParam(p byte, x int64) int64 {
 // Callbacks bridges object-layout-specific traversal, weak clearing, finalization,
 // and cleanup into the generic Arena Lua 5.5.1 GC engine.
 type Callbacks struct {
-	// MarkRoots marks all root objects at the start of an incremental cycle.
+	// MarkRoots marks all root objects at the start of an incremental cycle and during atomic.
 	MarkRoots func(c *Collector)
-
-	// MarkAtomicRoots re-marks roots that may have changed incrementally before atomic
-	// (e.g. active thread, registry, global type metatables).
-	MarkAtomicRoots func(c *Collector)
 
 	// RemarkUpvalues re-marks captured values before traversing grayAgain.
 	RemarkUpvalues func(c *Collector)
@@ -166,9 +169,15 @@ type Callbacks struct {
 	// owned by ref, and frees ref from the Arena. If nil, Collector calls a.Free(ref) directly.
 	FreeObject func(a *Arena, ref ObjRef)
 
+	// CanRunFinalizer optionally verifies before popping an entry from tobefnz that the VM
+	// has sufficient C-call depth, CallFrames, and Lua stack slots (matching ldo.c:luaD_checkminstack).
+	// Checked during normal/generational GC cycles; bypassed during FreeAll on State.Close.
+	CanRunFinalizer func(c *Collector) bool
+
 	// RunFinalizer invokes the __gc finalizer for ref (already moved back onto allgc with
-	// MarkFinalized cleared).
-	RunFinalizer func(c *Collector, ref ObjRef)
+	// MarkFinalized cleared). Returns true iff the running coroutine closed itself, aborting
+	// remaining finalizer dispatch and leaving GCSTPGC set (matching lgc.c:GCTM longjmp).
+	RunFinalizer func(c *Collector, ref ObjRef) bool
 
 	// CheckSizes optionally shrinks internal tables (e.g. string intern table) at GCSswpend
 	// when not in emergency mode.
@@ -178,21 +187,20 @@ type Callbacks struct {
 // Collector implements PUC-Rio Lua 5.5.1's per-State incremental tri-color mark-sweep
 // and generational minor/major garbage collector directly over a noscan Arena.
 type Collector struct {
-	arena           *Arena
-	ledger          *Ledger
-	finDepthCounter *int // optional live recursion counter checked before running finalizers
-	cb              Callbacks
+	arena  *Arena
+	ledger *Ledger
+	cb     Callbacks
 
 	state         GCState
 	mode          GCMode
 	currentWhite  uint8
 	running       bool
 	inGC          bool
-	inFinalizer   bool
+	gcStoppedByGC bool // PUC-Rio GCSTPGC: set during __gc, stays set if coroutine self-closes out of GCTM
 	emergency     bool
 	closing       bool
 	freedAll      bool
-	finDepthLimit uint16
+	finDepth      uint16 // live call-stack nesting inside RunFinalizer (for re-entrant Close)
 
 	// Intrusive GC object lists linked via GCHeader.Next (zero Go pointers).
 	allgc   ObjRef
@@ -265,14 +273,37 @@ func (c *Collector) CurrentWhite() uint8 { return c.currentWhite }
 // OtherWhite returns the non-current (dead during sweep) white bit.
 func (c *Collector) OtherWhite() uint8 { return c.currentWhite ^ MarkWhiteBits }
 
-// IsRunning reports whether automatic GC steps are enabled.
+// IsInternallyStopped reports whether GC control is currently blocked because the
+// collector is running GC work, a __gc finalizer (or coroutine self-close out of __gc),
+// or State.Close teardown (matching PUC-Rio lapi.c:1175 GCSTPGC | GCSTPCLS).
+func (c *Collector) IsInternallyStopped() bool {
+	return c.inGC || c.gcStoppedByGC || c.closing
+}
+
+// IsRunning reports whether user-controlled automatic GC steps are enabled
+// (matching !(gcstp & GCSTPUSR); callers check IsInternallyStopped separately).
 func (c *Collector) IsRunning() bool { return c.running }
 
-// Stop pauses automatic GC steps.
-func (c *Collector) Stop() { c.running = false }
+// Stop pauses automatic GC steps (matching lapi.c:LUA_GCSTOP).
+// Returns ErrGCStopped without mutating state when internally stopped.
+func (c *Collector) Stop() error {
+	if c.IsInternallyStopped() {
+		return ErrGCStopped
+	}
+	c.running = false
+	return nil
+}
 
-// Restart resumes automatic GC steps.
-func (c *Collector) Restart() { c.running = true }
+// Restart resumes automatic GC steps and resets pacing debt to 0 (matching lapi.c:LUA_GCRESTART).
+// Returns ErrGCStopped without mutating state when internally stopped.
+func (c *Collector) Restart() error {
+	if c.IsInternallyStopped() {
+		return ErrGCStopped
+	}
+	c.setDebtTarget(0)
+	c.running = true
+	return nil
+}
 
 // InGC reports whether the collector is currently inside a GC step or full cycle.
 func (c *Collector) InGC() bool { return c.inGC }
@@ -280,8 +311,8 @@ func (c *Collector) InGC() bool { return c.inGC }
 // IsEmergency reports whether the collector is currently inside an emergency GC cycle.
 func (c *Collector) IsEmergency() bool { return c.emergency }
 
-// InFinalizer reports whether a __gc finalizer callback is currently executing.
-func (c *Collector) InFinalizer() bool { return c.inFinalizer }
+// InFinalizer reports whether a __gc finalizer callback is currently on the call stack.
+func (c *Collector) InFinalizer() bool { return c.finDepth > 0 }
 
 // IsClosing reports whether FreeAll has begun shutting down this Collector.
 func (c *Collector) IsClosing() bool { return c.closing }
@@ -318,7 +349,8 @@ func (c *Collector) RestoreSnapshot(snap CollectorSnapshot) {
 	}
 	c.state = GCSPause
 	c.mode = ModeIncremental
-	c.inFinalizer = false
+	c.gcStoppedByGC = false
+	c.finDepth = 0
 	c.closing = false
 	c.freedAll = false
 	c.survival, c.old1, c.reallyold, c.firstold1 = NullRef, NullRef, NullRef, NullRef
@@ -333,7 +365,7 @@ func (c *Collector) RestoreSnapshot(snap CollectorSnapshot) {
 
 func (c *Collector) totalBytes() int64 {
 	if c.ledger != nil {
-		return c.ledger.LuaBytes()
+		return c.ledger.GCBytes()
 	}
 	return c.arena.AllocBytes()
 }
@@ -359,17 +391,18 @@ func (c *Collector) MajorCycles() uint64 { return c.majorCycles }
 // MarkedBytes returns bytes marked in the last/current cycle (or added old bytes in minor mode).
 func (c *Collector) MarkedBytes() int64 { return c.gcMarked }
 
-// SetParam updates GC parameter idx to val (or returns its current decoded value if val == math.MaxUint64).
-// Returns the previous decoded value (matching Lua 5.5 collectgarbage("param", name, val)).
-func (c *Collector) SetParam(idx int, val uint64, update bool) uint64 {
-	if idx < 0 || idx >= numGCParams {
-		return 0
+// SetParam reads (update == false) or updates (update == true) GC parameter idx,
+// returning the previous decoded value (matching Lua 5.5 lua_gc(LUA_GCPARAM)) or
+// ErrGCStopped when internally stopped. Callers must pass a valid 0 <= idx < numGCParams.
+func (c *Collector) SetParam(idx int, val uint64, update bool) (uint64, error) {
+	if c.IsInternallyStopped() {
+		return 0, ErrGCStopped
 	}
 	prev := uint64(ApplyGCParam(c.params[idx], 100))
 	if update {
 		c.params[idx] = CodeGCParam(val)
 	}
-	return prev
+	return prev, nil
 }
 
 // AddDebt records bytes of allocation/growth debt toward the next automatic GC step.
@@ -397,9 +430,11 @@ func (c *Collector) AdjustDebt(delta int64) {
 	}
 }
 
-// NeedsStep reports whether automatic GC pacing is due at the next safepoint.
+// NeedsStep reports whether automatic GC pacing is due at an official Lua allocation
+// safepoint (matching lgc.h:luaC_condGC). When stopped by the user, Step resets debt
+// to 20000 bytes once per 20000 bytes allocated (matching lgc.c:1744-1745).
 func (c *Collector) NeedsStep() bool {
-	return c.running && !c.inGC && !c.inFinalizer && !c.closing && c.debt >= c.debtThresh
+	return c.debt >= c.debtThresh && !c.inGC && !c.gcStoppedByGC && !c.closing
 }
 
 func (c *Collector) setDebtTarget(target int64) {
@@ -812,9 +847,7 @@ func (c *Collector) atomic(markExtra func(*Collector)) {
 	pending := c.grayAgain
 	c.grayAgain = NullRef
 	c.state = GCSAtomic
-	if c.cb.MarkAtomicRoots != nil {
-		c.cb.MarkAtomicRoots(c)
-	} else if c.cb.MarkRoots != nil {
+	if c.cb.MarkRoots != nil {
 		c.cb.MarkRoots(c)
 	}
 	if markExtra != nil {
@@ -949,9 +982,6 @@ func (c *Collector) sweepStep(nextState GCState, nextList uint8, fast bool) {
 
 func (c *Collector) popFinalizer() ObjRef {
 	ref := c.tobefnz
-	if ref == NullRef {
-		return NullRef
-	}
 	hdr := c.arena.Header(ref)
 	c.tobefnz = hdr.Next
 	hdr.Next = c.allgc
@@ -968,29 +998,30 @@ func (c *Collector) popFinalizer() ObjRef {
 
 func (c *Collector) runOneFinalizer() bool {
 	ref := c.popFinalizer()
-	if ref == NullRef {
-		return false
-	}
 	if c.cb.RunFinalizer != nil {
 		savedInGC := c.inGC
-		savedInFin := c.inFinalizer
+		savedGCStop := c.gcStoppedByGC
 		c.inGC = false
-		c.inFinalizer = true
-		defer func() {
-			c.inFinalizer = savedInFin
-			c.inGC = savedInGC
-		}()
-		c.cb.RunFinalizer(c, ref)
+		c.gcStoppedByGC = true
+		c.finDepth++
+		aborted := c.cb.RunFinalizer(c, ref)
+		c.finDepth--
+		c.inGC = savedInGC
+		if !aborted {
+			c.gcStoppedByGC = savedGCStop
+		}
+		return aborted
 	}
-	return true
+	return false
 }
 
-func (c *Collector) callAllPendingFinalizers() {
+func (c *Collector) callAllPendingFinalizers() bool {
 	for c.tobefnz != NullRef && !c.emergency {
-		if !c.runOneFinalizer() {
-			break
+		if c.runOneFinalizer() {
+			return true
 		}
 	}
+	return false
 }
 
 // --- Generational collector (exact Lua 5.5.1 lgc.c) ---
@@ -1135,31 +1166,20 @@ func (c *Collector) markOld(from, to ObjRef) {
 	}
 }
 
-// SetFinalizerDepthLimit configures an optional live recursion-depth counter checked
-// before invoking __gc finalizers during normal/incremental GC cycles (matching
-// lgc.c:1296,1670). Finalizers are deferred when *counter >= limit (not checked in FreeAll).
-func (c *Collector) SetFinalizerDepthLimit(counter *int, limit int) {
-	c.finDepthCounter = counter
-	if limit > 0 {
-		c.finDepthLimit = uint16(limit)
-	} else {
-		c.finDepthLimit = 0
-	}
-}
-
 func (c *Collector) canRunFinalizer() bool {
-	return c.finDepthCounter == nil || *c.finDepthCounter < int(c.finDepthLimit)
+	return c.cb.CanRunFinalizer == nil || c.cb.CanRunFinalizer(c)
 }
 
-func (c *Collector) finishGenCycle() {
+func (c *Collector) finishGenCycle() bool {
 	c.correctGrayLists()
 	if !c.emergency && c.cb.CheckSizes != nil {
 		c.cb.CheckSizes(c)
 	}
 	c.state = GCSPropagate
 	if c.tobefnz != NullRef && !c.emergency && c.canRunFinalizer() {
-		c.callAllPendingFinalizers()
+		return c.callAllPendingFinalizers()
 	}
+	return false
 }
 
 func (c *Collector) minor2Inc(kind GCMode) {
@@ -1182,20 +1202,22 @@ func (c *Collector) checkMinorMajor() bool {
 	return c.gcMarked >= limit
 }
 
-func (c *Collector) checkMajorMinor() bool {
+func (c *Collector) checkMajorMinor() int64 {
 	if c.mode == ModeGenMajor {
 		numBytes := c.totalBytes()
 		addedBytes := numBytes - c.gcMajorMinor
 		limit := ApplyGCParam(c.params[ParamMajorMinor], addedBytes)
 		toBeCollected := numBytes - c.gcMarked
 		if toBeCollected > limit {
-			c.atomic2Gen()
+			if c.atomic2Gen() {
+				return stepResAborted
+			}
 			c.setMinorDebt()
-			return true
+			return stepRes2Minor
 		}
 	}
 	c.gcMajorMinor = c.gcMarked
-	return false
+	return 0
 }
 
 func (c *Collector) setMinorDebt() {
@@ -1215,7 +1237,7 @@ func (c *Collector) setPause() {
 	c.setDebtTarget(wait)
 }
 
-func (c *Collector) atomic2Gen() {
+func (c *Collector) atomic2Gen() bool {
 	c.clearGrayLists()
 	c.state = GCSSwpAllGC
 	c.sweep2Old(&c.allgc)
@@ -1234,10 +1256,10 @@ func (c *Collector) atomic2Gen() {
 	c.mode = ModeGenMinor
 	c.gcMajorMinor = c.gcMarked
 	c.gcMarked = 0
-	c.finishGenCycle()
+	return c.finishGenCycle()
 }
 
-func (c *Collector) youngCollection() {
+func (c *Collector) youngCollection() bool {
 	var addedOld1 int64
 	marked := c.gcMarked
 	if c.firstold1 != NullRef {
@@ -1273,9 +1295,9 @@ func (c *Collector) youngCollection() {
 	if c.checkMinorMajor() {
 		c.minor2Inc(ModeGenMajor)
 		c.gcMarked = 0
-	} else {
-		c.finishGenCycle()
+		return false
 	}
+	return c.finishGenCycle()
 }
 
 func (c *Collector) singleStep(fast bool, markExtra func(*Collector)) int64 {
@@ -1294,8 +1316,8 @@ func (c *Collector) singleStep(fast bool, markExtra func(*Collector)) int64 {
 		}
 	case GCSEnterAtomic:
 		c.atomic(markExtra)
-		if c.checkMajorMinor() {
-			res = stepRes2Minor
+		if cmr := c.checkMajorMinor(); cmr != 0 {
+			res = cmr
 		} else {
 			c.enterSweep()
 			res = stepResAtomic
@@ -1317,7 +1339,9 @@ func (c *Collector) singleStep(fast bool, markExtra func(*Collector)) int64 {
 		res = gcSweepMax
 	case GCSCallFin:
 		if c.tobefnz != NullRef && !c.emergency && c.canRunFinalizer() {
-			c.runOneFinalizer()
+			if c.runOneFinalizer() {
+				return stepResAborted
+			}
 			res = cwuFin
 		} else {
 			c.state = GCSPause
@@ -1327,23 +1351,27 @@ func (c *Collector) singleStep(fast bool, markExtra func(*Collector)) int64 {
 	return res
 }
 
-func (c *Collector) runUntilState(target GCState, fast bool, markExtra func(*Collector)) {
+func (c *Collector) runUntilState(target GCState, fast bool, markExtra func(*Collector)) bool {
 	for c.state != target {
-		c.singleStep(fast, markExtra)
+		if c.singleStep(fast, markExtra) == stepResAborted {
+			return true
+		}
 	}
+	return false
 }
 
 func (c *Collector) incStep(stepSize int64) bool {
 	work2Do := ApplyGCParam(c.params[ParamStepMul], stepSize/8)
 	fast := work2Do == 0
-	finishedCycle := false
 	for {
 		stres := c.singleStep(fast, nil)
-		if stres == stepRes2Minor {
+		if stres == stepResAborted {
 			return true
 		}
+		if stres == stepRes2Minor {
+			return false
+		}
 		if stres == stepRes2Pause {
-			finishedCycle = true
 			break
 		}
 		if stres == stepResAtomic && !fast {
@@ -1361,25 +1389,34 @@ func (c *Collector) incStep(stepSize int64) bool {
 	} else {
 		c.setDebtTarget(ApplyGCParam(c.params[ParamStepSize], 100))
 	}
-	return finishedCycle
+	return false
 }
 
 func (c *Collector) enterGen(markExtra func(*Collector)) {
-	c.runUntilState(GCSPause, true, markExtra)
-	c.runUntilState(GCSPropagate, true, markExtra)
+	if c.runUntilState(GCSPause, true, markExtra) {
+		return
+	}
+	if c.runUntilState(GCSPropagate, true, markExtra) {
+		return
+	}
 	c.atomic(markExtra)
-	c.atomic2Gen()
+	if c.atomic2Gen() {
+		return
+	}
 	c.setMinorDebt()
 }
 
-// SetMode switches between ModeIncremental and ModeGenMinor (matching luaC_changemode).
-func (c *Collector) SetMode(newMode GCMode) {
-	if c.inGC || c.inFinalizer || c.closing {
-		return
+// SetMode switches between ModeIncremental and ModeGenMinor (matching luaC_changemode),
+// returning the previous mode or ErrGCStopped when internally stopped.
+func (c *Collector) SetMode(newMode GCMode) (GCMode, error) {
+	if c.IsInternallyStopped() {
+		return c.mode, ErrGCStopped
 	}
+	prev := c.mode
 	c.inGC = true
 	defer func() { c.inGC = false }()
 	c.setModeLocked(newMode)
+	return prev, nil
 }
 
 func (c *Collector) setModeLocked(newMode GCMode) {
@@ -1399,9 +1436,25 @@ func (c *Collector) setModeLocked(newMode GCMode) {
 	}
 }
 
+func (c *Collector) stepModeLocked() bool {
+	switch c.mode {
+	case ModeIncremental, ModeGenMajor:
+		stepSize := ApplyGCParam(c.params[ParamStepSize], 100)
+		return c.incStep(stepSize)
+	case ModeGenMinor:
+		if c.youngCollection() {
+			return true
+		}
+		// Match lgc.c:1753-1755: luaC_step always runs setminordebt after youngcollection,
+		// including when youngcollection transitioned the collector into KGC_GENMAJOR.
+		c.setMinorDebt()
+	}
+	return false
+}
+
 // Step performs one automatic GC step according to the active mode (matching luaC_step).
 func (c *Collector) Step() {
-	if c.inGC || c.inFinalizer || c.closing {
+	if c.IsInternallyStopped() {
 		return
 	}
 	if !c.running {
@@ -1410,16 +1463,17 @@ func (c *Collector) Step() {
 	}
 	c.inGC = true
 	defer func() { c.inGC = false }()
-	switch c.mode {
-	case ModeIncremental, ModeGenMajor:
-		stepSize := ApplyGCParam(c.params[ParamStepSize], 100)
-		c.incStep(stepSize)
-	case ModeGenMinor:
-		c.youngCollection()
-		if c.mode == ModeGenMinor {
-			c.setMinorDebt()
-		}
+	c.stepModeLocked()
+}
+
+func (c *Collector) stepForcedLocked() bool {
+	if c.debt < c.debtThresh {
+		return false
 	}
+	if c.stepModeLocked() {
+		return false
+	}
+	return c.state == GCSPause
 }
 
 // StepBytes performs an explicit GC step (matching Lua 5.5.1 lapi.c:LUA_GCSTEP):
@@ -1427,10 +1481,11 @@ func (c *Collector) Step() {
 //   - stepBytes > 0 advances GC debt by stepBytes and runs one basic step only when debt
 //     reaches the threshold, using the configured ParamStepSize (never passing small n
 //     directly into incStep where n/8 == 0 would trigger a full collection);
-//   - returns true iff work was performed and the collector ended in GCSPause.
-func (c *Collector) StepBytes(stepBytes int64) bool {
-	if c.inGC || c.inFinalizer || c.closing {
-		return false
+//   - returns (true, nil) iff work was performed and the collector ended in GCSPause,
+//     or (false, ErrGCStopped) when internally stopped.
+func (c *Collector) StepBytes(stepBytes int64) (bool, error) {
+	if c.IsInternallyStopped() {
+		return false, ErrGCStopped
 	}
 	c.inGC = true
 	defer func() { c.inGC = false }()
@@ -1438,27 +1493,24 @@ func (c *Collector) StepBytes(stepBytes int64) bool {
 		if c.debt < c.debtThresh {
 			c.debt = c.debtThresh
 		}
+	} else if c.debt <= math.MaxInt64-stepBytes {
+		c.debt += stepBytes
 	} else {
-		if c.debt <= math.MaxInt64-stepBytes {
-			c.debt += stepBytes
-		} else {
-			c.debt = math.MaxInt64
-		}
+		c.debt = math.MaxInt64
 	}
-	if c.debt < c.debtThresh {
-		return false
+	return c.stepForcedLocked(), nil
+}
+
+// StepIfDue runs one explicit GC step (ignoring user stop while honoring internal stop)
+// when accumulated debt has already reached debtThresh, matching luaL_pushresult's
+// lua_gc(L, LUA_GCSTEP, len) after the boxed result string has charged its allocation debt.
+func (c *Collector) StepIfDue() {
+	if !c.NeedsStep() {
+		return
 	}
-	switch c.mode {
-	case ModeIncremental, ModeGenMajor:
-		stepSize := ApplyGCParam(c.params[ParamStepSize], 100)
-		c.incStep(stepSize)
-	case ModeGenMinor:
-		c.youngCollection()
-		if c.mode == ModeGenMinor {
-			c.setMinorDebt()
-		}
-	}
-	return c.state == GCSPause
+	c.inGC = true
+	defer func() { c.inGC = false }()
+	c.stepModeLocked()
 }
 
 // Full executes a complete garbage collection cycle (matching luaC_fullgc) and reports
@@ -1473,7 +1525,7 @@ func (c *Collector) Full(emergency bool) bool {
 // FullWithRoots behaves like Full while also invoking markExtra during root marking
 // without retaining markExtra on Collector so caller-owned root slices never heap-escape.
 func (c *Collector) FullWithRoots(emergency bool, markExtra func(*Collector)) bool {
-	if c.inGC || c.closing || (c.inFinalizer && !emergency) {
+	if c.inGC || c.closing || (c.gcStoppedByGC && !emergency) {
 		return false
 	}
 	c.inGC = true
@@ -1492,21 +1544,29 @@ func (c *Collector) FullWithRoots(emergency bool, markExtra func(*Collector)) bo
 		c.fullInc(markExtra)
 	case ModeGenMajor:
 		c.mode = ModeIncremental
-		c.fullInc(markExtra)
-		c.mode = ModeGenMajor
+		if !c.fullInc(markExtra) {
+			c.mode = ModeGenMajor
+		}
 	}
 	return true
 }
 
-func (c *Collector) fullInc(markExtra func(*Collector)) {
+func (c *Collector) fullInc(markExtra func(*Collector)) bool {
 	if c.keepInvariant() {
 		// Turn existing black objects back to white before starting a fresh cycle.
 		c.enterSweep()
 	}
-	c.runUntilState(GCSPause, true, markExtra)
-	c.runUntilState(GCSCallFin, true, markExtra)
-	c.runUntilState(GCSPause, true, markExtra)
+	if c.runUntilState(GCSPause, true, markExtra) {
+		return true
+	}
+	if c.runUntilState(GCSCallFin, true, markExtra) {
+		return true
+	}
+	if c.runUntilState(GCSPause, true, markExtra) {
+		return true
+	}
 	c.setPause()
+	return false
 }
 
 // FreeAll runs all remaining __gc finalizers in strict LIFO order and frees every
@@ -1515,7 +1575,7 @@ func (c *Collector) FreeAll() {
 	if c.freedAll {
 		return
 	}
-	wasInFin := c.inFinalizer
+	wasInFin := c.InFinalizer()
 	if c.closing {
 		if wasInFin {
 			c.callAllPendingFinalizers()

@@ -34,22 +34,19 @@ const (
 
 // FormatArg represents a typed Lua value for Format.
 type FormatArg struct {
-	Kind     FormatArgKind
-	Bool     bool
-	Int      int64
-	Flt      float64
-	Str      string
-	Ptr      uintptr // 0 represents NULL ("(null)")
-	ToString func() (string, error)
+	Kind FormatArgKind
+	Bool bool
+	Int  int64
+	Flt  float64
+	Str  string
+	Ptr  uintptr // 0 represents NULL ("(null)")
 }
 
 // Convenience constructors for FormatArg.
-func NilArg() FormatArg              { return FormatArg{Kind: ArgNil} }
-func BoolArg(b bool) FormatArg       { return FormatArg{Kind: ArgBool, Bool: b} }
-func IntArg(v int64) FormatArg       { return FormatArg{Kind: ArgInt, Int: v} }
-func FloatArg(v float64) FormatArg   { return FormatArg{Kind: ArgFloat, Flt: v} }
-func StringArg(s string) FormatArg   { return FormatArg{Kind: ArgString, Str: s} }
-func PointerArg(p uintptr) FormatArg { return FormatArg{Kind: ArgPointer, Ptr: p} }
+func NilArg() FormatArg            { return FormatArg{Kind: ArgNil} }
+func BoolArg(b bool) FormatArg     { return FormatArg{Kind: ArgBool, Bool: b} }
+func IntArg(v int64) FormatArg     { return FormatArg{Kind: ArgInt, Int: v} }
+func FloatArg(v float64) FormatArg { return FormatArg{Kind: ArgFloat, Flt: v} }
 
 type parsedFormat struct {
 	flagMinus bool
@@ -123,13 +120,13 @@ func scanFormatSpec(fmtStr string, start int) (form string, nextPos int, err err
 		if specLen >= maxFormatLen-10 {
 			return "", p, errors.New("invalid format (too long)")
 		}
-		return "%" + fmtStr[start:p], p, nil
+		return fmtStr[start-1 : p], p, nil
 	}
 	specLen := p - start
 	if specLen >= maxFormatLen-10 {
 		return "", p, errors.New("invalid format (too long)")
 	}
-	return "%" + fmtStr[start:p], p, nil
+	return fmtStr[start-1 : p], p, nil
 }
 
 func formatArgToInt(arg FormatArg, argIdx int) (int64, error) {
@@ -176,34 +173,6 @@ func formatArgToFloat(arg FormatArg, argIdx int) (float64, error) {
 	}
 }
 
-func formatArgToString(arg FormatArg) string {
-	switch arg.Kind {
-	case ArgString:
-		return arg.Str
-	case ArgInt:
-		return strconv.FormatInt(arg.Int, 10)
-	case ArgFloat:
-		return FormatFloat(arg.Flt)
-	case ArgBool:
-		if arg.Bool {
-			return "true"
-		}
-		return "false"
-	case ArgNil:
-		return "nil"
-	case ArgPointer:
-		if arg.Str != "" {
-			return arg.Str
-		}
-		if arg.Ptr == 0 {
-			return "(null)"
-		}
-		return "0x" + strconv.FormatUint(uint64(arg.Ptr), 16)
-	default:
-		return ""
-	}
-}
-
 func writePadded(b *strings.Builder, prefix, body string, width int, flagMinus, flagZero bool) {
 	total := len(prefix) + len(body)
 	pad := width - total
@@ -233,78 +202,6 @@ func writePadded(b *strings.Builder, prefix, body string, width int, flagMinus, 
 	}
 	b.WriteString(prefix)
 	b.WriteString(body)
-}
-
-func formatInteger(b *strings.Builder, pf parsedFormat, n int64) {
-	var prefix string
-	var digits string
-	var mag uint64
-
-	switch pf.spec {
-	case 'd', 'i':
-		if n < 0 {
-			prefix = "-"
-			mag = uint64(-n)
-		} else {
-			if pf.flagPlus {
-				prefix = "+"
-			} else if pf.flagSpace {
-				prefix = " "
-			}
-			mag = uint64(n)
-		}
-		if mag == 0 && pf.hasPrec && pf.prec == 0 {
-			digits = ""
-		} else {
-			digits = strconv.FormatUint(mag, 10)
-		}
-	case 'u':
-		mag = uint64(n)
-		if mag == 0 && pf.hasPrec && pf.prec == 0 {
-			digits = ""
-		} else {
-			digits = strconv.FormatUint(mag, 10)
-		}
-	case 'o':
-		mag = uint64(n)
-		if mag == 0 && pf.hasPrec && pf.prec == 0 {
-			digits = ""
-		} else {
-			digits = strconv.FormatUint(mag, 8)
-		}
-	case 'x', 'X':
-		mag = uint64(n)
-		if mag == 0 && pf.hasPrec && pf.prec == 0 {
-			digits = ""
-		} else {
-			digits = strconv.FormatUint(mag, 16)
-			if pf.spec == 'X' {
-				digits = strings.ToUpper(digits)
-			}
-		}
-		if pf.flagHash && mag != 0 {
-			if pf.spec == 'X' {
-				prefix = "0X"
-			} else {
-				prefix = "0x"
-			}
-		}
-	}
-
-	if pf.hasPrec && len(digits) < pf.prec {
-		digits = strings.Repeat("0", pf.prec-len(digits)) + digits
-	}
-
-	// ISO C99: for %#o, increase precision if and only if necessary to force first digit to '0'.
-	if pf.spec == 'o' && pf.flagHash {
-		if len(digits) == 0 || digits[0] != '0' {
-			digits = "0" + digits
-		}
-	}
-
-	// ISO C99: '0' flag is ignored for integer conversions if precision is given.
-	zeroPad := pf.flagZero && !pf.flagMinus && !pf.hasPrec
-	writePadded(b, prefix, digits, pf.width, pf.flagMinus, zeroPad)
 }
 
 func formatSpecialFloat(b *strings.Builder, pf parsedFormat, f float64, upper bool) {
@@ -540,307 +437,401 @@ func formatDecFloat(b *strings.Builder, pf parsedFormat, f float64) {
 	writePadded(b, prefix, body, pf.width, pf.flagMinus, pf.flagZero && !pf.flagMinus)
 }
 
-func quotedStringLen(s string) int {
-	n := 2 // opening and closing quotes
-	for i := 0; i < len(s); i++ {
+// ScanQuotedRun returns the length of the next contiguous run in s[pos:] that
+// requires no %q escaping, or 0 if s[pos] must be escaped.
+func ScanQuotedRun(s string, pos int) int {
+	i := pos
+	for i < len(s) {
 		c := s[i]
-		if c == '"' || c == '\\' || c == '\n' {
-			n += 2
-		} else if isCntrl(c) {
-			if i+1 < len(s) && isDigit(s[i+1]) {
-				n += 4
-			} else if c >= 100 {
-				n += 4
-			} else if c >= 10 {
-				n += 3
-			} else {
-				n += 2
-			}
-		} else {
-			n++
+		if c == '"' || c == '\\' || c == '\n' || isCntrl(c) {
+			break
 		}
+		i++
 	}
-	return n
+	return i - pos
 }
 
-func addQuotedString(b *strings.Builder, s string) {
-	b.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '"' || c == '\\' || c == '\n' {
-			b.WriteByte('\\')
-			b.WriteByte(c)
-		} else if isCntrl(c) {
-			b.WriteByte('\\')
-			if i+1 < len(s) && isDigit(s[i+1]) {
-				b.WriteByte('0' + c/100)
-				b.WriteByte('0' + (c/10)%10)
-				b.WriteByte('0' + c%10)
-			} else {
-				b.WriteString(strconv.Itoa(int(c)))
-			}
-		} else {
-			b.WriteByte(c)
-		}
+// AppendQuotedEscape appends the Lua 5.5.1 %q escape sequence for s[pos] into dst
+// (2..4 bytes, zero heap allocation when dst has capacity).
+func AppendQuotedEscape(dst []byte, s string, pos int) []byte {
+	c := s[pos]
+	if c == '"' || c == '\\' || c == '\n' {
+		return append(dst, '\\', c)
 	}
-	b.WriteByte('"')
+	dst = append(dst, '\\')
+	if (pos+1 < len(s) && isDigit(s[pos+1])) || c >= 100 {
+		return append(dst, '0'+c/100, '0'+(c/10)%10, '0'+c%10)
+	}
+	if c >= 10 {
+		return append(dst, '0'+c/10, '0'+c%10)
+	}
+	return append(dst, '0'+c)
 }
 
-func addLiteral(b *strings.Builder, arg FormatArg, argIdx int) error {
+func appendLiteralNonString(dst []byte, arg FormatArg, argIdx int) ([]byte, error) {
 	switch arg.Kind {
-	case ArgString:
-		addQuotedString(b, arg.Str)
-		return nil
 	case ArgInt:
 		if arg.Int == math.MinInt64 {
-			b.WriteString("0x8000000000000000")
-		} else {
-			b.WriteString(strconv.FormatInt(arg.Int, 10))
+			return append(dst, "0x8000000000000000"...), nil
 		}
-		return nil
+		return strconv.AppendInt(dst, arg.Int, 10), nil
 	case ArgFloat:
 		f := arg.Flt
 		switch {
 		case math.IsInf(f, 1):
-			b.WriteString("1e9999")
+			return append(dst, "1e9999"...), nil
 		case math.IsInf(f, -1):
-			b.WriteString("-1e9999")
+			return append(dst, "-1e9999"...), nil
 		case math.IsNaN(f):
-			b.WriteString("(0/0)")
+			return append(dst, "(0/0)"...), nil
 		default:
-			formatHexFloat(b, parsedFormat{spec: 'a'}, f)
+			var b strings.Builder
+			formatHexFloat(&b, parsedFormat{spec: 'a'}, f)
+			return append(dst, b.String()...), nil
 		}
-		return nil
 	case ArgBool:
 		if arg.Bool {
-			b.WriteString("true")
-		} else {
-			b.WriteString("false")
+			return append(dst, "true"...), nil
 		}
-		return nil
+		return append(dst, "false"...), nil
 	case ArgNil:
-		b.WriteString("nil")
-		return nil
+		return append(dst, "nil"...), nil
 	default:
-		return fmt.Errorf("bad argument #%d to 'format' (value has no literal form)", argIdx)
+		return dst, fmt.Errorf("bad argument #%d to 'format' (value has no literal form)", argIdx)
 	}
+}
+
+func appendPadded(dst []byte, prefix string, body []byte, width int, flagMinus, flagZero bool) []byte {
+	pad := width - (len(prefix) + len(body))
+	if pad <= 0 {
+		dst = append(dst, prefix...)
+		return append(dst, body...)
+	}
+	if flagMinus {
+		dst = append(dst, prefix...)
+		dst = append(dst, body...)
+		for range pad {
+			dst = append(dst, ' ')
+		}
+		return dst
+	}
+	if flagZero {
+		dst = append(dst, prefix...)
+		for range pad {
+			dst = append(dst, '0')
+		}
+		return append(dst, body...)
+	}
+	for range pad {
+		dst = append(dst, ' ')
+	}
+	dst = append(dst, prefix...)
+	return append(dst, body...)
+}
+
+func appendPaddedStr(dst []byte, prefix, body string, width int, flagMinus, flagZero bool) []byte {
+	pad := width - (len(prefix) + len(body))
+	if pad <= 0 {
+		dst = append(dst, prefix...)
+		return append(dst, body...)
+	}
+	if flagMinus {
+		dst = append(dst, prefix...)
+		dst = append(dst, body...)
+		for range pad {
+			dst = append(dst, ' ')
+		}
+		return dst
+	}
+	if flagZero {
+		dst = append(dst, prefix...)
+		for range pad {
+			dst = append(dst, '0')
+		}
+		return append(dst, body...)
+	}
+	for range pad {
+		dst = append(dst, ' ')
+	}
+	dst = append(dst, prefix...)
+	return append(dst, body...)
+}
+
+func appendInteger(dst []byte, pf parsedFormat, n int64) []byte {
+	var prefix string
+	var mag uint64
+	var digitBuf [64]byte
+	var digits []byte
+
+	switch pf.spec {
+	case 'd', 'i':
+		if n < 0 {
+			prefix = "-"
+			mag = uint64(-n)
+		} else {
+			if pf.flagPlus {
+				prefix = "+"
+			} else if pf.flagSpace {
+				prefix = " "
+			}
+			mag = uint64(n)
+		}
+		if !(mag == 0 && pf.hasPrec && pf.prec == 0) {
+			digits = strconv.AppendUint(digitBuf[:0], mag, 10)
+		}
+	case 'u':
+		mag = uint64(n)
+		if !(mag == 0 && pf.hasPrec && pf.prec == 0) {
+			digits = strconv.AppendUint(digitBuf[:0], mag, 10)
+		}
+	case 'o':
+		mag = uint64(n)
+		if !(mag == 0 && pf.hasPrec && pf.prec == 0) {
+			digits = strconv.AppendUint(digitBuf[:0], mag, 8)
+		}
+	case 'x', 'X':
+		mag = uint64(n)
+		if !(mag == 0 && pf.hasPrec && pf.prec == 0) {
+			digits = strconv.AppendUint(digitBuf[:0], mag, 16)
+			if pf.spec == 'X' {
+				for i, c := range digits {
+					if c >= 'a' && c <= 'f' {
+						digits[i] = c - ('a' - 'A')
+					}
+				}
+			}
+		}
+		if pf.flagHash && mag != 0 {
+			if pf.spec == 'X' {
+				prefix = "0X"
+			} else {
+				prefix = "0x"
+			}
+		}
+	}
+
+	needZeros := 0
+	if pf.hasPrec && len(digits) < pf.prec {
+		needZeros = pf.prec - len(digits)
+	}
+	// ISO C99: for %#o, increase precision if and only if necessary to force first digit to '0'.
+	if pf.spec == 'o' && pf.flagHash && needZeros == 0 && (len(digits) == 0 || digits[0] != '0') {
+		needZeros = 1
+	}
+
+	// ISO C99: '0' flag is ignored for integer conversions if precision is given.
+	zeroPad := pf.flagZero && !pf.flagMinus && !pf.hasPrec
+	if needZeros == 0 {
+		return appendPadded(dst, prefix, digits, pf.width, pf.flagMinus, zeroPad)
+	}
+	totalLen := len(prefix) + needZeros + len(digits)
+	pad := pf.width - totalLen
+	if pad > 0 && !pf.flagMinus {
+		for range pad {
+			dst = append(dst, ' ')
+		}
+	}
+	dst = append(dst, prefix...)
+	for range needZeros {
+		dst = append(dst, '0')
+	}
+	dst = append(dst, digits...)
+	if pad > 0 && pf.flagMinus {
+		for range pad {
+			dst = append(dst, ' ')
+		}
+	}
+	return dst
 }
 
 // Format implements Lua 5.5.1 string.format(fmtStr, args...).
-func Format(fmtStr string, args []FormatArg) (string, error) {
-	return FormatWithLimits(fmtStr, args, nil)
+const (
+	// FormatMaxItem mirrors PUC-Rio lstrlib.c:1099 (MAX_ITEM = 120), reserved on
+	// luaL_Buffer before consuming each format conversion argument.
+	FormatMaxItem = 120
+	// FormatMaxItemF mirrors PUC-Rio lstrlib.c:1088 (MAX_ITEMF = 110 + DBL_MAX_10_EXP).
+	FormatMaxItemF = 110 + 308
+)
+
+// FormatTokenKind classifies a step produced by FormatScanner.
+type FormatTokenKind uint8
+
+const (
+	FormatTokLit FormatTokenKind = iota
+	FormatTokPercent
+	FormatTokConv
+)
+
+// FormatToken describes the next piece of a Lua format string.
+type FormatToken struct {
+	Kind FormatTokenKind
+	Lit  string // populated for FormatTokLit
 }
 
-// FormatWithLimits implements Lua 5.5.1 string.format(fmtStr, args...) while invoking
-// checkSize(newLen) before growing the output buffer so callers can enforce memory limits
-// before allocating large formatted results.
-func FormatWithLimits(fmtStr string, args []FormatArg, checkSize func(int64) error) (string, error) {
-	var b strings.Builder
-	checkGrow := func(add int) error {
-		if checkSize == nil || add <= 0 {
-			return nil
-		}
-		return checkSize(int64(b.Len()) + int64(add))
-	}
-	argIdx := 0
-	i := 0
-	for i < len(fmtStr) {
-		if fmtStr[i] != lEsc {
-			start := i
-			for i < len(fmtStr) && fmtStr[i] != lEsc {
-				i++
-			}
-			if err := checkGrow(i - start); err != nil {
-				return "", err
-			}
-			b.WriteString(fmtStr[start:i])
-			continue
-		}
-		i++ // skip '%'
-		if i < len(fmtStr) && fmtStr[i] == lEsc {
-			if err := checkGrow(1); err != nil {
-				return "", err
-			}
-			b.WriteByte(lEsc)
-			i++
-			continue
-		}
-		if argIdx >= len(args) {
-			return "", fmt.Errorf("bad argument #%d to 'format' (no value)", argIdx+2)
-		}
-		arg := args[argIdx]
-		argNum := argIdx + 2
-		argIdx++
+// FormatScanner is a zero-allocation stack pull-scanner over a Lua string.format
+// template matching PUC-Rio lstrlib.c:str_format order.
+type FormatScanner struct {
+	fmtStr string
+	pos    int
+	argIdx int
+}
 
-		form, nextPos, err := scanFormatSpec(fmtStr, i)
+// NewFormatScanner initializes a stack FormatScanner for fmtStr.
+func NewFormatScanner(fmtStr string) FormatScanner {
+	return FormatScanner{fmtStr: fmtStr}
+}
+
+// Next returns the next literal chunk, escaped '%', or conversion marker ('%').
+// For FormatTokConv, the caller prepares FormatMaxItem, checks argument count, and
+// then calls ScanConv to parse the conversion specification.
+func (sc *FormatScanner) Next() (FormatToken, bool) {
+	if sc.pos >= len(sc.fmtStr) {
+		return FormatToken{}, false
+	}
+	if sc.fmtStr[sc.pos] != lEsc {
+		start := sc.pos
+		for sc.pos < len(sc.fmtStr) && sc.fmtStr[sc.pos] != lEsc {
+			sc.pos++
+		}
+		return FormatToken{Kind: FormatTokLit, Lit: sc.fmtStr[start:sc.pos]}, true
+	}
+	sc.pos++ // skip '%'
+	if sc.pos < len(sc.fmtStr) && sc.fmtStr[sc.pos] == lEsc {
+		sc.pos++
+		return FormatToken{Kind: FormatTokPercent}, true
+	}
+	return FormatToken{Kind: FormatTokConv}, true
+}
+
+// NextArgIdx returns the 0-based index of the next conversion argument.
+func (sc *FormatScanner) NextArgIdx() int { return sc.argIdx }
+
+// ParsedConv holds a validated Lua format conversion specification without allocating.
+type ParsedConv struct {
+	Form   string
+	Spec   byte
+	ArgIdx int
+	pf     parsedFormat
+}
+
+// ScanConv parses and validates the conversion specification following a FormatTokConv token.
+func (sc *FormatScanner) ScanConv() (ParsedConv, error) {
+	curArg := sc.argIdx
+	sc.argIdx++
+	form, nextPos, err := scanFormatSpec(sc.fmtStr, sc.pos)
+	if err != nil {
+		return ParsedConv{}, err
+	}
+	sc.pos = nextPos
+	if len(form) < 2 {
+		return ParsedConv{}, fmt.Errorf("invalid conversion '%s' to 'format'", form)
+	}
+	spec := form[len(form)-1]
+	conv := ParsedConv{Form: form, Spec: spec, ArgIdx: curArg}
+	switch spec {
+	case 'c':
+		conv.pf, err = checkAndParseFormat(form, fmtFlagsC, false)
+	case 'd', 'i':
+		conv.pf, err = checkAndParseFormat(form, fmtFlagsI, true)
+	case 'u':
+		conv.pf, err = checkAndParseFormat(form, fmtFlagsU, true)
+	case 'o', 'x', 'X':
+		conv.pf, err = checkAndParseFormat(form, fmtFlagsX, true)
+	case 'a', 'A':
+		conv.pf, err = checkAndParseFormat(form, fmtFlagsF, true)
+	case 'f', 'e', 'E', 'g', 'G':
+		conv.pf, err = checkAndParseFormat(form, fmtFlagsF, true)
+	case 'p':
+		conv.pf, err = checkAndParseFormat(form, fmtFlagsC, false)
+	case 'q':
+		if len(form) != 2 {
+			return ParsedConv{}, errors.New("specifier '%q' cannot have modifiers")
+		}
+	case 's':
+		// Validated after ArgToString when modifiers are present (matching lstrlib.c:1357-1371).
+	default:
+		return ParsedConv{}, fmt.Errorf("invalid conversion '%s' to 'format'", form)
+	}
+	if err != nil {
+		return ParsedConv{}, err
+	}
+	return conv, nil
+}
+
+// PrepareString validates a '%s' conversion against s and returns the sliced string,
+// parsed flags, and exact byte reservation required before calling AppendFormattedString.
+func (c ParsedConv) PrepareString(s string) (out string, pf parsedFormat, extra int, err error) {
+	if len(c.Form) == 2 {
+		return s, pf, len(s), nil
+	}
+	if strings.IndexByte(s, 0) >= 0 {
+		return "", pf, 0, fmt.Errorf("bad argument #%d to 'format' (string contains zeros)", c.ArgIdx+2)
+	}
+	pf, err = checkAndParseFormat(c.Form, fmtFlagsC, true)
+	if err != nil {
+		return "", pf, 0, err
+	}
+	if pf.hasPrec && pf.prec < len(s) {
+		s = s[:pf.prec]
+	}
+	return s, pf, max(len(s), pf.width), nil
+}
+
+// AppendFormattedString appends a prepared '%s' conversion directly to dst without allocating.
+func AppendFormattedString(dst []byte, s string, pf parsedFormat, hasMods bool) []byte {
+	if !hasMods {
+		return append(dst, s...)
+	}
+	return appendPaddedStr(dst, "", s, pf.width, pf.flagMinus, false)
+}
+
+// AppendConv formats a non-'s' (and non-string '%q') conversion for arg directly into dst.
+func (c ParsedConv) AppendConv(dst []byte, arg FormatArg) ([]byte, error) {
+	argNum := c.ArgIdx + 2
+	switch c.Spec {
+	case 'c':
+		n, err := formatArgToInt(arg, argNum)
 		if err != nil {
-			return "", err
+			return dst, err
 		}
-		i = nextPos
-		if len(form) < 2 {
-			return "", fmt.Errorf("invalid conversion '%s' to 'format'", form)
+		var ch [1]byte
+		ch[0] = byte(n)
+		return appendPadded(dst, "", ch[:], c.pf.width, c.pf.flagMinus, false), nil
+	case 'd', 'i', 'u', 'o', 'x', 'X':
+		n, err := formatArgToInt(arg, argNum)
+		if err != nil {
+			return dst, err
 		}
-		spec := form[len(form)-1]
-
-		switch spec {
-		case 'c':
-			pf, err := checkAndParseFormat(form, fmtFlagsC, false)
-			if err != nil {
-				return "", err
-			}
-			n, err := formatArgToInt(arg, argNum)
-			if err != nil {
-				return "", err
-			}
-			if err := checkGrow(max(1, pf.width)); err != nil {
-				return "", err
-			}
-			writePadded(&b, "", string([]byte{byte(n)}), pf.width, pf.flagMinus, false)
-
-		case 'd', 'i':
-			pf, err := checkAndParseFormat(form, fmtFlagsI, true)
-			if err != nil {
-				return "", err
-			}
-			n, err := formatArgToInt(arg, argNum)
-			if err != nil {
-				return "", err
-			}
-			if err := checkGrow(max(32, max(pf.width, pf.prec+4))); err != nil {
-				return "", err
-			}
-			formatInteger(&b, pf, n)
-
-		case 'u':
-			pf, err := checkAndParseFormat(form, fmtFlagsU, true)
-			if err != nil {
-				return "", err
-			}
-			n, err := formatArgToInt(arg, argNum)
-			if err != nil {
-				return "", err
-			}
-			if err := checkGrow(max(32, max(pf.width, pf.prec+4))); err != nil {
-				return "", err
-			}
-			formatInteger(&b, pf, n)
-
-		case 'o', 'x', 'X':
-			pf, err := checkAndParseFormat(form, fmtFlagsX, true)
-			if err != nil {
-				return "", err
-			}
-			n, err := formatArgToInt(arg, argNum)
-			if err != nil {
-				return "", err
-			}
-			if err := checkGrow(max(32, max(pf.width, pf.prec+4))); err != nil {
-				return "", err
-			}
-			formatInteger(&b, pf, n)
-
-		case 'a', 'A':
-			pf, err := checkAndParseFormat(form, fmtFlagsF, true)
-			if err != nil {
-				return "", err
-			}
-			f, err := formatArgToFloat(arg, argNum)
-			if err != nil {
-				return "", err
-			}
-			if err := checkGrow(max(64, max(pf.width, pf.prec+32))); err != nil {
-				return "", err
-			}
-			formatHexFloat(&b, pf, f)
-
-		case 'f', 'e', 'E', 'g', 'G':
-			pf, err := checkAndParseFormat(form, fmtFlagsF, true)
-			if err != nil {
-				return "", err
-			}
-			f, err := formatArgToFloat(arg, argNum)
-			if err != nil {
-				return "", err
-			}
-			if err := checkGrow(max(64, max(pf.width, pf.prec+32))); err != nil {
-				return "", err
-			}
-			formatDecFloat(&b, pf, f)
-			if checkSize != nil {
-				if err := checkSize(int64(b.Len())); err != nil {
-					return "", err
-				}
-			}
-
-		case 'p':
-			pf, err := checkAndParseFormat(form, fmtFlagsC, false)
-			if err != nil {
-				return "", err
-			}
-			var ps string
-			if (arg.Kind == ArgPointer || arg.Kind == ArgString) && arg.Ptr != 0 {
-				ps = "0x" + strconv.FormatUint(uint64(arg.Ptr), 16)
-			} else {
-				ps = "(null)"
-			}
-			if err := checkGrow(max(len(ps), pf.width)); err != nil {
-				return "", err
-			}
-			writePadded(&b, "", ps, pf.width, pf.flagMinus, false)
-
-		case 'q':
-			if len(form) != 2 {
-				return "", errors.New("specifier '%q' cannot have modifiers")
-			}
-			if checkSize != nil {
-				est := 32
-				if arg.Kind == ArgString {
-					est = quotedStringLen(arg.Str)
-				}
-				if err := checkGrow(est); err != nil {
-					return "", err
-				}
-			}
-			if err := addLiteral(&b, arg, argNum); err != nil {
-				return "", err
-			}
-
-		case 's':
-			var s string
-			if arg.ToString != nil {
-				var err error
-				s, err = arg.ToString()
-				if err != nil {
-					return "", err
-				}
-			} else {
-				s = formatArgToString(arg)
-			}
-			if len(form) == 2 {
-				if err := checkGrow(len(s)); err != nil {
-					return "", err
-				}
-				b.WriteString(s)
-			} else {
-				if strings.IndexByte(s, 0) >= 0 {
-					return "", fmt.Errorf("bad argument #%d to 'format' (string contains zeros)", argNum)
-				}
-				pf, err := checkAndParseFormat(form, fmtFlagsC, true)
-				if err != nil {
-					return "", err
-				}
-				if pf.hasPrec && pf.prec < len(s) {
-					s = s[:pf.prec]
-				}
-				if err := checkGrow(max(len(s), pf.width)); err != nil {
-					return "", err
-				}
-				writePadded(&b, "", s, pf.width, pf.flagMinus, false)
-			}
-
-		default:
-			return "", fmt.Errorf("invalid conversion '%s' to 'format'", form)
+		return appendInteger(dst, c.pf, n), nil
+	case 'a', 'A':
+		f, err := formatArgToFloat(arg, argNum)
+		if err != nil {
+			return dst, err
 		}
+		var b strings.Builder
+		formatHexFloat(&b, c.pf, f)
+		return append(dst, b.String()...), nil
+	case 'f', 'e', 'E', 'g', 'G':
+		f, err := formatArgToFloat(arg, argNum)
+		if err != nil {
+			return dst, err
+		}
+		var b strings.Builder
+		formatDecFloat(&b, c.pf, f)
+		return append(dst, b.String()...), nil
+	case 'p':
+		var buf [20]byte
+		var ps []byte
+		if (arg.Kind == ArgPointer || arg.Kind == ArgString) && arg.Ptr != 0 {
+			buf[0], buf[1] = '0', 'x'
+			ps = strconv.AppendUint(buf[:2], uint64(arg.Ptr), 16)
+		} else {
+			ps = append(buf[:0], "(null)"...)
+		}
+		return appendPadded(dst, "", ps, c.pf.width, c.pf.flagMinus, false), nil
+	case 'q':
+		return appendLiteralNonString(dst, arg, argNum)
+	default:
+		return dst, fmt.Errorf("invalid conversion '%s' to 'format'", c.Form)
 	}
-	return b.String(), nil
 }

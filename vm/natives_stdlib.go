@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -11,18 +12,25 @@ import (
 	"github.com/yuchanns/moelua/internal/luastdlib"
 )
 
-func (s *State) checkStringArg(args []Value, idx int, fnName string) (string, error) {
+// firstStringArg resolves argument #1 directly at native entry (before any GC or Lua
+// callback has run), avoiding redundant frame-stack lookups on the common string path.
+func (s *State) firstStringArg(args []Value, fnName string) (strArg, error) {
+	if len(args) == 0 {
+		return strArg{}, s.typeArgErr(1, fnName, "string", NilValue(), false)
+	}
+	return s.resolveStringArg(args[0], 0, fnName, NilValue(), NilValue())
+}
+
+func (s *State) checkStringArgRes(args []Value, idx int, fnName string) (strArg, error) {
 	if idx >= len(args) {
-		return "", fmt.Errorf("bad argument #%d to '%s' (string expected, got no value)", idx+1, fnName)
+		return strArg{}, s.typeArgErr(idx+1, fnName, "string", NilValue(), false)
 	}
-	v := args[idx]
-	if v.IsString() {
-		return s.asString(v).Str(), nil
-	}
-	if v.IsNumber() {
-		return s.FormatValue(v), nil
-	}
-	return "", fmt.Errorf("bad argument #%d to '%s' (string expected, got %s)", idx+1, fnName, v.TypeName())
+	return s.resolveStringArg(s.nativeArgSlot(idx, args[idx]), idx, fnName, NilValue(), NilValue())
+}
+
+func (s *State) checkStringArg(args []Value, idx int, fnName string) (string, error) {
+	res, err := s.checkStringArgRes(args, idx, fnName)
+	return res.str, err
 }
 
 func captureToValue(s *State, c luastdlib.CaptureVal, srcLen int) (Value, error) {
@@ -33,27 +41,26 @@ func captureToValue(s *State, c luastdlib.CaptureVal, srcLen int) (Value, error)
 	if len(str) > maxShortStringLen && len(str) < srcLen {
 		str = strings.Clone(str)
 	}
-	ls, err := s.Intern(str)
+	ls, err := s.InternKey(str)
 	if err != nil {
 		return NilValue(), err
 	}
-	return StringValue(ls), nil
+	sv := StringValue(ls)
+	if s.gcNeedsCheck() {
+		return s.gcStepOnNativeSlot(sv, NilValue(), false)
+	}
+	return sv, nil
 }
 
 // capturesToValuesRooted converts pattern captures into Lua Values, rooting accumulated
-// values on the active thread stack whenever a memory limit is active and multiple captures
-// are converted so emergency GC during a later capture still accounts for earlier strings.
+// values on the active thread stack whenever multiple captures (or prefixes) are converted
+// so GC checks triggered while pushing later captures keep all earlier values reachable.
 func (s *State) capturesToValuesRooted(caps []luastdlib.CaptureVal, srcLen int, prefix ...Value) ([]Value, error) {
 	total := len(prefix) + len(caps)
 	if total == 0 {
 		return nil, nil
 	}
-	if s.memLimit > 0 {
-		if err := s.checkMemWithRoots(int64(total)*16, prefix); err != nil {
-			return nil, err
-		}
-	}
-	if s.memLimit > 0 && len(caps) > 1 {
+	if len(caps) > 1 || (len(prefix) > 0 && len(caps) > 0) {
 		th := s.cur()
 		savedTop := th.top
 		baseTop := s.luaFrameTop(th)
@@ -62,6 +69,9 @@ func (s *State) capturesToValuesRooted(caps []luastdlib.CaptureVal, srcLen int, 
 		}
 		written := 0
 		defer func() {
+			if s.IsClosed() {
+				return
+			}
 			if written > 0 {
 				fillNil(th.stackSlice(s.arena)[baseTop : baseTop+written])
 			}
@@ -72,6 +82,7 @@ func (s *State) capturesToValuesRooted(caps []luastdlib.CaptureVal, srcLen int, 
 			written++
 		}
 		th.top = baseTop + written
+		th.noteStack(th.top)
 		for _, c := range caps {
 			cv, cerr := captureToValue(s, c, srcLen)
 			if cerr != nil {
@@ -80,6 +91,7 @@ func (s *State) capturesToValuesRooted(caps []luastdlib.CaptureVal, srcLen int, 
 			th.stackSlice(s.arena)[baseTop+written] = cv
 			written++
 			th.top = baseTop + written
+			th.noteStack(th.top)
 		}
 		out := make([]Value, written)
 		copy(out, th.stackSlice(s.arena)[baseTop:baseTop+written])
@@ -97,6 +109,55 @@ func (s *State) capturesToValuesRooted(caps []luastdlib.CaptureVal, srcLen int, 
 	return out, nil
 }
 
+// callGSubFunc mirrors lstrlib.c:919-924: roots fn on the active thread stack before
+// converting captures (each running luaC_checkGC), then invokes fn without a synthetic
+// heap precheck so existing stack capacity succeeds at zero memory headroom.
+func (s *State) callGSubFunc(fn Value, caps []luastdlib.CaptureVal, srcLen int) ([]Value, error) {
+	th := s.cur()
+	savedTop := th.top
+	baseTop := s.luaFrameTop(th)
+	total := 1 + len(caps)
+	if err := s.ensureStackWithRoots(th, baseTop+total+2, fn, nil); err != nil {
+		return nil, err
+	}
+	th.stackSlice(s.arena)[baseTop] = fn
+	written := 1
+	th.top = baseTop + 1
+	th.noteStack(th.top)
+	cleanup := func() {
+		if s.IsClosed() {
+			return
+		}
+		if written > 0 {
+			fillNil(th.stackSlice(s.arena)[baseTop : baseTop+written])
+		}
+		th.top = savedTop
+	}
+	for _, c := range caps {
+		cv, cerr := captureToValue(s, c, srcLen)
+		if cerr != nil {
+			cleanup()
+			return nil, cerr
+		}
+		th.stackSlice(s.arena)[baseTop+written] = cv
+		written++
+		th.top = baseTop + written
+		th.noteStack(th.top)
+	}
+	var argBuf [8]Value
+	var cargs []Value
+	if len(caps) <= len(argBuf) {
+		cargs = argBuf[:len(caps)]
+	} else {
+		cargs = make([]Value, len(caps))
+	}
+	st := th.stackSlice(s.arena)
+	callFn := st[baseTop]
+	copy(cargs, st[baseTop+1:baseTop+written])
+	cleanup()
+	return s.callUnprotected(callFn, cargs...)
+}
+
 func nativeStringFind(s *State, args []Value) ([]Value, error) {
 	str, err := s.checkStringArg(args, 0, "find")
 	if err != nil {
@@ -106,15 +167,12 @@ func nativeStringFind(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	initPos := 1
-	if len(args) >= 3 && !args[2].IsNil() {
-		iv, ok := s.CoerceInt(args[2])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'find' (number expected)")
-		}
-		initPos = int(iv)
+	iv, err := s.optIntArg(args, 2, 1, "find")
+	if err != nil {
+		return nil, err
 	}
-	plain := len(args) >= 4 && !args[3].IsFalsy()
+	initPos := int(iv)
+	plain := len(args) >= 4 && !s.nativeArgSlot(3, args[3]).IsFalsy()
 	start, end, caps, found, err := luastdlib.Find(str, pat, initPos, plain)
 	if err != nil {
 		return nil, err
@@ -134,14 +192,11 @@ func nativeStringMatch(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	initPos := 1
-	if len(args) >= 3 && !args[2].IsNil() {
-		iv, ok := s.CoerceInt(args[2])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'match' (number expected)")
-		}
-		initPos = int(iv)
+	iv, err := s.optIntArg(args, 2, 1, "match")
+	if err != nil {
+		return nil, err
 	}
+	initPos := int(iv)
 	caps, found, err := luastdlib.Match(str, pat, initPos)
 	if err != nil {
 		return nil, err
@@ -286,6 +341,23 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 	return []Value{val}, nil
 }
 
+func (s *State) gsubReplacementVal(val Value) (string, Value, bool, error) {
+	if val.IsFalsy() {
+		return "", NilValue(), false, nil
+	}
+	if val.IsString() {
+		return s.asString(val).Str(), val, true, nil
+	}
+	if val.IsNumber() {
+		sv, nv, _, serr := s.coerceValStringRooted(val, NilValue())
+		if serr != nil {
+			return "", NilValue(), false, serr
+		}
+		return sv, nv, true, nil
+	}
+	return "", NilValue(), false, fmt.Errorf("invalid replacement value (a %s)", val.TypeName())
+}
+
 func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	str, err := s.checkStringArg(args, 0, "gsub")
 	if err != nil {
@@ -296,267 +368,467 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	if len(args) < 3 {
-		return nil, fmt.Errorf("bad argument #3 to 'gsub' (string/function/table expected)")
+		return nil, s.typeArgErr(3, "gsub", "string/function/table", NilValue(), false)
 	}
-	repl := args[2]
-	maxRepl := -1
-	if len(args) >= 4 && !args[3].IsNil() {
-		iv, ok := s.CoerceInt(args[3])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #4 to 'gsub' (number expected)")
-		}
-		if iv < 0 {
-			maxRepl = 0
-		} else {
-			maxRepl = int(iv)
-		}
+	repl := s.nativeArgSlot(2, args[2])
+	defaultMax := int64(len(str)) + 1
+	iv, err := s.optIntArg(args, 3, defaultMax, "gsub")
+	if err != nil {
+		return nil, err
+	}
+	var maxRepl int
+	if iv < 0 {
+		maxRepl = 0
+	} else if iv > defaultMax {
+		maxRepl = int(defaultMax)
+	} else {
+		maxRepl = int(iv)
 	}
 
-	var outStr string
-	var count int
-	replaced := false
-	var checkSize func(int64) error
-	if s.memLimit > 0 {
-		checkSize = func(n int64) error {
-			return s.checkMem(n + 48)
-		}
+	var box luaBufBox
+	lastRep := NilValue()
+	replDirty := repl.IsNumber()
+	replStr := ""
+	if repl.IsString() {
+		replStr = s.asString(repl).Str()
+		lastRep = repl
+	}
+	cfg := luastdlib.GSubConfig{
+		MaxRepl: maxRepl,
+		MaxLen:  maxLuaStringLen,
+		OnGrow: func(newCap int) error {
+			prevGC := box.gcRan
+			gerr := box.grow(s, newCap, lastRep, NilValue())
+			if box.gcRan && !prevGC {
+				replDirty = true
+			}
+			return gerr
+		},
 	}
 	switch {
 	case repl.IsString() || repl.IsNumber():
-		outStr, count, err = luastdlib.GSubStringWithLimits(str, pat, s.FormatValue(repl), maxRepl, checkSize)
-		replaced = count > 0
+		// Match lstrlib.c:884, 896-897, 932: resolve slot 3 lazily on each match (re-reading
+		// only when numeric or after GC may have mutated slot 3) and intern/GC-check positional
+		// captures via coerceValStringRooted (luaL_addvalue).
+		cfg.GetRepl = func() (string, error) {
+			if !replDirty {
+				return replStr, nil
+			}
+			cur := s.nativeArgSlot(2, repl)
+			if cur.IsString() {
+				replStr = s.asString(cur).Str()
+				lastRep = cur
+				replDirty = false
+				return replStr, nil
+			}
+			if cur.IsNumber() {
+				if err := box.ensureSlot(s); err != nil {
+					return "", err
+				}
+				replRes, cerr := s.coerceArgString(2, cur, NilValue(), NilValue())
+				if cerr != nil {
+					return "", cerr
+				}
+				replStr = replRes.str
+				lastRep = replRes.val
+				replDirty = lastRep.IsNumber()
+				return replStr, nil
+			}
+			replStr = ""
+			lastRep = NilValue()
+			replDirty = false
+			return "", nil
+		}
+		cfg.FormatPos = func(pos int64) (string, error) {
+			if err := box.ensureSlot(s); err != nil {
+				return "", err
+			}
+			sv, nv, gcRan, cerr := s.coerceValStringRooted(IntValue(pos), NilValue())
+			if cerr != nil {
+				return "", cerr
+			}
+			lastRep = nv
+			if gcRan {
+				replDirty = true
+			}
+			return sv, nil
+		}
 	case repl.IsTable():
-		outStr, count, err = luastdlib.GSubTableWithLimits(str, pat, func(key luastdlib.CaptureVal) (string, bool, error) {
+		// Match lstrlib.c:927-928: push first capture (running GC) BEFORE reading live slot 3.
+		cfg.Lookup = func(key luastdlib.CaptureVal) (string, bool, error) {
+			if err := box.ensureSlot(s); err != nil {
+				return "", false, err
+			}
 			kv, kerr := captureToValue(s, key, len(str))
 			if kerr != nil {
 				return "", false, kerr
 			}
+			curRepl := s.nativeArgSlot(2, repl)
 			var val Value
-			t := s.asTable(repl)
-			val = t.RawGet(s, kv)
-			if val.IsNil() && t.hasMeta() {
+			if curRepl.IsTable() {
+				t := s.asTable(curRepl)
+				val = t.RawGet(s, kv)
+				if val.IsNil() && t.hasMeta() {
+					var gerr error
+					val, gerr = s.finishGet(curRepl, kv)
+					if gerr != nil {
+						return "", false, gerr
+					}
+				}
+			} else {
 				var gerr error
-				val, gerr = s.finishGet(repl, kv)
+				val, gerr = s.finishGet(curRepl, kv)
 				if gerr != nil {
 					return "", false, gerr
 				}
 			}
-			if val.IsFalsy() {
-				return "", false, nil
-			}
-			if val.IsString() || val.IsNumber() {
-				replaced = true
-				return s.FormatValue(val), true, nil
-			}
-			return "", false, fmt.Errorf("invalid replacement value (a %s)", val.TypeName())
-		}, maxRepl, checkSize)
+			rep, repVal, ok, verr := s.gsubReplacementVal(val)
+			lastRep = repVal
+			return rep, ok, verr
+		}
 	case repl.IsFunction():
-		outStr, count, err = luastdlib.GSubWithLimits(str, pat, func(caps []luastdlib.CaptureVal) (string, bool, error) {
-			cargs, cerr := s.capturesToValuesRooted(caps, len(str))
+		// Match lstrlib.c:921-923: read live slot 3 and root it BEFORE pushing captures (which run GC).
+		cfg.FnRepl = func(caps []luastdlib.CaptureVal) (string, bool, error) {
+			if err := box.ensureSlot(s); err != nil {
+				return "", false, err
+			}
+			fn := s.nativeArgSlot(2, repl)
+			res, cerr := s.callGSubFunc(fn, caps, len(str))
 			if cerr != nil {
 				return "", false, cerr
 			}
-			res, cerr := s.callUnprotected(repl, cargs...)
-			if cerr != nil {
-				return "", false, cerr
+			val := NilValue()
+			if len(res) > 0 {
+				val = res[0]
 			}
-			if len(res) == 0 || res[0].IsFalsy() {
-				return "", false, nil
-			}
-			if res[0].IsString() || res[0].IsNumber() {
-				replaced = true
-				return s.FormatValue(res[0]), true, nil
-			}
-			return "", false, fmt.Errorf("invalid replacement value (a %s)", res[0].TypeName())
-		}, maxRepl, checkSize)
+			rep, repVal, ok, verr := s.gsubReplacementVal(val)
+			lastRep = repVal
+			return rep, ok, verr
+		}
 	default:
-		return nil, fmt.Errorf("bad argument #3 to 'gsub' (string/function/table expected, got %s)", repl.TypeName())
+		return nil, s.typeArgErr(3, "gsub", "string/function/table", repl, true)
 	}
+	outStr, count, changed, err := luastdlib.GSubRun(str, pat, cfg)
 	if err != nil {
-		return nil, err
+		return nil, box.fail(s, err)
 	}
-	if !replaced && args[0].IsString() {
-		return []Value{args[0], IntValue(int64(count))}, nil
+	if box.temp.held != 0 {
+		box.temp.release(s)
+	}
+	if !changed {
+		box.release(s)
+		if cur, ok := s.nativeArgSlotOK(0); ok {
+			return []Value{cur, IntValue(int64(count))}, nil
+		}
+		if len(args) > 0 && args[0].IsString() {
+			return []Value{args[0], IntValue(int64(count))}, nil
+		}
 	}
 	ls, err := s.Intern(outStr)
 	if err != nil {
+		box.release(s)
 		return nil, err
 	}
-	return []Value{StringValue(ls), IntValue(int64(count))}, nil
+	resVal, err := box.pushResult(s, StringValue(ls))
+	if err != nil {
+		return nil, err
+	}
+	return []Value{resVal, IntValue(int64(count))}, nil
 }
 
-func nativeStringPack(s *State, args []Value) ([]Value, error) {
-	fmtStr, err := s.checkStringArg(args, 0, "pack")
-	if err != nil {
-		return nil, err
+func (s *State) liveNativeArg(args []Value, idx int, gcRan bool) Value {
+	v := args[idx]
+	if gcRan {
+		return s.nativeArgSlot(idx, v)
 	}
-	pargs := make([]luastdlib.PackValue, len(args)-1)
-	for i, a := range args[1:] {
-		switch {
-		case a.IsInt():
-			pargs[i] = luastdlib.PackIntVal(a.Int())
-		case a.IsFloat():
-			pargs[i] = luastdlib.PackFloatVal(a.Float())
-		case a.IsString():
-			pargs[i] = luastdlib.PackStringVal(s.asString(a).Str())
-		default:
-			// Preserve an invalid PackKind so PackWithLimits rejects unsupported values iff consumed,
-			// without rejecting unused trailing arguments.
-			pargs[i] = luastdlib.PackValue{Kind: ^luastdlib.PackKind(0)}
+	return v
+}
+
+func (s *State) packValueFromArg(a Value) luastdlib.PackValue {
+	switch {
+	case a.IsInt():
+		return luastdlib.PackIntVal(a.Int())
+	case a.IsFloat():
+		return luastdlib.PackFloatVal(a.Float())
+	case a.IsString():
+		return luastdlib.PackStringVal(s.asString(a).Str())
+	default:
+		return luastdlib.PackValue{Kind: ^luastdlib.PackKind(0)}
+	}
+}
+
+func (s *State) packStringFromArg(args []Value, idx int, fmtVal Value, box *luaBufBox) (string, error) {
+	a := s.liveNativeArg(args, idx+1, box.gcRan)
+	if a.IsString() {
+		return s.asString(a).Str(), nil
+	}
+	if a.IsNumber() {
+		if s.gcNeedsCheck() {
+			if err := box.ensureSlot(s); err != nil {
+				return "", err
+			}
+		}
+		res, err := s.coerceArgString(idx+1, a, fmtVal, NilValue())
+		if res.gcRan {
+			box.gcRan = true
+		}
+		return res.str, err
+	}
+	return "", s.typeArgErr(idx+2, "pack", "string", a, true)
+}
+
+func nativeStringPack(s *State, args []Value) (Value, error) {
+	fmtRes, err := s.firstStringArg(args, "pack")
+	if err != nil {
+		return NilValue(), err
+	}
+	// Match lstrlib.c:1624-1625 (lua_pushnil + luaL_buffinit): reserve one separator slot
+	// below the luaL_Buffer placeholder slot so result stack index matches PUC-Rio Lua 5.5.1.
+	box := luaBufBox{extraSlots: 1, gcRan: fmtRes.gcRan}
+	fmtVal := fmtRes.val
+	sc := luastdlib.NewPackScanner(fmtRes.str)
+	var stackBuf [64]byte
+	out := stackBuf[:0]
+	nargs := len(args) - 1
+
+	for {
+		step, ok, serr := sc.Next()
+		if serr != nil {
+			return NilValue(), box.fail(s, serr)
+		}
+		if !ok {
+			return box.finishBytes(s, out)
+		}
+		if step.Align > 0 {
+			if err := box.prepare(s, len(out), int(step.Align), fmtVal, NilValue()); err != nil {
+				return NilValue(), box.fail(s, err)
+			}
+			out = luastdlib.AppendPackZeros(out, int(step.Align))
+		}
+		if step.Opt == luastdlib.PackOptAlign {
+			continue
+		}
+		if step.Opt == luastdlib.PackOptPadding {
+			if err := box.prepare(s, len(out), 1, fmtVal, NilValue()); err != nil {
+				return NilValue(), box.fail(s, err)
+			}
+			out = append(out, 0)
+			continue
+		}
+		if step.ArgIdx >= nargs {
+			return NilValue(), box.fail(s, fmt.Errorf("bad argument #%d to 'pack' (value expected)", step.ArgIdx+2))
+		}
+		switch step.Opt {
+		case luastdlib.PackOptInt, luastdlib.PackOptUint, luastdlib.PackOptFloat, luastdlib.PackOptNumber, luastdlib.PackOptDouble:
+			v := s.packValueFromArg(s.liveNativeArg(args, step.ArgIdx+1, box.gcRan))
+			tmp, n, perr := luastdlib.EncodePackNum(step, v)
+			if perr != nil {
+				return NilValue(), box.fail(s, perr)
+			}
+			if err := box.prepare(s, len(out), n, fmtVal, NilValue()); err != nil {
+				return NilValue(), box.fail(s, err)
+			}
+			out = append(out, tmp[:n]...)
+		case luastdlib.PackOptChar:
+			str, serr := s.packStringFromArg(args, step.ArgIdx, fmtVal, &box)
+			if serr != nil {
+				return NilValue(), box.fail(s, serr)
+			}
+			if uint64(len(str)) > step.Size {
+				return NilValue(), box.fail(s, fmt.Errorf("bad argument #%d to 'pack' (string longer than given size)", step.ArgIdx+2))
+			}
+			if len(str) > 0 {
+				if err := box.prepare(s, len(out), len(str), fmtVal, NilValue()); err != nil {
+					return NilValue(), box.fail(s, err)
+				}
+				out = append(out, str...)
+			}
+			if pad := step.Size - uint64(len(str)); pad > 0 {
+				if pad > uint64(math.MaxInt) {
+					return NilValue(), box.fail(s, errors.New("result too long"))
+				}
+				if err := box.prepare(s, len(out), int(pad), fmtVal, NilValue()); err != nil {
+					return NilValue(), box.fail(s, err)
+				}
+				out = luastdlib.AppendPackZeros(out, int(pad))
+			}
+		case luastdlib.PackOptString:
+			str, serr := s.packStringFromArg(args, step.ArgIdx, fmtVal, &box)
+			if serr != nil {
+				return NilValue(), box.fail(s, serr)
+			}
+			tmp, n, lerr := luastdlib.EncodePackStringLen(step, uint64(len(str)))
+			if lerr != nil {
+				return NilValue(), box.fail(s, lerr)
+			}
+			if aerr := sc.AdvanceTotal(uint64(len(str))); aerr != nil {
+				return NilValue(), box.fail(s, aerr)
+			}
+			if err := box.prepare(s, len(out), n, fmtVal, NilValue()); err != nil {
+				return NilValue(), box.fail(s, err)
+			}
+			out = append(out, tmp[:n]...)
+			if len(str) > 0 {
+				if err := box.prepare(s, len(out), len(str), fmtVal, NilValue()); err != nil {
+					return NilValue(), box.fail(s, err)
+				}
+				out = append(out, str...)
+			}
+		case luastdlib.PackOptZstr:
+			str, serr := s.packStringFromArg(args, step.ArgIdx, fmtVal, &box)
+			if serr != nil {
+				return NilValue(), box.fail(s, serr)
+			}
+			if strings.IndexByte(str, 0) >= 0 {
+				return NilValue(), box.fail(s, fmt.Errorf("bad argument #%d to 'pack' (string contains zeros)", step.ArgIdx+2))
+			}
+			if aerr := sc.AdvanceTotal(uint64(len(str)) + 1); aerr != nil {
+				return NilValue(), box.fail(s, aerr)
+			}
+			if len(str) > 0 {
+				if err := box.prepare(s, len(out), len(str), fmtVal, NilValue()); err != nil {
+					return NilValue(), box.fail(s, err)
+				}
+				out = append(out, str...)
+			}
+			if err := box.prepare(s, len(out), 1, fmtVal, NilValue()); err != nil {
+				return NilValue(), box.fail(s, err)
+			}
+			out = append(out, 0)
 		}
 	}
-	checkSize := func(n int64) error {
-		if n < 0 || n > int64(maxLuaStringLen) {
-			return s.memError()
-		}
-		return s.checkMem(n + int64(luaStringHeaderSize))
-	}
-	res, err := luastdlib.PackWithLimits(fmtStr, checkSize, pargs...)
-	if err != nil {
-		return nil, err
-	}
-	ls, err := s.Intern(res)
-	if err != nil {
-		return nil, err
-	}
-	return []Value{StringValue(ls)}, nil
 }
 
 func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
-	fmtStr, err := s.checkStringArg(args, 0, "unpack")
+	fmtRes, err := s.firstStringArg(args, "unpack")
 	if err != nil {
 		return nil, err
 	}
-	data, err := s.checkStringArg(args, 1, "unpack")
-	if err != nil {
-		return nil, err
-	}
-	initPos := int64(1)
-	if len(args) >= 3 && !args[2].IsNil() {
-		var ok bool
-		initPos, ok = s.CoerceInt(args[2])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'unpack' (number expected)")
-		}
-	}
-	// Pass 1: validate format/data and count decoded outputs with zero slice allocations,
-	// enforcing the memory limit before allocating result storage.
-	var count int64
-	var strBytes int64
-	var hasDynamicStr bool
-	th := s.cur()
-	nextPos, err := luastdlib.UnpackEach(fmtStr, data, initPos, func(pv luastdlib.PackValue) error {
-		count++
-		if err := th.checkStackErr(count+1, "too many results"); err != nil {
-			return err
-		}
-		if s.memLimit > 0 {
-			checkNow := (count & 63) == 0
-			if pv.Kind == luastdlib.PackString {
-				ls, exists := s.intern.lookupExistingShort(pv.Str)
-				if !exists {
-					strBytes += int64(len(pv.Str)) + 48
-					checkNow = true
-					hasDynamicStr = true
-				} else if !ls.IsFixed() {
-					// Dynamic short strings (including dead-but-unswept entries) can be
-					// swept or resurrected during Pass 2 emergency GC and must be stack-rooted.
-					hasDynamicStr = true
-				}
-			}
-			if checkNow {
-				if err := s.checkMem((count+1)*16 + strBytes); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if s.memLimit > 0 {
-		if err := s.checkMem((count+1)*16 + strBytes); err != nil {
-			return nil, err
-		}
-	}
-	// Pass 2: fill a single exact-sized []Value slice (rooting on the active thread stack
-	// whenever dynamic strings may be interned/resurrected under a memory limit so emergency
-	// GC recounts earlier unpacked strings).
-	nOut := int(count) + 1
-	if s.memLimit > 0 && hasDynamicStr {
-		th := s.cur()
-		savedTop := th.top
-		baseTop := s.luaFrameTop(th)
-		if err := th.ensureStack(s, baseTop+nOut+2); err != nil {
-			return nil, err
-		}
-		written := 0
-		defer func() {
-			if written > 0 {
-				fillNil(th.stackSlice(s.arena)[baseTop : baseTop+written])
-			}
-			th.top = savedTop
-		}()
-		_, err = luastdlib.UnpackEach(fmtStr, data, initPos, func(pv luastdlib.PackValue) error {
-			var v Value
-			switch pv.Kind {
-			case luastdlib.PackInt:
-				v = IntValue(pv.Int)
-			case luastdlib.PackFloat:
-				v = FloatValue(pv.Flt)
-			case luastdlib.PackString:
-				str := pv.Str
-				if len(str) > maxShortStringLen && len(str) < len(data) {
-					str = strings.Clone(str)
-				}
-				ls, ierr := s.Intern(str)
-				if ierr != nil {
-					return ierr
-				}
-				v = StringValue(ls)
-			}
-			th.stackSlice(s.arena)[baseTop+written] = v
-			written++
-			th.top = baseTop + written
-			return nil
-		})
+	gcRan := fmtRes.gcRan
+	var dataRes strArg
+	if !gcRan && len(args) >= 2 && args[1].IsString() {
+		dataRes = strArg{str: s.asString(args[1]).Str(), val: args[1], present: true}
+	} else {
+		dataRes, err = s.checkStringArgRes(args, 1, "unpack")
 		if err != nil {
 			return nil, err
 		}
-		th.stackSlice(s.arena)[baseTop+written] = IntValue(nextPos)
-		written++
-		th.top = baseTop + written
-		out := make([]Value, written)
-		copy(out, th.stackSlice(s.arena)[baseTop:baseTop+written])
-		return out, nil
+		if dataRes.gcRan {
+			gcRan = true
+		}
 	}
-	out := make([]Value, nOut)
-	idx := 0
-	_, err = luastdlib.UnpackEach(fmtStr, data, initPos, func(pv luastdlib.PackValue) error {
+	fmtStr := fmtRes.str
+	data := dataRes.str
+	initPos := int64(1)
+	if len(args) >= 3 {
+		arg2 := args[2]
+		if gcRan {
+			arg2 = s.nativeArgSlot(2, arg2)
+		}
+		if !arg2.IsNil() {
+			if arg2.IsInt() {
+				initPos = arg2.Int()
+			} else {
+				var ok bool
+				initPos, ok = s.CoerceInt(arg2)
+				if !ok {
+					return nil, fmt.Errorf("bad argument #3 to 'unpack' (number expected)")
+				}
+			}
+		}
+	}
+	// Single-pass decode directly onto the active frameNative stack (matching
+	// lstrlib.c:1787-1850 str_unpack): each field is pushed and GC-checked incrementally
+	// so finalizers and xpcall message handlers see already-decoded fields, finalizers can
+	// lift or tighten MemoryLimit before later fields allocate, and rejected long strings
+	// never copy onto the Go heap.
+	th := s.cur()
+	savedTop := th.top
+	baseTop := savedTop
+	written := 0
+	var argPin tempPin
+	nextPos, err := luastdlib.UnpackEach(fmtStr, data, initPos, func(pv luastdlib.PackValue) error {
+		// th.top already includes written; reserve 2 free slots for this field + nextPos.
+		if err := th.checkStackErr(2, "too many results"); err != nil {
+			return err
+		}
+		if baseTop+written+2 > th.stackLen {
+			if err := th.ensureStackWithRoots2(s, baseTop+written+2, fmtRes.val, dataRes.val, nil); err != nil {
+				return err
+			}
+		}
+		if s.memLimit > 0 {
+			if !argPin.pinned && argPin.node == nil {
+				argPin = s.pinTempValues(fmtRes.val, dataRes.val, NilValue())
+			}
+			if err := s.checkMem(int64(written+2) * 16); err != nil {
+				return err
+			}
+		}
+		var v Value
 		switch pv.Kind {
 		case luastdlib.PackInt:
-			out[idx] = IntValue(pv.Int)
+			v = IntValue(pv.Int)
 		case luastdlib.PackFloat:
-			out[idx] = FloatValue(pv.Flt)
+			v = FloatValue(pv.Flt)
 		case luastdlib.PackString:
 			str := pv.Str
-			if len(str) > maxShortStringLen && len(str) < len(data) {
-				str = strings.Clone(str)
+			if s.memLimit > 0 && len(str) > maxShortStringLen {
+				liveDelta, metaDelta, ok := s.arena.AllocCost(luaStringHeaderSize + len(str))
+				if !ok {
+					return s.memError()
+				}
+				if err := s.checkMem(liveDelta + metaDelta); err != nil {
+					return err
+				}
 			}
-			ls, ierr := s.Intern(str)
+			ls, ierr := s.InternKey(str)
 			if ierr != nil {
 				return ierr
 			}
-			out[idx] = StringValue(ls)
+			v = StringValue(ls)
 		}
-		idx++
+		th.stackSlice(s.arena)[baseTop+written] = v
+		written++
+		th.top = baseTop + written
+		th.noteStack(th.top)
+		if pv.Kind == luastdlib.PackString && s.gcNeedsCheck() {
+			if !argPin.pinned && argPin.node == nil {
+				argPin = s.pinTempValues(fmtRes.val, dataRes.val, NilValue())
+			}
+			if gerr := s.gcStepAtCurSlow(); gerr != nil {
+				return gerr
+			}
+		}
 		return nil
 	})
+	argPin.unpin(s)
 	if err != nil {
+		// Keep already-decoded fields live on the active frameNative stack so xpcall
+		// message handlers observe them (matching ldebug.c:840-853); frame unwinding
+		// clears all slots afterward.
+		var uae *luastdlib.UnpackArgError
+		if errors.As(err, &uae) {
+			return nil, s.badArgErr(uae.Arg, "unpack", uae.Msg)
+		}
 		return nil, err
 	}
-	out[idx] = IntValue(nextPos)
+	if baseTop+written+1 > th.stackLen {
+		if err := th.ensureStackWithRoots2(s, baseTop+written+1, fmtRes.val, dataRes.val, nil); err != nil {
+			return nil, err
+		}
+	}
+	st := th.stackSlice(s.arena)
+	st[baseTop+written] = IntValue(nextPos)
+	written++
+	out := make([]Value, written)
+	copy(out, st[baseTop:baseTop+written])
+	if !s.IsClosed() {
+		if baseTop < th.stackLen {
+			fillNil(th.stackSlice(s.arena)[baseTop:min(baseTop+written, th.stackLen)])
+		}
+		th.top = savedTop
+	}
 	return out, nil
 }
 
@@ -572,59 +844,145 @@ func nativeStringPackSize(s *State, args []Value) ([]Value, error) {
 	return []Value{IntValue(sz)}, nil
 }
 
-func nativeStringFormatStdlib(s *State, args []Value) ([]Value, error) {
-	fmtStr, err := s.checkStringArg(args, 0, "format")
-	if err != nil {
-		return nil, err
+func (s *State) formatArgFromVal(a Value) luastdlib.FormatArg {
+	switch {
+	case a.IsNil():
+		return luastdlib.NilArg()
+	case a.IsBool():
+		return luastdlib.BoolArg(a.IsTrue())
+	case a.IsInt():
+		return luastdlib.IntArg(a.Int())
+	case a.IsFloat():
+		return luastdlib.FloatArg(a.Float())
+	case a.IsString():
+		return luastdlib.FormatArg{Kind: luastdlib.ArgString, Str: s.asString(a).Str(), Ptr: s.valueAddr(a)}
+	default:
+		return luastdlib.FormatArg{Kind: luastdlib.ArgPointer, Ptr: s.valueAddr(a)}
 	}
-	hasStrSpec := strings.IndexByte(fmtStr, 's') >= 0
-	fargs := make([]luastdlib.FormatArg, len(args)-1)
-	for i, a := range args[1:] {
-		var lazyToStr func() (string, error)
-		if hasStrSpec {
-			val := a
-			lazyToStr = func() (string, error) {
-				return s.toStringValue(val)
+}
+
+func (s *State) formatToStringSlot(a Value, argSlot int, fmtVal Value, box *luaBufBox) (string, error) {
+	if err := box.ensureSlot(s); err != nil {
+		return "", err
+	}
+	pin := s.pinTempValues(fmtVal, NilValue(), NilValue())
+	str, err := s.toStringSlot(a, argSlot)
+	pin.unpin(s)
+	box.gcRan = true
+	return str, err
+}
+
+func nativeStringFormatStdlib(s *State, args []Value) (Value, error) {
+	fmtRes, err := s.firstStringArg(args, "format")
+	if err != nil {
+		return NilValue(), err
+	}
+	box := luaBufBox{gcRan: fmtRes.gcRan}
+	fmtVal := fmtRes.val
+	sc := luastdlib.NewFormatScanner(fmtRes.str)
+	var stackBuf [128]byte
+	out := stackBuf[:0]
+	nargs := len(args) - 1
+
+	for {
+		tok, ok := sc.Next()
+		if !ok {
+			return box.finishBytes(s, out)
+		}
+		switch tok.Kind {
+		case luastdlib.FormatTokLit:
+			// Match lstrlib.c:1294-1297 (luaL_addchar per literal byte): step logicalCap
+			// along Lua 5.5.1's 1.5x sequence while bulk-copying the literal run.
+			if err := box.prepareStepwise(s, len(out), len(tok.Lit), fmtVal); err != nil {
+				return NilValue(), box.fail(s, err)
+			}
+			out = append(out, tok.Lit...)
+		case luastdlib.FormatTokPercent:
+			if err := box.prepareStepwise(s, len(out), 1, fmtVal); err != nil {
+				return NilValue(), box.fail(s, err)
+			}
+			out = append(out, '%')
+		case luastdlib.FormatTokConv:
+			// Match lstrlib.c:1299-1304: reserve MAX_ITEM on the buffer before reading the
+			// conversion argument so first-box expansion runs GC before argument access.
+			if err := box.prepare(s, len(out), luastdlib.FormatMaxItem, fmtVal, NilValue()); err != nil {
+				return NilValue(), box.fail(s, err)
+			}
+			if idx := sc.NextArgIdx(); idx >= nargs {
+				return NilValue(), box.fail(s, fmt.Errorf("bad argument #%d to 'format' (no value)", idx+2))
+			}
+			conv, serr := sc.ScanConv()
+			if serr != nil {
+				return NilValue(), box.fail(s, serr)
+			}
+			if conv.Spec == 'f' {
+				if err := box.prepare(s, len(out), luastdlib.FormatMaxItemF, fmtVal, NilValue()); err != nil {
+					return NilValue(), box.fail(s, err)
+				}
+			}
+			argSlot := conv.ArgIdx + 1
+			a := s.liveNativeArg(args, argSlot, box.gcRan)
+			if conv.Spec == 's' {
+				var str string
+				if a.IsString() && s.memLimit <= 0 && !s.gcNeedsCheck() &&
+					(s.stringMetaRef == arena.NullRef || arena.AsSmall[Table](s.arena, s.stringMetaRef).RawGetStr(s, s.intern.tms[TMToString]).IsNil()) {
+					str = s.asString(a).Str()
+				} else {
+					var terr error
+					str, terr = s.formatToStringSlot(a, argSlot, fmtVal, &box)
+					if terr != nil {
+						return NilValue(), box.fail(s, terr)
+					}
+				}
+				ps, pf, extra, perr := conv.PrepareString(str)
+				if perr != nil {
+					return NilValue(), box.fail(s, perr)
+				}
+				if err := box.prepare(s, len(out), extra, fmtVal, NilValue()); err != nil {
+					return NilValue(), box.fail(s, err)
+				}
+				out = luastdlib.AppendFormattedString(out, ps, pf, len(conv.Form) != 2)
+				continue
+			}
+			if conv.Spec == 'q' && a.IsString() {
+				// Match lstrlib.c:1132-1155 (addquoted via luaL_addchar) in a single pass
+				// directly into out: no length pre-scan and no intermediate Builder copy.
+				str := s.asString(a).Str()
+				if err := box.prepareStepwise(s, len(out), 1, fmtVal); err != nil {
+					return NilValue(), box.fail(s, err)
+				}
+				out = append(out, '"')
+				for pos := 0; pos < len(str); {
+					if run := luastdlib.ScanQuotedRun(str, pos); run > 0 {
+						if err := box.prepareStepwise(s, len(out), run, fmtVal); err != nil {
+							return NilValue(), box.fail(s, err)
+						}
+						out = append(out, str[pos:pos+run]...)
+						pos += run
+						continue
+					}
+					var escBuf [4]byte
+					esc := luastdlib.AppendQuotedEscape(escBuf[:0], str, pos)
+					if err := box.prepareStepwise(s, len(out), len(esc), fmtVal); err != nil {
+						return NilValue(), box.fail(s, err)
+					}
+					out = append(out, esc...)
+					pos++
+				}
+				if err := box.prepareStepwise(s, len(out), 1, fmtVal); err != nil {
+					return NilValue(), box.fail(s, err)
+				}
+				out = append(out, '"')
+				continue
+			}
+			arg := s.formatArgFromVal(a)
+			var aerr error
+			out, aerr = conv.AppendConv(out, arg)
+			if aerr != nil {
+				return NilValue(), box.fail(s, aerr)
 			}
 		}
-		switch {
-		case a.IsNil():
-			fa := luastdlib.NilArg()
-			fa.ToString = lazyToStr
-			fargs[i] = fa
-		case a.IsBool():
-			fa := luastdlib.BoolArg(a.IsTrue())
-			fa.ToString = lazyToStr
-			fargs[i] = fa
-		case a.IsInt():
-			fa := luastdlib.IntArg(a.Int())
-			fa.ToString = lazyToStr
-			fargs[i] = fa
-		case a.IsFloat():
-			fa := luastdlib.FloatArg(a.Float())
-			fa.ToString = lazyToStr
-			fargs[i] = fa
-		case a.IsString():
-			fargs[i] = luastdlib.FormatArg{Kind: luastdlib.ArgString, Str: s.asString(a).Str(), Ptr: s.valueAddr(a), ToString: lazyToStr}
-		default:
-			fargs[i] = luastdlib.FormatArg{Kind: luastdlib.ArgPointer, Ptr: s.valueAddr(a), ToString: lazyToStr}
-		}
 	}
-	var checkSize func(int64) error
-	if s.memLimit > 0 {
-		checkSize = func(n int64) error {
-			return s.checkMem(n + 48)
-		}
-	}
-	res, err := luastdlib.FormatWithLimits(fmtStr, fargs, checkSize)
-	if err != nil {
-		return nil, err
-	}
-	ls, err := s.Intern(res)
-	if err != nil {
-		return nil, err
-	}
-	return []Value{StringValue(ls)}, nil
 }
 
 // --- utf8 library ---

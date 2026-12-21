@@ -68,7 +68,9 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, opts officialTes
 		}
 	}
 	if opts.generational {
-		s.SetGCGenerational()
+		if _, err := s.SetGCMode(vm.GCGenerational); err != nil {
+			t.Fatalf("SetGCMode(GCGenerational): %v", err)
+		}
 	}
 	var out bytes.Buffer
 	s.SetOutput(&out)

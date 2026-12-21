@@ -375,12 +375,19 @@ func (f fileErrByteReader) ReadByte() (byte, error) {
 	return b, err
 }
 
+func (f fileErrByteReader) Buffered() int { return f.br.Buffered() }
+
+func (f fileErrByteReader) Discard(n int) (int, error) { return f.br.Discard(n) }
+
 func (f fileErrByteReader) Peek(n int) ([]byte, error) {
-	p, err := f.br.Peek(n)
+	b, err := f.br.Peek(n)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return p, WrapFileError(err)
+		if isMemError(err) {
+			return b, err
+		}
+		return b, WrapFileError(err)
 	}
-	return p, err
+	return b, err
 }
 
 // UndumpReader streams and verifies a Lua 5.5.1 binary chunk from r, classifying non-EOF
@@ -425,7 +432,10 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 	if r.eof {
 		return 0, io.EOF
 	}
-	res, err := r.s.callUnprotected(r.fn)
+	// Match lbaselib.c:378 (generic_reader): re-read live slot 1 before every call.
+	fn := r.s.nativeArgSlot(0, r.fn)
+	r.fn = fn
+	res, err := r.s.callUnprotected(fn)
 	if err != nil {
 		r.eof = true
 		var ev Value
@@ -452,7 +462,24 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 		}
 		return 0, loadReaderLuaErr{val: ev}
 	}
-	piece, _ := r.s.stringArgView(res[0])
+	// Match lbaselib.c:386 (generic_reader -> lua_tolstring): convert numeric reader pieces
+	// via coerceValStringRooted so Lua string interning, luaC_checkGC, and any debug.setlocal
+	// override occur before the next read.
+	var piece string
+	if res[0].IsString() {
+		piece = r.s.asString(res[0]).Str()
+	} else {
+		var (
+			pieceVal Value
+			cerr     error
+		)
+		piece, pieceVal, _, cerr = r.s.coerceValStringRooted(res[0], NilValue())
+		if cerr != nil {
+			r.eof = true
+			return 0, cerr
+		}
+		res[0] = pieceVal
+	}
 	if piece == "" {
 		r.eof = true
 		return 0, io.EOF
@@ -466,7 +493,9 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 				return 0, err
 			}
 			// Re-fetch zero-copy view in case emergency GC ran while res[0] was rooted.
-			piece, _ = r.s.stringArgView(res[0])
+			if res[0].IsString() {
+				piece = r.s.asString(res[0]).Str()
+			}
 		}
 		// Clone only the uncopied remainder so Arena GC cannot invalidate r.cur across Read calls.
 		r.cur = strings.Clone(piece[n:])
@@ -547,31 +576,37 @@ func (s *State) endCompileScope(cs compileScope, err error, materialize bool) er
 					errVal = conv.val
 					errStatus = conv.status
 				}
-				closeRes := th.closeAllSync(s, cs.closeLevel, errStatus, errVal)
 				if s.closeSelfPending {
 					err = errCoroCloseSelf
-				} else if closeRes.raised || closeRes.errVal != errVal || closeRes.status != errStatus {
-					if isLRE {
-						err = loadReaderLuaErr{val: closeRes.errVal}
-					} else {
-						var cause error
-						var isCallDepth bool
-						if closeRes.raised && closeRes.status == closeErrRun {
-							cause = closeRes.cause
-							isCallDepth = closeRes.isCallDepth
-						}
-						err = &LuaError{
-							Val:         closeRes.errVal,
-							cause:       cause,
-							xpHandled:   !closeRes.raised,
-							kind:        errorKindFromCloseStatus(closeRes.status),
-							isCallDepth: isCallDepth,
+				} else {
+					closeRes := th.closeAllSync(s, cs.closeLevel, errStatus, errVal)
+					if s.closeSelfPending {
+						err = errCoroCloseSelf
+					} else if closeRes.raised || closeRes.errVal != errVal || closeRes.status != errStatus {
+						if isLRE {
+							err = loadReaderLuaErr{val: closeRes.errVal}
+						} else {
+							var cause error
+							var isCallDepth bool
+							if closeRes.raised && closeRes.status == closeErrRun {
+								cause = closeRes.cause
+								isCallDepth = closeRes.isCallDepth
+							}
+							err = &LuaError{
+								Val:         closeRes.errVal,
+								cause:       cause,
+								xpHandled:   !closeRes.raised,
+								kind:        errorKindFromCloseStatus(closeRes.status),
+								isCallDepth: isCallDepth,
+							}
 						}
 					}
 				}
 			} else if th.openUpval != arena.NullRef {
 				th.closeUpvals(s, cs.closeLevel)
 			}
+		}
+		if th.top != cs.savedTop && (err == nil || !errors.Is(err, errCoroCloseSelf)) {
 			if th.top > cs.savedTop {
 				st := th.stackSlice(s.arena)
 				if end := min(th.top, len(st)); cs.savedTop < end {
@@ -588,13 +623,14 @@ func (s *State) endCompileScope(cs compileScope, err error, materialize bool) er
 	return err
 }
 
-func (s *State) compileText(name, src string, r io.Reader, hasSkipOpt, skipHeader, cloneSource bool, checkMem func(int64) error) (*bytecode.Proto, error) {
+func (s *State) compileText(name, src string, r io.Reader, hasSkipOpt, skipHeader, cloneSource bool, checkMem func(int64) error, checkGC func() error) (*bytecode.Proto, error) {
 	cfg := compiler.Config{
 		CompatGlobal:     true,
 		SkipFileHeader:   skipHeader,
 		HasSkipHeaderOpt: hasSkipOpt,
 		CloneSource:      cloneSource,
 		CheckMem:         checkMem,
+		CheckGC:          checkGC,
 		Recursion:        (*stateRecursion)(s),
 	}
 	if r != nil {
@@ -604,16 +640,28 @@ func (s *State) compileText(name, src string, r io.Reader, hasSkipOpt, skipHeade
 }
 
 func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, stripFileHeader, cloneSource bool) (res Value, err error) {
+	// Match lapi.c:1125 (lua_load): check GC before parsing or undumping.
+	if err := s.gcCheckWithVal(env); err != nil {
+		return NilValue(), err
+	}
+	isBin := len(src) > 0 && src[0] == 0x1b
+	if isBin {
+		if strings.IndexByte(mode, 'b') < 0 {
+			return NilValue(), WrapSyntaxError(fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode))
+		}
+	} else {
+		if strings.IndexByte(mode, 't') < 0 {
+			return NilValue(), WrapSyntaxError(fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode))
+		}
+		if s.customCompiler && s.compilerFn == nil {
+			return NilValue(), fmt.Errorf("text compiler not configured")
+		}
+	}
 	cs := s.beginCompileScope()
 	defer func() {
 		err = s.endCompileScope(cs, err, false)
 	}()
-	isBin := len(src) > 0 && src[0] == 0x1b
 	if isBin {
-		allowBin := strings.IndexByte(mode, 'b') >= 0
-		if !allowBin {
-			return NilValue(), WrapSyntaxError(fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode))
-		}
 		p, err := s.undumpBytes(unsafe.Slice(unsafe.StringData(src), len(src)))
 		if err != nil {
 			return NilValue(), err
@@ -623,13 +671,6 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 			return NilValue(), err
 		}
 		return ClosureValue(cl), nil
-	}
-	allowText := strings.IndexByte(mode, 't') >= 0
-	if !allowText {
-		return NilValue(), WrapSyntaxError(fmt.Errorf("attempt to load a text chunk (mode is '%s')", mode))
-	}
-	if s.customCompiler && s.compilerFn == nil {
-		return NilValue(), fmt.Errorf("text compiler not configured")
 	}
 	var p *bytecode.Proto
 	if !s.customCompiler {
@@ -642,10 +683,10 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 			}
 			p, err = s.compileText(chunkName, src, nil, true, stripFileHeader, cloneSource, func(n int64) error {
 				return temp.setWithRoots(s, n, roots)
-			})
+			}, nil)
 			temp.release(s)
 		} else {
-			p, err = s.compileText(chunkName, src, nil, true, stripFileHeader, cloneSource, nil)
+			p, err = s.compileText(chunkName, src, nil, true, stripFileHeader, cloneSource, nil, nil)
 		}
 	} else {
 		var temp tempMemTracker
@@ -688,6 +729,10 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, hasEnv bool) (Value, error) {
 	isBin := len(data) > 0 && data[0] == 0x1b
 	if isBin {
+		// Match lapi.c:1125 (lua_load): check GC before undumping.
+		if err := s.gcCheckWithVal(env); err != nil {
+			return NilValue(), err
+		}
 		allowBin := strings.IndexByte(mode, 'b') >= 0
 		if !allowBin {
 			return NilValue(), WrapSyntaxError(fmt.Errorf("attempt to load a binary chunk (mode is '%s')", mode))
@@ -722,6 +767,19 @@ func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, h
 }
 
 func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, hasEnv, stripFileHeader, cloneSource bool) (res Value, err error) {
+	// Match lapi.c:1125 (lua_load): run luaC_checkGC BEFORE initializing ZIO or calling reader.
+	if s.gcNeedsCheck() {
+		var readerFn Value
+		if lr, ok := r.(*luaFuncReader); ok {
+			readerFn = lr.fn
+		}
+		if err := s.gcCheckWithRoots(readerFn, env, NilValue()); err != nil {
+			return NilValue(), err
+		}
+		if lr, ok := r.(*luaFuncReader); ok {
+			lr.fn = s.nativeArgSlot(0, lr.fn)
+		}
+	}
 	cs := s.beginCompileScope()
 	defer func() {
 		err = s.endCompileScope(cs, err, false)
@@ -742,7 +800,18 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	}
 	if lr, ok := r.(*luaFuncReader); ok {
 		lr.temp = &readerTemp
-		if lr.fn.IsGCObject() {
+		// Reserve a parser anchor slot on the active frameNative (matching ldo.c:1138
+		// without storing a duplicate copy of lr.fn that would keep an old reader alive
+		// after debug.setlocal replaces slot 1). Only root lr.fn in roots outside frameNative.
+		if cs.th != nil && cs.th.nframe > 0 && cs.th.framesSlice(s.arena)[cs.th.nframe-1].kind == frameNative {
+			if cs.th.top >= cs.th.stackLen {
+				if err := cs.th.ensureStack(s, cs.th.top+1); err != nil {
+					return NilValue(), err
+				}
+			}
+			cs.th.stackSlice(s.arena)[cs.th.top] = NilValue()
+			cs.th.top++
+		} else if lr.fn.IsGCObject() {
 			roots = append(roots, lr.fn)
 		}
 	}
@@ -863,7 +932,20 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 	}
 	var p *bytecode.Proto
 	if !s.customCompiler {
-		p, err = s.compileText(chunkName, "", streamReader, true, false, cloneSource, checkMem)
+		var checkGC func() error
+		if len(roots) == 0 {
+			checkGC = s.gcCheckAtCur
+		} else {
+			r0 := roots[0]
+			r1 := NilValue()
+			if len(roots) > 1 {
+				r1 = roots[1]
+			}
+			checkGC = func() error {
+				return s.gcCheckWithRoots(r0, r1, NilValue())
+			}
+		}
+		p, err = s.compileText(chunkName, "", streamReader, true, false, cloneSource, checkMem, checkGC)
 		if err != nil {
 			return NilValue(), err
 		}
@@ -916,49 +998,115 @@ func (s *State) internErrStr(msg string) Value {
 	return StringValue(s.intern.fixedErrorString("not enough memory"))
 }
 
+// setLoadedEnv mirrors lbaselib.c:327-331 (load_aux): assigns the live env argument
+// to the loaded closure's first upvalue after chunk loading completes.
+func (s *State) setLoadedEnv(fn, env Value) {
+	if !fn.IsClosure() {
+		return
+	}
+	cl := s.asClosure(fn)
+	if cl.nUpvals > 0 {
+		s.closureUpval(cl, 0).Set(s, env)
+	}
+}
+
+// scanLoadMode mirrors lbaselib.c:342-349 (getMode): truncates mode at its first NUL
+// byte (matching C strchr) and reports whether fixed-buffer mode 'B' appeared before NUL.
+func scanLoadMode(mode string) (string, bool) {
+	if mode == "t" || mode == "bt" || mode == "b" || mode == "tb" {
+		return mode, false
+	}
+	if nul := strings.IndexByte(mode, 0); nul >= 0 {
+		mode = mode[:nul]
+	}
+	return mode, strings.IndexByte(mode, 'B') >= 0
+}
+
+// optLoadMode mirrors lbaselib.c:342-349 (getMode): reads optional mode slot idx+1 via
+// shared optStringArg, stops at the first NUL byte, and rejects fixed-buffer mode 'B'.
+func (s *State) optLoadMode(args []Value, idx int, fnName string, reread bool, pin1 Value) (strArg, error) {
+	res, err := s.optStringArg(args, idx, "bt", fnName, reread, pin1, NilValue())
+	if err != nil || !res.present {
+		return res, err
+	}
+	mode, hasB := scanLoadMode(res.str)
+	if hasB {
+		return strArg{gcRan: res.gcRan}, fmt.Errorf("bad argument #%d to '%s' (invalid mode)", idx+1, fnName)
+	}
+	res.str = mode
+	return res, nil
+}
+
 func nativeLoad(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'load' (string or function expected, got no value)")
+	// Match lbaselib.c:390-406 (luaB_load): convert slot 1 if string/number, then read
+	// mode (slot 3), then read chunkname (slot 2), and finally check function type if !isStr.
+	var (
+		srcVal       Value
+		strSrc       string
+		isStr        bool
+		gcMayHaveRun bool
+	)
+	if len(args) > 0 {
+		if args[0].IsString() {
+			srcVal = args[0]
+			strSrc = s.asString(srcVal).Str()
+			isStr = true
+		} else if args[0].IsNumber() {
+			srcArg, cerr := s.coerceArgString(0, args[0], NilValue(), NilValue())
+			if cerr != nil {
+				return nil, cerr
+			}
+			strSrc = srcArg.str
+			srcVal = srcArg.val
+			isStr = true
+			gcMayHaveRun = srcArg.gcRan
+		}
 	}
-	chunkName := "=(load)"
-	strSrc, isStr := s.stringArgView(args[0])
+	mode, err := s.optLoadMode(args, 2, "load", gcMayHaveRun, srcVal)
+	if err != nil {
+		return nil, err
+	}
+	if mode.gcRan {
+		gcMayHaveRun = true
+	}
+	defaultName := "=(load)"
 	if isStr {
-		chunkName = strSrc
-	} else if !args[0].IsFunction() {
-		return nil, fmt.Errorf("bad argument #1 to 'load' (string or function expected, got %s)", s.objTypeName(args[0]))
+		defaultName = strSrc
 	}
-	if len(args) >= 2 && !args[1].IsNil() {
-		nameView, ok := s.stringArgView(args[1])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #2 to 'load' (string expected, got %s)", s.objTypeName(args[1]))
-		}
-		chunkName = nameView
+	name, err := s.optStringArg(args, 1, defaultName, "load", gcMayHaveRun, srcVal, mode.val)
+	if err != nil {
+		return nil, err
 	}
-	mode := "bt"
-	if len(args) >= 3 && !args[2].IsNil() {
-		modeView, ok := s.stringArgView(args[2])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'load' (string expected, got %s)", s.objTypeName(args[2]))
-		}
-		mode = modeView
-		// Lua 5.5 rejects fixed-buffer mode 'B' from Lua scripts (lbaselib.c:342-349).
-		hasB := strings.IndexByte(mode, 'B') >= 0
-		if hasB {
-			return nil, fmt.Errorf("bad argument #3 to 'load' (invalid mode)")
-		}
+	if name.gcRan {
+		gcMayHaveRun = true
 	}
+	// Chunk name follows C string semantics (lbaselib.c:395-402 / lparser.c:2181);
+	// never truncate strSrc itself.
+	chunkName := cStringPrefix(name.str)
 	hasEnv := len(args) >= 4
-	env := NilValue()
-	if hasEnv {
-		env = args[3]
-	}
 	var fn Value
-	var err error
 	if isStr {
-		fn, err = s.loadChunkString(strSrc, chunkName, mode, env, hasEnv, false, true)
+		var pin tempPin
+		if s.gcNeedsCheck() || s.memLimit > 0 || s.customCompiler {
+			pin = s.pinTempValues(srcVal, mode.val, name.val)
+		}
+		fn, err = s.loadChunkString(strSrc, chunkName, mode.str, NilValue(), false, false, true)
+		pin.unpin(s)
 	} else {
-		lr := &luaFuncReader{s: s, fn: args[0]}
-		fn, err = s.loadChunkReader(lr, chunkName, mode, env, hasEnv, false, true)
+		if len(args) == 0 {
+			return nil, s.typeArgErr(1, "load", "function", NilValue(), false)
+		}
+		fnArg := args[0]
+		if gcMayHaveRun {
+			fnArg = s.nativeArgSlot(0, fnArg)
+		}
+		if !fnArg.IsFunction() {
+			return nil, s.typeArgErr(1, "load", "function", fnArg, true)
+		}
+		lr := &luaFuncReader{s: s, fn: fnArg}
+		pin := s.pinTempValues(mode.val, name.val, NilValue())
+		fn, err = s.loadChunkReader(lr, chunkName, mode.str, NilValue(), false, false, true)
+		pin.unpin(s)
 	}
 	if err != nil {
 		if errors.Is(err, errCoroCloseSelf) {
@@ -973,6 +1121,9 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 			return []Value{NilValue(), le.Val}, nil
 		}
 		return []Value{NilValue(), s.internErrStr(err.Error())}, nil
+	}
+	if hasEnv {
+		s.setLoadedEnv(fn, s.nativeArgSlot(3, args[3]))
 	}
 	return []Value{fn}, nil
 }
@@ -998,16 +1149,20 @@ func (s *State) compileTextLimited(name, src string, r io.Reader) (proto *byteco
 		defer func() {
 			err = s.endCompileScope(cs, err, true)
 		}()
-		return s.compileText(name, src, nil, false, false, false, nil)
+		return s.compileText(name, src, nil, false, false, false, nil, nil)
 	}
 	var temp tempMemTracker
 	defer func() {
 		temp.release(s)
 		err = s.endCompileScope(cs, err, true)
 	}()
+	var checkGC func() error
+	if r != nil {
+		checkGC = s.gcCheckAtCur
+	}
 	return s.compileText(name, src, r, false, false, false, func(n int64) error {
 		return temp.set(s, n)
-	})
+	}, checkGC)
 }
 
 // LoadChunk loads a text or binary Lua 5.5.1 chunk from raw bytes, stripping UTF-8 BOM
@@ -1051,65 +1206,157 @@ func stripBOMAndShebang(data []byte) []byte {
 	return data
 }
 
-func nativeLoadFile(s *State, args []Value) ([]Value, error) {
-	mode := "bt"
-	if len(args) >= 2 && !args[1].IsNil() {
-		modeView, ok := s.stringArgView(args[1])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #2 to 'loadfile' (string expected, got %s)", s.objTypeName(args[1]))
-		}
-		mode = modeView
-		hasB := strings.IndexByte(mode, 'B') >= 0
-		if hasB {
-			return nil, fmt.Errorf("bad argument #2 to 'loadfile' (invalid mode)")
-		}
+// prepareFileLoad mirrors lauxlib.c:821-835 (luaL_loadfilex): interns and roots the
+// canonical chunk name ("=stdin" or "@fname") on the active native frame (or host GC check)
+// and runs luaC_checkGC BEFORE os.Open so finalizers run prior to filesystem open and see
+// the canonical filename slot.
+func (s *State) prepareFileLoad(fname string, hasFname bool) (openPath, chunkName string, pop func(), err error) {
+	chunkName = "=stdin"
+	if hasFname {
+		openPath = cStringPrefix(fname)
+		chunkName = "@" + openPath
 	}
-	chunkName := "=stdin"
-	var fname string
+	cnLS, ierr := s.InternKey(chunkName)
+	if ierr != nil {
+		return "", "", nil, ierr
+	}
+	cnVal := StringValue(cnLS)
+	th := s.cur()
+	if th != nil && th.nframe > 0 && th.framesSlice(s.arena)[th.nframe-1].kind == frameNative {
+		if th.top >= th.stackLen {
+			if serr := s.ensureStackWithRoots(th, th.top+1, cnVal, nil); serr != nil {
+				return "", "", nil, serr
+			}
+		}
+		fnameSlot := th.top
+		th.stackSlice(s.arena)[fnameSlot] = cnVal
+		th.top = fnameSlot + 1
+		pop = func() {
+			if !s.IsClosed() && fnameSlot < th.top && fnameSlot < th.stackLen {
+				th.stackSlice(s.arena)[fnameSlot] = NilValue()
+				if th.top == fnameSlot+1 {
+					th.top = fnameSlot
+				}
+			}
+		}
+		if gerr := s.gcCheckAtCur(); gerr != nil {
+			pop()
+			return "", "", nil, gerr
+		}
+		if nv := th.stackSlice(s.arena)[fnameSlot]; nv != cnVal {
+			if nv.IsString() {
+				chunkName = cStringPrefix(s.asString(nv).Str())
+			} else {
+				chunkName = cStringPrefix(s.FormatValue(nv))
+			}
+		}
+		return openPath, chunkName, pop, nil
+	}
+	if gerr := s.gcCheckWithVal(cnVal); gerr != nil {
+		return "", "", nil, gerr
+	}
+	return openPath, chunkName, nil, nil
+}
+
+// loadDisplayName mirrors lauxlib.c:776 (lua_tostring(L, fnameindex) + 1): strips the
+// leading chunk-source marker byte ('@', '=', or any mutated first byte) when non-empty.
+func loadDisplayName(chunkName, fallback string) string {
+	if len(chunkName) > 0 {
+		return chunkName[1:]
+	}
+	return fallback
+}
+
+// loadOpenedFile shares prepareFileLoad, os.Open/StdinReader selection, defer Close, and
+// loadChunkReader between host (*State).LoadFile and Lua loadfile/dofile/require.
+func (s *State) loadOpenedFile(fname string, hasFname bool, mode string) (fn Value, displayName string, openErr error, err error) {
+	openPath, chunkName, pop, err := s.prepareFileLoad(fname, hasFname)
+	if err != nil {
+		return NilValue(), "", nil, err
+	}
+	if pop != nil {
+		defer pop()
+	}
+	displayName = loadDisplayName(chunkName, openPath)
 	var r io.Reader
-	var f *os.File
-	if len(args) == 0 || args[0].IsNil() {
+	if !hasFname {
 		// Pass io.stdin's *bufio.Reader directly so loadChunkReader reuses its buffer without
 		// creating a second read-ahead buffer that would consume bytes past the chunk.
 		r = s.StdinReader()
 	} else {
-		fnameView, ok := s.stringArgView(args[0])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #1 to 'loadfile' (string expected, got %s)", s.objTypeName(args[0]))
-		}
-		fname = fnameView
-		chunkName = "@" + fname
-		var err error
-		f, err = os.Open(fname)
-		if err != nil {
-			return []Value{NilValue(), s.internErrStr(fmt.Sprintf("cannot open %s", formatOSErr(err)))}, nil
+		f, oerr := os.Open(openPath)
+		if oerr != nil {
+			return NilValue(), displayName, oerr, nil
 		}
 		defer f.Close()
 		r = f
 	}
-	hasEnv := len(args) >= 3
-	env := NilValue()
-	if hasEnv {
-		env = args[2]
+	fn, err = s.loadChunkReader(r, chunkName, mode, NilValue(), false, true, false)
+	return fn, displayName, nil, err
+}
+
+// LoadFile runs luaL_loadfilex's pre-open filename interning and GC check before opening path,
+// then streams it as a Lua 5.5.1 text or binary chunk (stripping UTF-8 BOM and initial '#' line).
+func (s *State) LoadFile(path string) (Value, error) {
+	fn, displayName, openErr, err := s.loadOpenedFile(path, true, "bt")
+	if openErr != nil {
+		return NilValue(), WrapFileError(fmt.Errorf("cannot open %s: %w", displayName, openErr))
 	}
-	fn, err := s.loadChunkReader(r, chunkName, mode, env, hasEnv, true, false)
+	return fn, s.materializeLuaError(err)
+}
+
+// loadFileChunk opens fname (or StdinReader when !hasFname) and loads it with mode,
+// shared by nativeLoadFile (including dofile) and nativeSearcherLua without touching caller slots.
+func (s *State) loadFileChunk(fname string, hasFname bool, mode string) (Value, Value, error) {
+	fn, displayName, openErr, err := s.loadOpenedFile(fname, hasFname, mode)
+	if openErr != nil {
+		return NilValue(), s.internErrStr(fmt.Sprintf("cannot open %s: %s", displayName, pathErrReason(openErr))), nil
+	}
 	if err != nil {
 		if errors.Is(err, errCoroCloseSelf) {
-			return nil, err
+			return NilValue(), NilValue(), err
 		}
 		var le *LuaError
 		if errors.As(err, &le) {
-			return []Value{NilValue(), le.Val}, nil
+			return NilValue(), le.Val, nil
 		}
 		var fre loadFileReadErr
 		if errors.As(err, &fre) {
-			target := "stdin"
-			if fname != "" {
-				target = fname
+			target := displayName
+			if target == "" {
+				target = "stdin"
 			}
-			return []Value{NilValue(), s.internErrStr(fmt.Sprintf("cannot read %s: %s", target, fre.err.Error()))}, nil
+			// Match lauxlib.c:853-857 (errno = 0; errfile(L, "read", fnameindex)).
+			return NilValue(), s.internErrStr(fmt.Sprintf("cannot read %s", target)), nil
 		}
-		return []Value{NilValue(), s.internErrStr(err.Error())}, nil
+		return NilValue(), s.internErrStr(err.Error()), nil
+	}
+	return fn, NilValue(), nil
+}
+
+func nativeLoadFile(s *State, args []Value) ([]Value, error) {
+	// Match lbaselib.c:352-358 (luaB_loadfile): read optional filename (slot 1) BEFORE
+	// mode (slot 2), pinning fname and mode with zero copy across subsequent work.
+	fname, err := s.optStringArg(args, 0, "", "loadfile", false, NilValue(), NilValue())
+	if err != nil {
+		return nil, err
+	}
+	mode, err := s.optLoadMode(args, 1, "loadfile", fname.gcRan, fname.val)
+	if err != nil {
+		return nil, err
+	}
+	hasEnv := len(args) >= 3
+	pin := s.pinTempValues(fname.val, mode.val, NilValue())
+	fn, errVal, err := s.loadFileChunk(fname.str, fname.present, mode.str)
+	pin.unpin(s)
+	if err != nil {
+		return nil, err
+	}
+	if fn.IsNil() {
+		return []Value{NilValue(), errVal}, nil
+	}
+	if hasEnv {
+		s.setLoadedEnv(fn, s.nativeArgSlot(2, args[2]))
 	}
 	return []Value{fn}, nil
 }
@@ -1387,6 +1634,7 @@ func (s *State) allocFileUDInTx(tx *arena.ReserveTx, lf *luaFile) (Value, error)
 			s.registerFinalizable(u.self, mt)
 		}
 	}
+	s.armGCCheck()
 	return UserdataValue(u), nil
 }
 
@@ -1473,6 +1721,15 @@ func (s *State) asLuaFile(v Value) (*luaFile, bool) {
 		return nil, false
 	}
 	return s.UserdataData[*luaFile](s.asUserdata(v))
+}
+
+// pathErrReason extracts the underlying strerror text from Go's *os.PathError.
+func pathErrReason(err error) string {
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Err.Error()
+	}
+	return err.Error()
 }
 
 // formatOSErr strips Go's *os.PathError / *os.LinkError operation verb prefix ("open ", "remove ", etc.)
@@ -3585,18 +3842,18 @@ func nativeSearcherLua(s *State, args []Value) ([]Value, error) {
 	if err := s.PinTemp(StringValue(fnameLS)); err != nil {
 		return nil, err
 	}
-	res, err := nativeLoadFile(s, []Value{StringValue(fnameLS)})
+	fn, errVal, err := s.loadFileChunk(fname, true, "bt")
 	if err != nil {
 		return nil, err
 	}
-	if res[0].IsNil() {
-		msg, jerr := s.joinStrings("error loading module '", name, "' from file '", fname, "':\n\t", s.FormatValue(res[1]))
+	if fn.IsNil() {
+		msg, jerr := s.joinStrings("error loading module '", name, "' from file '", fname, "':\n\t", s.FormatValue(errVal))
 		if jerr != nil {
 			return nil, jerr
 		}
 		return nil, errors.New(msg)
 	}
-	return []Value{res[0], StringValue(fnameLS)}, nil
+	return []Value{fn, StringValue(fnameLS)}, nil
 }
 
 func nativeSearcherC(s *State, args []Value) ([]Value, error) {

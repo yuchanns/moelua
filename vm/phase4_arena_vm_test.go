@@ -334,7 +334,9 @@ func TestPhase4ShapeTransitionHashReuseAndWeakReclaim(t *testing.T) {
 	defer s.Close()
 
 	// 1. > 1024 transitions on rootSh promote to tableHash and reuse exact Shapes (zero orphans).
-	s.collector.Stop()
+	if err := s.StopGC(); err != nil {
+		t.Fatal(err)
+	}
 	const n = 1500
 	holder := mustTableTest(t, s, n, 0)
 	s.SetGlobal("HOLDER", TableValue(holder))
@@ -377,7 +379,9 @@ func TestPhase4ShapeTransitionHashReuseAndWeakReclaim(t *testing.T) {
 	}
 	kFresh := mustInternTest(t, s, "spill_4_oom")
 	s.SetGlobal("OOM_KEY", StringValue(kFresh))
-	s.collector.Restart()
+	if err := s.RestartGC(); err != nil {
+		t.Fatal(err)
+	}
 	s.CollectFull()
 
 	origRef, origNextID := parent.shapeRef, s.shapes.nextID

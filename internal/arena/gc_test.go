@@ -102,11 +102,6 @@ func newToyVM() *toyVM {
 				c.MarkObject(r)
 			}
 		},
-		MarkAtomicRoots: func(c *arena.Collector) {
-			for _, r := range vm.roots {
-				c.MarkObject(r)
-			}
-		},
 		IsThread: func(ref arena.ObjRef) bool {
 			return vm.a.Header(ref).Kind == toyKindTh
 		},
@@ -193,7 +188,7 @@ func newToyVM() *toyVM {
 			}
 			a.Free(ref)
 		},
-		RunFinalizer: func(c *arena.Collector, ref arena.ObjRef) {
+		RunFinalizer: func(c *arena.Collector, ref arena.ObjRef) bool {
 			var id uint32
 			switch vm.a.Header(ref).Kind {
 			case toyKindTable:
@@ -205,6 +200,7 @@ func newToyVM() *toyVM {
 			if vm.onFin != nil {
 				vm.onFin(id, ref)
 			}
+			return false
 		},
 	})
 	return vm
@@ -790,8 +786,9 @@ func TestGCAtomicHooksAndAuxBytesAccounting(t *testing.T) {
 			a.Free(ref)
 			order = append(order, "free")
 		},
-		RunFinalizer: func(c *arena.Collector, ref arena.ObjRef) {
+		RunFinalizer: func(c *arena.Collector, ref arena.ObjRef) bool {
 			order = append(order, "finalizer")
+			return false
 		},
 	})
 
@@ -845,8 +842,8 @@ func TestGCAtomicHooksAndAuxBytesAccounting(t *testing.T) {
 	order = order[:0]
 	deadObj = allocAux(512)
 	finObj = arena.NullRef
-	if finished := c.StepBytes(0); finished {
-		t.Fatalf("generational minor StepBytes(0) should return false (state stays GCSPropagate, matching Lua 5.5.1)")
+	if finished, err := c.StepBytes(0); err != nil || finished {
+		t.Fatalf("generational minor StepBytes(0) = (%v, %v), want (false, nil) (state stays GCSPropagate, matching Lua 5.5.1)", finished, err)
 	}
 	if !preSweepSaw.deadWhite || !preSweepSaw.deadStillLive || preSweepSaw.rootWhite {
 		t.Fatalf("generational PreSweep invariant violated: %+v", preSweepSaw)
@@ -922,10 +919,11 @@ func TestGCSnapshotRestoreCloneIsolation(t *testing.T) {
 				}
 				a.Free(ref)
 			},
-			RunFinalizer: func(c *arena.Collector, ref arena.ObjRef) {
+			RunFinalizer: func(c *arena.Collector, ref arena.ObjRef) bool {
 				if cvm.a.Header(ref).Kind == toyKindUD {
 					cvm.finLog = append(cvm.finLog, arena.As[toyUserdata](cvm.a, ref).id)
 				}
+				return false
 			},
 		})
 		cvm.gc.RestoreSnapshot(snap)

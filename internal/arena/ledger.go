@@ -24,6 +24,12 @@ func (m MemoryStats) Used() int64 {
 	return m.Live + m.Metadata + m.Temporary
 }
 
+// LuaBytes returns Lua-visible allocated bytes (Live + Temporary), matching PUC-Rio
+// gettotalbytes(g) and collectgarbage("count") * 1024 (excluding internal Arena/VM metadata).
+func (m MemoryStats) LuaBytes() int64 {
+	return m.Live + m.Temporary
+}
+
 // Budget returns total committed bytes checked against the memory limit
 // (Live + Metadata + Reserved + Temporary).
 func (m MemoryStats) Budget() int64 {
@@ -49,7 +55,7 @@ type Ledger struct {
 	arenaMeta int64 // internal Arena slab/span index, live-bitmap & GoRefs metadata
 	reserved  int64
 	temporary int64
-	used      int64 // cached live + arenaMeta + temporary
+	extTemp   int64 // external luaL_Buffer box bytes within temporary (budgeted, non-debt)
 	limit     int64 // <= 0 disables limit enforcement
 
 	stopEm int32 // > 0 suppresses emergency GC (lstate.h: g->gcstopem)
@@ -78,7 +84,7 @@ func (l *Ledger) Init(live, arenaMeta int64) {
 	l.arenaMeta = arenaMeta
 	l.reserved = 0
 	l.temporary = 0
-	l.used = live + arenaMeta
+	l.extTemp = 0
 }
 
 // Reset zeroes all accounting counters (used on State.Close).
@@ -87,7 +93,7 @@ func (l *Ledger) Reset() {
 	l.arenaMeta = 0
 	l.reserved = 0
 	l.temporary = 0
-	l.used = 0
+	l.extTemp = 0
 }
 
 // BindCollector attaches the State's GC Collector for incremental debt and threshold updates.
@@ -117,14 +123,18 @@ func (l *Ledger) SetLimit(limit int64) {
 func (l *Ledger) Limit() int64 { return l.limit }
 
 // Used returns the exact occupied byte total (Live + Metadata + Temporary) in O(1).
-func (l *Ledger) Used() int64 { return l.used }
+func (l *Ledger) Used() int64 { return l.live + l.arenaMeta + l.temporary }
 
 // Live returns the exact live-object byte total (Arena live + VM external live) in O(1).
 func (l *Ledger) Live() int64 { return l.live }
 
-// LuaBytes returns the O(1) Lua-visible allocated byte total matching PUC-Rio gettotalbytes(g):
-// Live (including Arena-owned string buckets) + Temporary, excluding internal Arena slab metadata.
+// LuaBytes returns the O(1) Lua-visible allocated byte total (Live + Temporary).
 func (l *Ledger) LuaBytes() int64 { return l.live + l.temporary }
+
+// GCBytes returns the O(1) GC-tracked byte total (Live + GC-tracked Temporary, excluding
+// external luaL_Buffer scratch boxes allocated directly via allocf per lauxlib.c:484-500).
+// Matches PUC-Rio gettotalbytes(g) for collectgarbage("count") and GC threshold pacing.
+func (l *Ledger) GCBytes() int64 { return l.live + l.temporary - l.extTemp }
 
 // Stats returns the full four-category accounting snapshot in O(1).
 func (l *Ledger) Stats() MemoryStats {
@@ -161,7 +171,7 @@ func (l *Ledger) CanFit(delta int64) bool {
 	if delta <= 0 {
 		return true
 	}
-	budget := l.used + l.reserved
+	budget := l.Used() + l.reserved
 	if l.limit <= 0 {
 		return budget <= math.MaxInt64-delta
 	}
@@ -175,7 +185,7 @@ func (l *Ledger) CanFit(delta int64) bool {
 //   - netDelta == 0: fits unless current budget already exceeds a lowered limit.
 //   - netDelta > 0: fits iff CanFit(netDelta).
 func (l *Ledger) CanFitRealloc(netDelta int64) bool {
-	return l.canFitReallocAt(l.used+l.reserved, netDelta)
+	return l.canFitReallocAt(l.Used()+l.reserved, netDelta)
 }
 
 func (l *Ledger) canFitReallocAt(budget, netDelta int64) bool {
@@ -195,7 +205,7 @@ func (l *Ledger) canFitReallocAt(budget, netDelta int64) bool {
 // followed by an optional step-2 reallocation (net delta s2Net) each pass CanFitRealloc
 // against the evolving budget without triggering emergency GC.
 func (l *Ledger) CanFitTwoStep(hasStep1 bool, s1Net int64, hasStep2 bool, s2Net int64) bool {
-	budget := l.used + l.reserved
+	budget := l.Used() + l.reserved
 	if hasStep1 {
 		if !l.canFitReallocAt(budget, s1Net) {
 			return false
@@ -390,7 +400,6 @@ func (l *Ledger) CommitTxMetadata(tx *ReserveTx, delta int64) bool {
 
 func (l *Ledger) addLiveFast(delta int64) {
 	l.live += delta
-	l.used += delta
 	if c := l.collector; c != nil {
 		c.AddDebt(delta)
 	}
@@ -399,10 +408,8 @@ func (l *Ledger) addLiveFast(delta int64) {
 func (l *Ledger) adjustLiveFast(delta int64) {
 	if delta >= 0 || -delta <= l.live {
 		l.live += delta
-		l.used += delta
 	} else {
 		l.live = 0
-		l.used = l.arenaMeta + l.temporary
 	}
 	if c := l.collector; c != nil {
 		c.AdjustDebt(delta)
@@ -412,10 +419,8 @@ func (l *Ledger) adjustLiveFast(delta int64) {
 func (l *Ledger) subLiveFast(freed int64) {
 	if freed <= l.live {
 		l.live -= freed
-		l.used -= freed
 	} else {
 		l.live = 0
-		l.used = l.arenaMeta + l.temporary
 	}
 	if c := l.collector; c != nil {
 		c.AdjustDebt(-freed)
@@ -423,7 +428,7 @@ func (l *Ledger) subLiveFast(freed int64) {
 }
 
 // applyDelta records an Arena (live, arenaMeta) delta. Only liveDelta advances GC debt so
-// Collector debt changes stay 1:1 with LuaBytes() (matching PUC-Rio gettotalbytes(g)).
+// Collector debt changes stay 1:1 with GCBytes() (matching PUC-Rio gettotalbytes(g)).
 func (l *Ledger) applyDelta(liveDelta, arenaMetaDelta int64, adjustDebt bool) {
 	l.live += liveDelta
 	if l.live < 0 {
@@ -433,7 +438,6 @@ func (l *Ledger) applyDelta(liveDelta, arenaMetaDelta int64, adjustDebt bool) {
 	if l.arenaMeta < 0 {
 		l.arenaMeta = 0
 	}
-	l.used = l.live + l.arenaMeta + l.temporary
 	if adjustDebt && l.collector != nil && liveDelta != 0 {
 		l.collector.AdjustDebt(liveDelta)
 	}
@@ -444,10 +448,8 @@ func (l *Ledger) applyDelta(liveDelta, arenaMetaDelta int64, adjustDebt bool) {
 func (l *Ledger) AdjustLive(delta int64, adjustDebt bool) {
 	if delta >= 0 || -delta <= l.live {
 		l.live += delta
-		l.used += delta
 	} else {
 		l.live = 0
-		l.used = l.arenaMeta + l.temporary
 	}
 	if adjustDebt && l.collector != nil {
 		l.collector.AdjustDebt(delta)
@@ -455,7 +457,7 @@ func (l *Ledger) AdjustLive(delta int64, adjustDebt bool) {
 }
 
 // AdjustMetadata records a direct VM metadata byte delta (without advancing GC debt,
-// matching applyDelta so Collector debt tracks LuaBytes 1:1).
+// matching applyDelta so Collector debt tracks GCBytes 1:1).
 func (l *Ledger) AdjustMetadata(delta int64) {
 	if delta != 0 {
 		l.applyDelta(0, delta, false)
@@ -482,9 +484,36 @@ func (l *Ledger) AddTemporaryUnchecked(delta int64) {
 		return
 	}
 	l.temporary += delta
-	l.used = l.live + l.arenaMeta + l.temporary
 	if l.collector != nil {
 		l.collector.AdjustDebt(delta)
+	}
+}
+
+// AddExternalTemporaryUnchecked records external luaL_Buffer box bytes in Temporary
+// and Used (for host Budget/MemoryLimit enforcement) without advancing Collector GC debt
+// (matching PUC-Rio lauxlib.c:484-500 resizebox calling allocf directly).
+func (l *Ledger) AddExternalTemporaryUnchecked(delta int64) {
+	if delta <= 0 {
+		return
+	}
+	l.temporary += delta
+	l.extTemp += delta
+}
+
+// SubExternalTemporary releases external luaL_Buffer box bytes without touching GC debt.
+func (l *Ledger) SubExternalTemporary(delta int64) {
+	if delta <= 0 {
+		return
+	}
+	released := delta
+	if released > l.extTemp {
+		released = l.extTemp
+	}
+	l.extTemp -= released
+	if l.temporary >= released {
+		l.temporary -= released
+	} else {
+		l.temporary = 0
 	}
 }
 
@@ -500,7 +529,6 @@ func (l *Ledger) SubTemporary(delta int64) {
 		released = l.temporary
 		l.temporary = 0
 	}
-	l.used = l.live + l.arenaMeta + l.temporary
 	if l.collector != nil && released > 0 {
 		l.collector.AdjustDebt(-released)
 	}

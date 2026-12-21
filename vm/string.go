@@ -638,31 +638,6 @@ func shortEqSmall(ab, sb []byte) bool {
 	return ab[0] == sb[0] && ab[n>>1] == sb[n>>1] && ab[n-1] == sb[n-1]
 }
 
-// findShort probes the immutable Template frozen short-string buckets using the
-// caller-computed short hash h and shared inline shortEq8/shortEqSmall comparison
-// (no normal-path calls to maphash or runtime.memequal).
-//
-//go:noinline
-func (ft *frozenStringTable) findShort(a *arena.Arena, s string, h uint64) *LuaString {
-	n := len(s)
-	sb := unsafe.Slice(unsafe.StringData(s), n)
-	buckets := ft.buckets
-	for ref := buckets[uint(h)&uint(len(buckets)-1)]; ref != arena.NullRef; {
-		ls := arena.AsSmall[LuaString](a, ref)
-		if ls.Len == uint64(n) {
-			if n == 0 {
-				return ls
-			}
-			ab := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(ls), luaStringHeaderSize)), n)
-			if (n >= 8 && shortEq8(ab, sb)) || (n < 8 && shortEqSmall(ab, sb)) {
-				return ls
-			}
-		}
-		ref = ls.HNext
-	}
-	return nil
-}
-
 // findLong probes the immutable Template frozen long-string index keyed by maphash.String
 // so long-string lookups avoid running a second luaSHash pass while every frozen LuaString
 // retains its canonical PUC-Rio luaS_hash in ls.Hash.
@@ -709,14 +684,17 @@ func (si *stringInterner) resurrectShort(ls *LuaString) {
 	ls.hdr.SetAge(arena.AgeNew)
 }
 
-// lookupShort probes the immutable Template frozen short-string index (guarded by the
-// 2-bit register-blocked Bloom pre-filter when dynamic buckets exist, reusing the same
-// full-byte hash for both Bloom and bucket indexing) and then the State's dynamic
-// short-string buckets. Shared by both LookupString and Intern.
-func (si *stringInterner) lookupShort(s string, resurrect bool) (*LuaString, uint32) {
+// findShort probes the immutable Template frozen short-string index (guarded by its
+// 2-bit register-blocked Bloom pre-filter when dynamic buckets exist, with the frozen
+// bucket walk inlined to avoid an extra call frame on stdlib/global hits) and then the
+// State's dynamic short-string buckets in a single out-of-line call.
+// Shared by read-only LookupString (resurrect=false) and interning (resurrect=true).
+//
+//go:noinline
+func (si *stringInterner) findShort(s string, resurrect bool) (*LuaString, uint32) {
+	n := len(s)
+	sb := unsafe.Slice(unsafe.StringData(s), n)
 	if ft := si.frozen; ft != nil {
-		n := len(s)
-		sb := unsafe.Slice(unsafe.StringData(s), n)
 		var fh uint64
 		if n < 8 {
 			fh = frozenHashSmall(sb, ft.shortSeed)
@@ -726,19 +704,64 @@ func (si *stringInterner) lookupShort(s string, resurrect bool) (*LuaString, uin
 			fh = frozenHashWide(sb, ft.shortSeed)
 		}
 		if len(si.buckets) == 0 || ft.bloomHas(fh) {
-			if ls := ft.findShort(si.frozenArena, s, fh); ls != nil {
-				return ls, 0
+			fa := si.frozenArena
+			fb := ft.buckets
+			for ref := fb[uint(fh)&uint(len(fb)-1)]; ref != arena.NullRef; {
+				fls := arena.AsSmall[LuaString](fa, ref)
+				if fls.Len == uint64(n) {
+					if n == 0 {
+						return fls, 0
+					}
+					ab := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(fls), luaStringHeaderSize)), n)
+					if (n >= 8 && shortEq8(ab, sb)) || (n < 8 && shortEqSmall(ab, sb)) {
+						return fls, 0
+					}
+				}
+				ref = fls.HNext
 			}
 		}
 	}
-	if len(si.buckets) > 0 {
-		ls, h := si.findShort(s)
-		if ls != nil && resurrect && si.collector != nil && ls.hdr.IsDead(si.collector.OtherWhite()) {
-			si.resurrectShort(ls)
-		}
-		return ls, h
+	if len(si.buckets) == 0 {
+		return nil, 0
 	}
-	return nil, 0
+	var h uint32
+	if n == 1 {
+		h = si.seed ^ 1
+		h ^= (h << 5) + (h >> 2) + uint32(s[0])
+	} else if n == 2 {
+		h = si.seed ^ 2
+		h ^= (h << 5) + (h >> 2) + uint32(s[1])
+		h ^= (h << 5) + (h >> 2) + uint32(s[0])
+	} else {
+		h = luaSHash(s, si.seed)
+	}
+	buckets := si.buckets
+	a := si.arena
+	for ref := buckets[uint(h)&uint(len(buckets)-1)]; ref != arena.NullRef; {
+		ls := arena.AsSmall[LuaString](a, ref)
+		if ls.Hash == h && ls.Len == uint64(n) {
+			matched := n == 0
+			if !matched {
+				p := unsafe.Add(unsafe.Pointer(ls), luaStringHeaderSize)
+				if n == 1 {
+					matched = *(*byte)(p) == s[0]
+				} else if n == 2 {
+					matched = *(*byte)(p) == s[0] && *(*byte)(unsafe.Add(p, 1)) == s[1]
+				} else {
+					ab := unsafe.Slice((*byte)(p), n)
+					matched = (n >= 8 && shortEq8(ab, sb)) || (n < 8 && shortEqSmall(ab, sb))
+				}
+			}
+			if matched {
+				if resurrect && si.collector != nil && ls.hdr.IsDead(si.collector.OtherWhite()) {
+					si.resurrectShort(ls)
+				}
+				return ls, h
+			}
+		}
+		ref = ls.HNext
+	}
+	return nil, h
 }
 
 // lookupExistingShort returns an already-interned short *LuaString if present
@@ -747,37 +770,8 @@ func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 	if len(s) > maxShortStringLen {
 		return nil, false
 	}
-	ls, _ := si.lookupShort(s, false)
+	ls, _ := si.findShort(s, false)
 	return ls, ls != nil
-}
-
-// findShort hashes s with si.seed and probes the matching intrusive short-string
-// bucket chain in si.arena, returning the matched string (or nil) and computed hash.
-// Kept out-of-line as a leaf function (shared inline shortEq8/shortEqSmall compare,
-// no memequal call) so both the luaSHash byte loop and the bucket hit path stay
-// register-resident on amd64.
-//
-//go:noinline
-func (si *stringInterner) findShort(s string) (*LuaString, uint32) {
-	h := luaSHash(s, si.seed)
-	buckets := si.buckets
-	a := si.arena
-	n := len(s)
-	for ref := buckets[uint(h)&uint(len(buckets)-1)]; ref != arena.NullRef; {
-		ls := arena.AsSmall[LuaString](a, ref)
-		if ls.Hash == h && ls.Len == uint64(n) {
-			if n == 0 {
-				return ls, h
-			}
-			ab := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(ls), luaStringHeaderSize)), n)
-			sb := unsafe.Slice(unsafe.StringData(s), n)
-			if (n >= 8 && shortEq8(ab, sb)) || (n < 8 && shortEqSmall(ab, sb)) {
-				return ls, h
-			}
-		}
-		ref = ls.HNext
-	}
-	return nil, h
 }
 
 // maybeCloneOnPressure clones s onto the Go heap before an allocation that may trigger
@@ -791,7 +785,7 @@ func (si *stringInterner) maybeCloneOnPressure(a *arena.Arena, total int, s stri
 	if !ok {
 		return "", arena.ErrOutOfMemory
 	}
-	if !si.ledger.CanFit(liveDelta+metaDelta) && liveDelta <= si.ledger.Limit() && a.OwnsStringData(s) {
+	if !si.ledger.CanFit(liveDelta+metaDelta) && liveDelta+metaDelta <= si.ledger.Limit() && a.OwnsStringData(s) {
 		return strings.Clone(s), nil
 	}
 	return s, nil
@@ -827,7 +821,7 @@ func (si *stringInterner) internInTx(tx *arena.ReserveTx, s string) (*LuaString,
 	var h uint32
 	if len(s) <= maxShortStringLen {
 		var ls *LuaString
-		if ls, h = si.lookupShort(s, true); ls != nil {
+		if ls, h = si.findShort(s, true); ls != nil {
 			return ls, nil
 		}
 	}

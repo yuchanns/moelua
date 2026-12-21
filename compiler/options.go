@@ -45,6 +45,7 @@ type Config struct {
 	HasSkipHeaderOpt bool
 	CloneSource      bool
 	CheckMem         func(int64) error
+	CheckGC          func() error
 	Recursion        RecursionCounter
 }
 

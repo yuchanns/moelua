@@ -487,3 +487,76 @@ func gcRefOf(v Value) arena.ObjRef {
 	}
 	return arena.NullRef
 }
+
+func (s *State) tempRootsDstNoAlloc(need int) ([]arena.ObjRef, int, bool) {
+	t := &s.tempRoots
+	mark := int(t.len)
+	if t.ref == arena.NullRef {
+		if mark+need > len(t.inline) {
+			return nil, 0, false
+		}
+		return t.inline[:], mark, true
+	}
+	if mark+need > int(t.cap) {
+		return nil, 0, false
+	}
+	return arena.SliceFast[arena.ObjRef](s.arena, t.ref, 0, int(t.cap)), mark, true
+}
+
+// tryPinTempNoAlloc pushes 1..3 non-null GC object refs into existing tempRoots capacity
+// (inline slots or already-spilled Arena backing) with zero allocations.
+func (s *State) tryPinTempNoAlloc(r1, r2, r3 arena.ObjRef) (int, bool) {
+	need := 0
+	if r1 != arena.NullRef {
+		need++
+	}
+	if r2 != arena.NullRef {
+		need++
+	}
+	if r3 != arena.NullRef {
+		need++
+	}
+	dst, mark, ok := s.tempRootsDstNoAlloc(need)
+	if !ok {
+		return 0, false
+	}
+	n := mark
+	if r1 != arena.NullRef {
+		dst[n] = r1
+		n++
+	}
+	if r2 != arena.NullRef {
+		dst[n] = r2
+		n++
+	}
+	if r3 != arena.NullRef {
+		dst[n] = r3
+		n++
+	}
+	s.tempRoots.len = int32(n)
+	return mark, true
+}
+
+// tryPinTempNoAllocSlice pushes every GC object ref in vals into existing tempRoots capacity
+// with zero allocations, using a single write pass whenever len(vals) fits directly.
+func (s *State) tryPinTempNoAllocSlice(vals []Value) (int, bool) {
+	if dst, mark, ok := s.tempRootsDstNoAlloc(len(vals)); ok {
+		s.tempRoots.len = int32(appendTempRoots(dst, mark, vals))
+		return mark, true
+	}
+	need := 0
+	for _, v := range vals {
+		if gcRefOf(v) != arena.NullRef {
+			need++
+		}
+	}
+	if need == 0 {
+		return int(s.tempRoots.len), true
+	}
+	dst, mark, ok := s.tempRootsDstNoAlloc(need)
+	if !ok {
+		return 0, false
+	}
+	s.tempRoots.len = int32(appendTempRoots(dst, mark, vals))
+	return mark, true
+}

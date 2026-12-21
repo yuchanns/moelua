@@ -3,11 +3,76 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unsafe"
 
 	"github.com/yuchanns/moelua/internal/arena"
+	"github.com/yuchanns/moelua/internal/luastdlib"
 )
+
+// GCMode selects the public Lua 5.5.1 garbage collection mode (matching LUA_GCINC / LUA_GCGEN).
+type GCMode uint8
+
+const (
+	GCIncremental  GCMode = iota // incremental tri-color mark-sweep (default, LUA_GCINC)
+	GCGenerational               // generational minor/major collection (LUA_GCGEN)
+)
+
+// String returns the Lua 5.5.1 mode name ("incremental" or "generational").
+func (m GCMode) String() string {
+	switch m {
+	case GCIncremental:
+		return "incremental"
+	case GCGenerational:
+		return "generational"
+	default:
+		return fmt.Sprintf("GCMode(%d)", m)
+	}
+}
+
+// GCParam identifies a Lua 5.5.1 garbage collector tuning parameter (matching LUA_GCP*).
+type GCParam uint8
+
+const (
+	GCParamMinorMul   GCParam = arena.ParamMinorMul   // LUA_GCPMINORMUL ("minormul", default 20)
+	GCParamMajorMinor GCParam = arena.ParamMajorMinor // LUA_GCPMAJORMINOR ("majorminor", default 50)
+	GCParamMinorMajor GCParam = arena.ParamMinorMajor // LUA_GCPMINORMAJOR ("minormajor", default 70 -> decoded 68)
+	GCParamPause      GCParam = arena.ParamPause      // LUA_GCPPAUSE ("pause", default 250)
+	GCParamStepMul    GCParam = arena.ParamStepMul    // LUA_GCPSTEPMUL ("stepmul", default 200)
+	GCParamStepSize   GCParam = arena.ParamStepSize   // LUA_GCPSTEPSIZE ("stepsize", default 9600)
+)
+
+var gcParamNames = [...]string{
+	GCParamMinorMul:   "minormul",
+	GCParamMajorMinor: "majorminor",
+	GCParamMinorMajor: "minormajor",
+	GCParamPause:      "pause",
+	GCParamStepMul:    "stepmul",
+	GCParamStepSize:   "stepsize",
+}
+
+// String returns the Lua 5.5.1 collectgarbage("param", name) parameter name.
+func (p GCParam) String() string {
+	if int(p) < len(gcParamNames) {
+		return gcParamNames[p]
+	}
+	return fmt.Sprintf("GCParam(%d)", p)
+}
+
+func parseGCParam(name string) (GCParam, bool) {
+	for i, n := range gcParamNames {
+		if n == name {
+			return GCParam(i), true
+		}
+	}
+	return 0, false
+}
+
+// ErrGCStopped is returned when GC control is invoked while the collector is internally
+// stopped (during GC work, a __gc finalizer, or State.Close teardown), matching PUC-Rio
+// lapi.c:lua_gc returning -1 under GCSTPGC | GCSTPCLS.
+var ErrGCStopped = arena.ErrGCStopped
 
 // Per-State PUC-Rio Lua 5.5.1 Incremental & Generational GC Bridge:
 //
@@ -20,7 +85,6 @@ import (
 func (s *State) initCollector() {
 	s.collector = arena.NewCollector(s.arena, arena.Callbacks{
 		MarkRoots:         s.gcMarkRoots,
-		MarkAtomicRoots:   s.gcMarkRoots,
 		RemarkUpvalues:    s.gcRemarkUpvals,
 		PreSweep:          s.gcPreSweep,
 		AuxBytes:          s.gcAuxBytes,
@@ -32,10 +96,10 @@ func (s *State) initCollector() {
 		IsOpenUpval:       s.gcIsOpenUpval,
 		MarkLeaf:          s.gcMarkLeaf,
 		FreeObject:        s.gcFreeObject,
+		CanRunFinalizer:   s.gcCanRunFinalizer,
 		RunFinalizer:      s.gcRunFinalizer,
 		CheckSizes:        s.gcCheckSizes,
 	})
-	s.collector.SetFinalizerDepthLimit(&s.nCcalls, maxCCalls-2)
 	if !s.intern.isBootstrapping() {
 		s.intern.arena = s.arena
 		s.intern.collector = s.collector
@@ -230,6 +294,12 @@ func (s *State) gcMarkRoots(c *arena.Collector) {
 	for n := s.gcRoot; n != nil; n = n.prev {
 		if !n.val.IsNil() {
 			s.markValue(c, n.val)
+		}
+		if !n.val2.IsNil() {
+			s.markValue(c, n.val2)
+		}
+		if !n.val3.IsNil() {
+			s.markValue(c, n.val3)
 		}
 		for _, v := range n.vals {
 			s.markValue(c, v)
@@ -672,11 +742,15 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	}
 
 	if inAtomic {
-		if th.nframe < len(frames) {
-			clear(frames[th.nframe:])
+		if hf := min(max(th.highFrames, th.nframe), len(frames)); th.nframe < hf {
+			clear(frames[th.nframe:hf])
 		}
+		th.highFrames = th.nframe
 		if clearStart := max(lim, maxOpenUpvalIdx+1, maxTBCIdx+1); clearStart < len(stack) {
-			fillNil(stack[clearStart:])
+			if end := min(max(th.highStack, th.top, clearStart), len(stack)); clearStart < end {
+				fillNil(stack[clearStart:end])
+			}
+			th.highStack = clearStart
 		}
 		// Always reclaim dead-coroutine stacks/frames (even during emergency GC),
 		// and shrink oversized live-thread stacks/frames on non-emergency cycles
@@ -1082,7 +1156,51 @@ func (s *State) gcCheckSizes(_ *arena.Collector) {
 	}
 }
 
-func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
+// gcCanRunFinalizer mirrors PUC-Rio ldo.c:228-239 (luaD_checkminstack):
+// ensures before popping an entry from tobefnz that at least 2 C-call slots, 2 free
+// CallFrames, and BASIC_STACK_SIZE (40) free Lua stack slots are available (attempting
+// to grow frames/stack under emergency-GC suppression without leaving memExceeded set).
+func (s *State) gcCanRunFinalizer(_ *arena.Collector) bool {
+	if s.nCcalls >= maxCCalls-2 {
+		return false
+	}
+	th := s.cur()
+	if th == nil {
+		return true
+	}
+	needFrames := th.nframe + 2
+	base := th.top
+	if th.nframe > 0 {
+		if ft := s.luaFrameTop(th); ft > base {
+			base = ft
+		}
+	}
+	const basicStackSize = 40 // lstate.h: BASIC_STACK_SIZE = 2 * LUA_MINSTACK
+	needStack := base + basicStackSize
+	if needStack > maxStackSlots {
+		return false
+	}
+	if needFrames <= th.framesCap && needStack <= th.stackLen-stackSlack {
+		return true
+	}
+	s.mem.EnterStopEmergency()
+	defer s.mem.LeaveStopEmergency()
+	if needFrames > th.framesCap {
+		if err := th.ensureFrameCap(s, needFrames); err != nil {
+			s.memExceeded = false
+			return false
+		}
+	}
+	if needStack > th.stackLen-stackSlack {
+		if err := th.ensureStack(s, needStack); err != nil {
+			s.memExceeded = false
+			return false
+		}
+	}
+	return true
+}
+
+func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 	var (
 		obj Value
 		mt  *Table
@@ -1097,14 +1215,14 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 		obj = UserdataValue(u)
 		mt = s.UserdataMeta(u)
 	default:
-		return
+		return false
 	}
 	if mt == nil {
-		return
+		return false
 	}
 	tm := mt.RawGetStr(s, s.intern.tms[TMGC])
 	if tm.IsNil() {
-		return
+		return false
 	}
 	th := s.cur()
 	savedNFrame := th.nframe
@@ -1142,7 +1260,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 			th.errFuncSlot = savedErrFunc
 			th.suppressHook = savedSuppress
 			s.closeSelfPending = true
-			return
+			return true
 		}
 		// Materialize and root error BEFORE unwinding frames so VM errors in __gc
 		// retain their failing file:line prefix (ldebug.c:luaG_addinfo).
@@ -1163,7 +1281,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 				th.nny--
 				th.errFuncSlot = savedErrFunc
 				th.suppressHook = savedSuppress
-				return
+				return true
 			}
 			if closeRes.raised || closeRes.status != errStatus {
 				ev = closeRes.errVal
@@ -1187,24 +1305,43 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 		} else {
 			s.emitWarning("error in __gc (error object is not a string)")
 		}
-		return
+		return false
 	}
 	th.nny--
 	th.errFuncSlot = savedErrFunc
 	th.suppressHook = savedSuppress
+	return false
 }
 
-// gcNeedsCheck reports whether an automatic GC step is due at the next safepoint.
+// armGCCheck records that an official Lua C-API luaC_checkGC object-creation/push entry
+// point ran so the enclosing call-return safepoint checks GC pacing once results are rooted.
+func (s *State) armGCCheck() {
+	s.gcCheckArmed = true
+}
+
+// gcNeedsCheck reports whether an automatic GC step is due at a safepoint.
 func (s *State) gcNeedsCheck() bool {
 	return s.collector != nil && s.collector.NeedsStep()
 }
 
-// gcCheckStep runs one automatic incremental or generational GC step if pacing debt is due.
-// liveTop matches PUC-Rio lvm.c checkGC(L, c): only stack[0..liveTop) is live in s.cur.
-func (s *State) gcCheckStep(liveTop int) {
-	if s.collector == nil || !s.collector.NeedsStep() {
-		return
+// gcCheckOp clears any armed call-return flag and reports whether an automatic GC step
+// is due at an official Lua allocating opcode safepoint (lvm.c:luaC_condGC).
+func (s *State) gcCheckOp() bool {
+	s.gcCheckArmed = false
+	return s.gcNeedsCheck()
+}
+
+func (s *State) curLiveTop() int {
+	if th := s.cur(); th != nil {
+		return th.top
 	}
+	return 0
+}
+
+// gcStepNow executes one automatic GC step assuming gcNeedsCheck() is already true.
+// liveTop matches PUC-Rio lvm.c checkGC(L, c): only stack[0..liveTop) is live in s.cur.
+func (s *State) gcStepNow(liveTop int) {
+	s.gcCheckArmed = false
 	th := s.cur()
 	if th != nil && liveTop > 0 {
 		savedTop := th.top
@@ -1223,6 +1360,714 @@ func (s *State) gcCheckStep(liveTop int) {
 	}
 }
 
+// gcCheckAtCur mirrors PUC-Rio luaC_checkGC(L) when all live values are already rooted on th.stack.
+func (s *State) gcCheckAtCur() error {
+	if !s.gcNeedsCheck() {
+		return nil
+	}
+	return s.gcStepAtCurSlow()
+}
+
+//go:noinline
+func (s *State) gcStepAtCurSlow() error {
+	s.gcStepNow(s.curLiveTop())
+	if s.closeSelfPending {
+		return errCoroCloseSelf
+	}
+	return nil
+}
+
+// gcCheckWithVal mirrors PUC-Rio luaC_checkGC(L) while keeping rv rooted across the step.
+func (s *State) gcCheckWithVal(rv Value) error {
+	if !s.gcNeedsCheck() {
+		return nil
+	}
+	return s.gcStepCurValSlow(rv)
+}
+
+// gcCheckWithRoots mirrors PUC-Rio luaC_checkGC(L) while keeping up to three Go-held values rooted.
+func (s *State) gcCheckWithRoots(r1, r2, r3 Value) error {
+	if !s.gcNeedsCheck() {
+		return nil
+	}
+	return s.gcStepCurRootsSlow(r1, r2, r3)
+}
+
+// GCCheckHostVal mirrors PUC-Rio C API luaC_checkGC(L) immediately after a host constructor
+// creates a Lua object, clearing any armed call-return check and keeping rv rooted across GC.
+func (s *State) GCCheckHostVal(rv Value) error {
+	s.gcCheckArmed = false
+	if !s.gcNeedsCheck() {
+		return nil
+	}
+	return s.gcStepCurValSlow(rv)
+}
+
+//go:noinline
+func (s *State) gcStepCurValSlow(rv Value) error {
+	return s.gcStepWithRootsSlow(s.curLiveTop(), rv, NilValue(), NilValue())
+}
+
+//go:noinline
+func (s *State) gcStepCurRootsSlow(r1, r2, r3 Value) error {
+	return s.gcStepWithRootsSlow(s.curLiveTop(), r1, r2, r3)
+}
+
+//go:noinline
+func (s *State) gcStepWithRootsSlow(liveTop int, r1, r2, r3 Value) error {
+	ref1, ref2, ref3 := gcRefOf(r1), gcRefOf(r2), gcRefOf(r3)
+	if ref1 == arena.NullRef && ref2 == arena.NullRef && ref3 == arena.NullRef {
+		s.gcStepNow(liveTop)
+	} else if mark, ok := s.tryPinTempNoAlloc(ref1, ref2, ref3); ok {
+		s.gcStepNow(liveTop)
+		s.UnpinTemp(mark)
+	} else {
+		s.gcStepWithRootNode(liveTop, r1, r2, r3)
+	}
+	if s.closeSelfPending {
+		return errCoroCloseSelf
+	}
+	return nil
+}
+
+//go:noinline
+func (s *State) gcStepWithRootNode(liveTop int, r1, r2, r3 Value) {
+	node := gcRootNode{val: r1, val2: r2, val3: r3, prev: s.gcRoot}
+	s.gcRoot = &node
+	defer s.popGCRoot(&node)
+	s.gcStepNow(liveTop)
+}
+
+//go:noinline
+func (s *State) gcStepWithRootNodeSlice(liveTop int, vals []Value) {
+	node := gcRootNode{vals: vals, prev: s.gcRoot}
+	s.gcRoot = &node
+	defer s.popGCRoot(&node)
+	s.gcStepNow(liveTop)
+}
+
+//go:noinline
+func (s *State) gcStepNativeVal(rv Value) (Value, error) {
+	s.gcCheckArmed = false
+	if !s.gcNeedsCheck() {
+		return rv, nil
+	}
+	return s.gcStepOnNativeSlot(rv, NilValue(), false)
+}
+
+//go:noinline
+func (s *State) gcStepNativeSlice(th *Thread, res []Value) ([]Value, error) {
+	s.gcCheckArmed = false
+	if !s.gcNeedsCheck() {
+		return res, nil
+	}
+	res = th.detachIfAliased(s.arena, res, true)
+	if len(res) == 0 {
+		s.gcStepNow(th.top)
+		if s.closeSelfPending {
+			return nil, errCoroCloseSelf
+		}
+		return res, nil
+	}
+	if th.nframe > 0 && th.framesSlice(s.arena)[th.nframe-1].kind == frameNative {
+		slot := th.top
+		if slot+len(res) > th.stackLen {
+			if err := s.ensureStackWithRoots(th, slot+len(res), NilValue(), res); err != nil {
+				return nil, err
+			}
+		}
+		st := th.stackSlice(s.arena)
+		copy(st[slot:slot+len(res)], res)
+		th.top = slot + len(res)
+		th.noteStack(th.top)
+		s.gcStepNow(th.top)
+		if s.IsClosed() {
+			return nil, ErrStateClosed
+		}
+		st = th.stackSlice(s.arena)
+		if slot+len(res) <= len(st) {
+			copy(res, st[slot:slot+len(res)])
+			end := min(th.top, slot+len(res))
+			if slot < end {
+				fillNil(st[slot:end])
+			}
+			if th.top == slot+len(res) {
+				th.top = slot
+			}
+		}
+		if s.closeSelfPending {
+			return nil, errCoroCloseSelf
+		}
+		return res, nil
+	}
+	if mark, ok := s.tryPinTempNoAllocSlice(res); ok {
+		s.gcStepNow(th.top)
+		s.UnpinTemp(mark)
+	} else {
+		s.gcStepWithRootNodeSlice(th.top, res)
+	}
+	if s.closeSelfPending {
+		return nil, errCoroCloseSelf
+	}
+	return res, nil
+}
+
+// getMetafieldIn mirrors lauxlib.c:897-909 (luaL_getmetafield) once mt != nil is known:
+// interns event as an internal key, runs luaC_checkGC (matching lua_pushstring(L, event))
+// while keeping v, mt, and key rooted, then reads mt[key].
+func (s *State) getMetafieldIn(v Value, mt *Table, event string) (Value, error) {
+	key, err := s.InternKey(event)
+	if err != nil {
+		return NilValue(), err
+	}
+	if err := s.gcCheckWithRoots(v, TableValue(mt), StringValue(key)); err != nil {
+		return NilValue(), err
+	}
+	return mt.RawGetStr(s, key), nil
+}
+
+// getMetafieldTMIn is the pre-interned TM equivalent of getMetafieldIn.
+func (s *State) getMetafieldTMIn(v Value, mt *Table, tm TM) (Value, error) {
+	if err := s.gcCheckWithRoots(v, TableValue(mt), NilValue()); err != nil {
+		return NilValue(), err
+	}
+	return mt.RawGetStr(s, s.intern.tms[tm]), nil
+}
+
+// nativeArgSlotOK re-reads argument argIdx from the active native frame's live stack
+// after GC or stack growth, returning (val, true) when a native frame owns slot argIdx.
+func (s *State) nativeArgSlotOK(argIdx int) (Value, bool) {
+	if th := s.cur(); th != nil && th.nframe > 0 {
+		frames := th.framesSlice(s.arena)
+		if cf := &frames[th.nframe-1]; cf.kind == frameNative {
+			if slot := cf.base + argIdx; slot >= cf.base && slot < th.top {
+				return th.stackSlice(s.arena)[slot], true
+			}
+		}
+	}
+	return NilValue(), false
+}
+
+// nativeArgSlot re-reads argument argIdx from the active native frame's live stack
+// after GC or stack growth so debug.setlocal mutations inside __gc take effect.
+func (s *State) nativeArgSlot(argIdx int, fallback Value) Value {
+	if v, ok := s.nativeArgSlotOK(argIdx); ok {
+		return v
+	}
+	return fallback
+}
+
+func formatNumberStr(v Value) string {
+	if v.IsInt() {
+		return strconv.FormatInt(v.Int(), 10)
+	}
+	return FormatFloat(v.Float())
+}
+
+// coerceArgString converts numeric argument argIdx to a Lua string via InternKey (charging
+// Arena memory and GC debt), writes the resulting Lua string back into the active native
+// frame's argument slot (matching lapi.c:415-435 lua_tolstring / lobject.c:464-468 luaO_tostring),
+// runs luaC_checkGC if due (rooting pin1 and pin2), and re-reads the live slot if GC ran.
+func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error) {
+	var numBuf [20]byte
+	var raw string
+	if v.IsInt() {
+		b := strconv.AppendInt(numBuf[:0], v.Int(), 10)
+		raw = unsafe.String(unsafe.SliceData(b), len(b))
+	} else {
+		raw = FormatFloat(v.Float())
+	}
+	var pin tempPin
+	if s.memLimit > 0 {
+		pin = s.pinTempValues(pin1, pin2, NilValue())
+	}
+	ls, err := s.InternKey(raw)
+	if err != nil {
+		pin.unpin(s)
+		return strArg{}, err
+	}
+	sv := StringValue(ls)
+	if th := s.cur(); th != nil && th.nframe > 0 {
+		frames := th.framesSlice(s.arena)
+		if cf := &frames[th.nframe-1]; cf.kind == frameNative {
+			slot := cf.base + argIdx
+			if slot >= cf.base && slot < th.top {
+				th.stackSlice(s.arena)[slot] = sv
+				if s.gcNeedsCheck() {
+					if s.memLimit <= 0 {
+						pin = s.pinTempValues(pin1, pin2, NilValue())
+					}
+					err = s.gcStepAtCurSlow()
+					pin.unpin(s)
+					if err != nil {
+						return strArg{gcRan: true}, err
+					}
+					if nv := th.stackSlice(s.arena)[slot]; nv != sv {
+						if nv.IsString() {
+							return strArg{str: strings.Clone(s.asString(nv).Str()), val: nv, present: true, gcRan: true}, nil
+						}
+						return strArg{str: s.FormatValue(nv), val: nv, present: true, gcRan: true}, nil
+					}
+					return strArg{str: ls.Str(), val: sv, present: true, gcRan: true}, nil
+				}
+				pin.unpin(s)
+				return strArg{str: ls.Str(), val: sv, present: true}, nil
+			}
+		}
+	}
+	gcRan := false
+	if s.gcNeedsCheck() {
+		gcRan = true
+		if s.memLimit <= 0 {
+			pin = s.pinTempValues(pin1, pin2, NilValue())
+		}
+		err = s.gcStepCurValSlow(sv)
+		pin.unpin(s)
+		if err != nil {
+			return strArg{gcRan: true}, err
+		}
+	} else {
+		pin.unpin(s)
+	}
+	return strArg{str: strings.Clone(ls.Str()), val: sv, present: true, gcRan: gcRan}, nil
+}
+
+type strArg struct {
+	str     string
+	val     Value
+	present bool
+	gcRan   bool
+}
+
+// resolveStringArg converts v at argument slot idx to a Lua string, coercing numbers via
+// coerceArgString while keeping pin1 and pin2 rooted across any GC triggered by coercion.
+func (s *State) resolveStringArg(v Value, idx int, fnName string, pin1, pin2 Value) (strArg, error) {
+	if v.IsString() {
+		return strArg{str: s.asString(v).Str(), val: v, present: true}, nil
+	}
+	if v.IsNumber() {
+		return s.coerceArgString(idx, v, pin1, pin2)
+	}
+	return strArg{}, s.typeArgErr(idx+1, fnName, "string", v, true)
+}
+
+// optStringArg reads optional string argument slot idx (re-reading the live frame stack
+// only when reread is true), returning def when missing or nil and delegating value
+// resolution to resolveStringArg.
+func (s *State) optStringArg(args []Value, idx int, def, fnName string, reread bool, pin1, pin2 Value) (strArg, error) {
+	if idx >= len(args) {
+		return strArg{str: def}, nil
+	}
+	v := args[idx]
+	if reread {
+		v = s.nativeArgSlot(idx, v)
+	}
+	if v.IsNil() {
+		return strArg{str: def}, nil
+	}
+	return s.resolveStringArg(v, idx, fnName, pin1, pin2)
+}
+
+type tempPin struct {
+	mark   int
+	node   *gcRootNode
+	pinned bool
+}
+
+func (s *State) pinTempValues(v1, v2, v3 Value) tempPin {
+	r1, r2, r3 := gcRefOf(v1), gcRefOf(v2), gcRefOf(v3)
+	if r1 == arena.NullRef && r2 == arena.NullRef && r3 == arena.NullRef {
+		return tempPin{}
+	}
+	if mark, ok := s.tryPinTempNoAlloc(r1, r2, r3); ok {
+		return tempPin{mark: mark, pinned: true}
+	}
+	return s.pinTempValuesSlow(v1, v2, v3)
+}
+
+//go:noinline
+func (s *State) pinTempValuesSlow(v1, v2, v3 Value) tempPin {
+	node := &gcRootNode{val: v1, val2: v2, val3: v3, prev: s.gcRoot}
+	s.gcRoot = node
+	return tempPin{node: node}
+}
+
+func (p *tempPin) unpin(s *State) {
+	if p.pinned {
+		p.pinned = false
+		s.UnpinTemp(p.mark)
+	} else if p.node != nil {
+		n := p.node
+		p.node = nil
+		s.popGCRoot(n)
+	}
+}
+
+// luaBufBox mirrors PUC-Rio Lua 5.5.1's luaL_Buffer box lifecycle (lauxlib.c:530-681):
+//   - ensureSlot lazily reserves a real live slot on the active frameNative (matching
+//     luaL_buffinit) right before any Lua callback, metamethod, or GC step can observe it,
+//     keeping pure non-GC hot paths free of Arena slice/stack overhead.
+//   - grow runs pending GC BEFORE accounting newCap on first spill (newbox -> resizebox).
+//   - pushResult delivers the interned result on the active native frame across either
+//     the unboxed GC check (lua_pushlstring) or boxed explicit step (lua_gc(LUA_GCSTEP, len))
+//     and re-reads the slot in case a finalizer replaced it via debug.setlocal.
+//   - release frees Temporary accounting and pops the frame slot on return, error, or self-close.
+type luaBufBox struct {
+	temp       tempMemTracker
+	slot       int
+	logicalCap int
+	extraSlots uint8
+	hasSlot    bool
+	onBox      bool
+	gcRan      bool
+}
+
+func (b *luaBufBox) ensureSlot(s *State) error {
+	if b.hasSlot {
+		return nil
+	}
+	return b.ensureSlotSlow(s, NilValue(), NilValue())
+}
+
+//go:noinline
+func (b *luaBufBox) ensureSlotSlow(s *State, r1, r2 Value) error {
+	need := 1 + int(b.extraSlots)
+	if th := s.cur(); th != nil && th.nframe > 0 {
+		if frames := th.framesSlice(s.arena); frames[th.nframe-1].kind == frameNative {
+			if th.top+need > th.stackLen {
+				if err := th.ensureStackWithRoots2(s, th.top+need, r1, r2, nil); err != nil {
+					return err
+				}
+			}
+			b.slot = th.top
+			fillNil(th.stackSlice(s.arena)[b.slot : b.slot+need])
+			th.top = b.slot + need
+			th.noteStack(th.top)
+			b.hasSlot = true
+		}
+	}
+	return nil
+}
+
+func (b *luaBufBox) release(s *State) {
+	if b.temp.held != 0 {
+		b.temp.release(s)
+	}
+	if b.hasSlot {
+		b.hasSlot = false
+		need := 1 + int(b.extraSlots)
+		if th := s.cur(); th != nil && !s.IsClosed() && b.slot < th.top && b.slot < th.stackLen {
+			end := min(th.top, min(b.slot+need, th.stackLen))
+			if b.slot < end {
+				fillNil(th.stackSlice(s.arena)[b.slot:end])
+			}
+			if th.top == b.slot+need {
+				th.top = b.slot
+			}
+		}
+	}
+}
+
+// fail runs any active xpcall message handler while the boxed buffer and its
+// native frame slot are still live (matching ldebug.c:840-853 + lauxlib.c:589-594),
+// then releases the buffer and slot exactly once before returning the handled error.
+func (b *luaBufBox) fail(s *State, err error) error {
+	if b.onBox && err != nil {
+		if th := s.cur(); th != nil {
+			err = s.handleNativeCallError(th, err)
+		}
+	}
+	b.release(s)
+	return err
+}
+
+// grow accounts a logical luaL_Buffer growth to newCap bytes while rooting r1 and r2.
+// On first box creation (lauxlib.c:589-593), any pending GC runs BEFORE accounting
+// newCap so finalizers observe Temporary==0 and can tighten or lift MemoryLimit before
+// the allocation check. Box storage is tracked as external temporary memory (matching
+// lauxlib.c:484-500 resizebox calling allocf directly): every growth enforces MemoryLimit
+// without advancing Collector GC debt ahead of pushResult.
+func (b *luaBufBox) grow(s *State, newCap int, r1, r2 Value) error {
+	if !b.hasSlot {
+		if err := b.ensureSlotSlow(s, r1, r2); err != nil {
+			return err
+		}
+	}
+	if !b.onBox {
+		if s.gcNeedsCheck() {
+			if err := s.gcStepCurRootsSlow(r1, r2, NilValue()); err != nil {
+				return err
+			}
+			b.gcRan = true
+		}
+		b.onBox = true
+		b.temp.external = true
+	}
+	var rootBuf [2]Value
+	var roots []Value
+	if r1.IsGCObject() {
+		rootBuf[0] = r1
+		roots = rootBuf[:1]
+	}
+	if r2.IsGCObject() {
+		rootBuf[len(roots)] = r2
+		roots = rootBuf[:len(roots)+1]
+	}
+	if err := b.temp.setWithRoots(s, int64(newCap), roots); err != nil {
+		return err
+	}
+	b.logicalCap = newCap
+	return nil
+}
+
+// prepare mirrors lauxlib.c:577-600 (prepbuffsize): fast-returns when remaining logical
+// capacity (starting at LUAL_BUFFERSIZE = 1024 B stack space) covers extra without
+// checking MemoryLimit on unboxed scratch reservations; otherwise expands using Lua 5.5.1's
+// NextBufferSize (1.5x growth and +1 NUL) and enforces the active MemoryLimit on every growth.
+func (b *luaBufBox) prepare(s *State, curLen, extra int, r1, r2 Value) error {
+	if extra <= 0 {
+		return nil
+	}
+	capNow := b.logicalCap
+	if capNow == 0 {
+		capNow = luastdlib.LuaBufferSize
+	}
+	if capNow-curLen >= extra {
+		return nil
+	}
+	nextCap, ok := luastdlib.NextBufferSize(capNow, curLen, extra, maxLuaStringLen)
+	if !ok {
+		return fmt.Errorf("resulting string too large")
+	}
+	return b.grow(s, nextCap, r1, r2)
+}
+
+// prepareStepwise mirrors repeated luaL_addchar calls (lauxlib.h:201-203) over a
+// contiguous run of addLen bytes (used by string.format literal runs and %q), stepping
+// logicalCap along Lua 5.5.1's exact 1.5x sequence (1024 -> 1536 -> 2304 -> ...) so
+// boxed buffer accounting and growth boundaries match C Lua 5.5.1 byte for byte.
+func (b *luaBufBox) prepareStepwise(s *State, curLen, addLen int, r1 Value) error {
+	if addLen <= 0 {
+		return nil
+	}
+	capNow := b.logicalCap
+	if capNow == 0 {
+		capNow = luastdlib.LuaBufferSize
+	}
+	if capNow-curLen >= addLen {
+		return nil
+	}
+	if int64(addLen) > int64(maxLuaStringLen)-int64(curLen) {
+		return fmt.Errorf("resulting string too large")
+	}
+	target := curLen + addLen
+	for capNow < target {
+		nextCap, ok := luastdlib.NextBufferSize(capNow, capNow, 1, maxLuaStringLen)
+		if !ok {
+			return fmt.Errorf("resulting string too large")
+		}
+		if err := b.grow(s, nextCap, r1, NilValue()); err != nil {
+			return err
+		}
+		capNow = nextCap
+	}
+	return nil
+}
+
+// initSize mirrors lauxlib.c:683-686 (luaL_buffinitsize): expands into a boxed buffer
+// using NextBufferSize when size exceeds LUAL_BUFFERSIZE, and leaves unboxed sizes
+// (<= LUAL_BUFFERSIZE) to final string interning so stack-backed buffers never suffer
+// spurious pre-allocation rejections.
+func (b *luaBufBox) initSize(s *State, size int64, r1, r2 Value) error {
+	if size > int64(luastdlib.LuaBufferSize) {
+		if size > int64(maxLuaStringLen) {
+			return fmt.Errorf("resulting string too large")
+		}
+		return b.prepare(s, 0, int(size), r1, r2)
+	}
+	return nil
+}
+
+// pushResult delivers the interned result string across luaL_pushresult's post-push
+// GC check (unboxed: lua_pushlstring -> luaC_checkGC; boxed: lua_gc(LUA_GCSTEP, len))
+// on the active native frame slot, re-reads any debug.setlocal mutation, and releases
+// the buffer slot. Fast path is a single inline check when no slot is open and GC is not due.
+func (b *luaBufBox) pushResult(s *State, resVal Value) (Value, error) {
+	if !b.hasSlot && !s.gcNeedsCheck() {
+		return resVal, nil
+	}
+	return b.pushResultSlow(s, resVal)
+}
+
+//go:noinline
+func (b *luaBufBox) pushResultSlow(s *State, resVal Value) (Value, error) {
+	if b.onBox && resVal.IsString() && s.collector != nil {
+		// Match lauxlib.c:640-642 (lua_pushexternalstring + lua_gc(LUA_GCSTEP, len)):
+		// exclude Arena slab-class rounding slack from GC pacing debt so boxed buffers
+		// cross GC thresholds at the logical string size rather than a rounded slab class.
+		if n := int(s.asString(resVal).Len); n > maxShortStringLen {
+			total := luaStringHeaderSize + n
+			if _, slotBytes := arena.SizeClassFor(total); slotBytes > total {
+				s.collector.AdjustDebt(-int64(slotBytes - total))
+			}
+		}
+	}
+	var err error
+	if s.gcNeedsCheck() {
+		if !b.hasSlot {
+			if err = b.ensureSlotSlow(s, resVal, NilValue()); err != nil {
+				b.release(s)
+				return NilValue(), err
+			}
+		}
+		resVal, err = s.gcStepOnNativeSlot(resVal, NilValue(), b.onBox)
+		s.gcCheckArmed = false
+	}
+	b.release(s)
+	return resVal, err
+}
+
+// finishValue releases Temporary box accounting, interns out, and delivers it via pushResult.
+func (b *luaBufBox) finishValue(s *State, out string) (Value, error) {
+	if b.temp.held != 0 {
+		b.temp.release(s)
+	}
+	ls, err := s.Intern(out)
+	if err != nil {
+		b.release(s)
+		return NilValue(), err
+	}
+	return b.pushResult(s, StringValue(ls))
+}
+
+// finishBytes releases Temporary box accounting, interns out without copying to a Go string,
+// and delivers the result Value via pushResult. Safe because State.Intern copies bytes into
+// the noscan Arena without retaining the Go backing pointer.
+func (b *luaBufBox) finishBytes(s *State, out []byte) (Value, error) {
+	var outStr string
+	if len(out) > 0 {
+		outStr = unsafe.String(unsafe.SliceData(out), len(out))
+	}
+	return b.finishValue(s, outStr)
+}
+
+// gcStepOnNativeSlot pushes val onto the active frameNative's VM stack slot (growing
+// the stack with val and r1 rooted if needed), runs either an explicit boxed step
+// (forceStep=true -> Collector.StepIfDue, ignoring user stop) or a regular GC step
+// (forceStep=false -> gcStepAtCurSlow/gcStepCurValSlow), re-reads the slot after GC
+// in case a __gc finalizer replaced it via debug.setlocal, and pops the slot.
+// Only called on the slow path when GC is actually due (zero hot-path overhead).
+//
+//go:noinline
+func (s *State) gcStepOnNativeSlot(val, r1 Value, forceStep bool) (Value, error) {
+	if th := s.cur(); th != nil && th.nframe > 0 {
+		if frames := th.framesSlice(s.arena); frames[th.nframe-1].kind == frameNative {
+			slot := th.top
+			if slot >= th.stackLen {
+				if err := th.ensureStackWithRoots2(s, slot+1, val, r1, nil); err != nil {
+					return NilValue(), err
+				}
+			}
+			th.stackSlice(s.arena)[slot] = val
+			th.top = slot + 1
+			th.noteStack(th.top)
+			var err error
+			if forceStep {
+				s.collector.StepIfDue()
+				s.gcCheckArmed = false
+				if s.closeSelfPending {
+					err = errCoroCloseSelf
+				}
+			} else if r1.IsNil() {
+				err = s.gcStepAtCurSlow()
+			} else {
+				err = s.gcStepCurValSlow(r1)
+			}
+			st := th.stackSlice(s.arena)
+			nv := val
+			if slot < len(st) {
+				nv = st[slot]
+				if slot < th.top {
+					st[slot] = NilValue()
+					th.top = slot
+				}
+			}
+			if err != nil {
+				return NilValue(), err
+			}
+			return nv, nil
+		}
+	}
+	if forceStep {
+		pin := s.pinTempValues(val, NilValue(), NilValue())
+		s.collector.StepIfDue()
+		pin.unpin(s)
+		s.gcCheckArmed = false
+		if s.closeSelfPending {
+			return NilValue(), errCoroCloseSelf
+		}
+		return val, nil
+	}
+	var err error
+	if r1.IsNil() {
+		err = s.gcStepCurValSlow(val)
+	} else {
+		err = s.gcStepCurRootsSlow(val, r1, NilValue())
+	}
+	if err != nil {
+		return NilValue(), err
+	}
+	return val, nil
+}
+
+// gcStepCoercedStr runs a pending GC check with ls pushed onto the active native
+// frame's VM stack (matching lapi.c:415-435 lua_tolstring) while keeping r1 rooted,
+// and re-reads the stack slot after GC in case a __gc finalizer replaced it via
+// debug.setlocal. Only called when s.collector.NeedsStep() is true.
+//
+//go:noinline
+func (s *State) gcStepCoercedStr(ls *LuaString, r1 Value) (string, Value, error) {
+	sv := StringValue(ls)
+	nv, err := s.gcStepOnNativeSlot(sv, r1, false)
+	if err != nil {
+		return "", NilValue(), err
+	}
+	if nv != sv {
+		if nv.IsString() {
+			return s.asString(nv).Str(), nv, nil
+		}
+		return s.FormatValue(nv), nv, nil
+	}
+	return ls.Str(), sv, nil
+}
+
+// coerceValStringRooted converts a non-slot numeric Lua value (such as a numeric
+// reader piece, gsub callback/table/position result, or table.concat element) to a
+// Lua string via InternKey and runs luaC_checkGC on the active native stack slot
+// while rooting r1, returning the post-GC string, its Value root, and whether GC ran.
+func (s *State) coerceValStringRooted(v, r1 Value) (string, Value, bool, error) {
+	raw := formatNumberStr(v)
+	ls, err := s.InternKey(raw)
+	if err != nil {
+		return "", NilValue(), false, err
+	}
+	if s.collector != nil && s.collector.NeedsStep() {
+		str, nv, serr := s.gcStepCoercedStr(ls, r1)
+		if serr != nil {
+			return "", NilValue(), true, serr
+		}
+		return str, nv, true, nil
+	}
+	return raw, StringValue(ls), false, nil
+}
+
+// coerceValString converts a non-slot numeric Lua value to a Lua string via InternKey
+// and runs luaC_checkGC on the active native stack slot.
+func (s *State) coerceValString(v Value) (string, error) {
+	str, _, _, err := s.coerceValStringRooted(v, NilValue())
+	return str, err
+}
+
 // registerFinalizable marks ref (Table or Userdata) for __gc finalization in strict LIFO order
 // when setmetatable attaches a metatable containing "__gc" (matching lgc.c:luaC_checkfinalizer).
 func (s *State) registerFinalizable(ref arena.ObjRef, mt *Table) {
@@ -1236,64 +2081,182 @@ func (s *State) registerFinalizable(ref arena.ObjRef, mt *Table) {
 }
 
 // CollectFull executes a complete PUC-Rio Lua 5.5.1 GC cycle (exact lgc.c atomic() 6-step order)
-// and drains all newly separated __gc finalizers synchronously on the VM thread.
-func (s *State) CollectFull() {
-	if s.collector == nil || !s.collector.Full(false) {
-		return
+// and drains all newly separated __gc finalizers synchronously on the VM thread (matching LUA_GCCOLLECT).
+// Returns ErrStateClosed if s is closed, or ErrGCStopped if called while internally stopped.
+func (s *State) CollectFull() error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	if !s.collector.Full(false) {
+		return ErrGCStopped
+	}
+	s.gcCheckArmed = false
+	if s.closeSelfPending {
+		return errCoroCloseSelf
 	}
 	s.compactOpenFiles()
 	if s.arena != nil {
 		s.arena.TrimIdle()
 	}
+	return nil
+}
+
+// StopGC pauses automatic garbage collection steps (matching LUA_GCSTOP).
+// Returns ErrStateClosed if s is closed, or ErrGCStopped if called while internally stopped.
+func (s *State) StopGC() error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	return s.collector.Stop()
+}
+
+// RestartGC resumes automatic garbage collection steps and resets pacing debt to 0
+// (matching LUA_GCRESTART). Returns ErrStateClosed if s is closed, or ErrGCStopped if
+// called while internally stopped.
+func (s *State) RestartGC() error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	if err := s.collector.Restart(); err != nil {
+		return err
+	}
+	s.gcCheckArmed = false
+	return nil
+}
+
+// GCIsRunning reports whether automatic garbage collection is running (matching LUA_GCISRUNNING).
+// Returns ErrStateClosed if s is closed, or ErrGCStopped if called while internally stopped.
+func (s *State) GCIsRunning() (bool, error) {
+	if s.IsClosed() {
+		return false, ErrStateClosed
+	}
+	if s.collector.IsInternallyStopped() {
+		return false, ErrGCStopped
+	}
+	return s.collector.IsRunning(), nil
+}
+
+// StepGC performs an explicit garbage collection step (matching LUA_GCSTEP):
+//   - stepBytes <= 0 forces one basic step immediately;
+//   - stepBytes > 0 advances GC debt by stepBytes and runs one basic step only when debt
+//     reaches the pacing threshold.
+//
+// Returns true iff GC work ran and ended a collection cycle in pause state, preserving the
+// collector's stopped/running state. Returns ErrStateClosed if s is closed, or ErrGCStopped
+// if called while internally stopped.
+func (s *State) StepGC(stepBytes int64) (bool, error) {
+	if s.IsClosed() {
+		return false, ErrStateClosed
+	}
+	finished, err := s.collector.StepBytes(stepBytes)
+	if err != nil {
+		return false, err
+	}
+	s.gcCheckArmed = false
+	if s.closeSelfPending {
+		return false, errCoroCloseSelf
+	}
+	return finished, nil
+}
+
+// GCMode returns the State's active public GC mode (GCIncremental or GCGenerational).
+// Returns GCIncremental if s is closed.
+func (s *State) GCMode() GCMode {
+	if s.IsClosed() || s.collector.Mode() == arena.ModeIncremental {
+		return GCIncremental
+	}
+	return GCGenerational
+}
+
+// SetGCMode switches the State's GC mode to mode (matching LUA_GCINC / LUA_GCGEN) and
+// returns the previous public mode. Returns ErrStateClosed if s is closed, ErrGCStopped
+// if called while internally stopped, or an error if mode is invalid.
+func (s *State) SetGCMode(mode GCMode) (GCMode, error) {
+	if s.IsClosed() {
+		return 0, ErrStateClosed
+	}
+	var target arena.GCMode
+	switch mode {
+	case GCIncremental:
+		target = arena.ModeIncremental
+	case GCGenerational:
+		target = arena.ModeGenMinor
+	default:
+		return 0, fmt.Errorf("moelua: invalid GC mode %d", mode)
+	}
+	prevArena, err := s.collector.SetMode(target)
+	if err != nil {
+		return 0, err
+	}
+	s.gcCheckArmed = false
+	prev := GCIncremental
+	if prevArena != arena.ModeIncremental {
+		prev = GCGenerational
+	}
+	if s.closeSelfPending {
+		return prev, errCoroCloseSelf
+	}
+	return prev, nil
+}
+
+func (s *State) gcParam(param GCParam, value int, update bool) (int, error) {
+	if s.IsClosed() {
+		return 0, ErrStateClosed
+	}
+	if int(param) >= len(gcParamNames) {
+		return 0, fmt.Errorf("moelua: invalid GC parameter %d", param)
+	}
+	if update && value < 0 {
+		return 0, fmt.Errorf("moelua: GC parameter %s value must be non-negative (got %d)", param, value)
+	}
+	prev, err := s.collector.SetParam(int(param), uint64(value), update)
+	if err != nil {
+		return 0, err
+	}
+	return int(prev), nil
+}
+
+// GCParam returns the current decoded value of GC parameter param (matching LUA_GCPARAM query).
+// Returns ErrStateClosed if s is closed, ErrGCStopped if internally stopped, or an error if param is invalid.
+func (s *State) GCParam(param GCParam) (int, error) {
+	return s.gcParam(param, 0, false)
+}
+
+// SetGCParam updates GC parameter param to value (encoded via Lua 5.5 luaO_codeparam) and
+// returns the previous decoded value (matching LUA_GCPARAM update).
+// Returns ErrStateClosed if s is closed, ErrGCStopped if internally stopped, or an error
+// if param is invalid or value is negative.
+func (s *State) SetGCParam(param GCParam, value int) (int, error) {
+	return s.gcParam(param, value, true)
+}
+
+// GCCount returns Lua-visible GC-tracked allocated bytes (Live + GC-tracked Temporary,
+// excluding internal Arena/VM metadata and external luaL_Buffer scratch boxes), matching
+// PUC-Rio lua_gc(LUA_GCCOUNT/LUA_GCCOUNTB) and collectgarbage("count") * 1024.
+// Returns ErrStateClosed if s is closed, or ErrGCStopped if called while internally stopped.
+func (s *State) GCCount() (int64, error) {
+	if s.IsClosed() {
+		return 0, ErrStateClosed
+	}
+	if s.collector.IsInternallyStopped() {
+		return 0, ErrGCStopped
+	}
+	return s.mem.GCBytes(), nil
 }
 
 type gcRootNode struct {
-	val  Value
-	vals []Value
-	prev *gcRootNode
+	val, val2, val3 Value
+	vals            []Value
+	prev            *gcRootNode
 }
 
 func (s *State) popGCRoot(node *gcRootNode) {
 	s.gcRoot = node.prev
 	node.val = NilValue()
+	node.val2 = NilValue()
+	node.val3 = NilValue()
 	node.vals = nil
 	node.prev = nil
-}
-
-// gcCheckStepWithRootSlice runs gcCheckStep while keeping roots alive across both
-// the GC step and any nested emergency GC triggered inside a __gc finalizer.
-//
-//go:noinline
-func (s *State) gcCheckStepWithRootSlice(liveTop int, roots []Value) {
-	if !s.gcNeedsCheck() {
-		return
-	}
-	if len(roots) == 0 {
-		s.gcCheckStep(liveTop)
-		return
-	}
-	node := gcRootNode{vals: roots, prev: s.gcRoot}
-	s.gcRoot = &node
-	defer s.popGCRoot(&node)
-	s.gcCheckStep(liveTop)
-}
-
-// gcCheckStepWithRootVal runs gcCheckStep while keeping rv alive across both
-// the GC step and any nested emergency GC triggered inside a __gc finalizer.
-//
-//go:noinline
-func (s *State) gcCheckStepWithRootVal(liveTop int, rv Value) {
-	if !s.gcNeedsCheck() {
-		return
-	}
-	if !rv.IsGCObject() {
-		s.gcCheckStep(liveTop)
-		return
-	}
-	node := gcRootNode{val: rv, prev: s.gcRoot}
-	s.gcRoot = &node
-	defer s.popGCRoot(&node)
-	s.gcCheckStep(liveTop)
 }
 
 // collectEmergency runs an emergency GC pass under memory-limit pressure without invoking __gc finalizers.
@@ -1305,6 +2268,7 @@ func (s *State) runEmergencyGC(markExtra func(*arena.Collector)) {
 	if s.collector == nil {
 		return
 	}
+	s.gcCheckArmed = false
 	prev := s.preserveFramesInGC
 	s.preserveFramesInGC = true
 	s.collector.FullWithRoots(true, markExtra)
@@ -1431,149 +2395,133 @@ func (s *State) releaseResources() {
 	s.defaultInput = NilValue()
 	s.defaultOutput = NilValue()
 	s.mem.Reset()
+	s.mem.SetLimit(0)
+	s.memLimit = 0
+	s.memExceeded = false
 	s.extraMemBytes = 0
 }
 
-var gcParamNames = map[string]int{
-	"minormul":   arena.ParamMinorMul,
-	"majorminor": arena.ParamMajorMinor,
-	"minormajor": arena.ParamMinorMajor,
-	"pause":      arena.ParamPause,
-	"stepmul":    arena.ParamStepMul,
-	"stepsize":   arena.ParamStepSize,
-}
-
 func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
-	opt := "collect"
-	if len(args) >= 1 && !args[0].IsNil() {
-		if !args[0].IsString() {
-			return nil, fmt.Errorf("bad argument #1 to 'collectgarbage' (string expected, got %s)", s.objTypeName(args[0]))
-		}
-		opt = s.asString(args[0]).Str()
+	optRes, err := s.optStringArg(args, 0, "collect", "collectgarbage", false, NilValue(), NilValue())
+	if err != nil {
+		return nil, err
 	}
-	inFin := s.collector.InFinalizer()
+	opt := cStringPrefix(optRes.str)
 	switch opt {
 	case "collect":
-		if inFin {
+		err := s.CollectFull()
+		if errors.Is(err, ErrGCStopped) {
 			return []Value{NilValue()}, nil
 		}
-		s.CollectFull()
-		if s.closeSelfPending {
-			return nil, errCoroCloseSelf
+		if err != nil {
+			return nil, err
 		}
 		return []Value{IntValue(0)}, nil
 	case "stop":
-		if inFin {
+		if err := s.StopGC(); errors.Is(err, ErrGCStopped) {
 			return []Value{NilValue()}, nil
+		} else if err != nil {
+			return nil, err
 		}
-		s.collector.Stop()
 		return []Value{IntValue(0)}, nil
 	case "restart":
-		if inFin {
+		if err := s.RestartGC(); errors.Is(err, ErrGCStopped) {
 			return []Value{NilValue()}, nil
+		} else if err != nil {
+			return nil, err
 		}
-		s.collector.Restart()
 		return []Value{IntValue(0)}, nil
 	case "count":
-		if inFin {
+		bytes, err := s.GCCount()
+		if errors.Is(err, ErrGCStopped) {
 			return []Value{NilValue()}, nil
 		}
-		// Mirror PUC-Rio LUA_GCCOUNT/LUA_GCCOUNTB (gettotalbytes(g)): report Lua-allocated
-		// bytes (Live + Temporary, including Arena-owned string buckets) without internal Arena slab metadata.
-		kb := float64(s.mem.LuaBytes()) / 1024.0
-		return []Value{FloatValue(kb)}, nil
+		if err != nil {
+			return nil, err
+		}
+		return []Value{FloatValue(float64(bytes) / 1024.0)}, nil
 	case "step":
-		var stepBytes int64
-		if len(args) >= 2 && !args[1].IsNil() {
-			number := s.coerceNumber(args[1])
-			n, ok := number.ToInt()
-			if !ok {
-				if number.IsFloat() {
-					return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (number has no integer representation)")
-				}
-				return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (number expected, got %s)", s.objTypeName(args[1]))
-			}
-			if n > 0 {
-				stepBytes = n
-			}
+		n, err := s.optIntArg(args, 1, 0, "collectgarbage")
+		if err != nil {
+			return nil, err
 		}
-		if inFin {
+		var stepBytes int64
+		if n > 0 {
+			stepBytes = n
+		}
+		finished, err := s.StepGC(stepBytes)
+		if errors.Is(err, ErrGCStopped) {
 			return []Value{NilValue()}, nil
 		}
-		finished := s.collector.StepBytes(stepBytes)
-		if s.closeSelfPending {
-			return nil, errCoroCloseSelf
+		if err != nil {
+			return nil, err
 		}
 		return []Value{BoolValue(finished)}, nil
 	case "isrunning":
-		if inFin {
+		running, err := s.GCIsRunning()
+		if errors.Is(err, ErrGCStopped) {
 			return []Value{NilValue()}, nil
 		}
-		return []Value{BoolValue(s.collector.IsRunning())}, nil
-	case "incremental":
-		if inFin {
-			return []Value{NilValue()}, nil
-		}
-		prev := "incremental"
-		if s.collector.Mode() != arena.ModeIncremental {
-			prev = "generational"
-		}
-		s.collector.SetMode(arena.ModeIncremental)
-		str1, err := s.Intern(prev)
 		if err != nil {
 			return nil, err
 		}
-		return []Value{StringValue(str1)}, nil
-	case "generational":
-		if inFin {
+		return []Value{BoolValue(running)}, nil
+	case "incremental", "generational":
+		target := GCIncremental
+		if opt == "generational" {
+			target = GCGenerational
+		}
+		prev, err := s.SetGCMode(target)
+		if errors.Is(err, ErrGCStopped) {
 			return []Value{NilValue()}, nil
 		}
-		prev := "incremental"
-		if s.collector.Mode() != arena.ModeIncremental {
-			prev = "generational"
-		}
-		s.collector.SetMode(arena.ModeGenMinor)
-		str2, err := s.Intern(prev)
 		if err != nil {
 			return nil, err
 		}
-		return []Value{StringValue(str2)}, nil
+		str, ierr := s.Intern(prev.String())
+		if ierr != nil {
+			return nil, ierr
+		}
+		return []Value{StringValue(str)}, nil
 	case "param":
-		if len(args) < 2 || !args[1].IsString() {
-			got := "no value"
-			if len(args) >= 2 {
-				got = s.objTypeName(args[1])
-			}
-			return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (string expected, got %s)", got)
+		if len(args) < 2 {
+			return nil, s.typeArgErr(2, "collectgarbage", "string", NilValue(), false)
 		}
-		name := s.asString(args[1]).Str()
-		idx, ok := gcParamNames[name]
+		arg1 := args[1]
+		if optRes.gcRan {
+			arg1 = s.nativeArgSlot(1, arg1)
+		}
+		nameRes, err := s.resolveStringArg(arg1, 1, "collectgarbage", NilValue(), NilValue())
+		if err != nil {
+			return nil, err
+		}
+		name := cStringPrefix(nameRes.str)
+		param, ok := parseGCParam(name)
 		if !ok {
-			return nil, fmt.Errorf("bad argument #2 to 'collectgarbage' (invalid option '%s')", name)
+			return nil, s.badArgErr(2, "collectgarbage", fmt.Sprintf("invalid option '%s'", name))
 		}
-		nv := int64(-1)
-		if len(args) >= 3 && !args[2].IsNil() {
-			var ok bool
-			number := s.coerceNumber(args[2])
-			nv, ok = number.ToInt()
-			if !ok {
-				if number.IsFloat() {
-					return nil, fmt.Errorf("bad argument #3 to 'collectgarbage' (number has no integer representation)")
-				}
-				return nil, fmt.Errorf("bad argument #3 to 'collectgarbage' (number expected, got %s)", s.objTypeName(args[2]))
-			}
+		nv, err := s.optIntArg(args, 2, -1, "collectgarbage")
+		if err != nil {
+			return nil, err
 		}
-		if inFin {
-			return []Value{NilValue()}, nil
-		}
-		var prev uint64
-		if nv >= 0 {
-			prev = s.collector.SetParam(idx, uint64(nv), true)
+		// Match lbaselib.c:245 (int)luaL_optinteger(L, 3, -1): truncate to C int (int32)
+		// before checking >= 0 so out-of-range integers match PUC-Rio Lua 5.5.1.
+		val := int32(nv)
+		var prev int
+		if val >= 0 {
+			prev, err = s.SetGCParam(param, int(val))
 		} else {
-			prev = s.collector.SetParam(idx, 0, false)
+			prev, err = s.GCParam(param)
+		}
+		if errors.Is(err, ErrGCStopped) {
+			// Match PUC-Rio lbaselib.c:245: collectgarbage("param", ...) pushes lua_gc's -1 directly.
+			return []Value{IntValue(-1)}, nil
+		}
+		if err != nil {
+			return nil, err
 		}
 		return []Value{IntValue(int64(prev))}, nil
 	default:
-		return nil, fmt.Errorf("bad argument #1 to 'collectgarbage' (invalid option '%s')", opt)
+		return nil, s.badArgErr(1, "collectgarbage", fmt.Sprintf("invalid option '%s'", opt))
 	}
 }
