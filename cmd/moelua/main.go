@@ -226,7 +226,7 @@ type cliState struct {
 	progName string
 }
 
-func newCLIState(noEnv, jit bool) *cliState {
+func newCLIState(noEnv, jit bool) (*cliState, error) {
 	var s *vm.State
 	if noEnv {
 		s = vm.NewStateNoEnv()
@@ -240,8 +240,11 @@ func newCLIState(noEnv, jit bool) *cliState {
 	// runArgs turns them off after handleLuaInit unless -W is passed.
 	s.SetWarnings(true)
 	// Match lua.c:754: stand-alone interpreter switches GC to generational mode at startup.
-	s.SetGCGenerational()
-	return &cliState{s: s}
+	if _, err := s.SetGCMode(vm.GCGenerational); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return &cliState{s: s}, nil
 }
 
 func (c *cliState) doCall(progName string, fn vm.Value, args ...vm.Value) ([]vm.Value, bool) {
@@ -673,7 +676,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	c := newCLIState(flags.hasNoE, flags.hasJIT)
+	c, cerr := newCLIState(flags.hasNoE, flags.hasJIT)
+	if cerr != nil {
+		lMessage(progName, cerr.Error())
+		os.Exit(1)
+	}
 	c.progName = progName
 	s := c.s
 
