@@ -10,7 +10,7 @@ import (
 )
 
 func TestCloseScopeAndCloseSlot(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	var log []string
@@ -225,7 +225,7 @@ func TestCloseScopeAndCloseSlot(t *testing.T) {
 // error with a Go sentinel error, errors.Is recognizes the closing sentinel (and not the
 // replaced original error) across Call, Call1, CallProtected, and CloseScope.
 func TestCloseReplacementPreservesGoCause(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	origSentinel := errors.New("orig-sentinel")

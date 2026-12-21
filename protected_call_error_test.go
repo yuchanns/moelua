@@ -27,7 +27,7 @@ func assertErrorKind(t *testing.T, label string, err error, want moelua.ErrorKin
 }
 
 func TestErrorKindClassification(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	// Nil and non-Lua errors return (0, false).
@@ -236,7 +236,7 @@ func TestErrorKindClassification(t *testing.T) {
 }
 
 func TestLuaValueErrorsAndPropagation(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	// Arbitrary Lua values round-trip via s.Error(v) with exact RawEqual identity.
@@ -334,7 +334,7 @@ func TestLuaValueErrorsAndPropagation(t *testing.T) {
 }
 
 func TestCallProtectedAndMessageHandler(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	// Non-function msgh rejection, multi-return CallProtected, and 0-alloc single-return hot paths.
@@ -536,7 +536,7 @@ func TestCallProtectedAndMessageHandler(t *testing.T) {
 
 	// Reentrant Close() inside a Go __gc finalizer must not clear the wrapper before outer Close finishes,
 	// and subsequent protected calls on a closed state return ErrStateClosed.
-	sClosed := moelua.New()
+	sClosed := mustNewState(t)
 	var finOrder []int
 	if err := sClosed.RegisterFunc("reclose", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		id := int(args[0].Int())
@@ -570,7 +570,7 @@ func TestCallProtectedAndMessageHandler(t *testing.T) {
 func TestProtectedCallAndLuaErrorGCAnchoring(t *testing.T) {
 	// 1. Unpinned table returned via s.Error(tbl) survives GC inside MessageHandler and <close>,
 	// and unpinned table returned by Go MessageHandler survives GC inside <close>.
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 	if err := s.RegisterFunc("raise_unpinned", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		tbl, err := s.NewTable(0, 1)
@@ -621,7 +621,7 @@ func TestProtectedCallAndLuaErrorGCAnchoring(t *testing.T) {
 	}
 
 	// 2. Unpinned fn, Lua msgh, and table args survive stack growth + emergency GC under tight memLimit.
-	sMem := moelua.New()
+	sMem := mustNewState(t)
 	defer sMem.Close()
 	inputs, err := sMem.DoString(`
 		for i = 1, 64 do local _ = string.rep("g", 1024) .. tostring(i) end
@@ -644,7 +644,7 @@ func TestProtectedCallAndLuaErrorGCAnchoring(t *testing.T) {
 
 	// 3. Go callback forwarding its live stack-backed args slice into a nested CallProtected
 	// that triggers stack growth preserves every forwarded argument (nativeArgsDepth/deferredStacks).
-	sFwd := moelua.New()
+	sFwd := mustNewState(t)
 	defer sFwd.Close()
 	innerSum, err := sFwd.DoString(`return function(...) local n = select("#", ...); return n, select(1, ...), select(n, ...) end`)
 	if err != nil {

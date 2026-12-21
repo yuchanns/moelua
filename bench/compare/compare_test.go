@@ -598,7 +598,10 @@ func skipped(engine, program string) string {
 
 func moeLuaRun(opts ...moelua.Option) func(b *testing.B, src string, n int) (string, error) {
 	return func(b *testing.B, src string, n int) (string, error) {
-		s := moelua.New(opts...)
+		s, err := moelua.New(opts...)
+		if err != nil {
+			return "", err
+		}
 		defer s.Close()
 		if err := s.SetGlobal("N", moelua.Int(int64(n))); err != nil {
 			return "", err

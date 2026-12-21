@@ -119,3 +119,40 @@ func (r *nativeRegistry) freeze() nativeRegistry {
 	*r = nativeRegistry{}
 	return frozen
 }
+
+type nativeRegistryCheckpoint struct {
+	saved nativeRegistry
+}
+
+func (r *nativeRegistry) checkpoint() nativeRegistryCheckpoint {
+	return nativeRegistryCheckpoint{saved: *r}
+}
+
+// rollback reverts unpublished registrations added since cp and returns the metadata byte delta.
+func (r *nativeRegistry) rollback(cp nativeRegistryCheckpoint) int64 {
+	oldBytes := r.metaBytes()
+	if cp.saved.shared || len(cp.saved.entries) == 0 {
+		*r = cp.saved
+		return r.metaBytes() - oldBytes
+	}
+	savedLen := len(cp.saved.entries)
+	if len(r.entries) == savedLen {
+		return 0
+	}
+	for k, idx := range r.byFunc {
+		if int(idx) >= savedLen {
+			delete(r.byFunc, k)
+		}
+	}
+	if cap(r.entries) > cap(cp.saved.entries) {
+		clear(cp.saved.entries[savedLen:cap(cp.saved.entries)])
+		r.entries = cp.saved.entries
+	} else {
+		clear(r.entries[savedLen:])
+		r.entries = r.entries[:savedLen]
+	}
+	r.sqrtIdx = cp.saved.sqrtIdx
+	r.absIdx = cp.saved.absIdx
+	r.ownedBytes = cp.saved.ownedBytes
+	return int64(r.ownedBytes) - oldBytes
+}

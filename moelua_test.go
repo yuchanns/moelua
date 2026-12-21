@@ -15,9 +15,18 @@ import (
 	"github.com/yuchanns/moelua/compiler"
 )
 
+func mustNewState(t testing.TB, opts ...moelua.Option) *moelua.State {
+	t.Helper()
+	s, err := moelua.New(opts...)
+	if err != nil {
+		t.Fatalf("moelua.New failed: %v", err)
+	}
+	return s
+}
+
 func TestPublicAPIQuickstart(t *testing.T) {
 	var out bytes.Buffer
-	s := moelua.New(moelua.WithOutput(&out))
+	s := mustNewState(t, moelua.WithOutput(&out))
 	defer s.Close()
 
 	if err := s.RegisterFunc("add", func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
@@ -75,7 +84,7 @@ func TestPublicAPIQuickstart(t *testing.T) {
 func TestPublicAPIPinHandleGCAnchoring(t *testing.T) {
 	// Go-held Lua values anchored via State.Pin survive Arena GC & weak-value tables,
 	// and are collected promptly once Handle.Release is called.
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	res, err := s.DoString(`
@@ -186,7 +195,11 @@ func TestPublicAPISharedChunkParallelStates(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for iter := range 20 {
-				s := moelua.New()
+				s, err := moelua.New()
+				if err != nil {
+					errs <- err
+					return
+				}
 				ch := chunk
 				if iter%2 == 1 {
 					ch = reloaded
@@ -221,7 +234,7 @@ func TestPublicAPISharedChunkParallelStates(t *testing.T) {
 	}
 
 	// Verify fresh State still has unmodified math.sin and no math.custom_field!
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 	if _, err := s.DoString(`assert(math.sin(0) == 0.0 and math.custom_field == nil)`); err != nil {
 		t.Fatalf("template isolation broken: %v", err)
@@ -249,9 +262,11 @@ func TestPublicAPIFSModuleLoaderAndCustomSearcher(t *testing.T) {
 		"only_fs2.lua":   {Data: []byte(`return "layer2"`)},
 	}
 
-	s := moelua.New(moelua.WithNoEnv(), moelua.WithFS(fs1), moelua.WithFS(fs2))
+	s := mustNewState(t, moelua.WithNoEnv(), moelua.WithFS(fs1), moelua.WithFS(fs2))
 	defer s.Close()
 
+	s.CollectGarbage()
+	beforeSearcher := s.Raw().ArenaStats()
 	if err := s.AddSearcher("virtual", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		name := st.FormatValue(args[0])
 		if name == "virtual.cfg" {
@@ -283,6 +298,9 @@ func TestPublicAPIFSModuleLoaderAndCustomSearcher(t *testing.T) {
 		return []moelua.Value{searcherMessage}, nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if delta := s.Raw().ArenaStats().GoRefsLive - beforeSearcher.GoRefsLive; delta != 1 {
+		t.Fatalf("AddSearcher allocated %d GoRefs (callables), want 1", delta)
 	}
 
 	res, err := s.DoString(`
@@ -335,8 +353,12 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	nilState.SetErrorOutput(nil)
 	nilState.SetMemoryLimit(100)
 	nilState.CollectGarbage()
-	nilState.AddFS(nil)
-	nilState.AddSearcher("x", nil)
+	if err := nilState.AddFS(nil); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("AddFS on nil state = %v, want ErrStateClosed", err)
+	}
+	if err := nilState.AddSearcher("x", nil); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("AddSearcher on nil state = %v, want ErrStateClosed", err)
+	}
 	nilState.RegisterFunc("x", nil)
 	nilState.RegisterFunc1("x", nil)
 	nilState.SetGlobal("x", moelua.Int(1))
@@ -392,7 +414,7 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	}
 
 	// Post-Close guards on real State, Table, and Handle.
-	s := moelua.New()
+	s := mustNewState(t)
 	tbl, err := s.NewTable(0, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -460,7 +482,7 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 func TestMetatablesAndTypedUserdata(t *testing.T) {
 	type counter struct{ n int64 }
 
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	mt, created, err := s.NewMetatable("moelua.Counter")
@@ -586,7 +608,7 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 		t.Fatalf("clearing Table metatable failed: err=%v mt=%v", err, tbl.Metatable())
 	}
 
-	other := moelua.New()
+	other := mustNewState(t)
 	defer other.Close()
 	otherMT, err := other.NewTable(0, 1)
 	if err != nil {
@@ -598,7 +620,7 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 }
 
 func TestTableNextAndForEach(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	res, err := s.DoString(`return { 10, 20, 30, a = "alpha", b = "beta" }`)
@@ -697,7 +719,7 @@ func TestTableNextAndForEach(t *testing.T) {
 }
 
 func TestPreloadModule(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	loads := 0
@@ -733,7 +755,7 @@ func TestPreloadModule(t *testing.T) {
 }
 
 func TestGoDrivenCoroutines(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	res, err := s.DoString(`
@@ -822,7 +844,7 @@ func TestGoDrivenCoroutines(t *testing.T) {
 }
 
 func TestDynamicGoFuncsCollectableInWeakTables(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	if err := s.RegisterFunc("make_fn", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
@@ -881,7 +903,7 @@ func TestStreamingPublicAPI(t *testing.T) {
 		t.Fatalf("LoadChunkReader failed: %v", err)
 	}
 
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 	fn, err := s.Load(ch2)
 	if err != nil {
@@ -893,7 +915,7 @@ func TestStreamingPublicAPI(t *testing.T) {
 	}
 
 	// 2. State.DoReader streams both text and binary chunks (including large comments under a tight memLimit).
-	sMem := moelua.New(moelua.WithMemoryLimit(131072))
+	sMem := mustNewState(t, moelua.WithMemoryLimit(131072))
 	defer sMem.Close()
 	bigSrc := strings.Repeat("-- "+strings.Repeat("x", 1020)+"\n", 512) + "return 9876\n"
 	resMem, err := sMem.DoReader("=big_stream_api", strings.NewReader(bigSrc))
@@ -930,7 +952,7 @@ func TestStateCompileChecksStateAndMemoryLimit(t *testing.T) {
 	if _, err := nilState.CompileReader("=nil", strings.NewReader("return 1")); !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("expected ErrStateClosed on nil State.CompileReader, got %v", err)
 	}
-	closed := moelua.New()
+	closed := mustNewState(t)
 	closed.Close()
 	if _, err := closed.Compile("=closed", "return 1"); !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("expected ErrStateClosed on closed State.Compile, got %v", err)
@@ -941,7 +963,7 @@ func TestStateCompileChecksStateAndMemoryLimit(t *testing.T) {
 
 	// 2. State.Compile, State.CompileReader, and State.DoString enforce WithMemoryLimit.
 	hugeLit := `return "` + strings.Repeat("a", 512*1024) + `"`
-	sMem := moelua.New(moelua.WithMemoryLimit(128 * 1024))
+	sMem := mustNewState(t, moelua.WithMemoryLimit(128*1024))
 	defer sMem.Close()
 	if _, err := sMem.Compile("=big", hugeLit); err == nil || !strings.Contains(err.Error(), "not enough memory") {
 		t.Fatalf("expected memory error from State.Compile, got %v", err)
@@ -956,7 +978,7 @@ func TestStateCompileChecksStateAndMemoryLimit(t *testing.T) {
 	// 3. Standalone and State compile/load APIs share unified C stack overflow semantics
 	//    (bare "C stack overflow", ErrCStackOverflow, not *SyntaxError) and live nCcalls budget.
 	codeN := func(n int) string { return "return " + strings.Repeat("(", n) + "1" + strings.Repeat(")", n) }
-	sRec := moelua.New()
+	sRec := mustNewState(t)
 	for _, tc := range []struct {
 		name string
 		fn   func(string) error
@@ -1014,7 +1036,7 @@ func TestStateCompileChecksStateAndMemoryLimit(t *testing.T) {
 }
 
 func TestCall1AndToStringClonesAcrossClose(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	res, err := s.DoString(`return function(a, b) return "sum=" .. tostring(a + b) end`)
 	if err != nil || len(res) != 1 {
 		t.Fatalf("DoString failed: %v %v", res, err)
@@ -1041,7 +1063,7 @@ func TestCall1AndToStringClonesAcrossClose(t *testing.T) {
 }
 
 func TestStateFormatValueRawEqualAndLuaErrorStability(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	if got := s.FormatValue(moelua.Int(123)); got != "123" {
 		t.Fatalf("FormatValue(123) = %q", got)
 	}
@@ -1132,7 +1154,7 @@ func TestStateFormatValueRawEqualAndLuaErrorStability(t *testing.T) {
 }
 
 func TestDeleteLongStringKeyViaLookupString(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	longKey := strings.Repeat("k", 64)
@@ -1190,7 +1212,7 @@ func TestChunkBorrowedVsDoStringOwned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 	s.CollectGarbage()
 	base := s.MemoryUsage()
@@ -1230,7 +1252,7 @@ func TestChunkBorrowedVsDoStringOwned(t *testing.T) {
 }
 
 func BenchmarkTableSet(b *testing.B) {
-	s := moelua.New()
+	s := mustNewState(b)
 	defer s.Close()
 	tbl, err := s.NewTable(0, 0)
 	if err != nil {

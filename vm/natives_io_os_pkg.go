@@ -537,7 +537,11 @@ func (s *State) endCompileScope(cs compileScope, err error, materialize bool) er
 					errVal = lre.val
 					isLRE = true
 				} else if errors.As(err, &le) {
-					errVal = le.Val
+					if le.kind == ErrorMemory {
+						errVal = StringValue(s.intern.fixedErrorString("not enough memory"))
+					} else {
+						errVal = le.Val
+					}
 				} else {
 					conv := s.convertRuntimeError(th, err, true)
 					errVal = conv.val
@@ -1112,8 +1116,50 @@ func nativeLoadFile(s *State, args []Value) ([]Value, error) {
 
 // --- io library ---
 
+var (
+	stdFileMethodFuncs = [...]NativeFunc{
+		{Name: "read", Fn: nativeFileRead},
+		{Name: "write", Fn: nativeFileWrite},
+		{Name: "close", Fn: nativeFileClose},
+		{Name: "flush", Fn: nativeFileFlush},
+		{Name: "seek", Fn: nativeFileSeek},
+		{Name: "lines", Fn: nativeFileLines},
+		{Name: "setvbuf", Fn: nativeFileSetvbuf},
+	}
+	stdFileMetaFuncs = [...]NativeFunc{
+		{Name: "__tostring", Fn: nativeFileToString},
+		{Name: "__close", Fn: nativeFileGCClose},
+		{Name: "__gc", Fn: nativeFileGCClose},
+	}
+	stdIOFuncs = [...]NativeFunc{
+		{Name: "open", Fn: nativeIOOpen},
+		{Name: "close", Fn: nativeIOClose},
+		{Name: "input", Fn: nativeIOInput},
+		{Name: "output", Fn: nativeIOOutput},
+		{Name: "read", Fn: nativeIORead},
+		{Name: "write", Fn: nativeIOWrite},
+		{Name: "flush", Fn: nativeIOFlush},
+		{Name: "lines", Fn: nativeIOLines},
+		{Name: "tmpfile", Fn: nativeIOTmpfile},
+		{Name: "type", Fn: nativeIOType},
+		{Name: "popen", Fn: nativeIOPopen},
+	}
+	stdOSFuncs = [...]NativeFunc{
+		{Name: "clock", Fn: nativeOSClock},
+		{Name: "time", Fn: nativeOSTime},
+		{Name: "difftime", Fn: nativeOSDiffTime},
+		{Name: "date", Fn: nativeOSDate},
+		{Name: "getenv", Fn: nativeOSGetEnv},
+		{Name: "remove", Fn: nativeOSRemove},
+		{Name: "rename", Fn: nativeOSRename},
+		{Name: "tmpname", Fn: nativeOSTmpName},
+		{Name: "setlocale", Fn: nativeOSSetLocale},
+		{Name: "execute", Fn: nativeOSExecute},
+		{Name: "exit", Fn: nativeOSExit},
+	}
+)
+
 func (s *State) initIOLib() *Table {
-	prevFileMeta := s.fileMetaRef
 	fileMT, err := s.NewTable(0, 12)
 	if err != nil {
 		s.memExceeded = true
@@ -1136,13 +1182,7 @@ func (s *State) initIOLib() *Table {
 		return nil
 	}
 
-	s.registerFunc(fileMethods, "read", intrNone, nativeFileRead)
-	s.registerFunc(fileMethods, "write", intrNone, nativeFileWrite)
-	s.registerFunc(fileMethods, "close", intrNone, nativeFileClose)
-	s.registerFunc(fileMethods, "flush", intrNone, nativeFileFlush)
-	s.registerFunc(fileMethods, "seek", intrNone, nativeFileSeek)
-	s.registerFunc(fileMethods, "lines", intrNone, nativeFileLines)
-	s.registerFunc(fileMethods, "setvbuf", intrNone, nativeFileSetvbuf)
+	s.registerStaticFuncs(fileMethods, stdFileMethodFuncs[:])
 	if s.memExceeded {
 		return nil
 	}
@@ -1153,106 +1193,86 @@ func (s *State) initIOLib() *Table {
 	}
 	if err := s.rawSetStrStr(fileMT, "__name", "FILE*"); err != nil {
 		s.memExceeded = true
-		s.fileMetaRef = prevFileMeta
 		return nil
 	}
-	s.registerFunc(fileMT, "__tostring", intrNone, nativeFileToString)
-	s.registerFunc(fileMT, "__close", intrNone, nativeFileGCClose)
-	s.registerFunc(fileMT, "__gc", intrNone, nativeFileGCClose)
+	s.registerStaticFuncs(fileMT, stdFileMetaFuncs[:])
 	if s.memExceeded {
 		return nil
 	}
-	s.fileMetaRef = fileMT.self
-	fileMT.markProto(s)
 
+	// Allocate std stream userdata without attaching fileMT or registering __gc finalizers
+	// until all fallible I/O setup succeeds, so OOM rollback cannot leave pending finalizers
+	// pointing at reverted native descriptors.
 	stdinUD, err := s.newFileUD(&luaFile{f: os.Stdin, isStd: true})
 	if err != nil {
-		s.fileMetaRef = prevFileMeta
 		s.memExceeded = true
 		return nil
 	}
 	if err := s.PinTemp(stdinUD); err != nil {
-		s.fileMetaRef = prevFileMeta
 		s.memExceeded = true
 		return nil
 	}
 	stdoutUD, err := s.newFileUD(&luaFile{f: os.Stdout, isStd: true})
 	if err != nil {
-		s.fileMetaRef = prevFileMeta
 		s.memExceeded = true
 		return nil
 	}
 	if err := s.PinTemp(stdoutUD); err != nil {
-		s.fileMetaRef = prevFileMeta
 		s.memExceeded = true
 		return nil
 	}
 	stderrUD, err := s.newFileUD(&luaFile{f: os.Stderr, isStd: true})
 	if err != nil {
-		s.fileMetaRef = prevFileMeta
 		s.memExceeded = true
 		return nil
 	}
 	if err := s.PinTemp(stderrUD); err != nil {
-		s.fileMetaRef = prevFileMeta
 		s.memExceeded = true
 		return nil
 	}
 	if s.memExceeded {
-		s.fileMetaRef = prevFileMeta
 		return nil
 	}
 
 	ioTbl, err := s.NewTable(0, 16)
 	if err != nil {
 		s.memExceeded = true
-		s.fileMetaRef = prevFileMeta
 		return nil
 	}
 	if err := s.PinTemp(TableValue(ioTbl)); err != nil {
 		s.memExceeded = true
-		s.fileMetaRef = prevFileMeta
 		return nil
 	}
-	str3, err := s.Intern("stdin")
-	if err != nil {
-		s.memExceeded = true
-		s.fileMetaRef = prevFileMeta
-		return nil
-	}
-	ioTbl.RawSetStr(s, str3, stdinUD)
-	if !s.memExceeded {
-		str4, err := s.Intern("stdout")
+	for _, entry := range [...]struct {
+		name string
+		val  Value
+	}{
+		{"stdin", stdinUD},
+		{"stdout", stdoutUD},
+		{"stderr", stderrUD},
+	} {
+		k, err := s.Intern(entry.name)
 		if err != nil {
 			s.memExceeded = true
-			s.fileMetaRef = prevFileMeta
 			return nil
 		}
-		ioTbl.RawSetStr(s, str4, stdoutUD)
-	}
-	if !s.memExceeded {
-		str5, err := s.Intern("stderr")
-		if err != nil {
-			s.memExceeded = true
-			s.fileMetaRef = prevFileMeta
+		ioTbl.RawSetStr(s, k, entry.val)
+		if s.memExceeded {
 			return nil
 		}
-		ioTbl.RawSetStr(s, str5, stderrUD)
 	}
-	s.registerFunc(ioTbl, "open", intrNone, nativeIOOpen)
-	s.registerFunc(ioTbl, "close", intrNone, nativeIOClose)
-	s.registerFunc(ioTbl, "input", intrNone, nativeIOInput)
-	s.registerFunc(ioTbl, "output", intrNone, nativeIOOutput)
-	s.registerFunc(ioTbl, "read", intrNone, nativeIORead)
-	s.registerFunc(ioTbl, "write", intrNone, nativeIOWrite)
-	s.registerFunc(ioTbl, "flush", intrNone, nativeIOFlush)
-	s.registerFunc(ioTbl, "lines", intrNone, nativeIOLines)
-	s.registerFunc(ioTbl, "tmpfile", intrNone, nativeIOTmpfile)
-	s.registerFunc(ioTbl, "type", intrNone, nativeIOType)
-	s.registerFunc(ioTbl, "popen", intrNone, nativeIOPopen)
+	s.registerStaticFuncs(ioTbl, stdIOFuncs[:])
 	if s.memExceeded {
-		s.fileMetaRef = prevFileMeta
 		return nil
+	}
+
+	// Infallible commit: attach fileMT and register finalizers once all fallible work succeeded.
+	fileMT.markProto(s)
+	s.fileMetaRef = fileMT.self
+	for _, ud := range [...]Value{stdinUD, stdoutUD, stderrUD} {
+		u := s.asUserdata(ud)
+		u.metaRef = fileMT.self
+		s.registerFinalizable(u.self, fileMT)
 	}
 	s.stdinRef = stdinUD.Ref()
 	s.stdoutRef = stdoutUD.Ref()
@@ -1342,9 +1362,9 @@ func (s *State) allocFileUDInTx(tx *arena.ReserveTx, lf *luaFile) (Value, error)
 	}
 	u := arena.AsSmall[Userdata](s.arena, ref)
 	u.self = ref
-	u.metaRef = s.fileMetaRef
 	u.dataRef = h
 	if !lf.isStd {
+		u.metaRef = s.fileMetaRef
 		fi := &fileInner{f: lf.f, w: lf.w, cmd: lf.cmd, removePath: lf.removePath}
 		if err := s.appendOpenFileInTx(tx, fi); err != nil {
 			u.dataRef = arena.NullGoHandle
@@ -1363,9 +1383,9 @@ func (s *State) allocFileUDInTx(tx *arena.ReserveTx, lf *luaFile) (Value, error)
 		if len(s.openFiles)&63 == 0 {
 			s.compactOpenFiles()
 		}
-	}
-	if mt := s.fileMeta(); mt != nil {
-		s.registerFinalizable(u.self, mt)
+		if mt := s.fileMeta(); mt != nil {
+			s.registerFinalizable(u.self, mt)
+		}
 	}
 	return UserdataValue(u), nil
 }
@@ -2820,17 +2840,10 @@ func (s *State) initOSLib() *Table {
 		s.memExceeded = true
 		return nil
 	}
-	s.registerFunc(osTbl, "clock", intrNone, nativeOSClock)
-	s.registerFunc(osTbl, "time", intrNone, nativeOSTime)
-	s.registerFunc(osTbl, "difftime", intrNone, nativeOSDiffTime)
-	s.registerFunc(osTbl, "date", intrNone, nativeOSDate)
-	s.registerFunc(osTbl, "getenv", intrNone, nativeOSGetEnv)
-	s.registerFunc(osTbl, "remove", intrNone, nativeOSRemove)
-	s.registerFunc(osTbl, "rename", intrNone, nativeOSRename)
-	s.registerFunc(osTbl, "tmpname", intrNone, nativeOSTmpName)
-	s.registerFunc(osTbl, "setlocale", intrNone, nativeOSSetLocale)
-	s.registerFunc(osTbl, "execute", intrNone, nativeOSExecute)
-	s.registerFunc(osTbl, "exit", intrNone, nativeOSExit)
+	s.registerStaticFuncs(osTbl, stdOSFuncs[:])
+	if s.memExceeded {
+		return nil
+	}
 	return osTbl
 }
 
@@ -4030,24 +4043,37 @@ func nativePackageLoadLib(s *State, args []Value) ([]Value, error) {
 	}, nil
 }
 
+func (s *State) packageSearchersTable() (*Table, error) {
+	pkg := s.pkgTbl()
+	if pkg == nil {
+		return nil, fmt.Errorf("moelua: package library is not opened")
+	}
+	key, ok := s.LookupString("searchers")
+	if !ok {
+		return nil, fmt.Errorf("moelua: package.searchers must be a table")
+	}
+	sv := pkg.RawGetStr(s, key)
+	if !sv.IsTable() {
+		return nil, fmt.Errorf("moelua: package.searchers must be a table")
+	}
+	return s.asTable(sv), nil
+}
+
 // AddFS registers a Lua package.searchers loader backed by fsys (e.g. embed.FS or os.DirFS).
 // Multiple AddFS calls are searched in registration order, right after package.preload and before
 // OS filesystem searchers. Module paths honor package.path templates (with leading "./" stripped)
 // and reject invalid io/fs paths (such as ".." traversal or absolute paths).
-func (s *State) AddFS(fsys fs.FS) {
-	pkg := s.pkgTbl()
-	if fsys == nil || pkg == nil {
-		return
+func (s *State) AddFS(fsys fs.FS) error {
+	if s.IsClosed() {
+		return ErrStateClosed
 	}
-	key, ok := s.LookupString("searchers")
-	if !ok {
-		return
+	if fsys == nil {
+		return fmt.Errorf("moelua: AddFS requires a non-nil fs.FS")
 	}
-	sv := pkg.RawGetStr(s, key)
-	if !sv.IsTable() {
-		return
+	st, err := s.packageSearchersTable()
+	if err != nil {
+		return err
 	}
-	st := s.asTable(sv)
 	searcher, err := s.NewNative(&NativeFunc{
 		Name:        "searcher_fs",
 		Collectable: true,
@@ -4056,56 +4082,64 @@ func (s *State) AddFS(fsys fs.FS) {
 		},
 	})
 	if err != nil {
-		_ = s.ConsumeMemErr()
-		return
+		return err
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	if err := s.PinTemp(searcher); err != nil {
-		_ = s.ConsumeMemErr()
-		return
+		return err
 	}
 	n := st.Len(s)
 	pos := min(int64(2+s.fsSearchers), n+1)
 	if pos < 1 {
 		pos = 1
 	}
+	rollback := func(from int64) {
+		for j := from; j < n; j++ {
+			st.RawSetInt(s, j+1, st.RawGetInt(s, j+2))
+			_ = s.ConsumeMemErr()
+		}
+		st.RawSetInt(s, n+1, NilValue())
+		_ = s.ConsumeMemErr()
+	}
 	// Grow slot n+1 first; if allocation fails under memLimit, abort before overwriting any
-	// existing searcher slot and consume the deferred memExceeded flag cleanly.
+	// existing searcher slot and roll back any shifted slots cleanly.
 	if pos <= n {
 		st.RawSetInt(s, n+1, st.RawGetInt(s, n))
 		if err := s.ConsumeMemErr(); err != nil {
-			return
+			return err
 		}
 		for i := n - 1; i >= pos; i-- {
 			st.RawSetInt(s, i+1, st.RawGetInt(s, i))
 			if err := s.ConsumeMemErr(); err != nil {
-				return
+				rollback(i + 1)
+				return err
 			}
 		}
 	}
 	st.RawSetInt(s, pos, searcher)
 	if err := s.ConsumeMemErr(); err != nil {
-		return
+		if pos <= n {
+			rollback(pos)
+		}
+		return err
 	}
 	s.fsSearchers++
+	return nil
 }
 
 // AddSearcher appends a custom module searcher function to package.searchers.
 func (s *State) AddSearcher(fn *NativeFunc) error {
-	pkg := s.pkgTbl()
-	if fn == nil || pkg == nil {
-		return nil
+	if s.IsClosed() {
+		return ErrStateClosed
 	}
-	str30, err := s.Intern("searchers")
+	if fn == nil {
+		return fmt.Errorf("moelua: AddSearcher requires a non-nil searcher")
+	}
+	st, err := s.packageSearchersTable()
 	if err != nil {
 		return err
 	}
-	sv := pkg.RawGetStr(s, str30)
-	if !sv.IsTable() {
-		return nil
-	}
-	st := s.asTable(sv)
 	v, err := s.NewNative(fn)
 	if err != nil {
 		return err

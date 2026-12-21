@@ -2,6 +2,7 @@ package moelua
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,24 @@ import (
 	"testing"
 	"testing/fstest"
 )
+
+func mustNew(t testing.TB, opts ...Option) *State {
+	t.Helper()
+	s, err := New(opts...)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	return s
+}
+
+func mustNewTemplateState(t testing.TB, tmpl *Template, opts ...Option) *State {
+	t.Helper()
+	s, err := tmpl.NewState(opts...)
+	if err != nil {
+		t.Fatalf("Template.NewState failed: %v", err)
+	}
+	return s
+}
 
 func mustStr(t testing.TB, s *State, v Value) string {
 	t.Helper()
@@ -22,7 +41,7 @@ func mustStr(t testing.TB, s *State, v Value) string {
 
 func TestWithLibsSubsets(t *testing.T) {
 	t.Run("LibNone", func(t *testing.T) {
-		s := New(WithLibs(LibNone))
+		s := mustNew(t, WithLibs(LibNone))
 		defer s.Close()
 
 		for _, name := range []string{
@@ -56,7 +75,7 @@ func TestWithLibsSubsets(t *testing.T) {
 	})
 
 	t.Run("LibSafe", func(t *testing.T) {
-		s := New(WithLibs(LibSafe))
+		s := mustNew(t, WithLibs(LibSafe))
 		defer s.Close()
 
 		for _, present := range []string{"_G", "_VERSION", "print", "pcall", "load", "math", "table", "string", "utf8", "coroutine"} {
@@ -94,7 +113,7 @@ func TestWithLibsSubsets(t *testing.T) {
 	})
 
 	t.Run("LibBaseAndLibBaseFile", func(t *testing.T) {
-		s := New(WithLibs(LibBase))
+		s := mustNew(t, WithLibs(LibBase))
 		defer s.Close()
 		load, err := s.GetGlobal("load")
 		if err != nil {
@@ -143,7 +162,7 @@ func TestWithLibsSubsets(t *testing.T) {
 			{LibPackage, "package"},
 		}
 		for _, tc := range cases {
-			s := New(WithLibs(tc.mask))
+			s := mustNew(t, WithLibs(tc.mask))
 			global, err := s.GetGlobal(tc.global)
 			if err != nil {
 				t.Fatal(err)
@@ -169,7 +188,7 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 	vfs := fstest.MapFS{
 		"vmod.lua": {Data: []byte("return { from = 'vfs', val = 99 }\n")},
 	}
-	s := New(
+	s := mustNew(t,
 		WithLibs(LibSafe|LibPackageSafe),
 		WithFS(vfs),
 		WithPreload("pmod", func(s *State, args []Value) ([]Value, error) {
@@ -241,6 +260,39 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 		t.Fatalf("LibPackageSafe must ignore LUA_PATH, got package.path=%q", pathStr)
 	}
 
+	// Failed LibPackageSafe -> LibPackage upgrade (e.g. oversized LUA_CPATH_5_5) must leave
+	// the existing safe package table, searchers, path, WithFS, and preloaded libs intact
+	// without backfilling unrelated globals into package.loaded.
+	origPath := mustStr(t, s, res[5])
+	if _, err := s.DoString(`package.loaded.math = nil; math = {name = "global"}; package.preload.math = package.preload.pmod`); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LUA_PATH_5_5", "module/?.lua")
+	t.Setenv("LUA_CPATH_5_5", strings.Repeat("c/?.so;", 11703))
+	s.CollectGarbage()
+	s.SetMemoryLimit(s.MemoryUsage() + 24000)
+	if err := s.OpenLibs(LibPackage); err == nil {
+		t.Fatalf("expected OpenLibs(LibPackage) upgrade OOM with oversized LUA_CPATH_5_5")
+	} else {
+		assertErrMemory(t, err, "LibPackageSafe upgrade OOM")
+	}
+	s.SetMemoryLimit(0)
+	if _, err := s.DoString(`
+		assert(package.cpath == nil and package.searchpath == nil and package.loadlib == nil, "failed upgrade leaked OS fields")
+		assert(#package.searchers == 3, "failed upgrade mutated searchers")
+		assert(package.loaded.math == nil, "failed upgrade polluted package.loaded.math")
+		assert(require("math").from == "preload", "failed upgrade hijacked preloaded math")
+		package.loaded.vmod = nil
+		assert(require("vmod").val == 99, "failed upgrade broke WithFS require")
+	`); err != nil {
+		t.Fatalf("safe package corrupted after failed upgrade: %v", err)
+	}
+	if pRes, err := s.DoString(`return package.path`); err != nil || mustStr(t, s, pRes[0]) != origPath {
+		t.Fatalf("failed upgrade mutated package.path: got (%v, %v), want %q", pRes, err, origPath)
+	}
+	_ = os.Unsetenv("LUA_PATH_5_5")
+	_ = os.Unsetenv("LUA_CPATH_5_5")
+
 	// Upgrading LibPackageSafe -> LibPackage preserves preloads & VFS and enables OS searchers + LUA_PATH.
 	if err := s.OpenLibs(LibPackage); err != nil {
 		t.Fatalf("OpenLibs(LibPackage) upgrade failed: %v", err)
@@ -261,7 +313,7 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 	}
 
 	// Verify WithNoEnv is respected even when LibPackage is opened dynamically after New.
-	sNoEnv := New(WithLibs(LibNone), WithNoEnv())
+	sNoEnv := mustNew(t, WithLibs(LibNone), WithNoEnv())
 	defer sNoEnv.Close()
 	if err := sNoEnv.OpenLibs(LibBase | LibPackage); err != nil {
 		t.Fatalf("OpenLibs on NoEnv state failed: %v", err)
@@ -276,7 +328,7 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 }
 
 func TestOpenLibsIncrementalAndIdempotent(t *testing.T) {
-	s := New(WithLibs(LibNone))
+	s := mustNew(t, WithLibs(LibNone))
 	if err := s.OpenLibs(LibBase | LibMath); err != nil {
 		t.Fatalf("OpenLibs(LibBase|LibMath): %v", err)
 	}
@@ -317,7 +369,7 @@ func TestOpenLibsIncrementalAndIdempotent(t *testing.T) {
 
 func TestRequireLib(t *testing.T) {
 	// Test RequireLib on LibNone before LibPackageSafe is even opened (luaL_requiref parity).
-	s := New(WithLibs(LibNone))
+	s := mustNew(t, WithLibs(LibNone))
 	defer s.Close()
 
 	var calls int
@@ -385,7 +437,7 @@ func TestRequireLib(t *testing.T) {
 	}
 
 	// Closed state returns ErrStateClosed.
-	s2 := New(WithLibs(LibNone))
+	s2 := mustNew(t, WithLibs(LibNone))
 	s2.Close()
 	if _, err := s2.RequireLib("x", func(*State, []Value) ([]Value, error) { return nil, nil }, false); !errors.Is(err, ErrStateClosed) {
 		t.Fatalf("RequireLib on closed state = %v, want ErrStateClosed", err)
@@ -522,6 +574,11 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		t.Fatalf("NewTemplate failed: %v", err)
 	}
 
+	probe := mustNewTemplateState(t, tmpl)
+	cloneBase := probe.MemoryUsage()
+	probe.Close()
+	finalized.Store(0)
+
 	const goroutines = 12
 	const statesPerG = 6
 	var wg sync.WaitGroup
@@ -531,13 +588,24 @@ func TestNewTemplateHostEmbeddingAndConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func(gid int) {
 			defer wg.Done()
+			if _, err := tmpl.NewState(WithMemoryLimit(cloneBase - 1)); err == nil {
+				errCh <- fmt.Errorf("worker %d: expected OOM at cloneBase-1", gid)
+				return
+			} else if kind, ok := ErrorKindOf(err); !ok || kind != ErrorMemory {
+				errCh <- fmt.Errorf("worker %d: cloneBase-1 err = %v, want ErrorMemory", gid, err)
+				return
+			}
 			for i := range statesPerG {
 				var opts []Option
 				opts = append(opts, WithMemoryLimit(4<<20))
 				if (gid+i)%2 == 1 {
 					opts = append(opts, WithJIT())
 				}
-				s := tmpl.NewState(opts...)
+				s, err := tmpl.NewState(opts...)
+				if err != nil {
+					errCh <- err
+					return
+				}
 				wid := strings.Join([]string{"w", string(rune('A' + gid)), string(rune('0' + i))}, "-")
 				workerID, err := s.NewString(wid)
 				if err != nil {
@@ -667,7 +735,7 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 		t.Fatalf("NewTemplate with PreloadLibs failed: %v", err)
 	}
 
-	s := tmpl.NewState()
+	s := mustNewTemplateState(t, tmpl)
 	defer s.Close()
 
 	// Preloaded libs must NOT pollute _G until explicitly opened; require() loads them lazily.
@@ -700,7 +768,7 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 
 	// Explicit WithPreload overrides WithPreloadLibs for the same module name, and already-opened
 	// libs in WithLibs are skipped by WithPreloadLibs.
-	s2 := New(
+	s2 := mustNew(t,
 		WithLibs(LibBase|LibPackageSafe|LibMath),
 		WithPreloadLibs(LibMath|LibUTF8),
 		WithPreload("utf8", func(st *State, _ []Value) ([]Value, error) {
@@ -721,7 +789,7 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 	}
 
 	// Closed state returns ErrStateClosed.
-	s3 := New(WithLibs(LibNone))
+	s3 := mustNew(t, WithLibs(LibNone))
 	s3.Close()
 	if err := s3.PreloadLibs(LibMath); !errors.Is(err, ErrStateClosed) {
 		t.Fatalf("PreloadLibs on closed State = %v, want ErrStateClosed", err)
@@ -729,7 +797,7 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 }
 
 func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
-	s := New(WithLibs(LibNone))
+	s := mustNew(t, WithLibs(LibNone))
 	defer s.Close()
 
 	// Globals() works even on LibNone where _G global entry does not exist.
@@ -851,12 +919,12 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	}
 
 	// Cross-State Thread rejected cleanly; closed State helpers return nil/empty/ErrStateClosed.
-	other := New(WithLibs(LibSafe))
+	other := mustNew(t, WithLibs(LibSafe))
 	defer other.Close()
 	if got := other.Traceback(th, "wrong-state", 0); got != "" {
 		t.Fatalf("cross-state Traceback = %q, want empty", got)
 	}
-	closed := New(WithLibs(LibNone))
+	closed := mustNew(t, WithLibs(LibNone))
 	closed.Close()
 	if closed.Globals() != nil || closed.Registry() != nil || closed.Traceback(nil, "x", 0) != "" || !closed.GetMetafield(Nil(), "__index").IsNil() {
 		t.Fatalf("closed State aux helpers must return zero values")
@@ -888,9 +956,9 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 
 		// Drop coroutine reference, force full GC (which must close the open upvalue via twups),
 		// and verify the surviving closures still read/mutate their isolated captured local.
-		s1 := tmpl.NewState()
+		s1 := mustNewTemplateState(t, tmpl)
 		defer s1.Close()
-		s2 := tmpl.NewState()
+		s2 := mustNewTemplateState(t, tmpl)
 		defer s2.Close()
 
 		res1, err := s1.DoString(`
@@ -917,14 +985,14 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 
 	t.Run("DebugCanonicalBuiltinsInNewTemplate", func(t *testing.T) {
 		// Warm default stdlib template first so debug builtins are already registered once.
-		warm := New()
+		warm := mustNew(t)
 		warm.Close()
 
 		tmpl, err := NewTemplate(nil, WithLibs(LibBase|LibDebug))
 		if err != nil {
 			t.Fatalf("NewTemplate(LibBase|LibDebug) failed: %v", err)
 		}
-		s := tmpl.NewState()
+		s := mustNewTemplateState(t, tmpl)
 		defer s.Close()
 
 		res, err := s.DoString(`
@@ -960,20 +1028,38 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 			{"LibIO", LibIO, `assert(type(io.type) == "function" and io.stdin ~= nil)`},
 			{"LibOS", LibOS, `assert(type(os.clock) == "function")`},
 			{"LibPackageSafe", LibPackageSafe, `assert(type(require) == "function" and type(package.preload) == "table")`},
-			{"LibPackage", LibPackage, `assert(type(require) == "function" and type(package.searchpath) == "function")`},
+			{"LibPackage", LibPackage, `assert(type(require) == "function" and type(package.searchpath) == "function" and #package.searchers == 4)`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				for _, headroom := range []int64{1, 128, 512, 1536} {
-					s := New(WithLibs(LibBase))
+				headrooms := []int64{1, 128, 512, 1536}
+				if tc.mask == LibIO {
+					headrooms = append(headrooms, 8192, 9216)
+				} else if tc.mask == LibPackage {
+					headrooms = append(headrooms, 5936)
+				}
+				for _, headroom := range headrooms {
+					s := mustNew(t, WithLibs(LibBase))
+					s.CollectGarbage()
 					s.SetMemoryLimit(s.MemoryUsage() + headroom)
 					err := s.OpenLibs(tc.mask)
+					s.SetMemoryLimit(0)
 					if headroom == 1 && err == nil {
 						s.Close()
 						t.Fatalf("expected memory error for OpenLibs(%s) at headroom=1", tc.name)
 					}
+					if err != nil {
+						// Failed init must be safe to GC without retrying first (e.g. no dangling IO __gc)
+						// and must not cache package in _LOADED without publishing require.
+						s.CollectGarbage()
+						if tc.mask == LibPackage {
+							if loaded := s.Registry().GetString("_LOADED"); loaded.IsTable() && !s.TableOf(loaded).GetString("package").IsNil() {
+								s.Close()
+								t.Fatalf("failed OpenLibs(LibPackage) (headroom=%d) cached _LOADED.package without require", headroom)
+							}
+						}
+					}
 
 					// Disabling the memory limit and retrying OpenLibs must always yield a complete library.
-					s.SetMemoryLimit(0)
 					if err := s.OpenLibs(tc.mask); err != nil {
 						s.Close()
 						t.Fatalf("retry OpenLibs(%s) (headroom=%d) failed: %v", tc.name, headroom, err)
@@ -1009,7 +1095,7 @@ func TestCodexRound1TemplateAndLibsRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewTemplate rejected setup that properly closed its file: %v", err)
 		}
-		s := tmpl.NewState()
+		s := mustNewTemplateState(t, tmpl)
 		defer s.Close()
 		setupDone, err := s.GetGlobal("setup_done")
 		if err != nil {
@@ -1039,7 +1125,11 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				s := tmpl.NewState()
+				s, err := tmpl.NewState()
+				if err != nil {
+					errCh <- err
+					return
+				}
 				defer s.Close()
 				res, err := s.DoString(`local a, b, c, d = iter(), iter(), iter(), iter(); return a, b, c, d`)
 				if err != nil {
@@ -1072,7 +1162,7 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 			if err != nil {
 				continue // OOM cleanly rejected during setup is fine
 			}
-			s := tmpl.NewState()
+			s := mustNewTemplateState(t, tmpl)
 			res, err := s.DoString(`return ("abc"):upper()`)
 			if err != nil {
 				s.Close()
@@ -1102,11 +1192,16 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 			t.Fatalf("NewTemplate with pre-sized table failed: %v", err)
 		}
 
-		s := tmpl.NewState()
+		s := mustNewTemplateState(t, tmpl)
 		defer s.Close()
 		st := s.MemoryStats()
 		if st.Reserved != 0 || st.Used() < bigSeq*16 || s.MemoryUsage() != st.Used() {
 			t.Fatalf("cloned State stats = %+v usage=%d, want Reserved=0 and Used >= %d", st, s.MemoryUsage(), bigSeq*16)
+		}
+		if _, err := tmpl.NewState(WithMemoryLimit(st.Used() - 1)); err == nil {
+			t.Fatalf("Template.NewState(Used-1) succeeded, want ErrorMemory")
+		} else {
+			assertErrMemory(t, err, "Template.NewState(Used-1)")
 		}
 		// Writing into preallocated sequence slots succeeds in place with zero extra allocation,
 		// while lowering the limit rejects new allocations such as compiling a chunk.
@@ -1130,7 +1225,7 @@ func TestCodexRound2TemplateAndLibsRegressions(t *testing.T) {
 
 func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 	t.Run("OpenedLibsCachedInLoadedBeforePackageAndGlobalClear", func(t *testing.T) {
-		s := New(WithLibs(LibBase | LibMath))
+		s := mustNew(t, WithLibs(LibBase|LibMath))
 		defer s.Close()
 
 		origMath, err := s.GetGlobal("math")
@@ -1180,7 +1275,7 @@ func TestCodexRound3TemplateAndLibsRegressions(t *testing.T) {
 			t.Fatalf("NewTemplate configuring default IO streams failed: %v", err)
 		}
 
-		s := tmpl.NewState()
+		s := mustNewTemplateState(t, tmpl)
 		defer s.Close()
 		res, err := s.DoString(`
 			return io.output() == io.stderr, io.input() == io.stdout, io.type(io.output()), io.type(io.input())
@@ -1231,7 +1326,7 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 			t.Fatalf("NewTemplate after collecting std files failed: %v", err)
 		}
 
-		s := tmpl.NewState()
+		s := mustNewTemplateState(t, tmpl)
 		defer s.Close()
 		for i := range 4 {
 			name := "res_" + string(rune('0'+i))
@@ -1264,7 +1359,7 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 			t.Fatalf("NewTemplate reloading lazy io failed: %v", err)
 		}
 
-		s := tmpl.NewState()
+		s := mustNewTemplateState(t, tmpl)
 		defer s.Close()
 		res, err := s.DoString(`
 			return oldio.type(oldio.stdin), oldio.type(oldio.stdout), oldio.type(oldio.stderr),
@@ -1302,8 +1397,8 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 
 		// Cloning multiple States must share the detached immutable subject text without
 		// copying 2 MiB per clone (verified via testing.AllocsPerRun <= 128 KiB/clone).
-		s1 := tmpl.NewState()
-		s2 := tmpl.NewState()
+		s1 := mustNewTemplateState(t, tmpl)
+		s2 := mustNewTemplateState(t, tmpl)
 		defer s1.Close()
 		defer s2.Close()
 
@@ -1321,7 +1416,10 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 		res := testing.Benchmark(func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				st := tmpl.NewState()
+				st, err := tmpl.NewState()
+				if err != nil {
+					b.Fatal(err)
+				}
 				st.Close()
 			}
 		})
@@ -1335,7 +1433,7 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 		// Exact Codex Round 5 repro: replacing an otherwise unreferenced global table under
 		// a tight memory limit that fails while allocating _LOADED must keep prevGlobal live.
 		for _, headroom := range []int64{256, 1024, 2048, 4096, 5697, 6144} {
-			s := New(WithLibs(LibNone))
+			s := mustNew(t, WithLibs(LibNone))
 			orig, err := s.NewTable(0, 2)
 			if err != nil {
 				t.Fatal(err)
@@ -1384,7 +1482,7 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewTemplate setup with LUA_PATH_5_5 failed: %v", err)
 		}
-		s := tmpl.NewState()
+		s := mustNewTemplateState(t, tmpl)
 		defer s.Close()
 		envValue, err := s.GetGlobal("env_val")
 		if err != nil {
@@ -1405,7 +1503,7 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewTemplate dynamic OpenLibs(LibPackage) with LUA_PATH_5_5 failed: %v", err)
 		}
-		sd := tmplDyn.NewState()
+		sd := mustNewTemplateState(t, tmplDyn)
 		defer sd.Close()
 		envValue, err = sd.GetGlobal("env_val")
 		if err != nil {
@@ -1442,6 +1540,229 @@ func TestCodexRound6TemplateAndLibsRegressions(t *testing.T) {
 	})
 }
 
+func assertErrMemory(t testing.TB, err error, ctx string) {
+	t.Helper()
+	if kind, ok := ErrorKindOf(err); !ok || kind != ErrorMemory {
+		t.Fatalf("%s: err = %v (%v, %v), want ErrorMemory", ctx, err, kind, ok)
+	}
+}
+
+func TestInitTemplateMemoryAndRegistrationErrors(t *testing.T) {
+	for _, k := range []string{"LUA_PATH_5_5", "LUA_PATH", "LUA_CPATH_5_5", "LUA_CPATH"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	vfs := fstest.MapFS{"mod.lua": {Data: []byte("return 42")}}
+	noop := func(*State, []Value) ([]Value, error) { return nil, nil }
+
+	t.Run("NewBoundaryAndEnvBudget", func(t *testing.T) {
+		probe := mustNew(t)
+		base := probe.MemoryUsage()
+		probe.Close()
+
+		_, err := New(WithMemoryLimit(base - 1))
+		assertErrMemory(t, err, "New(base-1)")
+		exact, err := New(WithMemoryLimit(base))
+		if err != nil {
+			t.Fatalf("New(base=%d): %v", base, err)
+		}
+		if exact.MemoryUsage() != base {
+			exact.Close()
+			t.Fatalf("exact New usage=%d, want %d", exact.MemoryUsage(), base)
+		}
+		exact.Close()
+
+		t.Setenv("LUA_PATH_5_5", strings.Repeat("/a/?.lua;", 8192)+";;")
+		_, err = New(WithMemoryLimit(base + 4096))
+		assertErrMemory(t, err, "New(oversized LUA_PATH_5_5 with ;;)")
+		sNoEnv, err := New(WithNoEnv(), WithMemoryLimit(base+4096))
+		if err != nil {
+			t.Fatalf("New(WithNoEnv) failed: %v", err)
+		}
+		sNoEnv.Close()
+	})
+
+	t.Run("FinalizerCap", func(t *testing.T) {
+		// __gc finalizers invoked during BuildTemplate's CollectFull must stay under WithMemoryLimit.
+		finTmpl, err := NewTemplate(func(s *State) error {
+			if err := s.RegisterFunc("build_big", func(cur *State, _ []Value) ([]Value, error) {
+				tbl, err := cur.NewTable(65536, 0)
+				if err != nil {
+					return nil, err
+				}
+				return nil, cur.SetGlobal("big", tbl.Value())
+			}); err != nil {
+				return err
+			}
+			_, err := s.DoString(`collectgarbage("stop"); setmetatable({}, {__gc = build_big})`)
+			return err
+		}, WithLibs(LibBase), WithMemoryLimit(128<<10))
+		if err != nil {
+			t.Fatalf("NewTemplate(finalizer cap): %v", err)
+		}
+		fs := mustNewTemplateState(t, finTmpl)
+		defer fs.Close()
+		bigVal, err := fs.GetGlobal("big")
+		if err != nil || !bigVal.IsNil() || fs.MemoryUsage() >= 128<<10 {
+			t.Fatalf("finalizer bypassed template memLimit: big=%v err=%v usage=%d", bigVal, err, fs.MemoryUsage())
+		}
+	})
+
+	t.Run("PartialCleanupSetupEscapeAndRawClose", func(t *testing.T) {
+		tmpPath := filepath.Join(t.TempDir(), "partial.txt")
+		var leakedFailed *State
+		_, err := NewTemplate(func(s *State) error {
+			leakedFailed = s
+			pVal, err := s.NewString(tmpPath)
+			if err != nil {
+				return err
+			}
+			if err := s.SetGlobal("out_path", pVal); err != nil {
+				return err
+			}
+			_, err = s.DoString(`f = assert(io.open(out_path, "w")); assert(f:write("flushed-on-oom")); return #string.rep("x", 1024 * 1024)`)
+			return err
+		}, WithLibs(LibBase|LibString|LibIO), WithMemoryLimit(512<<10))
+		assertErrMemory(t, err, "NewTemplate partial OOM with open file")
+		if data, rerr := os.ReadFile(tmpPath); rerr != nil || string(data) != "flushed-on-oom" {
+			t.Fatalf("partial-init open file = (%q, %v)", string(data), rerr)
+		}
+		if _, err := leakedFailed.DoString("return 1"); !errors.Is(err, ErrStateClosed) {
+			t.Fatalf("escaped failed setup State = %v, want ErrStateClosed", err)
+		}
+
+		var leakedOK *State
+		var seen []*State
+		tmpl, err := NewTemplate(func(st *State) error {
+			leakedOK = st
+			if err := st.SetGlobal("x", Int(1)); err != nil {
+				return err
+			}
+			if err := st.RegisterFunc("fin", func(cur *State, _ []Value) ([]Value, error) {
+				seen = append(seen, cur)
+				return nil, nil
+			}); err != nil {
+				return err
+			}
+			_, err := st.DoString(`live1 = setmetatable({}, {__gc = fin}); live2 = setmetatable({}, {__gc = fin})`)
+			return err
+		}, WithLibs(LibBase|LibPackage))
+		if err != nil {
+			t.Fatalf("NewTemplate: %v", err)
+		}
+		if err := leakedOK.SetGlobal("x", Int(2)); !errors.Is(err, ErrStateClosed) {
+			t.Fatalf("escaped succeeded setup State = %v, want ErrStateClosed", err)
+		}
+		s := mustNewTemplateState(t, tmpl)
+		r := s.Raw()
+		r.SetHost("other")
+		r.Close()
+		if len(seen) != 2 || seen[0] != s || seen[1] != s || s.Raw() != nil {
+			t.Fatalf("SetHost+Raw().Close() saw %d states (match=%v, raw=%v)", len(seen), len(seen) == 2 && seen[0] == s && seen[1] == s, s.Raw() != nil)
+		}
+		if _, err := s.GetGlobal("x"); !errors.Is(err, ErrStateClosed) {
+			t.Fatalf("State after SetHost+Raw().Close() = %v, want ErrStateClosed", err)
+		}
+
+		// Go __gc callbacks invoked when Template.NewState fails during env setup must reuse a
+		// single root *State that detaches on Close.
+		seen = nil
+		t.Setenv("LUA_PATH_5_5", strings.Repeat("x", 81920))
+		_, err = tmpl.NewState(WithMemoryLimit(65536))
+		assertErrMemory(t, err, "Template.NewState env OOM with __gc")
+		if len(seen) != 2 || seen[0] != seen[1] || seen[0].Raw() != nil {
+			t.Fatalf("clone env-OOM __gc saw %d states (same=%v, raw=%v)", len(seen), len(seen) == 2 && seen[0] == seen[1], len(seen) > 0 && seen[0].Raw() != nil)
+		}
+		if _, err := seen[0].GetGlobal("x"); !errors.Is(err, ErrStateClosed) {
+			t.Fatalf("leaked __gc State after failed clone = %v, want ErrStateClosed", err)
+		}
+		_ = os.Unsetenv("LUA_PATH_5_5")
+
+		if _, err := NewTemplate(func(s *State) error { s.Close(); return nil }, WithLibs(LibNone)); !errors.Is(err, ErrStateClosed) {
+			t.Fatalf("NewTemplate closing setup State = %v, want ErrStateClosed", err)
+		}
+		if _, err := (*Template)(nil).NewState(); err == nil {
+			t.Fatalf("(*Template)(nil).NewState() succeeded, want error")
+		}
+	})
+
+	t.Run("RegistrationErrors", func(t *testing.T) {
+		closed := mustNew(t)
+		closed.Close()
+		if err := closed.AddFS(vfs); !errors.Is(err, ErrStateClosed) {
+			t.Fatalf("closed.AddFS = %v, want ErrStateClosed", err)
+		}
+		if err := closed.AddSearcher("s", noop); !errors.Is(err, ErrStateClosed) {
+			t.Fatalf("closed.AddSearcher = %v, want ErrStateClosed", err)
+		}
+
+		noPkg := mustNew(t, WithLibs(LibNone))
+		beforeNoPkg := noPkg.Raw().ArenaStats()
+		if noPkg.AddFS(vfs) == nil || noPkg.AddSearcher("s", noop) == nil {
+			noPkg.Close()
+			t.Fatalf("AddFS/AddSearcher without package succeeded")
+		}
+		if after := noPkg.Raw().ArenaStats(); after.GoRefsLive != beforeNoPkg.GoRefsLive || after.LiveObjects != beforeNoPkg.LiveObjects {
+			noPkg.Close()
+			t.Fatalf("failed AddFS/AddSearcher leaked objects: %+v -> %+v", beforeNoPkg, after)
+		}
+		noPkg.Close()
+
+		if _, err := New(WithLibs(LibNone), WithFS(vfs)); err == nil {
+			t.Fatalf("New(LibNone, WithFS) succeeded")
+		}
+		if _, err := New(WithFS(nil)); err == nil {
+			t.Fatalf("New(WithFS(nil)) succeeded")
+		}
+		if _, err := NewTemplate(nil, WithLibs(LibNone), WithFS(vfs)); err == nil {
+			t.Fatalf("NewTemplate(LibNone, WithFS) succeeded")
+		}
+
+		s := mustNew(t, WithLibs(LibBase|LibPackageSafe))
+		if s.AddFS(nil) == nil || s.AddSearcher("nil", nil) == nil {
+			s.Close()
+			t.Fatalf("AddFS(nil)/AddSearcher(nil) succeeded")
+		}
+		if _, err := s.DoString(`package.searchers = "broken"`); err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+		beforeBroken := s.Raw().ArenaStats()
+		if s.AddFS(vfs) == nil || s.AddSearcher("s", noop) == nil {
+			s.Close()
+			t.Fatalf("AddFS/AddSearcher on broken searchers succeeded")
+		}
+		if s.Raw().ArenaStats().GoRefsLive != beforeBroken.GoRefsLive {
+			s.Close()
+			t.Fatalf("broken searchers AddFS/AddSearcher leaked GoRefs")
+		}
+		s.Close()
+
+		// Config option OOM propagation across New and Template.NewState.
+		probe := mustNew(t, WithLibs(LibBase|LibPackageSafe))
+		pBase := probe.MemoryUsage()
+		probe.Close()
+		_, err := New(WithLibs(LibBase|LibPackageSafe), WithPreloadLibs(LibMath|LibTable|LibString|LibIO), WithMemoryLimit(pBase+16))
+		assertErrMemory(t, err, "New(WithPreloadLibs) OOM")
+		_, err = New(WithLibs(LibBase|LibPackageSafe), WithPreload(strings.Repeat("m", 4096), noop), WithMemoryLimit(pBase+64))
+		assertErrMemory(t, err, "New(WithPreload) OOM")
+		_, err = New(WithLibs(LibBase|LibPackageSafe), WithFS(vfs), WithMemoryLimit(pBase+16))
+		assertErrMemory(t, err, "New(WithFS) OOM")
+
+		tmpl, err := NewTemplate(nil, WithLibs(LibBase|LibPackageSafe))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tp := mustNewTemplateState(t, tmpl)
+		tBase := tp.MemoryUsage()
+		tp.Close()
+		_, err = tmpl.NewState(WithLibs(LibAll), WithMemoryLimit(tBase+32))
+		assertErrMemory(t, err, "Template.NewState(WithLibs) OOM")
+		_, err = tmpl.NewState(WithFS(vfs), WithMemoryLimit(tBase+16))
+		assertErrMemory(t, err, "Template.NewState(WithFS) OOM")
+	})
+}
+
 func BenchmarkTemplateNewState(b *testing.B) {
 	tmpl, err := NewTemplate(func(s *State) error {
 		if _, err := s.RequireLib("svc", func(st *State, _ []Value) ([]Value, error) {
@@ -1469,7 +1790,10 @@ func BenchmarkTemplateNewState(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		s := tmpl.NewState()
+		s, err := tmpl.NewState()
+		if err != nil {
+			b.Fatal(err)
+		}
 		s.Close()
 	}
 }

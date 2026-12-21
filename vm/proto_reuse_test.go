@@ -15,7 +15,10 @@ func TestProtoFreeAtLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	newState := func() *State {
-		s := NewStateWithLibs(0, true)
+		s, err := NewStateWithLibs(0, true, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		t.Cleanup(s.Close)
 		if _, err := s.Load(p); err != nil {
 			t.Fatal(err)
@@ -43,7 +46,7 @@ func TestTemplateProtoReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	var free, live uint32
-	tmpl, err := BuildTemplate(0, func(s *State) error {
+	tmpl, err := BuildTemplate(0, 0, func(s *State) error {
 		a, err := s.Load(p)
 		if err != nil {
 			return err
@@ -61,7 +64,10 @@ func TestTemplateProtoReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		s := tmpl.Clone(true)
+		s, err := tmpl.Clone(true, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		for range 2 {
 			cl, err := s.Load(p)
@@ -113,7 +119,7 @@ func TestProtoOwnershipSharedStringsAndShrink(t *testing.T) {
 	if s.extraMemBytes != baseExtra || s.protos != nil || s.freeProtoIDs != nil {
 		t.Fatalf("borrowed release leaked: extra=%d protos=%d free=%d", s.extraMemBytes, len(s.protos), len(s.freeProtoIDs))
 	}
-	tmpl, err := BuildTemplate(LibBase, func(bs *State) error {
+	tmpl, err := BuildTemplate(LibBase, 0, func(bs *State) error {
 		cl, err := bs.LoadOwned(p)
 		if err != nil {
 			return err
@@ -124,7 +130,10 @@ func TestProtoOwnershipSharedStringsAndShrink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cs := tmpl.Clone(true)
+	cs, err := tmpl.Clone(true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer cs.Close()
 	if cs.extraMemBytes != 2*boundProtoStructBytes {
 		t.Fatalf("Template.Clone extraMem=%d, want %d", cs.extraMemBytes, 2*boundProtoStructBytes)

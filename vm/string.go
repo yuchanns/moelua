@@ -297,39 +297,38 @@ var fixedErrMsgs = [...]string{
 	"variable '?' got a non-closable value",
 }
 
-func newBootstrapStringInterner() stringInterner {
-	boot := arena.New()
-	seed := newStrSeed()
-	si := stringInterner{
-		seed:        seed,
+func (si *stringInterner) initBootstrap(boot *arena.Arena, ledger *arena.Ledger) error {
+	*si = stringInterner{
+		seed:        newStrSeed(),
 		nextID:      1,
 		frozenArena: boot,
 		arena:       boot,
 		bootArena:   boot,
+		ledger:      ledger,
 		tms:         new([tmCount]*LuaString),
+	}
+	for _, msg := range fixedErrMsgs {
+		if _, err := si.Intern(msg); err != nil {
+			return err
+		}
 	}
 	for i := range tmCount {
 		ls, err := si.Intern(tmNames[i])
 		if err != nil {
-			panic(err)
+			return err
 		}
 		si.tms[i] = ls
 	}
 	// Permanently intern _ENV and all 23 Lua 5.5.1 reserved words (matching lstate.c:219 / llex.c:luaX_init).
 	if _, err := si.Intern("_ENV"); err != nil {
-		panic(err)
+		return err
 	}
 	for kw := range compiler.ReservedWords() {
 		if _, err := si.Intern(kw); err != nil {
-			panic(err)
+			return err
 		}
 	}
-	for _, msg := range fixedErrMsgs {
-		if _, err := si.Intern(msg); err != nil {
-			panic(err)
-		}
-	}
-	return si
+	return nil
 }
 
 // rehashBuckets re-indexes intrusive short-string chains in buckets between osize and nsize
@@ -998,15 +997,29 @@ func (si *stringInterner) internLong(tx *arena.ReserveTx, s string) (*LuaString,
 }
 
 // fixedErrorString reads an error string retained for the lifetime of the State.
-// These strings are populated during bootstrap, before memory limits apply.
+// Bootstrap interns these first under the active limit; callers fall back to
+// newOutOfMemoryError when bootstrap fails before the string is interned.
 func (si *stringInterner) fixedErrorString(msg string) *LuaString {
 	ls, _ := si.lookupExistingShort(msg)
 	return ls
 }
 
-func (si *stringInterner) memError() *LuaError {
+func newOutOfMemoryError() *LuaError {
 	return &LuaError{
-		Val:    StringValue(si.fixedErrorString("not enough memory")),
+		Val:    NilValue(),
+		msg:    "not enough memory",
+		hasMsg: true,
+		kind:   ErrorMemory,
+	}
+}
+
+func (si *stringInterner) memError() *LuaError {
+	ls := si.fixedErrorString("not enough memory")
+	if ls == nil {
+		return newOutOfMemoryError()
+	}
+	return &LuaError{
+		Val:    StringValue(ls),
 		msg:    "not enough memory",
 		hasMsg: true,
 		kind:   ErrorMemory,

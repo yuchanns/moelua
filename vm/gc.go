@@ -1361,8 +1361,12 @@ func (s *State) IsClosed() bool {
 // __gc finalizers in strict LIFO order regardless of reachability (matching lua_close),
 // flushes/closes all open files, clears GoRefs, and releases all Arena pages back to Go.
 func (s *State) Close() {
+	if s == nil {
+		return
+	}
 	if s.collector == nil {
 		s.closeOpenFiles()
+		s.releaseResources()
 		return
 	}
 	wasInFin := s.collector.InFinalizer()
@@ -1377,40 +1381,57 @@ func (s *State) Close() {
 	s.collector.FreeAll()
 	s.closeOpenFiles()
 	if !wasInFin {
-		s.closeJIT()
-		s.natives = nativeRegistry{}
-		s.builtinNext = nil
-		s.builtinIPairsIter = nil
-		s.immUpvalTokens = nil
-		s.pins.clear(s.arena)
-		s.tempRoots.clear(s.arena)
-		s.gcRoot = nil
-		s.twups = arena.NullRef
-		s.protos = nil
-		s.freeProtoIDs = nil
-		s.protoShrinkArmed = false
-		s.uncaughtErr = nil
-		s.uncaughtErrThread = arena.NullRef
-		s.prot = nil
-		s.protErrCause = nil
-		s.protErrKind = 0
-		s.protErrCallDepth = false
-		if s.goRefs != nil {
-			s.goRefs.ClearAll()
-			s.goRefs.UnbindLedger()
-		}
-		s.intern.Close()
-		if s.arena != nil {
-			s.shapes.freeMetaHashes(s.arena)
-			s.shapes = shapeRegistry{}
-			s.arena.Close()
-		} else {
-			s.shapes = shapeRegistry{}
-		}
-		s.mem.Reset()
-		s.extraMemBytes = 0
+		s.releaseResources()
 		s.collector = nil
 	}
+}
+
+func (s *State) releaseResources() {
+	s.closeJIT()
+	s.natives = nativeRegistry{}
+	s.builtinNext = nil
+	s.builtinIPairsIter = nil
+	s.immUpvalTokens = nil
+	s.pins.clear(s.arena)
+	s.tempRoots.clear(s.arena)
+	s.gcRoot = nil
+	s.twups = arena.NullRef
+	s.protos = nil
+	s.freeProtoIDs = nil
+	s.protoShrinkArmed = false
+	s.uncaughtErr = nil
+	s.uncaughtErrThread = arena.NullRef
+	s.prot = nil
+	s.protErrCause = nil
+	s.protErrKind = 0
+	s.protErrCallDepth = false
+	if s.goRefs != nil {
+		s.goRefs.ClearAll()
+		s.goRefs.UnbindLedger()
+	}
+	s.intern.Close()
+	if s.arena != nil {
+		s.shapes.freeMetaHashes(s.arena)
+		s.shapes = shapeRegistry{}
+		s.arena.Close()
+	} else {
+		s.shapes = shapeRegistry{}
+	}
+	s.detachHost()
+	s.mainThreadRef = arena.NullRef
+	s.curRef = arena.NullRef
+	s.registryRef = arena.NullRef
+	s.stringMetaRef = arena.NullRef
+	s.fileMetaRef = arena.NullRef
+	s.pkgRef = arena.NullRef
+	s.stdinRef = arena.NullRef
+	s.stdoutRef = arena.NullRef
+	s.stderrRef = arena.NullRef
+	s.typeMetaRefs = [9]arena.ObjRef{}
+	s.defaultInput = NilValue()
+	s.defaultOutput = NilValue()
+	s.mem.Reset()
+	s.extraMemBytes = 0
 }
 
 var gcParamNames = map[string]int{

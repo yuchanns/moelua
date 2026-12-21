@@ -3440,7 +3440,9 @@ func TestCodexReviewRound19VMRegressions(t *testing.T) {
 		}
 		s := NewState()
 		defer s.Close()
-		s.AddFS(fsys)
+		if err := s.AddFS(fsys); err != nil {
+			t.Fatal(err)
+		}
 		s.SetMemoryLimit(131072)
 
 		clOK, err := s.LoadChunk([]byte(`
@@ -3941,7 +3943,9 @@ func TestCodexReviewRound23VMRegressions(t *testing.T) {
 	t.Run("package_searchpath_and_searchfs_enforce_memory_budget", func(t *testing.T) {
 		s := NewState()
 		defer s.Close()
-		s.AddFS(fstest.MapFS{"other.lua": &fstest.MapFile{Data: []byte("return 1")}})
+		if err := s.AddFS(fstest.MapFS{"other.lua": &fstest.MapFile{Data: []byte("return 1")}}); err != nil {
+			t.Fatal(err)
+		}
 		cl, err := s.LoadChunk([]byte(`
 			local bigName = string.rep("x", 32768)
 			local bigPath = string.rep("?", 1000)
@@ -4478,9 +4482,9 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		s.SetErrOutput(&warnBuf)
 		s.SetWarnings(true)
 
-		// expandDefaultPath replaces only first ;; and preserves leading/trailing ;
-		if got := expandDefaultPath(";a;;b;;c;", "DEF"); got != ";a;DEF;b;;c;" {
-			t.Fatalf("expandDefaultPath got %q", got)
+		// internExpandedPath replaces only first ;; and preserves leading/trailing ;
+		if got, err := s.internExpandedPath(";a;;b;;c;", "DEF"); err != nil || got.Str() != ";a;DEF;b;;c;" {
+			t.Fatalf("internExpandedPath got (%v, %v)", got, err)
 		}
 
 		cl, err := s.LoadChunk([]byte(`

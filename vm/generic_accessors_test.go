@@ -14,7 +14,10 @@ func TestStateGenericHostAndUserdataData(t *testing.T) {
 		t.Fatalf("nil State.UserdataData returned ok=true")
 	}
 
-	s := NewStateWithLibs(LibNone, true)
+	s, err := NewStateWithLibs(LibNone, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 
 	if _, ok := s.Host[*hostBox](); ok {

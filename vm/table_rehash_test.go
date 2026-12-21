@@ -204,7 +204,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 			t.Fatalf("stale icEnvSlot hit: out=%v err=%v", out, err)
 		}
 
-		tmpl, err := BuildTemplate(0, func(b *State) error {
+		tmpl, err := BuildTemplate(0, 0, func(b *State) error {
 			tb, err := b.NewTable(0, 0)
 			if err != nil {
 				return err
@@ -218,7 +218,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cloned := tmpl.Clone(true)
+		cloned, err := tmpl.Clone(true, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer cloned.Close()
 		tkc, _ := cloned.Intern("tkey")
 		ctb := cloned.asTable(cloned.GlobalEnv().RawGetStr(cloned, tkc))
@@ -238,7 +241,10 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("newtable_exact_fit_and_rehash_oom", func(t *testing.T) {
-		s := NewStateWithLibs(0, true)
+		s, err := NewStateWithLibs(0, true, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer s.Close()
 		s.CollectFull()
 

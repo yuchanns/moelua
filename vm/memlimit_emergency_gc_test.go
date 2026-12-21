@@ -599,7 +599,10 @@ func TestStateAllocLedgerLongStringsAndStats(t *testing.T) {
 // SetUserdataData OOM rollback, and shrink phase gates (emergency GC & __gc finalizers
 // vs normal CollectFull).
 func TestPR07ArenaIndexAndGoRefsLifecycle(t *testing.T) {
-	s := NewStateWithLibs(0, true)
+	s, err := NewStateWithLibs(0, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	s.CollectFull()
 
@@ -745,7 +748,10 @@ func TestPR07ArenaIndexAndGoRefsLifecycle(t *testing.T) {
 
 	// 3. Re-entrant CollectFull inside __gc finalizer (normal GC and Close) must not trim idle sparePage.
 	for _, closing := range []bool{false, true} {
-		fs := NewStateWithLibs(0, true)
+		fs, err := NewStateWithLibs(0, true, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		called := 0
 		finFn, err := fs.NewNative(&NativeFunc{Name: "fin", Collectable: true, Fn: func(st *State, _ []Value) ([]Value, error) {
 			called++
@@ -807,7 +813,10 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 	}
 	// Clean State with seed=48: luaS_hash(48 zero bytes, 48) == 0; calling hashStr twice catches
 	// any fallback that treats Hash==0 as unhashed (since luaS_hash(48 zero bytes, 0) != 0).
-	zs := NewStateWithLibs(0, false)
+	zs, err := NewStateWithLibs(0, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	zs.intern.seed = 48
 	zls, err := zs.Intern(strings.Repeat("\x00", 48))
 	if err != nil {
@@ -822,7 +831,10 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 
 	// 2. Initial bucket failure (preflight 1B-short + low-level bucket-succeeds/string-fails rollback)
 	// and grow failure keeping old buckets.
-	s := NewStateWithLibs(0, false)
+	s, err := NewStateWithLibs(0, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	s.intern.seed = 0x9e3779b9
 	s.CollectFull()
@@ -843,7 +855,10 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 	}
 	s.SetMemoryLimit(0)
 	// Exercise actual mid-init rollback where initBucketsInTx succeeds and string alloc fails.
-	rb := NewStateWithLibs(0, false)
+	rb, err := NewStateWithLibs(0, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rb.CollectFull()
 	bLive, _, ok := rb.arena.AllocCost(initBucketBytes)
 	if !ok {
