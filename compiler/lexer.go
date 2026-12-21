@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unsafe"
 )
 
 const (
@@ -138,15 +139,21 @@ func (ls *lexState) initRecursion(cfg *Config, callDepth *int) {
 }
 
 func newLexState(name string, src string, cfg *Config, callDepth *int) *lexState {
+	const initBuffCap = 64
 	ls := &lexState{
 		src:          src,
 		linenumber:   1,
 		lastline:     1,
-		source:       name,
 		compatGlobal: cfg.CompatGlobal,
 		checkMem:     cfg.CheckMem,
-		buff:         make([]byte, 0, 64),
 	}
+	ls.accountMem(int64(unsafe.Sizeof(lexState{})) + initBuffCap + int64(len(name)))
+	if cfg.CloneSource && name != "" {
+		ls.source = strings.Clone(name)
+	} else {
+		ls.source = name
+	}
+	ls.buff = make([]byte, 0, initBuffCap)
 	ls.initRecursion(cfg, callDepth)
 	ls.lookahead.tok = tkEOS
 
@@ -182,16 +189,25 @@ func newLexState(name string, src string, cfg *Config, callDepth *int) *lexState
 }
 
 func newLexStateReader(name string, r io.Reader, cfg *Config, callDepth *int) *lexState {
+	const (
+		initBuffCap = 64
+		rbufSize    = 4096
+	)
 	ls := &lexState{
 		r:            r,
-		rbuf:         make([]byte, 4096),
 		linenumber:   1,
 		lastline:     1,
-		source:       name,
 		compatGlobal: cfg.CompatGlobal,
 		checkMem:     cfg.CheckMem,
-		buff:         make([]byte, 0, 64),
 	}
+	ls.accountMem(int64(unsafe.Sizeof(lexState{})) + rbufSize + initBuffCap + int64(len(name)))
+	if cfg.CloneSource && name != "" {
+		ls.source = strings.Clone(name)
+	} else {
+		ls.source = name
+	}
+	ls.buff = make([]byte, 0, initBuffCap)
+	ls.rbuf = make([]byte, rbufSize)
 	ls.initRecursion(cfg, callDepth)
 	ls.lookahead.tok = tkEOS
 
@@ -355,11 +371,17 @@ func (ls *lexState) currIsNewline() bool {
 	return ls.current == '\n' || ls.current == '\r'
 }
 
+func (ls *lexState) growBuff() {
+	newCap := max(cap(ls.buff)*2, 64)
+	ls.accountMem(int64(newCap - cap(ls.buff)))
+	next := make([]byte, len(ls.buff), newCap)
+	copy(next, ls.buff)
+	ls.buff = next
+}
+
 func (ls *lexState) save(c int) {
-	if ls.checkMem != nil && len(ls.buff) == cap(ls.buff) && cap(ls.buff) >= 1024 {
-		if err := ls.checkMem(ls.memUsed + int64(cap(ls.buff))*2); err != nil {
-			panic(compilePanic{err: err})
-		}
+	if ls.checkMem != nil && len(ls.buff) == cap(ls.buff) {
+		ls.growBuff()
 	}
 	ls.buff = append(ls.buff, byte(c))
 }

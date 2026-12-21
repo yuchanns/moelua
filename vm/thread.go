@@ -1124,8 +1124,6 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 	}
 	s.curRef = th.self
 	savedTop := th.top
-	errMark := s.errRootMark()
-	s.setErrRoot(errMark, res.errVal)
 	defer func() {
 		if th.top > savedTop {
 			th.top = savedTop
@@ -1135,7 +1133,6 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 			th.callerRef = savedCallerRef
 			arena.AsSmall[Thread](s.arena, prevCurRef).status = prevStatus
 		}
-		s.popErrRoots(errMark)
 	}()
 	dirtyEnd := 0
 	for int(th.tbclist) >= level {
@@ -1227,7 +1224,6 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 			}
 			conv := s.convertRuntimeError(th, err, true)
 			res.errVal = conv.val
-			s.setErrRoot(errMark, res.errVal)
 			res.status = conv.status
 			if conv.status == closeErrRun && !closeXPHandled {
 				res.cause = closeCause

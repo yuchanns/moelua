@@ -1245,15 +1245,15 @@ func (s *State) DoStringNamed(name, src string) ([]Value, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	ch, err := s.Compile(name, src)
+	p, err := s.vm.CompileString(name, src)
 	if err != nil {
 		return nil, err
 	}
-	fn, err := s.Load(ch)
+	cl, err := s.vm.LoadOwned(p)
 	if err != nil {
 		return nil, err
 	}
-	return s.Call(fn)
+	return s.Call(vm.ClosureValue(cl))
 }
 
 // DoReader streams and executes a Lua 5.5.1 text or binary chunk from r (handling UTF-8 BOM

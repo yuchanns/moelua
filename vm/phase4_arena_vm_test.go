@@ -2,6 +2,7 @@ package vm
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -466,12 +467,12 @@ func TestPhase4LoadChunkICMemoryPreflightAccountsArenaRounding(t *testing.T) {
 		t.Fatalf("expected Arena rounding gap for ICCount=%d: unrounded=%d rounded=%d",
 			p.ICCount, unroundedICBytes, roundedICBytes)
 	}
-	sizes, _, extraBytes, _ := s.loadPreflightPlan(p, true)
-	pLive, pMeta, ok := s.arena.AllocBatchCost(sizes...)
+	plan, _ := s.loadPreflightPlan(p, true, false, nil, math.MaxInt64)
+	pLive, pMeta, ok := s.arena.AllocBatchCost(plan.sizes...)
 	if !ok {
 		t.Fatal("AllocBatchCost failed")
 	}
-	preflight := pLive + pMeta + extraBytes
+	preflight := pLive + pMeta + plan.extraBytes + plan.protoMetaDelta + int64(plan.longStrCount)*goMapEntryMetaBytes
 	unroundedLimit := base + preflight - (roundedICBytes - unroundedICBytes)
 	s.SetMemoryLimit(unroundedLimit)
 	if _, err := s.Load(p); err == nil {

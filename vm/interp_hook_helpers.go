@@ -361,16 +361,11 @@ func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
 	}
 
 	p := s.prepareCloseError(th, err)
-	errMark := s.errRootMark()
-	defer s.popErrRoots(errMark)
-	s.setErrRoot(errMark, p.ev)
-
 	closeRes := th.closeAllSync(s, hookBase, p.status, p.ev)
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
 	p.applyCloseResult(closeRes)
-	s.setErrRoot(errMark, p.ev)
 	if s.closeSelfPending {
 		return errCoroCloseSelf
 	}

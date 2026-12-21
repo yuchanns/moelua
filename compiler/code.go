@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"math"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/bytecode"
 )
@@ -318,9 +319,12 @@ func (fs *funcState) addK(c bytecode.Constant) int {
 	k := len(fs.f.Consts)
 	fs.checkLimit(k+1, bytecode.MaxArgAx, "constants")
 	if fs.ls.checkMem != nil {
-		extra := int64(32)
-		if c.Kind == bytecode.ConstString {
-			extra += int64(len(c.Str)) + 48
+		extra := int64(unsafe.Sizeof(bytecode.Constant{}))
+		switch c.Kind {
+		case bytecode.ConstString:
+			extra += int64(len(c.Str)) + 32 // string payload + kStr map entry
+		case bytecode.ConstInt, bytecode.ConstFloat:
+			extra += 32 // kInt/kFlt map entry
 		}
 		fs.ls.accountMem(extra)
 	}

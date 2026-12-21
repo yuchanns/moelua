@@ -771,14 +771,13 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		}
 	}
 	if th.framesSlice(s.arena)[catchIdx].topProtected {
-		p := s.ensureProt()
-		p.errKind = errorKindFromCloseStatus(errStatus)
+		s.protErrKind = errorKindFromCloseStatus(errStatus)
 		if !xpHandled && errStatus == closeErrRun {
-			p.errCause = origCause
-			p.errCallDepth = origCallDepth
+			s.protErrCause = origCause
+			s.protErrCallDepth = origCallDepth
 		} else {
-			p.errCause = nil
-			p.errCallDepth = false
+			s.protErrCause = nil
+			s.protErrCallDepth = false
 		}
 	}
 	if ferr := s.finishPCallError(th, catchIdx, errVal); ferr != nil {

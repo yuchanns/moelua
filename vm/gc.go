@@ -178,6 +178,13 @@ func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 		if int(ap.protoIdx) > 0 && int(ap.protoIdx) < len(s.protos) {
 			if bp := s.protos[ap.protoIdx]; bp != nil {
 				total += bp.goBytes
+				if bp.sharedStrs != nil {
+					for _, sh := range bp.sharedStrs.items {
+						if sh.refs > 0 {
+							total += sh.bytes / int64(sh.refs)
+						}
+					}
+				}
 			}
 		}
 		return total
@@ -207,7 +214,9 @@ func (s *State) gcMarkRoots(c *arena.Collector) {
 	if s.shapes.rootRef != arena.NullRef {
 		c.MarkObject(s.shapes.rootRef)
 	}
-	s.markValue(c, s.stdinInput)
+	if s.stdinRef != arena.NullRef {
+		c.MarkObject(s.stdinRef)
+	}
 	s.markValue(c, s.defaultInput)
 	s.markValue(c, s.defaultOutput)
 	if s.mainThreadRef != arena.NullRef {
@@ -218,7 +227,6 @@ func (s *State) gcMarkRoots(c *arena.Collector) {
 	}
 	s.pins.markRoots(s, c)
 	s.tempRoots.markRoots(s.arena, c)
-	s.markErrRoots(c)
 	for n := s.gcRoot; n != nil; n = n.prev {
 		if !n.val.IsNil() {
 			s.markValue(c, n.val)
@@ -895,6 +903,26 @@ func (s *State) gcSweepInlineCaches(c *arena.Collector) {
 	}
 }
 
+func (s *State) releaseInternalUserdataData(h arena.GoHandle) {
+	if h == arena.NullGoHandle || s.goRefs == nil {
+		return
+	}
+	if lf, ok := s.goRefs.GetAs[*luaFile](h); ok && lf != nil && !lf.closed {
+		if freed := lf.memBytes(); freed > 0 {
+			s.subExtraMem(freed)
+		}
+		if !lf.isStd {
+			_ = lf.closeFile()
+		} else {
+			_ = lf.flushWriter()
+			lf.r = nil
+			lf.w = nil
+		}
+	} else if _, ok := s.goRefs.GetAs[*gmatchState](h); ok {
+		s.subExtraMem(gmatchStateBytes)
+	}
+}
+
 func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 	switch a.Header(ref).Kind {
 	case gcKindShortStr:
@@ -970,15 +998,7 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 			a.Free(u.gcRefsRef)
 		}
 		if u.dataRef != arena.NullGoHandle && s.goRefs != nil {
-			if lf, ok := s.goRefs.GetAs[*luaFile](u.dataRef); ok && lf != nil && !lf.closed {
-				if !lf.isStd {
-					if freed := lf.memBytes(); freed > 0 {
-						s.subExtraMem(freed)
-					}
-				} else if lf.w != nil {
-					s.subExtraMem(int64(lf.w.Size()))
-				}
-			}
+			s.releaseInternalUserdataData(u.dataRef)
 			s.goRefs.Free(u.dataRef)
 		}
 		a.Free(ref)
@@ -1022,11 +1042,21 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		}
 		// A failed bind may leave an ArenaProto without a slot.
 		if idx := ap.protoIdx; idx != 0 {
-			s.subExtraMem(s.protos[idx].goBytes)
+			bp := s.protos[idx]
+			freed := bp.goBytes
+			if bp.sharedStrs != nil {
+				for _, sh := range bp.sharedStrs.items {
+					sh.refs--
+					if sh.refs == 0 {
+						freed += sh.bytes
+					}
+				}
+			}
+			s.subExtraMem(freed)
 			s.protos[idx] = nil
 			if s.jit != nil {
-				s.jit.invalidateProto(idx)
-				s.jit.invalidateCallersOf(idx)
+				s.jit.invalidateProto(s, idx)
+				s.jit.invalidateCallersOf(s, idx)
 			}
 			n := len(s.freeProtoIDs)
 			s.freeProtoIDs = s.freeProtoIDs[:n+1]
@@ -1042,6 +1072,7 @@ func (s *State) gcCheckSizes(_ *arena.Collector) {
 	s.intern.checkSizes()
 	s.pins.shrink(s)
 	s.tempRoots.shrink(s)
+	s.shrinkProtoTable()
 	s.compactOpenFiles()
 	if s.arena != nil && s.arena.NeedsShrinkIndex() {
 		s.arena.ShrinkIndex()
@@ -1118,9 +1149,6 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 		conv := s.convertRuntimeError(th, err, true)
 		ev := conv.val
 		errStatus := conv.status
-		errMark := s.errRootMark()
-		defer s.popErrRoots(errMark)
-		s.setErrRoot(errMark, ev)
 		s.unwindFramesTo(th, savedNFrame)
 		if th.hasTBCAtOrAbove(closeLevel) {
 			closeRes := th.closeAllSync(s, closeLevel, errStatus, ev)
@@ -1139,7 +1167,6 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) {
 			}
 			if closeRes.raised || closeRes.status != errStatus {
 				ev = closeRes.errVal
-				s.setErrRoot(errMark, ev)
 			}
 		} else if th.openUpval != arena.NullRef {
 			th.closeUpvals(s, closeLevel)
@@ -1354,18 +1381,20 @@ func (s *State) Close() {
 		s.natives = nativeRegistry{}
 		s.builtinNext = nil
 		s.builtinIPairsIter = nil
+		s.immUpvalTokens = nil
 		s.pins.clear(s.arena)
 		s.tempRoots.clear(s.arena)
 		s.gcRoot = nil
-		s.errRootsInline = [4]arena.ObjRef{}
-		s.errRootsExtra = nil
-		s.errRootsLen = 0
 		s.twups = arena.NullRef
 		s.protos = nil
 		s.freeProtoIDs = nil
+		s.protoShrinkArmed = false
 		s.uncaughtErr = nil
 		s.uncaughtErrThread = arena.NullRef
 		s.prot = nil
+		s.protErrCause = nil
+		s.protErrKind = 0
+		s.protErrCallDepth = false
 		if s.goRefs != nil {
 			s.goRefs.ClearAll()
 			s.goRefs.UnbindLedger()

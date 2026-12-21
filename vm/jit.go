@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/internal/arena"
@@ -111,8 +112,37 @@ type jitFunc struct {
 	hasFeedbackQ bool           // true when proto contains loops with GETFIELD/SETFIELD/CALL that benefit from Tier-2 feedback
 }
 
+const (
+	jitStateHeaderBytes = int64(unsafe.Sizeof(jitState{}))
+	jitSlotBytes        = int64(unsafe.Sizeof(uintptr(0)))*2 + int64(unsafe.Sizeof(uint16(0))) + int64(unsafe.Sizeof((*jitFunc)(nil)))
+	jitFuncStructBytes  = int64(unsafe.Sizeof(jitFunc{}))
+	jitCodeStructBytes  = int64(unsafe.Sizeof(jitCode{}))
+)
+
 func (f *jitFunc) hasDeps() bool {
 	return len(f.depShapes) > 0 || len(f.depCallees) > 0
+}
+
+// ownedBytes returns the per-State Go/execmem bytes exclusively owned by f.
+// Tier-1 jitCode is shared process-wide via globalJITCache, so a State only accounts
+// its own *jitFunc descriptor; Tier-2 jitCode is exclusive to one State (refs == 1),
+// so its executable region, PC table, and dependency lists are billed in full.
+func (f *jitFunc) ownedBytes() int64 {
+	if f == nil {
+		return 0
+	}
+	n := jitFuncStructBytes
+	if f.tier == 2 {
+		if f.code != nil {
+			n += jitCodeStructBytes + int64(cap(f.code.pcEntries))*int64(unsafe.Sizeof(uintptr(0)))
+			if f.code.region != nil {
+				n += int64(f.code.region.Size())
+			}
+		}
+		n += int64(cap(f.depShapes)) * int64(unsafe.Sizeof(arena.ObjRef(0)))
+		n += int64(cap(f.depCallees)) * int64(unsafe.Sizeof(uint32(0)))
+	}
+	return n
 }
 
 func (f *jitFunc) free() {
@@ -136,24 +166,43 @@ type jitState struct {
 	enabled       bool
 	disableSIMD   bool       // optional toggle for scalar-vs-SIMD A/B benchmarking
 	tier2DepCount int        // number of live Tier-2 jitFuncs with Shape/Callee GC dependencies
+	metaBytes     int64      // exact State-owned JIT metadata + exclusive Tier-2 code bytes
 	entries       []uintptr  // indexed by protoIdx: 0=cold, 1=skip, >=4096=pcEntries[0]
 	pcTables      []uintptr  // indexed by protoIdx: &funcs[i].pcEntries[0] (0 if uncompiled)
 	hotness       []uint16   // indexed by protoIdx: call count for loop-free functions & Tier-2 feedback trigger
 	funcs         []*jitFunc // indexed by protoIdx
 }
 
-func (j *jitState) ensureIdx(idx uint32) {
-	need := int(idx) + 1
-	if need <= len(j.entries) {
+func (s *State) jitMetaBytes() int64 {
+	if s.jit == nil {
+		return 0
+	}
+	return s.jit.metaBytes
+}
+
+func (j *jitState) adjustMeta(s *State, delta int64) {
+	if delta == 0 {
 		return
 	}
-	newCap := max(need, len(j.entries)*2)
-	if newCap < 16 {
-		newCap = 16
+	j.metaBytes += delta
+	if s != nil {
+		s.mem.AdjustMetadata(delta)
 	}
-	growU := func(s []uintptr) []uintptr {
+}
+
+func (j *jitState) ensureIdx(s *State, idx uint32) bool {
+	need := int(idx) + 1
+	if need <= len(j.entries) {
+		return true
+	}
+	newCap := max(need, len(j.entries)*2, 16)
+	delta := int64(newCap-cap(j.entries)) * jitSlotBytes
+	if s != nil && s.memLimit > 0 && !s.mem.CanFit(delta) {
+		return false
+	}
+	growU := func(sl []uintptr) []uintptr {
 		n := make([]uintptr, newCap)
-		copy(n, s)
+		copy(n, sl)
 		return n
 	}
 	j.entries = growU(j.entries)
@@ -164,22 +213,79 @@ func (j *jitState) ensureIdx(idx uint32) {
 	nf := make([]*jitFunc, newCap)
 	copy(nf, j.funcs)
 	j.funcs = nf
+	j.adjustMeta(s, delta)
+	return true
 }
 
-func (j *jitState) invalidateProto(idx uint32) {
+func (j *jitState) invalidateProto(s *State, idx uint32) {
 	if j == nil || int(idx) >= len(j.entries) {
 		return
 	}
 	if f := j.funcs[idx]; f != nil {
+		freed := f.ownedBytes()
 		if f.hasDeps() && j.tier2DepCount > 0 {
 			j.tier2DepCount--
 		}
 		f.free()
 		j.funcs[idx] = nil
+		j.adjustMeta(s, -freed)
 	}
 	j.entries[idx] = jitEntryCold
 	j.pcTables[idx] = 0
 	j.hotness[idx] = 0
+}
+
+func (j *jitState) shrinkTo(s *State, targetCap int) {
+	if j == nil || len(j.entries) == 0 {
+		return
+	}
+	if targetCap <= 0 {
+		var freedFuncs int64
+		for i, f := range j.funcs {
+			if f != nil {
+				freedFuncs += f.ownedBytes()
+				f.free()
+				j.funcs[i] = nil
+			}
+		}
+		oldSlots := int64(cap(j.entries)) * jitSlotBytes
+		j.tier2DepCount = 0
+		j.entries = nil
+		j.pcTables = nil
+		j.hotness = nil
+		j.funcs = nil
+		j.adjustMeta(s, -(oldSlots + freedFuncs))
+		return
+	}
+	if cap(j.entries) < 32 || targetCap >= cap(j.entries) {
+		return
+	}
+	targetCap = max(targetCap, 16)
+	var freedFuncs int64
+	for i := targetCap; i < len(j.funcs); i++ {
+		if f := j.funcs[i]; f != nil {
+			freedFuncs += f.ownedBytes()
+			if f.hasDeps() && j.tier2DepCount > 0 {
+				j.tier2DepCount--
+			}
+			f.free()
+			j.funcs[i] = nil
+		}
+	}
+	oldCap := cap(j.entries)
+	ne := make([]uintptr, targetCap)
+	copy(ne, j.entries)
+	np := make([]uintptr, targetCap)
+	copy(np, j.pcTables)
+	nh := make([]uint16, targetCap)
+	copy(nh, j.hotness)
+	nf := make([]*jitFunc, targetCap)
+	copy(nf, j.funcs)
+	j.entries = ne
+	j.pcTables = np
+	j.hotness = nh
+	j.funcs = nf
+	j.adjustMeta(s, int64(targetCap-oldCap)*jitSlotBytes-freedFuncs)
 }
 
 // invalidateTier2Deps invalidates any Tier-2 JIT function that embedded a Shape ObjRef or
@@ -209,7 +315,7 @@ func (j *jitState) invalidateTier2Deps(s *State, c *arena.Collector) {
 			}
 		}
 		if stale {
-			j.invalidateProto(uint32(idx))
+			j.invalidateProto(s, uint32(idx))
 			if j.tier2DepCount <= 0 {
 				return
 			}
@@ -218,7 +324,7 @@ func (j *jitState) invalidateTier2Deps(s *State, c *arena.Collector) {
 }
 
 // invalidateCallersOf invalidates any Tier-2 JIT function that inlined calleeIdx.
-func (j *jitState) invalidateCallersOf(calleeIdx uint32) {
+func (j *jitState) invalidateCallersOf(s *State, calleeIdx uint32) {
 	if j == nil || j.tier2DepCount <= 0 {
 		return
 	}
@@ -227,7 +333,7 @@ func (j *jitState) invalidateCallersOf(calleeIdx uint32) {
 			continue
 		}
 		if slices.Contains(f.depCallees, calleeIdx) {
-			j.invalidateProto(uint32(idx))
+			j.invalidateProto(s, uint32(idx))
 			if j.tier2DepCount <= 0 {
 				return
 			}
@@ -235,7 +341,7 @@ func (j *jitState) invalidateCallersOf(calleeIdx uint32) {
 	}
 }
 
-func (j *jitState) close() {
+func (j *jitState) close(s *State) {
 	if j == nil {
 		return
 	}
@@ -251,6 +357,11 @@ func (j *jitState) close() {
 	j.hotness = nil
 	j.funcs = nil
 	j.enabled = false
+	freed := j.metaBytes
+	j.metaBytes = 0
+	if s != nil && freed != 0 && !s.IsClosed() {
+		s.mem.AdjustMetadata(-freed)
+	}
 }
 
 // SetJITEnabled enables or disables the optional native JIT tier for this State.
@@ -267,7 +378,11 @@ func (s *State) SetJITEnabled(enabled bool) {
 		return
 	}
 	if s.jit == nil {
-		s.jit = &jitState{}
+		if s.memLimit > 0 && !s.mem.CanFit(jitStateHeaderBytes) {
+			return
+		}
+		s.jit = &jitState{metaBytes: jitStateHeaderBytes}
+		s.mem.AdjustMetadata(jitStateHeaderBytes)
 	}
 	s.jit.enabled = true
 }
@@ -282,7 +397,11 @@ func (s *State) JITEnabled() bool {
 func (s *State) SetJITSIMDEnabled(enabled bool) {
 	if s.jit == nil {
 		if !enabled {
-			s.jit = &jitState{disableSIMD: true}
+			if s.memLimit > 0 && !s.mem.CanFit(jitStateHeaderBytes) {
+				return
+			}
+			s.jit = &jitState{disableSIMD: true, metaBytes: jitStateHeaderBytes}
+			s.mem.AdjustMetadata(jitStateHeaderBytes)
 		}
 		return
 	}
@@ -291,7 +410,7 @@ func (s *State) SetJITSIMDEnabled(enabled bool) {
 
 func (s *State) closeJIT() {
 	if s.jit != nil {
-		s.jit.close()
+		s.jit.close(s)
 		s.jit = nil
 	}
 }

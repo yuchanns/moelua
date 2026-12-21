@@ -43,6 +43,7 @@ type Config struct {
 	MaxRecursion     int
 	SkipFileHeader   bool
 	HasSkipHeaderOpt bool
+	CloneSource      bool
 	CheckMem         func(int64) error
 	Recursion        RecursionCounter
 }

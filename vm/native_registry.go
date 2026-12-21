@@ -3,31 +3,93 @@ package vm
 import (
 	"maps"
 	"slices"
+	"unsafe"
+)
+
+const (
+	nativeFuncStructBytes = int64(unsafe.Sizeof(NativeFunc{}))
+	nativePtrBytes        = int64(unsafe.Sizeof((*NativeFunc)(nil)))
+	goMapEntryMetaBytes   = 32 // per-entry Go map bucket accounting unit
 )
 
 // nativeRegistry owns immutable descriptors referenced by State-local noscan Values.
 // Frozen template registries are shared read-only across cloned States and detach
 // copy-on-write if a State registers additional static builtins after cloning.
 type nativeRegistry struct {
-	entries []*NativeFunc
-	byFunc  map[*NativeFunc]uint32
-	sqrtIdx uint32
-	absIdx  uint32
-	shared  bool
+	entries    []*NativeFunc
+	byFunc     map[*NativeFunc]uint32
+	sqrtIdx    uint32
+	absIdx     uint32
+	ownedBytes uint32 // exact State-owned metadata bytes (0 when shared with a Template)
+	shared     bool
 }
 
-func (r *nativeRegistry) register(nf *NativeFunc) uint32 {
+func (r *nativeRegistry) metaBytes() int64 {
+	if r.shared {
+		return 0
+	}
+	return int64(r.ownedBytes)
+}
+
+type nativeRegPlan struct {
+	newCap      int
+	newBytes    int64
+	delta       int64
+	existingIdx uint32
+	exists      bool
+}
+
+func (r *nativeRegistry) planRegister(nf *NativeFunc) nativeRegPlan {
 	if idx, ok := r.byFunc[nf]; ok {
-		return idx
+		return nativeRegPlan{existingIdx: idx, exists: true}
+	}
+	oldBytes := r.metaBytes()
+	var oldDescBytes int64
+	if !r.shared && r.ownedBytes > 0 {
+		oldDescBytes = max(oldBytes-int64(cap(r.entries))*nativePtrBytes-int64(len(r.byFunc))*goMapEntryMetaBytes, 0)
+	}
+	needLen := len(r.entries) + 1
+	if len(r.entries) == 0 {
+		needLen = 2 // slot 0 sentinel + first entry
+	}
+	var newCap int
+	switch {
+	case len(r.entries) == 0:
+		newCap = 8
+	case r.shared:
+		newCap = max(needLen, cap(r.entries)*2, 8)
+	case needLen > cap(r.entries):
+		newCap = max(cap(r.entries)*2, 8)
+	default:
+		newCap = cap(r.entries)
+	}
+	newMapLen := int64(len(r.byFunc)) + 2
+	newDescBytes := oldDescBytes + nativeFuncStructBytes + int64(len(nf.upvals))*int64(unsafe.Sizeof(Value{}))
+	newBytes := int64(newCap)*nativePtrBytes + newMapLen*goMapEntryMetaBytes + newDescBytes
+	return nativeRegPlan{
+		newCap:   newCap,
+		newBytes: newBytes,
+		delta:    newBytes - oldBytes,
+	}
+}
+
+func (r *nativeRegistry) commitRegister(nf *NativeFunc, plan nativeRegPlan) uint32 {
+	if plan.exists {
+		return plan.existingIdx
 	}
 	if r.shared {
-		r.entries = slices.Clone(r.entries)
+		entries := make([]*NativeFunc, len(r.entries), plan.newCap)
+		copy(entries, r.entries)
+		r.entries = entries
 		r.byFunc = maps.Clone(r.byFunc)
 		r.shared = false
-	}
-	if len(r.entries) == 0 {
-		r.entries = []*NativeFunc{nil}
+	} else if len(r.entries) == 0 {
+		r.entries = make([]*NativeFunc, 1, plan.newCap)
 		r.byFunc = make(map[*NativeFunc]uint32)
+	} else if len(r.entries)+1 > cap(r.entries) {
+		entries := make([]*NativeFunc, len(r.entries), plan.newCap)
+		copy(entries, r.entries)
+		r.entries = entries
 	}
 	descriptor := *nf
 	descriptor.upvals = slices.Clone(nf.upvals)
@@ -45,12 +107,14 @@ func (r *nativeRegistry) register(nf *NativeFunc) uint32 {
 			r.absIdx = idx
 		}
 	}
+	r.ownedBytes = uint32(plan.newBytes)
 	return idx
 }
 
 func (r *nativeRegistry) freeze() nativeRegistry {
 	frozen := *r
 	frozen.entries = slices.Clip(frozen.entries)
+	frozen.ownedBytes = 0
 	frozen.shared = len(frozen.entries) > 0
 	*r = nativeRegistry{}
 	return frozen

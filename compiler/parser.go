@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 	"math"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/bytecode"
 )
@@ -133,7 +134,7 @@ func (ls *lexState) codeName(e *expDesc) {
 
 func (fs *funcState) registerLocalVar(varname string) int16 {
 	fs.checkLimit(int(fs.ndebugvars)+1, math.MaxInt16, "local variables")
-	fs.ls.accountMem(32)
+	fs.ls.accountMem(int64(unsafe.Sizeof(bytecode.LocVar{})))
 	fs.f.LocVars = append(fs.f.LocVars, bytecode.LocVar{
 		Name:    varname,
 		StartPC: fs.pc,
@@ -156,9 +157,9 @@ func (ls *lexState) newVarKind(name string, hasName bool, kind uint8) int {
 		charge += int64(len(name))
 	}
 	if !vd.inReg() {
-		charge += 32
+		charge += int64(unsafe.Sizeof(varDesc{}))
 	} else if ls.dyd.actvarN >= len(ls.dyd.actvar) {
-		charge += 40
+		charge += int64(unsafe.Sizeof(varDesc{}))
 	}
 	if charge > 0 {
 		ls.accountMem(charge)
@@ -284,7 +285,7 @@ func (fs *funcState) searchUpvalue(name string) int {
 
 func (fs *funcState) allocUpvalue() *bytecode.UpvalDesc {
 	fs.checkLimit(len(fs.f.Upvalues)+1, maxUpval, "upvalues")
-	fs.ls.accountMem(24)
+	fs.ls.accountMem(int64(unsafe.Sizeof(bytecode.UpvalDesc{})))
 	fs.f.Upvalues = append(fs.f.Upvalues, bytecode.UpvalDesc{})
 	return &fs.f.Upvalues[len(fs.f.Upvalues)-1]
 }
@@ -475,7 +476,7 @@ func (ls *lexState) findLabel(name string, ilb int) *labelDesc {
 func (ls *lexState) newLabelEntry(list *[]labelDesc, name string, line, pc int) int {
 	n := len(*list)
 	ls.fs.checkLimit(n+1, math.MaxInt16, "labels/gotos")
-	ls.accountMem(40 + int64(len(name)))
+	ls.accountMem(int64(unsafe.Sizeof(labelDesc{})) + int64(len(name)))
 	*list = append(*list, labelDesc{
 		name:    name,
 		line:    line,
@@ -567,7 +568,7 @@ func (fs *funcState) leaveBlock() {
 func (ls *lexState) addPrototype() *bytecode.Proto {
 	fs := ls.fs
 	fs.checkLimit(len(fs.f.Protos)+1, bytecode.MaxArgBx, "functions")
-	ls.accountMem(8)
+	ls.accountMem(int64(unsafe.Sizeof((*bytecode.Proto)(nil))))
 	clp := &bytecode.Proto{}
 	fs.f.Protos = append(fs.f.Protos, clp)
 	return clp
@@ -580,7 +581,7 @@ func (ls *lexState) codeClosure(v *expDesc) {
 }
 
 func (ls *lexState) openFunc(fs *funcState, bl *blockCnt) {
-	ls.accountMem(192)
+	ls.accountMem(int64(unsafe.Sizeof(bytecode.Proto{})) + int64(unsafe.Sizeof(funcState{})))
 	f := fs.f
 	fs.prev = ls.fs
 	fs.ls = ls

@@ -510,7 +510,7 @@ func TestStateAllocLedgerLongStringsAndStats(t *testing.T) {
 		t.Helper()
 		st := s.MemoryStats()
 		if s.MemoryUsage() != st.Used() || st.Reserved != 0 ||
-			st.Metadata != s.arena.MetadataBytes()+s.goRefs.MetadataBytes() ||
+			st.Metadata != s.arena.MetadataBytes()+s.goRefs.MetadataBytes()+s.vmMetadataBytes() ||
 			st.Live != s.arena.AllocBytes()+s.extraMemBytes {
 			t.Fatalf("%s: stats mismatch: usage=%d stats=%+v", label, s.MemoryUsage(), st)
 		}

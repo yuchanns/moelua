@@ -372,6 +372,22 @@ func (l *Ledger) CommitTxDelta(tx *ReserveTx, delta int64, adjustDebt bool) bool
 	return true
 }
 
+// CommitTxMetadata consumes delta from an active tx (checking any overflow against l.limit)
+// and commits it to VM/Arena metadata accounting without advancing GC debt.
+func (l *Ledger) CommitTxMetadata(tx *ReserveTx, delta int64) bool {
+	if delta <= 0 {
+		l.AdjustMetadata(delta)
+		return true
+	}
+	_, fromExtra, ok := l.consumeTxForAlloc(tx, delta)
+	if !ok {
+		return false
+	}
+	l.cancelReserved(fromExtra)
+	l.AdjustMetadata(delta)
+	return true
+}
+
 func (l *Ledger) addLiveFast(delta int64) {
 	l.live += delta
 	l.used += delta
@@ -455,12 +471,21 @@ func (l *Ledger) AddTemporary(delta int64) bool {
 	if !l.Check(delta) {
 		return false
 	}
+	l.AddTemporaryUnchecked(delta)
+	return true
+}
+
+// AddTemporaryUnchecked records delta bytes in Temporary without re-running Check.
+// Callers must have already verified capacity (e.g. via rooted checkMemWithRoots or ReserveTx).
+func (l *Ledger) AddTemporaryUnchecked(delta int64) {
+	if delta <= 0 {
+		return
+	}
 	l.temporary += delta
 	l.used = l.live + l.arenaMeta + l.temporary
 	if l.collector != nil {
 		l.collector.AdjustDebt(delta)
 	}
-	return true
 }
 
 // SubTemporary releases delta bytes from Temporary.
