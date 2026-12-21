@@ -214,7 +214,7 @@ func TestAuditP0_JIT_InlinedCallee_GCInvalidation(t *testing.T) {
 
 func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 	var bootSeed uint32
-	tmpl, err := BuildTemplate(LibAll, func(s *State) error {
+	tmpl, err := BuildTemplate(LibAll, 0, func(s *State) error {
 		bootSeed = s.intern.seed
 		p, err := compiler.Compile("=setup", `
 			K1 = string.rep("A", 50)
@@ -265,7 +265,10 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 		if useJIT && !JITSupported() {
 			continue
 		}
-		s := tmpl.Clone(false)
+		s, err := tmpl.Clone(false, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if round == 0 {
 			firstSeed = s.intern.seed
 		} else if s.intern.seed != firstSeed {

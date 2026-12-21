@@ -7,6 +7,10 @@ import (
 	"unsafe"
 )
 
+// RootOwnerToken restricts one-time vm.State root-wrapper ownership binding to packages
+// inside this module. The unexported field prevents external callers from passing struct{}{}.
+type RootOwnerToken struct{ internal struct{} }
+
 // ErrOutOfMemory is returned when an allocation would exceed the Arena's configured
 // memory limit, hard single-allocation cap, or addressable page/span capacity.
 var ErrOutOfMemory = errors.New("not enough memory")
@@ -392,6 +396,25 @@ func (a *Arena) AllocBytes() int64 { return a.allocBytes }
 // MetadataBytes returns the exact Arena index and bitmap metadata bytes in O(1).
 func (a *Arena) MetadataBytes() int64 {
 	return int64(cap(a.pages))*pageIndexEntryBytes + int64(cap(a.largeSpans))*largeSpanEntryBytes + a.bitmapBytes + a.sharedBitmapBytes
+}
+
+// CloneSnapshotMetaBytes returns the exact MetadataBytes() of the *Arena produced by CloneSnapshot.
+func (a *Arena) CloneSnapshotMetaBytes() int64 {
+	if a == nil {
+		return 0
+	}
+	if len(a.pages) == 0 && len(a.largeSpans) == 0 {
+		return int64(initPageIndexCap)*pageIndexEntryBytes + int64(initLargeSpanCap)*largeSpanEntryBytes
+	}
+	pageLen := max(len(a.pages), 1)
+	largeLen := max(len(a.largeSpans), 1)
+	var totalBitWords int64
+	for pid := 1; pid < len(a.pages); pid++ {
+		if n := len(a.pageMeta[pid].liveBits); n > 0 {
+			totalBitWords += int64(n)
+		}
+	}
+	return int64(pageLen)*pageIndexEntryBytes + int64(largeLen)*largeSpanEntryBytes + totalBitWords*8
 }
 
 // LiveObjects returns the exact number of live allocations currently held in the Arena.

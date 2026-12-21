@@ -89,6 +89,25 @@ func shortSrc(source string) string {
 	return fmt.Sprintf(`[string "%s"]`, line)
 }
 
+var stdDebugFuncs = [...]NativeFunc{
+	{Name: "getinfo", Fn: nativeDebugGetInfo},
+	{Name: "traceback", Fn: nativeDebugTraceback},
+	{Name: "getlocal", Fn: nativeDebugGetLocal},
+	{Name: "setlocal", Fn: nativeDebugSetLocal},
+	{Name: "getupvalue", Fn: nativeDebugGetUpvalue},
+	{Name: "setupvalue", Fn: nativeDebugSetUpvalue},
+	{Name: "upvalueid", Fn: nativeDebugUpvalueID},
+	{Name: "upvaluejoin", Fn: nativeDebugUpvalueJoin},
+	{Name: "getmetatable", Fn: nativeDebugGetMetatable},
+	{Name: "setmetatable", Fn: nativeDebugSetMetatable},
+	{Name: "getregistry", Fn: nativeDebugGetRegistry},
+	{Name: "getuservalue", Fn: nativeDebugGetUserValue},
+	{Name: "setuservalue", Fn: nativeDebugSetUserValue},
+	{Name: "sethook", Fn: nativeDebugSetHook},
+	{Name: "gethook", Fn: nativeDebugGetHook},
+	{Name: "debug", Fn: nativeDebugDebug},
+}
+
 func (s *State) initDebugLib() *Table {
 	dbg, err := s.NewTable(0, 16)
 	if err != nil {
@@ -102,22 +121,7 @@ func (s *State) initDebugLib() *Table {
 		return nil
 	}
 
-	s.registerFunc(dbg, "getinfo", intrNone, nativeDebugGetInfo)
-	s.registerFunc(dbg, "traceback", intrNone, nativeDebugTraceback)
-	s.registerFunc(dbg, "getlocal", intrNone, nativeDebugGetLocal)
-	s.registerFunc(dbg, "setlocal", intrNone, nativeDebugSetLocal)
-	s.registerFunc(dbg, "getupvalue", intrNone, nativeDebugGetUpvalue)
-	s.registerFunc(dbg, "setupvalue", intrNone, nativeDebugSetUpvalue)
-	s.registerFunc(dbg, "upvalueid", intrNone, nativeDebugUpvalueID)
-	s.registerFunc(dbg, "upvaluejoin", intrNone, nativeDebugUpvalueJoin)
-	s.registerFunc(dbg, "getmetatable", intrNone, nativeDebugGetMetatable)
-	s.registerFunc(dbg, "setmetatable", intrNone, nativeDebugSetMetatable)
-	s.registerFunc(dbg, "getregistry", intrNone, nativeDebugGetRegistry)
-	s.registerFunc(dbg, "getuservalue", intrNone, nativeDebugGetUserValue)
-	s.registerFunc(dbg, "setuservalue", intrNone, nativeDebugSetUserValue)
-	s.registerFunc(dbg, "sethook", intrNone, nativeDebugSetHook)
-	s.registerFunc(dbg, "gethook", intrNone, nativeDebugGetHook)
-	s.registerFunc(dbg, "debug", intrNone, nativeDebugDebug)
+	s.registerStaticFuncs(dbg, stdDebugFuncs[:])
 	if s.memExceeded {
 		return nil
 	}

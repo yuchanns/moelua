@@ -9,6 +9,7 @@ import (
 
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/compiler"
+	"github.com/yuchanns/moelua/internal/arena"
 	"github.com/yuchanns/moelua/vm"
 )
 
@@ -159,9 +160,11 @@ func WithErrorOutput(w io.Writer) Option {
 }
 
 // WithMemoryLimit sets a per-State VM-accounted memory cap in bytes (<= 0 disables the cap).
-// It tracks Lua tables, strings, closures, threads, and stack growth, triggering an emergency
-// GC recount (without running __gc finalizers mid-allocation) before raising a recoverable
-// Lua "not enough memory" error. It is a soft VM-level resource guard rather than an OS RSS cgroup.
+// It applies from State or Template construction and option configuration onward (excluding
+// shared immutable Template data when cloning via Template.NewState), tracking Lua tables,
+// strings, closures, threads, and stack growth and triggering at most one emergency GC recount
+// (without running __gc finalizers mid-allocation) before raising a recoverable Lua
+// "not enough memory" error. It is a soft VM-level resource guard rather than an OS RSS cgroup.
 func WithMemoryLimit(bytes int64) Option {
 	return func(c *stateConfig) { c.memLimit = bytes }
 }
@@ -171,9 +174,7 @@ func WithMemoryLimit(bytes int64) Option {
 // searched in registration order. Requires LibPackage or LibPackageSafe to be enabled.
 func WithFS(fsys fs.FS) Option {
 	return func(c *stateConfig) {
-		if fsys != nil {
-			c.fsList = append(c.fsList, fsys)
-		}
+		c.fsList = append(c.fsList, fsys)
 	}
 }
 
@@ -224,17 +225,31 @@ func JITSupported() bool {
 	return vm.JITSupported()
 }
 
-func wrapVMState(raw *vm.State) *State {
-	if raw == nil {
-		return nil
+func newNativeGoFunc(name string, fn GoFunc) *vm.NativeFunc {
+	return &vm.NativeFunc{
+		Name:        name,
+		Collectable: true,
+		Fn: func(raw *vm.State, args []vm.Value) ([]vm.Value, error) {
+			return fn(wrapVMState(raw), args)
+		},
 	}
-	if h, ok := raw.Host[*State](); ok && h != nil {
-		return h
-	}
-	return &State{vm: raw}
 }
 
-func applyStateConfig(st *State, cfg *stateConfig) {
+func bindState(raw *vm.State, st *State) {
+	raw.SetHost(st)
+	raw.BindOwner(arena.RootOwnerToken{}, st, &st.vm)
+}
+
+func wrapVMState(raw *vm.State) *State {
+	if st, ok := raw.Owner().(*State); ok {
+		return st
+	}
+	st := &State{vm: raw}
+	raw.BindOwner(arena.RootOwnerToken{}, st, &st.vm)
+	return st
+}
+
+func applyStateConfig(st *State, cfg *stateConfig) error {
 	raw := st.vm
 	if cfg.out != nil {
 		raw.SetOutput(cfg.out)
@@ -242,45 +257,53 @@ func applyStateConfig(st *State, cfg *stateConfig) {
 	if cfg.errOut != nil {
 		raw.SetErrOutput(cfg.errOut)
 	}
-	if cfg.memLimit > 0 {
-		raw.SetMemoryLimit(cfg.memLimit)
-	}
 	for _, fsys := range cfg.fsList {
-		raw.AddFS(fsys)
+		if err := st.AddFS(fsys); err != nil {
+			return err
+		}
 	}
 	if cfg.preloadLibs != 0 {
-		raw.PreloadLibs(cfg.preloadLibs)
-		_ = raw.ConsumeMemErr()
+		if err := raw.PreloadLibs(cfg.preloadLibs); err != nil {
+			return err
+		}
 	}
 	for _, p := range cfg.preloads {
-		_ = st.Preload(p.name, p.loader)
+		if err := st.Preload(p.name, p.loader); err != nil {
+			return err
+		}
 	}
 	if cfg.jit {
 		raw.SetJITEnabled(true)
 	}
+	return nil
 }
 
 // New creates a new Lua 5.5.1 State cloned rapidly from a compacted stdlib template.
 // By default all standard libraries (LibAll) are opened; pass WithLibs to select a subset.
-func New(opts ...Option) *State {
+// Any WithMemoryLimit cap is enforced across per-State clone allocations and option setup;
+// on failure any partially initialized State is closed before returning the error.
+func New(opts ...Option) (*State, error) {
 	var cfg stateConfig
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
-	var raw *vm.State
+	mask := LibAll
 	if cfg.hasLibs {
-		raw = vm.NewStateWithLibs(cfg.libs, cfg.noEnv)
-	} else if cfg.noEnv {
-		raw = vm.NewStateNoEnv()
-	} else {
-		raw = vm.NewState()
+		mask = cfg.libs
+	}
+	raw, err := vm.NewStateWithLibs(mask, cfg.noEnv, cfg.memLimit)
+	if err != nil {
+		return nil, err
 	}
 	st := &State{vm: raw}
-	raw.SetHost(st)
-	applyStateConfig(st, &cfg)
-	return st
+	bindState(raw, st)
+	if err := applyStateConfig(st, &cfg); err != nil {
+		st.Close()
+		return nil, err
+	}
+	return st, nil
 }
 
 // Template is an immutable, compacted Arena snapshot of a preconfigured Lua 5.5.1 environment
@@ -294,11 +317,14 @@ type Template struct {
 // NewTemplate builds a reusable Template snapshot by opening the selected standard libraries
 // (default LibAll; override with WithLibs), applying any WithFS / WithPreload options, and
 // invoking setup (if non-nil) once to register custom host libraries or Lua helpers.
+// Any WithMemoryLimit cap is enforced throughout bootstrap, option configuration, and setup;
+// on failure all partial bootstrap allocations and open handles are cleaned up.
 //
 // Callbacks registered via RegisterFunc, RegisterFunc1, Preload, RequireLib, NewFunc,
 // NewFunc1, or AddSearcher dynamically resolve the active cloned *State at call time so a
 // single Template can safely back concurrent independent States. Setup must not leave open
-// OS file handles, unreleased Pin handles, or active debug hooks.
+// OS file handles, unreleased Pin handles, or active debug hooks. The setup *State handle is
+// invalidated when NewTemplate returns.
 func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) {
 	var cfg stateConfig
 	for _, opt := range opts {
@@ -310,39 +336,20 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 	if cfg.hasLibs {
 		mask = cfg.libs
 	}
-	rawTmpl, err := vm.BuildTemplate(mask, func(raw *vm.State) error {
+	rawTmpl, err := vm.BuildTemplate(mask, cfg.memLimit, func(raw *vm.State) error {
 		st := &State{vm: raw}
-		raw.SetHost(st)
+		bindState(raw, st)
 		if cfg.noEnv {
-			raw.SetNoEnv()
+			if err := raw.SetNoEnv(); err != nil {
+				return err
+			}
 		} else if setup != nil {
-			raw.ApplyPackageEnv()
-		}
-		if cfg.out != nil {
-			raw.SetOutput(cfg.out)
-		}
-		if cfg.errOut != nil {
-			raw.SetErrOutput(cfg.errOut)
-		}
-		if cfg.memLimit > 0 {
-			raw.SetMemoryLimit(cfg.memLimit)
-		}
-		for _, fsys := range cfg.fsList {
-			raw.AddFS(fsys)
-		}
-		if cfg.preloadLibs != 0 {
-			raw.PreloadLibs(cfg.preloadLibs)
-			if err := raw.ConsumeMemErr(); err != nil {
+			if err := raw.ApplyPackageEnv(); err != nil {
 				return err
 			}
 		}
-		for _, p := range cfg.preloads {
-			if err := st.Preload(p.name, p.loader); err != nil {
-				return err
-			}
-		}
-		if cfg.jit {
-			raw.SetJITEnabled(true)
+		if err := applyStateConfig(st, &cfg); err != nil {
+			return err
 		}
 		if setup != nil {
 			return setup(st)
@@ -356,12 +363,14 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 }
 
 // NewState creates an isolated Lua 5.5.1 State cloned rapidly from t.
-// Per-State runtime options (WithJIT, WithMemoryLimit,
-// WithOutput, WithErrorOutput, WithNoEnv, WithFS, WithPreload, and optional additional
-// WithLibs) are applied to the newly cloned State. Safe to call concurrently.
-func (t *Template) NewState(opts ...Option) *State {
+// Per-State runtime options (WithJIT, WithMemoryLimit, WithOutput, WithErrorOutput,
+// WithNoEnv, WithFS, WithPreloadLibs, WithPreload, and optional additional WithLibs) are
+// applied to the newly cloned State. WithMemoryLimit counts per-State private clone
+// allocations and option setup while excluding shared frozen Template data. On failure any
+// partially initialized State is closed before returning the error. Safe to call concurrently.
+func (t *Template) NewState(opts ...Option) (*State, error) {
 	if t == nil || t.raw == nil {
-		return New(opts...)
+		return nil, fmt.Errorf("moelua: nil template")
 	}
 	var cfg stateConfig
 	for _, opt := range opts {
@@ -369,14 +378,23 @@ func (t *Template) NewState(opts ...Option) *State {
 			opt(&cfg)
 		}
 	}
-	raw := t.raw.Clone(cfg.noEnv)
-	st := &State{vm: raw}
-	raw.SetHost(st)
-	if cfg.hasLibs {
-		raw.OpenLibs(cfg.libs)
+	raw, err := t.raw.Clone(cfg.noEnv, cfg.memLimit)
+	if err != nil {
+		return nil, err
 	}
-	applyStateConfig(st, &cfg)
-	return st
+	st := &State{vm: raw}
+	bindState(raw, st)
+	if cfg.hasLibs {
+		if err := raw.OpenLibs(cfg.libs); err != nil {
+			st.Close()
+			return nil, err
+		}
+	}
+	if err := applyStateConfig(st, &cfg); err != nil {
+		st.Close()
+		return nil, err
+	}
+	return st, nil
 }
 
 // JITEnabled reports whether the optional native JIT tier is active on this State.
@@ -405,7 +423,6 @@ func (s *State) Close() {
 	raw := s.vm
 	raw.Close()
 	if raw.IsClosed() {
-		raw.SetHost(nil)
 		s.vm = nil
 	}
 }
@@ -451,27 +468,22 @@ func (s *State) MemoryStats() MemoryStats {
 }
 
 // AddFS registers an io/fs.FS module searcher into package.searchers.
-func (s *State) AddFS(fsys fs.FS) {
-	if s.ready() {
-		s.vm.AddFS(fsys)
+func (s *State) AddFS(fsys fs.FS) error {
+	if !s.ready() {
+		return ErrStateClosed
 	}
+	return s.vm.AddFS(fsys)
 }
 
 // AddSearcher appends a custom Go searcher function to package.searchers.
 func (s *State) AddSearcher(name string, fn GoFunc) error {
-	if !s.ready() || fn == nil {
-		return nil
+	if !s.ready() {
+		return ErrStateClosed
 	}
-	v, err := s.NewFunc(name, fn)
-	if err != nil {
-		return err
+	if fn == nil {
+		return fmt.Errorf("moelua: AddSearcher %q requires a non-nil searcher", name)
 	}
-	mark := s.vm.PinTempMark()
-	defer s.vm.UnpinTemp(mark)
-	if err := s.vm.PinTemp(v); err != nil {
-		return err
-	}
-	return s.vm.AddSearcher(s.vm.AsNative(v))
+	return s.vm.AddSearcher(newNativeGoFunc(name, fn))
 }
 
 // Preload registers a Go module loader into package.preload[name] so Lua require(name)
@@ -513,9 +525,14 @@ func (s *State) Preload(name string, loader GoFunc) error {
 			return err
 		}
 	}
-	if pt := s.vm.PreloadTable(); pt != nil {
-		pt.RawSetStr(s.vm, ls, v)
+	pt := s.vm.PreloadTable()
+	if err := s.vm.ConsumeMemErr(); err != nil {
+		return err
 	}
+	if pt == nil {
+		return fmt.Errorf("moelua: registry unavailable")
+	}
+	pt.RawSetStr(s.vm, ls, v)
 	return s.vm.ConsumeMemErr()
 }
 
@@ -525,8 +542,7 @@ func (s *State) OpenLibs(mask LibMask) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
-	s.vm.OpenLibs(mask)
-	return s.vm.ConsumeMemErr()
+	return s.vm.OpenLibs(mask)
 }
 
 // PreloadLibs registers lazy loaders for the selected Lua 5.5.1 standard libraries into
@@ -536,8 +552,7 @@ func (s *State) PreloadLibs(mask LibMask) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
-	s.vm.PreloadLibs(mask)
-	return s.vm.ConsumeMemErr()
+	return s.vm.PreloadLibs(mask)
 }
 
 // RequireLib mirrors PUC-Rio Lua 5.5's luaL_requiref: if package.loaded[name] is absent or
@@ -550,14 +565,7 @@ func (s *State) RequireLib(name string, loader GoFunc, global bool) (Value, erro
 	if loader == nil {
 		return vm.NilValue(), fmt.Errorf("moelua: RequireLib %q requires a non-nil loader", name)
 	}
-	nf := &vm.NativeFunc{
-		Name:        name,
-		Collectable: true,
-		Fn: func(raw *vm.State, args []vm.Value) ([]vm.Value, error) {
-			return loader(wrapVMState(raw), args)
-		},
-	}
-	return s.vm.RequireLib(name, nf, global)
+	return s.vm.RequireLib(name, newNativeGoFunc(name, loader), global)
 }
 
 // CollectGarbage executes a full deterministic Lua 5.5 GC cycle (including weak-table
@@ -1033,13 +1041,7 @@ func (s *State) NewFunc(name string, fn GoFunc) (Value, error) {
 	if fn == nil {
 		return vm.NilValue(), nil
 	}
-	return s.vm.NewNative(&vm.NativeFunc{
-		Name:        name,
-		Collectable: true,
-		Fn: func(raw *vm.State, args []vm.Value) ([]vm.Value, error) {
-			return fn(wrapVMState(raw), args)
-		},
-	})
+	return s.vm.NewNative(newNativeGoFunc(name, fn))
 }
 
 // NewFunc1 wraps a single-return GoFunc1 as a Lua callable Value with zero per-call
@@ -1222,7 +1224,7 @@ func (s *State) CallProtectedWithHandler(fn Value, msgh MessageHandler, args ...
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	return s.vm.CallProtectedWithHostHandler(fn, msgh, args...)
+	return s.vm.CallProtectedWithOwnerHandler(fn, msgh, args...)
 }
 
 // CallProtected1WithHandler invokes fn(args...) in protected mode with an optional Go
@@ -1232,7 +1234,7 @@ func (s *State) CallProtected1WithHandler(fn Value, msgh MessageHandler, args ..
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	return s.vm.CallProtected1WithHostHandler(fn, msgh, args...)
+	return s.vm.CallProtected1WithOwnerHandler(fn, msgh, args...)
 }
 
 // DoString compiles and executes a Lua 5.5.1 source snippet.

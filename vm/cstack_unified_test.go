@@ -14,9 +14,11 @@ func TestUnifiedCStackBudget(t *testing.T) {
 	defer s.Close()
 
 	deepMod := "return " + strings.Repeat("(", 120) + "42" + strings.Repeat(")", 120)
-	s.AddFS(fstest.MapFS{
+	if err := s.AddFS(fstest.MapFS{
 		"deepmod.lua": &fstest.MapFile{Data: []byte(deepMod), Mode: fs.ModePerm},
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	dir := t.TempDir()
 	deepFile := filepath.Join(dir, "deep.lua")

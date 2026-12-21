@@ -8,6 +8,17 @@ import (
 	"github.com/yuchanns/moelua/internal/arena"
 )
 
+var stdCoroFuncs = [...]NativeFunc{
+	{Name: "create", Fn: nativeCoroCreate},
+	{Name: "resume", Fn: nativeCoroResume},
+	{Name: "yield", Fn: nativeCoroYield},
+	{Name: "status", Fn: nativeCoroStatus},
+	{Name: "running", Fn: nativeCoroRunning},
+	{Name: "isyieldable", Fn: nativeCoroIsYieldable},
+	{Name: "wrap", Fn: nativeCoroWrap},
+	{Name: "close", Fn: nativeCoroClose},
+}
+
 func (s *State) initCoroLib() *Table {
 	coro, err := s.NewTable(0, 10)
 	if err != nil {
@@ -20,14 +31,7 @@ func (s *State) initCoroLib() *Table {
 		s.memExceeded = true
 		return nil
 	}
-	s.registerFunc(coro, "create", intrNone, nativeCoroCreate)
-	s.registerFunc(coro, "resume", intrNone, nativeCoroResume)
-	s.registerFunc(coro, "yield", intrNone, nativeCoroYield)
-	s.registerFunc(coro, "status", intrNone, nativeCoroStatus)
-	s.registerFunc(coro, "running", intrNone, nativeCoroRunning)
-	s.registerFunc(coro, "isyieldable", intrNone, nativeCoroIsYieldable)
-	s.registerFunc(coro, "wrap", intrNone, nativeCoroWrap)
-	s.registerFunc(coro, "close", intrNone, nativeCoroClose)
+	s.registerStaticFuncs(coro, stdCoroFuncs[:])
 	if s.memExceeded {
 		return nil
 	}

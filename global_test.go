@@ -52,7 +52,7 @@ end`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := moelua.New()
+			s := mustNewState(t)
 			defer s.Close()
 			result, err := s.DoString(tc.setup)
 			if err != nil {
@@ -87,7 +87,7 @@ end`,
 }
 
 func TestGlobalMetamethodErrors(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 	if _, err := s.DoString(`
  setmetatable(_G, {
@@ -124,7 +124,7 @@ func TestGlobalMetamethodErrors(t *testing.T) {
 }
 
 func TestGlobalRegistryReplacement(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 	results, err := s.DoString(`
  local replacement = { direct = 17 }
@@ -163,7 +163,7 @@ func TestGlobalRegistryReplacement(t *testing.T) {
 }
 
 func TestGlobalMetamethodRoots(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 	results, err := s.DoString(`
  local saved

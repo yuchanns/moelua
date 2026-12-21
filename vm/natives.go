@@ -15,15 +15,15 @@ import (
 	"github.com/yuchanns/moelua/internal/luastdlib"
 )
 
-func (s *State) registerFunc(tbl *Table, name string, intr uint8, fn func(*State, []Value) ([]Value, error)) *NativeFunc {
+func (s *State) registerStaticFunc(tbl *Table, nf *NativeFunc) *NativeFunc {
 	if s.memExceeded {
 		return nil
 	}
-	val := s.allocStaticNative(&NativeFunc{Name: name, Fn: fn, Intrinsic: intr})
+	val := s.allocStaticNative(nf)
 	if val.IsNil() {
 		return nil
 	}
-	str1, err := s.Intern(name)
+	str1, err := s.Intern(nf.Name)
 	if err != nil {
 		s.memExceeded = true
 		return nil
@@ -32,60 +32,72 @@ func (s *State) registerFunc(tbl *Table, name string, intr uint8, fn func(*State
 	return s.asNative(val)
 }
 
-func (s *State) initStdlib() {
-	s.OpenLibs(LibAll)
+func (s *State) registerStaticFuncs(tbl *Table, funcs []NativeFunc) {
+	for i := range funcs {
+		if s.memExceeded {
+			return
+		}
+		s.registerStaticFunc(tbl, &funcs[i])
+	}
+}
+
+func makeStringBinArith(tm TM, op string, iop func(int64, int64) (int64, error), fop func(float64, float64) float64, floatOnly bool) func(*State, []Value) ([]Value, error) {
+	return func(st *State, args []Value) ([]Value, error) {
+		if len(args) < 2 {
+			return nil, fmt.Errorf("attempt to %s", op)
+		}
+		n1, n2 := st.coerceNumber(args[0]), st.coerceNumber(args[1])
+		if !n1.IsNumber() || !n2.IsNumber() {
+			// Per Lua 5.5 lstrlib.c:trymt — if the 2nd operand is NOT a string and has the metamethod, call it!
+			if !args[1].IsString() {
+				if other := st.getTMByObj(args[1], tm); !other.IsNil() {
+					return st.callUnprotected(other, args[0], args[1])
+				}
+			}
+			return nil, fmt.Errorf("attempt to %s a '%s' with a '%s'", op, args[0].TypeName(), args[1].TypeName())
+		}
+		if !floatOnly && BothInt(n1, n2) {
+			r, err := iop(n1.Int(), n2.Int())
+			if err != nil {
+				return nil, err
+			}
+			return []Value{IntValue(r)}, nil
+		}
+		f1, _ := n1.ToFloat()
+		f2, _ := n2.ToFloat()
+		return []Value{FloatValue(fop(f1, f2))}, nil
+	}
+}
+
+func nativeStringUnm(st *State, args []Value) ([]Value, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("attempt to negate a 'nil' value")
+	}
+	n := st.coerceNumber(args[0])
+	if !n.IsNumber() {
+		return nil, fmt.Errorf("attempt to negate a '%s' value", args[0].TypeName())
+	}
+	if n.IsInt() {
+		return []Value{IntValue(-n.Int())}, nil
+	}
+	return []Value{FloatValue(-n.Float())}, nil
+}
+
+var stdStringMetaFuncs = [...]NativeFunc{
+	{Name: "__add", Fn: makeStringBinArith(TMAdd, "add", func(a, b int64) (int64, error) { return a + b, nil }, func(a, b float64) float64 { return a + b }, false)},
+	{Name: "__sub", Fn: makeStringBinArith(TMSub, "sub", func(a, b int64) (int64, error) { return a - b, nil }, func(a, b float64) float64 { return a - b }, false)},
+	{Name: "__mul", Fn: makeStringBinArith(TMMul, "mul", func(a, b int64) (int64, error) { return a * b, nil }, func(a, b float64) float64 { return a * b }, false)},
+	{Name: "__mod", Fn: makeStringBinArith(TMMod, "mod", IntMod, FloatMod, false)},
+	{Name: "__pow", Fn: makeStringBinArith(TMPow, "pow", nil, math.Pow, true)},
+	{Name: "__div", Fn: makeStringBinArith(TMDiv, "div", nil, func(a, b float64) float64 { return a / b }, true)},
+	{Name: "__idiv", Fn: makeStringBinArith(TMIDiv, "idiv", IntDiv, func(a, b float64) float64 { return math.Floor(a / b) }, false)},
+	{Name: "__unm", Fn: nativeStringUnm},
 }
 
 // initStringArithMetamethods installs Lua 5.4/5.5 string-to-number arithmetic metamethods
 // on the string metatable (stateless so they are safe in the frozen stdlib template).
 func (s *State) initStringArithMetamethods(mt *Table) {
-	binArith := func(tm TM, op string, iop func(int64, int64) (int64, error), fop func(float64, float64) float64, floatOnly bool) func(*State, []Value) ([]Value, error) {
-		return func(st *State, args []Value) ([]Value, error) {
-			if len(args) < 2 {
-				return nil, fmt.Errorf("attempt to %s", op)
-			}
-			n1, n2 := st.coerceNumber(args[0]), st.coerceNumber(args[1])
-			if !n1.IsNumber() || !n2.IsNumber() {
-				// Per Lua 5.5 lstrlib.c:trymt — if the 2nd operand is NOT a string and has the metamethod, call it!
-				if !args[1].IsString() {
-					if other := st.getTMByObj(args[1], tm); !other.IsNil() {
-						return st.callUnprotected(other, args[0], args[1])
-					}
-				}
-				return nil, fmt.Errorf("attempt to %s a '%s' with a '%s'", op, args[0].TypeName(), args[1].TypeName())
-			}
-			if !floatOnly && BothInt(n1, n2) {
-				r, err := iop(n1.Int(), n2.Int())
-				if err != nil {
-					return nil, err
-				}
-				return []Value{IntValue(r)}, nil
-			}
-			f1, _ := n1.ToFloat()
-			f2, _ := n2.ToFloat()
-			return []Value{FloatValue(fop(f1, f2))}, nil
-		}
-	}
-	s.registerFunc(mt, "__add", intrNone, binArith(TMAdd, "add", func(a, b int64) (int64, error) { return a + b, nil }, func(a, b float64) float64 { return a + b }, false))
-	s.registerFunc(mt, "__sub", intrNone, binArith(TMSub, "sub", func(a, b int64) (int64, error) { return a - b, nil }, func(a, b float64) float64 { return a - b }, false))
-	s.registerFunc(mt, "__mul", intrNone, binArith(TMMul, "mul", func(a, b int64) (int64, error) { return a * b, nil }, func(a, b float64) float64 { return a * b }, false))
-	s.registerFunc(mt, "__mod", intrNone, binArith(TMMod, "mod", IntMod, FloatMod, false))
-	s.registerFunc(mt, "__pow", intrNone, binArith(TMPow, "pow", nil, math.Pow, true))
-	s.registerFunc(mt, "__div", intrNone, binArith(TMDiv, "div", nil, func(a, b float64) float64 { return a / b }, true))
-	s.registerFunc(mt, "__idiv", intrNone, binArith(TMIDiv, "idiv", IntDiv, func(a, b float64) float64 { return math.Floor(a / b) }, false))
-	s.registerFunc(mt, "__unm", intrNone, func(st *State, args []Value) ([]Value, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("attempt to negate a 'nil' value")
-		}
-		n := st.coerceNumber(args[0])
-		if !n.IsNumber() {
-			return nil, fmt.Errorf("attempt to negate a '%s' value", args[0].TypeName())
-		}
-		if n.IsInt() {
-			return []Value{IntValue(-n.Int())}, nil
-		}
-		return []Value{FloatValue(-n.Float())}, nil
-	})
+	s.registerStaticFuncs(mt, stdStringMetaFuncs[:])
 }
 
 func nativePrint(s *State, args []Value) ([]Value, error) {

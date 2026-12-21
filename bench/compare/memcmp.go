@@ -83,7 +83,10 @@ func allHarnesses() []vmHarness {
 		{
 			name: "MoeLua",
 			newIdle: func() (any, func()) {
-				s := moelua.New()
+				s, err := moelua.New()
+				if err != nil {
+					panic(err)
+				}
 				return s, s.Close
 			},
 			runInit: func(k any, code string) error {
@@ -94,7 +97,10 @@ func allHarnesses() []vmHarness {
 		{
 			name: "MoeLua-JIT",
 			newIdle: func() (any, func()) {
-				s := moelua.New(moelua.WithJIT())
+				s, err := moelua.New(moelua.WithJIT())
+				if err != nil {
+					panic(err)
+				}
 				return s, s.Close
 			},
 			runInit: func(k any, code string) error {

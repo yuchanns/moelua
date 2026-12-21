@@ -21,7 +21,7 @@ func identityRun(s *State, source string) ([]Value, error) {
 }
 
 func TestTemplateUpvalueIdentityWatermark(t *testing.T) {
-	tmpl, err := BuildTemplate(LibAll, func(s *State) error {
+	tmpl, err := BuildTemplate(LibAll, 0, func(s *State) error {
 		_, err := identityRun(s, `
             local x = 1
             function captured() return x end
@@ -34,7 +34,10 @@ func TestTemplateUpvalueIdentityWatermark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := tmpl.Clone(true)
+	s, err := tmpl.Clone(true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close()
 	_, err = identityRun(s, `
         assert(debug.upvalueid(captured, 1) == saved_id)
@@ -63,11 +66,22 @@ func TestStateNativeMathIndices(t *testing.T) {
 	}
 	for _, jit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("jit_%t", jit), func(t *testing.T) {
-			states := []*State{NewStateWithLibs(LibMath, true), NewStateWithLibs(LibBase|LibString, true)}
+			s0, err := NewStateWithLibs(LibMath, true, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s1, err := NewStateWithLibs(LibBase|LibString, true, 0)
+			if err != nil {
+				s0.Close()
+				t.Fatal(err)
+			}
+			states := []*State{s0, s1}
 			for _, s := range states {
 				defer s.Close()
 			}
-			states[1].OpenLibs(LibMath)
+			if err := states[1].OpenLibs(LibMath); err != nil {
+				t.Fatal(err)
+			}
 			if states[0].natives.sqrtIdx == states[1].natives.sqrtIdx {
 				t.Fatal("test requires distinct local intrinsic indices")
 			}
@@ -93,7 +107,7 @@ func TestStateNativeMathIndices(t *testing.T) {
 }
 
 func TestNativeRegistryCopyOnWrite(t *testing.T) {
-	tmpl, err := BuildTemplate(LibBase, nil)
+	tmpl, err := BuildTemplate(LibBase, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,18 +115,31 @@ func TestNativeRegistryCopyOnWrite(t *testing.T) {
 	errCh := make(chan error, 8)
 	for i := range 8 {
 		wg.Go(func() {
-			s := tmpl.Clone(true)
+			s, err := tmpl.Clone(true, 0)
+			if err != nil {
+				errCh <- err
+				return
+			}
 			defer s.Close()
 			var runErr error
 			switch i % 4 {
 			case 0:
-				s.OpenLibs(LibMath | LibUTF8)
+				if err := s.OpenLibs(LibMath | LibUTF8); err != nil {
+					errCh <- err
+					return
+				}
 				_, runErr = identityRun(s, `local n = 0; for _, cp in utf8.codes("hi") do n = n + cp end; assert(math.sqrt(81) == 9 and n == 209)`)
 			case 1:
-				s.OpenLibs(LibUTF8)
+				if err := s.OpenLibs(LibUTF8); err != nil {
+					errCh <- err
+					return
+				}
 				_, runErr = identityRun(s, `local n = 0; for _, cp in utf8.codes("ab") do n = n + cp end; assert(n == 195)`)
 			case 2:
-				s.OpenLibs(LibTable)
+				if err := s.OpenLibs(LibTable); err != nil {
+					errCh <- err
+					return
+				}
 				_, runErr = identityRun(s, `assert(table.concat({"x", "y"}) == "xy")`)
 			default:
 				tv := s.GetGlobal("type")

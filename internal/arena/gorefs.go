@@ -2,7 +2,6 @@ package arena
 
 import (
 	"math"
-	"slices"
 	"unsafe"
 )
 
@@ -94,6 +93,14 @@ func (g *GoRefs) MetadataBytes() int64 {
 		return 0
 	}
 	return int64(cap(g.slots)) * goRefSlotBytes
+}
+
+// CloneMetadataBytes returns the exact MetadataBytes() of the *GoRefs produced by Clone / CloneWith.
+func (g *GoRefs) CloneMetadataBytes() int64 {
+	if g == nil || g.floorExhausted || len(g.slots) <= 1 {
+		return 0
+	}
+	return int64(len(g.slots)) * goRefSlotBytes
 }
 
 func (g *GoRefs) effectiveGenFloor() uint32 {
@@ -552,7 +559,8 @@ func (g *GoRefs) CloneWith(cloneVal func(any) any) *GoRefs {
 			genFloor: floor,
 		}
 	}
-	slots := slices.Clone(g.slots)
+	slots := make([]goRefSlot, len(g.slots))
+	copy(slots, g.slots)
 	if cloneVal != nil {
 		for i := 1; i < len(slots); i++ {
 			if slots[i].live {

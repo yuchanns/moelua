@@ -333,6 +333,12 @@ type State struct {
 	// caller installs a Go message handler).
 	prot *protCallState
 
+	// Owning high-level wrapper (e.g. *moelua.State) and its *State slot, kept separate from
+	// user-replaceable SetHost/Host[T] so Go callbacks reuse a single wrapper and Close /
+	// BuildTemplate invalidate it automatically while keeping hot-path ready() pointer-only.
+	owner     any
+	ownerSlot **State
+
 	// --- Scalar / noscan tail (no Go pointers beyond this point) ---
 	// Hot per-write/call/GC scalar fields kept adjacent in one 64-byte cache line.
 	memLimit            int64
@@ -536,7 +542,43 @@ func (s *State) AsUserdata(v Value) *Userdata {
 // NewState creates a new Lua 5.5.1 State with the complete standard library installed,
 // cloned rapidly via Arena.CloneSnapshot() from the process-wide frozen stdlib template.
 // SetHost attaches an opaque host wrapper (such as *moelua.State) to this VM State.
-func (s *State) SetHost(h any) { s.host = h }
+func (s *State) SetHost(h any) {
+	s.host = h
+}
+
+// BindOwner registers the single owning high-level wrapper (e.g. *moelua.State) and its
+// *State slot once for the lifetime of s (until Close/BuildTemplate), independently of
+// generic SetHost/Host[T]. Restricted to internal module packages via arena.RootOwnerToken;
+// subsequent attempts on an already-owned State are no-ops returning false.
+func (s *State) BindOwner(_ arena.RootOwnerToken, owner any, vmSlot **State) bool {
+	if s.IsClosed() {
+		*vmSlot = nil
+		return false
+	}
+	if s.owner != nil {
+		return false
+	}
+	s.owner = owner
+	s.ownerSlot = vmSlot
+	return true
+}
+
+// Owner returns the owning high-level wrapper bound via BindOwner.
+func (s *State) Owner() any {
+	if s == nil {
+		return nil
+	}
+	return s.owner
+}
+
+func (s *State) detachHost() {
+	if s.ownerSlot != nil {
+		*s.ownerSlot = nil
+		s.ownerSlot = nil
+	}
+	s.owner = nil
+	s.host = nil
+}
 
 // Host returns the opaque host wrapper attached via SetHost if present and assignable to T.
 func (s *State) Host[T any]() (T, bool) {
@@ -550,17 +592,26 @@ func (s *State) Host[T any]() (T, bool) {
 
 // NewState creates a new Lua 5.5.1 State cloned rapidly from the frozen full-stdlib template.
 func NewState() *State {
-	return cloneFromStdTemplate(LibAll, false)
+	s, err := cloneFromStdTemplate(LibAll, false, 0)
+	if err != nil {
+		panic(err)
+	}
+	return s
 }
 
 // NewStateNoEnv creates a new Lua 5.5.1 State ignoring LUA_PATH/LUA_CPATH environment variables (CLI -E).
 func NewStateNoEnv() *State {
-	return cloneFromStdTemplate(LibAll, true)
+	s, err := cloneFromStdTemplate(LibAll, true, 0)
+	if err != nil {
+		panic(err)
+	}
+	return s
 }
 
-// NewStateWithLibs creates a new Lua 5.5.1 State with only the standard libraries selected by mask.
-func NewStateWithLibs(mask LibMask, noEnv bool) *State {
-	return cloneFromStdTemplate(mask, noEnv)
+// NewStateWithLibs creates a new Lua 5.5.1 State with only the standard libraries selected by mask
+// and optional per-State VM memory limit in bytes (<= 0 disables the cap).
+func NewStateWithLibs(mask LibMask, noEnv bool, memLimit int64) (*State, error) {
+	return cloneFromStdTemplate(mask, noEnv, memLimit)
 }
 
 // ArenaStats reports live memory and handle-table diagnostics for a State's noscan Arena.
@@ -601,46 +652,99 @@ func (s *State) IsLive(v Value) bool {
 
 // newBootstrapStateWithLibs builds a fresh State from scratch with the selected stdlibs;
 // used once to construct a reusable Template snapshot.
-func newBootstrapStateWithLibs(mask LibMask) *State {
+func newBootstrapStateWithLibs(mask LibMask, memLimit int64) (*State, error) {
 	a := arena.New()
 	goRefs := arena.NewGoRefs()
+	boot := arena.New()
+	initLive := a.AllocBytes() + boot.AllocBytes()
+	initMeta := a.MetadataBytes() + goRefs.MetadataBytes() + boot.MetadataBytes()
+	if memLimit > 0 && initLive+initMeta > memLimit {
+		a.Close()
+		boot.Close()
+		goRefs.ClearAll()
+		return nil, newOutOfMemoryError()
+	}
 	s := &State{
 		arena:     a,
 		goRefs:    goRefs,
-		intern:    newBootstrapStringInterner(),
 		out:       os.Stdout,
 		errOut:    os.Stderr,
 		startTime: time.Now(),
 	}
-	s.mem.Init(
-		a.AllocBytes()+s.intern.bootArena.AllocBytes(),
-		a.MetadataBytes()+goRefs.MetadataBytes()+s.intern.bootArena.MetadataBytes(),
-	)
+	s.mem.Init(initLive, initMeta)
+	if memLimit > 0 {
+		s.SetMemoryLimit(memLimit)
+	}
 	a.BindLedger(&s.mem)
 	goRefs.BindLedger(&s.mem)
-	s.intern.bootArena.BindLedger(&s.mem)
+	boot.BindLedger(&s.mem)
 	s.mem.BindEmergencyGC(s)
+	if err := s.intern.initBootstrap(boot, &s.mem); err != nil {
+		s.Close()
+		if isMemError(err) {
+			return nil, newOutOfMemoryError()
+		}
+		return nil, err
+	}
 	s.initCollector()
 	s.seedRNG(makeRandomSeed(s), 0)
-	s.shapes.init(s)
+	if err := s.shapes.init(s); err != nil {
+		s.Close()
+		if isMemError(err) {
+			return nil, newOutOfMemoryError()
+		}
+		return nil, err
+	}
 
 	th, err := s.newThread(initFastStackCap, initFastFrameCap)
 	if err != nil {
-		panic(err)
+		s.Close()
+		if isMemError(err) {
+			return nil, newOutOfMemoryError()
+		}
+		return nil, err
 	}
 	th.nny = 1 // main thread is never yieldable (L->nny = 1)
 	s.mainThreadRef = th.self
 	s.curRef = th.self
 
 	env := s.NewDictTable(64)
+	if env == nil {
+		_ = s.ConsumeMemErr()
+		s.Close()
+		return nil, newOutOfMemoryError()
+	}
 	reg := s.NewDictTable(16)
+	if reg == nil {
+		_ = s.ConsumeMemErr()
+		s.Close()
+		return nil, newOutOfMemoryError()
+	}
 	s.registryRef = reg.self
 	reg.RawSetInt(s, ridxRef, FalseValue())
+	if err := s.ConsumeMemErr(); err != nil {
+		s.Close()
+		return nil, newOutOfMemoryError()
+	}
 	reg.RawSetInt(s, ridxGlobals, TableValue(env))
+	if err := s.ConsumeMemErr(); err != nil {
+		s.Close()
+		return nil, newOutOfMemoryError()
+	}
 	reg.RawSetInt(s, ridxMainThread, ThreadValue(th))
-	s.OpenLibs(mask)
+	if err := s.ConsumeMemErr(); err != nil {
+		s.Close()
+		return nil, newOutOfMemoryError()
+	}
 	s.mem.SetReady(true)
-	return s
+	if err := s.OpenLibs(mask); err != nil {
+		s.Close()
+		if isMemError(err) {
+			return nil, newOutOfMemoryError()
+		}
+		return nil, err
+	}
+	return s, nil
 }
 
 type protectedMsgHandler interface {
@@ -658,6 +762,13 @@ type hostMsgHandler[H any] func(H, Value) (Value, error)
 func (h hostMsgHandler[H]) handleMessage(s *State, err Value) (Value, error) {
 	host, _ := s.Host[H]()
 	return h(host, err)
+}
+
+type ownerMsgHandler[H any] func(H, Value) (Value, error)
+
+func (h ownerMsgHandler[H]) handleMessage(s *State, err Value) (Value, error) {
+	owner, _ := s.owner.(H)
+	return h(owner, err)
 }
 
 type protHandlerSlot struct {
@@ -1474,6 +1585,12 @@ func (s *State) allocStaticNative(nf *NativeFunc) Value {
 	return staticNativeValue(idx)
 }
 
+func (s *State) rollbackNatives(cp nativeRegistryCheckpoint) {
+	if delta := s.natives.rollback(cp); delta != 0 {
+		s.mem.AdjustMetadata(delta)
+	}
+}
+
 func (s *State) currentNativeVal() Value {
 	th := s.cur()
 	if th == nil || th.nframe <= 0 {
@@ -1547,9 +1664,16 @@ func (s *State) materializeLuaError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if le, ok := err.(*LuaError); ok && !le.hasMsg {
-		le.msg = s.FormatValue(le.Val)
-		le.hasMsg = true
+	if le, ok := err.(*LuaError); ok {
+		if le.kind == ErrorMemory {
+			if fixed := s.intern.fixedErrorString("not enough memory"); fixed != nil && le.Val != StringValue(fixed) {
+				return s.memError()
+			}
+		}
+		if !le.hasMsg {
+			le.msg = s.FormatValue(le.Val)
+			le.hasMsg = true
+		}
 	}
 	return err
 }
@@ -1560,6 +1684,9 @@ func (s *State) FormatError(err error) string {
 		return ""
 	}
 	if le, ok := err.(*LuaError); ok {
+		if le.kind == ErrorMemory {
+			return "not enough memory"
+		}
 		v := le.Val
 		if v.IsString() {
 			if le.hasMsg {
@@ -3171,8 +3298,8 @@ func (s *State) CallProtected1WithHandler(fn Value, msgh MessageHandler, args ..
 }
 
 // CallProtectedWithHostHandler invokes fn(args...) in protected mode with an optional
-// typed host message handler whose receiver is obtained from s.Host[H]() with zero
-// hot-path allocations (used by high-level wrappers such as root package moelua.State).
+// typed host message handler whose receiver is obtained strictly from s.Host[H]() with zero
+// hot-path allocations.
 func (s *State) CallProtectedWithHostHandler[H any](fn Value, msgh func(H, Value) (Value, error), args ...Value) ([]Value, error) {
 	var h protectedMsgHandler
 	if msgh != nil {
@@ -3193,6 +3320,29 @@ func (s *State) CallProtected1WithHostHandler[H any](fn Value, msgh func(H, Valu
 	return first, err
 }
 
+// CallProtectedWithOwnerHandler invokes fn(args...) in protected mode with an optional
+// typed message handler whose receiver is obtained from s.Owner() with zero hot-path
+// allocations (used by root wrappers such as *moelua.State independently of SetHost).
+func (s *State) CallProtectedWithOwnerHandler[H any](fn Value, msgh func(H, Value) (Value, error), args ...Value) ([]Value, error) {
+	var h protectedMsgHandler
+	if msgh != nil {
+		h = ownerMsgHandler[H](msgh)
+	}
+	res, _, err := s.callProtected(fn, NilValue(), h, false, args)
+	return res, err
+}
+
+// CallProtected1WithOwnerHandler invokes fn(args...) in protected mode with an optional
+// typed owner message handler and returns its first result with zero hot-path allocations.
+func (s *State) CallProtected1WithOwnerHandler[H any](fn Value, msgh func(H, Value) (Value, error), args ...Value) (Value, error) {
+	var h protectedMsgHandler
+	if msgh != nil {
+		h = ownerMsgHandler[H](msgh)
+	}
+	_, first, err := s.callProtected(fn, NilValue(), h, true, args)
+	return first, err
+}
+
 func (s *State) wrapProtectedErr(err error) error {
 	if err == nil || errors.Is(err, errCoroCloseSelf) {
 		return err
@@ -3202,8 +3352,12 @@ func (s *State) wrapProtectedErr(err error) error {
 		if !le.xpHandled {
 			cause = le.cause
 		}
+		val := s.normalizeErrVal(le.Val)
+		if le.kind == ErrorMemory {
+			val = StringValue(s.intern.fixedErrorString("not enough memory"))
+		}
 		out := &LuaError{
-			Val:         s.normalizeErrVal(le.Val),
+			Val:         val,
 			cause:       cause,
 			kind:        le.Kind(),
 			isCallDepth: le.isCallDepth && !le.xpHandled,

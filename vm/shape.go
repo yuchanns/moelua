@@ -252,11 +252,11 @@ func unpackMetaKey(v Value) (shRef, metaRef arena.ObjRef, metaProxy bool) {
 	return shRef, metaRef, metaProxy
 }
 
-func (sr *shapeRegistry) init(s *State) {
+func (sr *shapeRegistry) init(s *State) error {
 	sr.nextID = 1
 	ref, err := s.collector.Alloc(int(unsafe.Sizeof(Shape{})), gcKindShape)
 	if err != nil {
-		panic(err)
+		return s.memError()
 	}
 	sh := arena.AsSmall[Shape](s.arena, ref)
 	sh.id = sr.nextID
@@ -264,6 +264,7 @@ func (sr *shapeRegistry) init(s *State) {
 	sh.keyVal = NilValue()
 	sh.slot = -1
 	sr.rootRef = ref
+	return nil
 }
 
 func (sr *shapeRegistry) trackTrans(sh *Shape) {

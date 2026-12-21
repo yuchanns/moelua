@@ -54,7 +54,7 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 	}
 
 	t.Run("SetMetatable_roots_value_and_mt", func(t *testing.T) {
-		s := moelua.New(moelua.WithMemoryLimit(limit))
+		s := mustNewState(t, moelua.WithMemoryLimit(limit))
 		defer s.Close()
 		// Create heavy table and fresh metatable held ONLY in Go variables (unpinned).
 		tb := buildHeavyTable(t, s)
@@ -92,7 +92,7 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 	})
 
 	t.Run("Call_and_Resume_root_fn_and_args_across_stack_growth", func(t *testing.T) {
-		s := moelua.New(moelua.WithMemoryLimit(limit))
+		s := mustNewState(t, moelua.WithMemoryLimit(limit))
 		defer s.Close()
 		res, err := s.DoString(`return function(...) return select("#", ...) end`)
 		if err != nil {
@@ -165,7 +165,7 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 
 	t.Run("Preload_NewMetatable_NewUserdataWithMeta_AddSearcher_sweep", func(t *testing.T) {
 		for _, delta := range []int64{0, 64, 128, 256, 512, 1024, 2048, 8192} {
-			s := moelua.New(moelua.WithMemoryLimit(1 << 30))
+			s := mustNewState(t, moelua.WithMemoryLimit(1<<30))
 			if err := s.SetGlobal("_sentinel", moelua.Int(1)); err != nil {
 				s.Close()
 				t.Fatal(err)
@@ -193,7 +193,7 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			_ = s.AddSearcher("srch_sweep", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 				return nil, nil
 			})
-			s.AddFS(fstest.MapFS{"x.lua": {Data: []byte("return 1")}})
+			_ = s.AddFS(fstest.MapFS{"x.lua": {Data: []byte("return 1")}})
 
 			// No-alloc write to existing global must NEVER fail with a leaked mem error.
 			if err := s.SetGlobal("_sentinel", moelua.Int(2)); err != nil {
@@ -207,7 +207,7 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 	t.Run("operand_rooting_and_lookup_preserves_limit", func(t *testing.T) {
 		check := func(t *testing.T, name string, fn func(*testing.T, *moelua.State) (int64, *moelua.Handle)) {
 			t.Run(name, func(t *testing.T) {
-				s := moelua.New()
+				s := mustNewState(t)
 				defer s.Close()
 				lim, pin := fn(t, s)
 				if pin != nil {
@@ -257,7 +257,7 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 		t.Run("GlobalKeyAllocationErrors", func(t *testing.T) {
 			name := strings.Repeat("global-key", 8192)
 			for _, op := range []string{"get", "set", "set_nil"} {
-				s := moelua.New()
+				s := mustNewState(t)
 				s.CollectGarbage()
 				s.SetMemoryLimit(s.MemoryUsage() + 1024)
 				var err error
@@ -420,7 +420,7 @@ func TestRegisterFuncReportsFailures(t *testing.T) {
 	} {
 		t.Run(register.name, func(t *testing.T) {
 			t.Run("closed", func(t *testing.T) {
-				s := moelua.New()
+				s := mustNewState(t)
 				s.Close()
 				if err := register.call(s, "callback"); !errors.Is(err, moelua.ErrStateClosed) {
 					t.Fatalf("registration error = %v, want ErrStateClosed", err)
@@ -428,7 +428,7 @@ func TestRegisterFuncReportsFailures(t *testing.T) {
 			})
 			for _, stage := range []string{"closure", "global_key"} {
 				t.Run(stage, func(t *testing.T) {
-					s := moelua.New()
+					s := mustNewState(t)
 					defer s.Close()
 					s.CollectGarbage()
 					name := "callback"

@@ -563,6 +563,12 @@ func (s *State) convertRuntimeError(th *Thread, err error, normalize bool) runti
 		return runtimeErrVal{val: NilValue(), status: closeOK}
 	}
 	if le, ok := err.(*LuaError); ok {
+		if le.kind == ErrorMemory {
+			return runtimeErrVal{
+				val:    StringValue(s.intern.fixedErrorString("not enough memory")),
+				status: closeErrMem,
+			}
+		}
 		v := le.Val
 		if normalize {
 			v = s.normalizeErrVal(v)

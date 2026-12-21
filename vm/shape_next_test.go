@@ -243,11 +243,19 @@ func TestShapeDeletionDemotionReclaimAndCloneIsolation(t *testing.T) {
 	}
 
 	// 3. Template.Clone isolates metaCacheRef, transHead, and proxyHead across clones.
-	tmpl, err := BuildTemplate(LibBase, seedShapeCloneTemplate)
+	tmpl, err := BuildTemplate(LibBase, 0, seedShapeCloneTemplate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c1, c2 := tmpl.Clone(true), tmpl.Clone(true)
+	c1, err := tmpl.Clone(true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := tmpl.Clone(true, 0)
+	if err != nil {
+		c1.Close()
+		t.Fatal(err)
+	}
 	defer c1.Close()
 	defer c2.Close()
 	runTableTestLua(t, c1, "shape_clone_c1", `MT.__index = { v = 99 }; OBJ.b = 2; assert(OBJ.v == 99 and OBJ.a == 1 and OBJ.b == 2); collectgarbage("collect")`)

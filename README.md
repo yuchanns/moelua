@@ -69,11 +69,14 @@ import (
 var scriptsFS embed.FS
 
 func main() {
-	s := moelua.New(
+	s, err := moelua.New(
 		moelua.WithJIT(), // optional native JIT on arm64/amd64
 		moelua.WithMemoryLimit(32<<20),
 		moelua.WithFS(scriptsFS),
 	)
+	if err != nil {
+		panic(err)
+	}
 	defer s.Close()
 
 	// Zero-allocation single-return Go callback:
