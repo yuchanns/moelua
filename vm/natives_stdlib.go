@@ -224,8 +224,8 @@ var gmatchIterDesc = NativeFunc{
 
 func nativeGMatchIter(s *State, _ []Value) ([]Value, error) {
 	var gs *gmatchState
-	if uv, ok := s.nativeUpvalGet(s.currentNativeVal(), 2); ok && uv.IsUserdata() {
-		gs, _ = s.UserdataData[*gmatchState](s.asUserdata(uv))
+	if uv, ok := s.nativeUpvalGet(s.currentNativeVal(), 2); ok {
+		gs, _ = s.internalUserdataData[*gmatchState](s.AsUserdata(uv))
 	}
 	if gs == nil {
 		return nil, fmt.Errorf("bad gmatch iterator state")
@@ -312,6 +312,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		// without exposing or allowing mutation via debug.getuservalue/setuservalue.
 		stateUD, uerr := s.newUserdataInTx(&tx, &gmatchState{it: it, srcLen: len(str)}, 0)
 		if uerr == nil {
+			s.asUserdata(stateUD).hdr.Flags |= udFlagInternal
 			rollbackGMatchUD := func(subExtra bool) {
 				u := s.asUserdata(stateUD)
 				if !u.dataRef.IsNull() {

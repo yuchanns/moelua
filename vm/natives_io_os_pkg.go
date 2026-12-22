@@ -1644,6 +1644,7 @@ func (s *State) allocFileUDInTx(tx *arena.ReserveTx, lf *luaFile) (Value, error)
 		return NilValue(), s.memError()
 	}
 	u := arena.AsSmall[Userdata](s.arena, ref)
+	u.hdr.Flags |= udFlagInternal
 	u.self = ref
 	u.dataRef = h
 	if !lf.isStd {
@@ -1749,7 +1750,7 @@ func (s *State) flushOpenFiles() {
 			return
 		}
 		u := arena.AsSmall[Userdata](s.arena, ref)
-		if lf, ok := s.UserdataData[*luaFile](u); ok && lf != nil && !lf.closed {
+		if lf, ok := s.internalUserdataData[*luaFile](u); ok && lf != nil && !lf.closed {
 			_ = lf.flushWriter()
 		}
 	}
@@ -1772,10 +1773,7 @@ func (s *State) closeOpenFiles() {
 }
 
 func (s *State) asLuaFile(v Value) (*luaFile, bool) {
-	if !v.IsUserdata() {
-		return nil, false
-	}
-	return s.UserdataData[*luaFile](s.asUserdata(v))
+	return s.internalUserdataData[*luaFile](s.AsUserdata(v))
 }
 
 // pathErrReason extracts the underlying strerror text from Go's *os.PathError.

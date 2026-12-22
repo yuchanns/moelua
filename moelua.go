@@ -845,6 +845,12 @@ func Int(i int64) Value { return vm.IntValue(i) }
 // Float returns a Lua 64-bit floating-point value.
 func Float(f float64) Value { return vm.FloatValue(f) }
 
+// LightUserdata returns a non-owning light userdata Value identified by an opaque uint64
+// token (analogous to PUC-Rio lua_pushlightuserdata). Light userdata values compare equal
+// by token, are never collected by Lua's GC, share the LUA_TLIGHTUSERDATA type metatable,
+// and do not carry Go heap pointers or user values.
+func LightUserdata(token uint64) Value { return vm.LightUD(token) }
+
 // NewString interns or wraps a Go string as a Lua string Value owned by s after checking
 // and accounting for newly allocated string storage against the State's memory limit.
 func (s *State) NewString(str string) (Value, error) {
@@ -897,13 +903,21 @@ func (s *State) NewExternalString(data []byte, release func([]byte)) (Value, err
 	return v, nil
 }
 
-// NewUserdata creates a full Lua userdata carrying arbitrary Go data after checking and
-// accounting for its wrapper storage against the State's memory limit.
+// NewUserdata creates a full Lua userdata carrying arbitrary Go data with zero Lua user
+// values after checking and accounting for its wrapper storage against the State's memory limit.
 func (s *State) NewUserdata(data any) (Value, error) {
+	return s.NewUserdataUV(data, 0)
+}
+
+// NewUserdataUV creates a full Lua userdata carrying arbitrary Go data and nUValues Lua
+// user value slots (initialized to nil), analogous to PUC-Rio lua_newuserdatauv.
+// Returns an error if s is closed, nUValues is outside PUC-Rio's valid range [0, 32766]
+// (0 <= nuvalue < SHRT_MAX), or allocation exceeds the State's memory limit or MemoryResource.
+func (s *State) NewUserdataUV(data any, nUValues int) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	u, err := s.vm.NewUserdata(data, 0)
+	u, err := s.vm.NewUserdata(data, nUValues)
 	if err != nil {
 		return vm.NilValue(), err
 	}
@@ -911,6 +925,56 @@ func (s *State) NewUserdata(data any) (Value, error) {
 		return vm.NilValue(), err
 	}
 	return u, nil
+}
+
+// UserdataData returns the Go host payload stored on full host userdata v if v is a
+// host-created full userdata in s and its payload is assignable to T (analogous to
+// PUC-Rio lua_touserdata without requiring a named metatable). When T is any, a valid
+// host userdata whose Go payload is nil returns (nil, true), distinguishing nil payload
+// from non-userdata values (including light userdata), VM-internal userdata (such as
+// io file handles or string.gmatch state), or a closed State.
+func (s *State) UserdataData[T any](v Value) (T, bool) {
+	var zero T
+	if !s.ready() {
+		return zero, false
+	}
+	return s.vm.UserdataData[T](s.vm.AsUserdata(v))
+}
+
+// SetUserdataData replaces the Go host payload stored on full host userdata v.
+// Passing nil clears the payload and releases its GoRefs slot immediately.
+// Returns ErrStateClosed if s is closed, an error if v is not a full userdata or is a
+// VM-internal userdata, or a memory error if transitioning nil->non-nil exceeds limits.
+func (s *State) SetUserdataData(v Value, data any) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	u := s.vm.AsUserdata(v)
+	if u == nil {
+		return fmt.Errorf("moelua: full userdata expected, got %s", s.vm.ObjTypeName(v))
+	}
+	return s.vm.SetUserdataData(u, data)
+}
+
+// GetUserValue returns the 1-based n-th Lua user value associated with full userdata v
+// and true (analogous to PUC-Rio lua_getiuservalue), or (Nil(), false) if s is closed,
+// v is not a full userdata, or n is outside [1, nUValues]. A valid slot holding nil
+// returns (Nil(), true).
+func (s *State) GetUserValue(v Value, n int) (Value, bool) {
+	if !s.ready() || n < 1 {
+		return vm.NilValue(), false
+	}
+	return s.vm.UserdataUValue(s.vm.AsUserdata(v), n-1)
+}
+
+// SetUserValue stores val in the 1-based n-th Lua user value slot of full userdata v
+// with Lua 5.5.1's backward GC write barrier (analogous to PUC-Rio lua_setiuservalue).
+// Returns false if s is closed, v is not a full userdata, or n is outside [1, nUValues].
+func (s *State) SetUserValue(v Value, n int, val Value) bool {
+	if !s.ready() || n < 1 {
+		return false
+	}
+	return s.vm.SetUserdataUValue(s.vm.AsUserdata(v), n-1, val)
 }
 
 // NewUserdataWithMeta creates a full Lua userdata carrying arbitrary Go data and
@@ -1040,20 +1104,28 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 	return &Table{state: s, raw: mt}, true, nil
 }
 
+func (s *State) rawMetatableByName(name string) *vm.Table {
+	ls, ok := s.vm.LookupString(name)
+	if !ok {
+		return nil
+	}
+	if existing := s.vm.Registry().RawGetStr(s.vm, ls); existing.IsTable() {
+		return s.vm.AsTable(existing)
+	}
+	return nil
+}
+
 // GetMetatableByName retrieves a named metatable previously created with NewMetatable
 // (analogous to luaL_getmetatable), or nil if none exists.
 func (s *State) GetMetatableByName(name string) *Table {
 	if !s.ready() {
 		return nil
 	}
-	ls, ok := s.vm.LookupString(name)
-	if !ok {
+	raw := s.rawMetatableByName(name)
+	if raw == nil {
 		return nil
 	}
-	if existing := s.vm.Registry().RawGetStr(s.vm, ls); existing.IsTable() {
-		return &Table{state: s, raw: s.vm.AsTable(existing)}
-	}
-	return nil
+	return &Table{state: s, raw: raw}
 }
 
 // GetMetafield retrieves the raw field named event from v's metatable, or Nil() if v has
@@ -1132,19 +1204,22 @@ func (s *State) Traceback(th *Thread, msg string, level int) string {
 	return s.vm.Traceback(rawTh, msg, msg != "", level)
 }
 
-// TestUserdata verifies that v is a userdata whose metatable matches the registry
-// metatable named name (analogous to luaL_testudata) and whose Go payload is non-nil
-// and assignable to T.
+// TestUserdata verifies that v is a full host userdata whose metatable matches the
+// registry metatable named name and whose Go payload is assignable to T. When T is any,
+// a matching full host userdata whose Go payload is nil returns (nil, true), distinguishing
+// nil payload from metatable mismatch, non-userdata (including light userdata), or
+// VM-internal userdata.
 func (s *State) TestUserdata[T any](v Value, name string) (T, bool) {
 	var zero T
-	if !s.ready() || !v.IsUserdata() {
+	if !s.ready() {
 		return zero, false
 	}
-	mt := s.GetMetatableByName(name)
-	if mt == nil || s.vm.GetMetatableOf(v) != mt.raw {
+	u := s.vm.AsUserdata(v)
+	uMeta := s.vm.UserdataMeta(u)
+	if uMeta == nil || uMeta != s.rawMetatableByName(name) {
 		return zero, false
 	}
-	return s.vm.UserdataData[T](s.vm.AsUserdata(v))
+	return s.vm.UserdataData[T](u)
 }
 
 // Handle is a GC-anchored host reference to a Lua Value (analogous to luaL_ref).

@@ -1453,31 +1453,56 @@ func (s *State) checkAsyncInterrupt(th *Thread, ev *frameEnv, pc, entryDepth int
 	return false, nil
 }
 
-// UserdataData returns the Go host payload stored on userdata u via State.goRefs
-// if present and assignable to T.
-func (s *State) UserdataData[T any](u *Userdata) (T, bool) {
+func isAnyType[T any]() bool {
+	_, ok := any((*T)(nil)).(*any)
+	return ok
+}
+
+// internalUserdataData returns the VM-owned Go payload of an internal userdata
+// (such as *luaFile or *gmatchState), rejecting host-created userdata.
+func (s *State) internalUserdataData[T any](u *Userdata) (T, bool) {
 	var zero T
-	if s == nil || u == nil || u.dataRef == arena.NullGoHandle || s.goRefs == nil {
+	if s.IsClosed() || u == nil || !u.isInternal() || u.dataRef == arena.NullGoHandle || s.goRefs == nil {
 		return zero, false
 	}
 	return s.goRefs.GetAs[T](u.dataRef)
 }
 
-// SetUserdataData updates the Go host payload stored on userdata u via State.goRefs.
+// UserdataData returns the Go host payload stored on userdata u via State.goRefs
+// if u is a valid host userdata and its payload is assignable to T. When T is any,
+// a valid host userdata whose Go payload is nil returns (nil, true), distinguishing
+// nil payload from a nil userdata, VM-internal userdata, or closed State.
+func (s *State) UserdataData[T any](u *Userdata) (T, bool) {
+	var zero T
+	if s.IsClosed() || u == nil || u.isInternal() || s.goRefs == nil {
+		return zero, false
+	}
+	if u.dataRef == arena.NullGoHandle {
+		return zero, isAnyType[T]()
+	}
+	return s.goRefs.GetAs[T](u.dataRef)
+}
+
+// SetUserdataData updates the Go host payload stored on host userdata u via State.goRefs.
+// Returns an error if s is closed, u is a VM-internal userdata, or growing GoRefs exceeds limits.
 func (s *State) SetUserdataData(u *Userdata, data any) error {
-	if u == nil || s.goRefs == nil {
+	if s.IsClosed() || s.goRefs == nil {
+		return ErrStateClosed
+	}
+	if u == nil {
 		return nil
+	}
+	if u.isInternal() {
+		return fmt.Errorf("moelua: cannot modify internal userdata payload")
 	}
 	if data == nil {
 		if u.dataRef != arena.NullGoHandle {
-			s.releaseInternalUserdataData(u.dataRef)
 			s.goRefs.Free(u.dataRef)
 			u.dataRef = arena.NullGoHandle
 		}
 		return nil
 	}
 	if u.dataRef != arena.NullGoHandle {
-		s.releaseInternalUserdataData(u.dataRef)
 		if s.goRefs.Set(u.dataRef, data) {
 			return nil
 		}
@@ -1498,23 +1523,27 @@ func (s *State) UserdataMeta(u *Userdata) *Table {
 	return arena.AsSmall[Table](s.arena, u.metaRef)
 }
 
-// UserdataUValues returns the Lua user-value slice of userdata u.
-func (s *State) UserdataUValues(u *Userdata) []Value {
-	if u == nil {
-		return nil
+// UserdataUValue returns the 0-based user value at idx on userdata u and true,
+// or (NilValue(), false) if s is closed, u is nil, or idx is out of range.
+func (s *State) UserdataUValue(u *Userdata, idx int) (Value, bool) {
+	if s.IsClosed() || u == nil || idx < 0 || idx >= int(u.nUValues) {
+		return NilValue(), false
 	}
-	return u.uvalsSlice(s.arena)
+	return u.uvalsSlice(s.arena)[idx], true
 }
 
-// SetUserdataUValue sets user value idx on userdata u with a GC write barrier.
-func (s *State) SetUserdataUValue(u *Userdata, idx int, v Value) {
-	if u == nil || idx < 0 || idx >= int(u.nUValues) {
-		return
+// SetUserdataUValue sets 0-based user value idx on userdata u with Lua 5.5.1's
+// backward GC write barrier (lapi.c:1014-1015 luaC_barrierback), returning false
+// if s is closed, u is nil, or idx is out of range.
+func (s *State) SetUserdataUValue(u *Userdata, idx int, v Value) bool {
+	if s.IsClosed() || u == nil || idx < 0 || idx >= int(u.nUValues) {
+		return false
 	}
 	u.uvalsSlice(s.arena)[idx] = v
-	if v.IsGCObject() && u.hdr.IsBlack() {
-		s.collector.Barrier(&u.hdr.GCHeader, v.Ref())
+	if v.IsGCObject() && u.hdr.IsBlack() && s.collector.IsWhite(v.Ref()) {
+		s.collector.BarrierBack(u.self)
 	}
+	return true
 }
 
 // SetUserdataGCRefs stores internal GC-traced Lua values on userdata u (e.g. io.lines file ref).
@@ -4235,10 +4264,10 @@ func (s *State) setMetatableOf(v Value, mt *Table) {
 		u.metaRef = mtRef
 		if mt != nil {
 			mt.markProto(s)
-			s.registerFinalizable(u.self, mt)
 			if u.hdr.IsBlack() {
 				s.collector.Barrier(&u.hdr.GCHeader, mtRef)
 			}
+			s.registerFinalizable(u.self, mt)
 		}
 		s.protoEpoch++
 	case v.IsString():
@@ -4331,14 +4360,26 @@ func (s *State) NewNative(nf *NativeFunc) (Value, error) {
 	return s.allocArenaNative(nf)
 }
 
+// ObjTypeName returns Lua 5.5's human-readable type name for v, honoring mt.__name
+// and reporting "light userdata" for light userdata values (matching lauxlib.c:199-205).
+func (s *State) ObjTypeName(v Value) string {
+	if s.IsClosed() {
+		return ""
+	}
+	return s.objTypeName(v)
+}
+
+// maxUserdataUValues matches PUC-Rio lapi.c:1362 (0 <= nuvalue && nuvalue < SHRT_MAX).
+const maxUserdataUValues = math.MaxInt16 - 1
+
 // NewUserdata allocates a full noscan Lua userdata in State.arena carrying data via
 // State.goRefs with nUValues Lua user values after checking State memory limits.
 func (s *State) NewUserdata(data any, nUValues int) (Value, error) {
-	if nUValues < 0 {
-		nUValues = 0
+	if s.IsClosed() {
+		return NilValue(), ErrStateClosed
 	}
-	if uint64(nUValues) > math.MaxUint32 || nUValues > arena.MaxAllocSize/int(unsafe.Sizeof(Value{})) {
-		return NilValue(), s.memError()
+	if nUValues < 0 || nUValues > maxUserdataUValues {
+		return NilValue(), fmt.Errorf("invalid user value count: %d (must be in [0, %d])", nUValues, maxUserdataUValues)
 	}
 	if s.allocCanFail() && (nUValues > 0 || (data != nil && !s.goRefs.CanAllocFast())) {
 		return s.newUserdataLimited(data, nUValues)
@@ -4376,52 +4417,57 @@ func (s *State) newUserdataLimited(data any, nUValues int) (Value, error) {
 }
 
 func (s *State) newUserdataInTx(tx *arena.ReserveTx, data any, nUValues int) (Value, error) {
+	// Allocate auxiliary buffers (user values and GoRefs slot) BEFORE publishing the
+	// Userdata GC object onto allgc so any mid-allocation failure rolls back cleanly
+	// with zero leaked arena bytes or GC debt.
 	var (
-		ref arena.ObjRef
-		err error
+		uref arena.ObjRef
+		h    arena.GoHandle
+		err  error
 	)
+	if nUValues > 0 {
+		uvalBytes := nUValues * int(unsafe.Sizeof(Value{}))
+		if tx != nil {
+			uref, err = s.arena.AllocInTx(tx, uvalBytes, false)
+		} else {
+			uref, err = s.arena.Alloc(uvalBytes)
+		}
+		if err != nil {
+			return NilValue(), s.memError()
+		}
+	}
+	if data != nil {
+		if tx != nil {
+			h, err = s.goRefs.AllocInTx(tx, data)
+		} else {
+			h, err = s.goRefs.Alloc(data)
+		}
+		if err != nil {
+			if uref != arena.NullRef {
+				s.arena.Free(uref)
+			}
+			return NilValue(), s.memError()
+		}
+	}
+	var ref arena.ObjRef
 	if tx != nil {
 		ref, err = s.collector.AllocInTx(tx, int(unsafe.Sizeof(Userdata{})), gcKindUserdata)
 	} else {
 		ref, err = s.collector.Alloc(int(unsafe.Sizeof(Userdata{})), gcKindUserdata)
 	}
 	if err != nil {
+		if !h.IsNull() {
+			s.goRefs.Free(h)
+		}
+		if uref != arena.NullRef {
+			s.arena.Free(uref)
+		}
 		return NilValue(), s.memError()
 	}
 	u := arena.AsSmall[Userdata](s.arena, ref)
 	u.self = ref
-	if data != nil {
-		var (
-			h    arena.GoHandle
-			herr error
-		)
-		if tx != nil {
-			h, herr = s.goRefs.AllocInTx(tx, data)
-		} else {
-			h, herr = s.allocGoRefWithRoot(data, UserdataValue(u))
-		}
-		if herr != nil {
-			return NilValue(), s.memError()
-		}
-		u.dataRef = h
-	}
+	u.dataRef = h
 	if nUValues > 0 {
-		var (
-			uref arena.ObjRef
-			uerr error
-		)
-		if tx != nil {
-			uref, uerr = s.arena.AllocInTx(tx, nUValues*int(unsafe.Sizeof(Value{})), false)
-		} else {
-			uref, uerr = s.arena.Alloc(nUValues * int(unsafe.Sizeof(Value{})))
-		}
-		if uerr != nil {
-			if !u.dataRef.IsNull() {
-				s.goRefs.Free(u.dataRef)
-				u.dataRef = arena.NullGoHandle
-			}
-			return NilValue(), s.memError()
-		}
 		fillNil(arena.SliceFast[Value](s.arena, uref, 0, nUValues))
 		u.uvalsRef = uref
 		u.nUValues = uint32(nUValues)
