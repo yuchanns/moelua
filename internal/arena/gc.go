@@ -337,6 +337,29 @@ func (c *Collector) Snapshot() CollectorSnapshot {
 	}
 }
 
+// UnlinkAllGC removes every object matching pred from c.allgc.
+// Callers must invoke this only while c is quiescent in GCSPause/ModeIncremental
+// (e.g. during Template finalization).
+func (c *Collector) UnlinkAllGC(pred func(ObjRef) bool) {
+	var prev ObjRef
+	a := c.arena
+	for cur := c.allgc; cur != NullRef; {
+		hdr := a.Header(cur)
+		next := hdr.Next
+		if pred(cur) {
+			if prev == NullRef {
+				c.allgc = next
+			} else {
+				a.Header(prev).Next = next
+			}
+			hdr.Next = NullRef
+		} else {
+			prev = cur
+		}
+		cur = next
+	}
+}
+
 // RestoreSnapshot initializes a fresh Collector from a cloned Arena's template snapshot.
 func (c *Collector) RestoreSnapshot(snap CollectorSnapshot) {
 	c.allgc = snap.AllGC

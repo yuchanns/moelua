@@ -218,13 +218,42 @@ func (lf *luaFile) closeFile() error {
 	return err
 }
 
+// writeLuaOutput writes str to w without exposing borrowed Arena or external string
+// backing memory to custom Go io.Writer / io.StringWriter implementations that may retain
+// strings across Lua GC, external release, or State.Close. Standard library terminal sinks
+// that copy synchronously or discard (*os.File, *bytes.Buffer, *strings.Builder, io.Discard)
+// avoid extra copies.
+func writeLuaOutput(w io.Writer, str string) {
+	if w == io.Discard {
+		return
+	}
+	if len(str) == 0 {
+		_, _ = io.WriteString(w, "")
+		return
+	}
+	switch dst := w.(type) {
+	case *os.File:
+		_, _ = dst.WriteString(str)
+	case *bytes.Buffer:
+		_, _ = dst.WriteString(str)
+	case *strings.Builder:
+		_, _ = dst.WriteString(str)
+	default:
+		if sw, ok := w.(io.StringWriter); ok {
+			_, _ = sw.WriteString(strings.Clone(str))
+		} else {
+			_, _ = w.Write([]byte(str))
+		}
+	}
+}
+
 func (s *State) emitWarning(parts ...string) {
 	if !s.warnOn || s.errOut == nil {
 		return
 	}
 	_, _ = io.WriteString(s.errOut, "Lua warning: ")
 	for _, p := range parts {
-		_, _ = io.WriteString(s.errOut, p)
+		writeLuaOutput(s.errOut, p)
 	}
 	_, _ = io.WriteString(s.errOut, "\n")
 }
@@ -243,7 +272,7 @@ func nativeWarn(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	if len(args) == 1 && args[0].IsString() {
-		first := s.asString(args[0]).Str()
+		first := s.strVal(args[0])
 		if strings.HasPrefix(first, "@") {
 			switch first {
 			case "@on":
@@ -261,13 +290,11 @@ func nativeWarn(s *State, args []Value) ([]Value, error) {
 	// (matches Lua 5.5 lbaselib.c:luaB_warn).
 	_, _ = io.WriteString(s.errOut, "Lua warning: ")
 	for _, a := range args {
-		var str string
 		if a.IsString() {
-			str = s.asString(a).Str()
+			writeLuaOutput(s.errOut, s.strVal(a))
 		} else {
-			str = s.FormatValue(a)
+			_, _ = io.WriteString(s.errOut, s.FormatValue(a))
 		}
-		_, _ = io.WriteString(s.errOut, str)
 	}
 	_, _ = io.WriteString(s.errOut, "\n")
 	return nil, nil
@@ -332,7 +359,7 @@ func bufferedReader(r io.Reader) *bufio.Reader {
 
 func (s *State) stringArgView(v Value) (string, bool) {
 	if v.IsString() {
-		return s.asString(v).Str(), true
+		return s.strVal(v), true
 	}
 	if v.IsNumber() {
 		return s.FormatValue(v), true
@@ -468,7 +495,7 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 	// override occur before the next read.
 	var piece string
 	if res[0].IsString() {
-		piece = r.s.asString(res[0]).Str()
+		piece = r.s.strVal(res[0])
 	} else {
 		var (
 			pieceVal Value
@@ -495,7 +522,7 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 			}
 			// Re-fetch zero-copy view in case emergency GC ran while res[0] was rooted.
 			if res[0].IsString() {
-				piece = r.s.asString(res[0]).Str()
+				piece = r.s.strVal(res[0])
 			}
 		}
 		// Clone only the uncopied remainder so Arena GC cannot invalidate r.cur across Read calls.
@@ -1058,7 +1085,7 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 	if len(args) > 0 {
 		if args[0].IsString() {
 			srcVal = args[0]
-			strSrc = s.asString(srcVal).Str()
+			strSrc = s.strVal(srcVal)
 			isStr = true
 		} else if args[0].IsNumber() {
 			srcArg, cerr := s.coerceArgString(0, args[0], NilValue(), NilValue())
@@ -1254,7 +1281,7 @@ func (s *State) prepareFileLoad(fname string, hasFname bool) (openPath, chunkNam
 		}
 		if nv := th.stackSlice(s.arena)[fnameSlot]; nv != cnVal {
 			if nv.IsString() {
-				chunkName = cStringPrefix(s.asString(nv).Str())
+				chunkName = cStringPrefix(s.strVal(nv))
 			} else {
 				chunkName = cStringPrefix(s.FormatValue(nv))
 			}
@@ -2697,7 +2724,7 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value) (Value, bool, error) {
 	if !fmtArg.IsString() {
 		return NilValue(), false, fmt.Errorf("string expected, got %s", s.objTypeName(fmtArg))
 	}
-	spec := strings.TrimPrefix(s.asString(fmtArg).Str(), "*")
+	spec := strings.TrimPrefix(s.strVal(fmtArg), "*")
 	if len(spec) == 0 {
 		return NilValue(), false, fmt.Errorf("invalid format")
 	}
@@ -3020,7 +3047,7 @@ func nativeLinesIter(s *State, _ []Value) ([]Value, error) {
 	}
 	if len(res) >= 2 && res[0].IsNil() && res[1].IsString() {
 		// Propagate I/O error from f:lines() iterator (files.lua:386)!
-		return nil, fmt.Errorf("%s", s.asString(res[1]).Str())
+		return nil, fmt.Errorf("%s", s.strVal(res[1]))
 	}
 	if len(res) == 0 || res[0].IsNil() {
 		if curAutoClose && !lf.closed && !lf.isStd {
@@ -3802,7 +3829,7 @@ func nativeSearcherPreload(s *State, args []Value) ([]Value, error) {
 	)
 	if args[0].IsString() {
 		key = s.asString(args[0])
-		name = key.Str()
+		name = s.strOf(key)
 	} else {
 		name = s.FormatValue(args[0])
 		key, err = s.Intern(name)
@@ -3966,7 +3993,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 	)
 	if args[0].IsString() {
 		key = s.asString(args[0])
-		name = key.Str()
+		name = s.strOf(key)
 	} else {
 		name = s.FormatValue(args[0])
 		key, err = s.Intern(name)
@@ -4456,7 +4483,7 @@ func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
 			return nil, err
 		}
 		if pv := pkg.RawGetStr(s, str31); pv.IsString() {
-			pathStr = s.asString(pv).Str()
+			pathStr = s.strVal(pv)
 		}
 	}
 	if _, err := s.checkedReplaceSize(name, ".", "/"); err != nil {

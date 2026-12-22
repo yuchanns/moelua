@@ -17,6 +17,7 @@ const maxShortStringLen = 40
 
 const (
 	strFlagFixed    uint8 = 1 << 0 // frozen template string or stack-allocated transient string
+	strFlagExternal uint8 = 1 << 1 // external string: 8B arena.GoHandle follows the 40B header
 	strFlagUnhashed uint8 = 1 << 7 // Hash field not yet computed (0 on short & hashed long strings)
 )
 
@@ -42,22 +43,105 @@ type LuaString struct {
 
 const (
 	luaStringHeaderSize = int(unsafe.Sizeof(LuaString{}))
+	luaStringExtSize    = luaStringHeaderSize + int(unsafe.Sizeof(arena.GoHandle(0)))
 	maxLuaStringLen     = arena.MaxAllocSize - luaStringHeaderSize
 )
 
 const (
 	_ = uint(40 - unsafe.Sizeof(LuaString{}))
 	_ = uint(unsafe.Sizeof(LuaString{}) - 40)
+	_ = uint(48 - luaStringExtSize)
+	_ = uint(luaStringExtSize - 48)
 )
+
+// externalString is the per-external-string GoRefs entry keeping Go-heap external
+// byte slices reachable for Go's GC and holding the optional one-shot release callback.
+type externalString struct {
+	data    []byte
+	release func([]byte)
+}
+
+const externalStringGoBytes = int64(unsafe.Sizeof(externalString{}))
 
 // Str returns a zero-copy string view of ls's inline Arena payload bytes.
 // Valid while ls remains live in its owning State's Arena; host callers retaining
 // a Go string beyond Lua GC or State.Close must copy via strings.Clone.
+// For external strings (ls.IsExternal() == true), use (*State).StringData(ls) instead.
 func (ls *LuaString) Str() string {
-	if ls == nil || ls.Len == 0 {
+	if ls == nil || ls.Len == 0 || ls.hdr.Flags&strFlagExternal != 0 {
 		return ""
 	}
 	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(ls), luaStringHeaderSize)), ls.Len)
+}
+
+// IsExternal reports whether ls is a Lua 5.5 external string backed by caller-supplied memory.
+func (ls *LuaString) IsExternal() bool {
+	return ls != nil && ls.hdr.Flags&strFlagExternal != 0
+}
+
+func (ls *LuaString) extHandlePtr() *arena.GoHandle {
+	return (*arena.GoHandle)(unsafe.Add(unsafe.Pointer(ls), luaStringHeaderSize))
+}
+
+func (ls *LuaString) extHandle() arena.GoHandle {
+	return *ls.extHandlePtr()
+}
+
+func (ls *LuaString) setExtHandle(h arena.GoHandle) {
+	*ls.extHandlePtr() = h
+}
+
+// strOf returns a zero-copy Go string view of ls's bytes (inline or external).
+// Valid while ls remains live in s; callers retaining the string beyond Lua GC or
+// State.Close must copy via strings.Clone.
+func (s *State) strOf(ls *LuaString) string {
+	if ls == nil || ls.Len == 0 {
+		return ""
+	}
+	if ls.hdr.Flags&strFlagExternal != 0 {
+		return s.extStrOf(ls)
+	}
+	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(ls), luaStringHeaderSize)), ls.Len)
+}
+
+//go:noinline
+func (s *State) extStrOf(ls *LuaString) string {
+	if s == nil || s.goRefs == nil {
+		return ""
+	}
+	ext, ok := s.goRefs.GetAs[*externalString](ls.extHandle())
+	if !ok || ext == nil || len(ext.data) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(ext.data), len(ext.data))
+}
+
+func (s *State) strVal(v Value) string {
+	return s.strOf(s.asString(v))
+}
+
+// strEq compares the contents of two non-nil LuaStrings with a single combined external-flag
+// test on the regular inline fast path.
+func (s *State) strEq(sa, sb *LuaString) bool {
+	if sa.Len != sb.Len {
+		return false
+	}
+	n := sa.Len
+	if n == 0 {
+		return true
+	}
+	if (sa.hdr.Flags|sb.hdr.Flags)&strFlagExternal == 0 {
+		return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(sa), luaStringHeaderSize)), n) ==
+			unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(sb), luaStringHeaderSize)), n)
+	}
+	return s.strOf(sa) == s.strOf(sb)
+}
+
+// StringData returns a zero-copy Go string view of ls's bytes (inline or external).
+// Valid while ls remains live in s; callers retaining the string beyond Lua GC or
+// State.Close must copy via strings.Clone.
+func (s *State) StringData(ls *LuaString) string {
+	return s.strOf(ls)
 }
 
 // IsShort reports whether ls is an interned short string (Len <= 40).
@@ -477,7 +561,10 @@ func (si *stringInterner) FreezeBootstrap(liveLongs []arena.ObjRef) (*arena.Aren
 			idx := fh & shortMask
 			ls.HNext = si.buckets[idx]
 			si.buckets[idx] = ref
-		} else if ls.hdr.Flags&strFlagUnhashed != 0 {
+		} else if ls.Len > maxShortStringLen && ls.hdr.Flags&strFlagUnhashed != 0 {
+			// Only >40 B frozen long strings are pre-hashed with the template seed and
+			// indexed in longBuckets; detached <=40 B external strings remain unhashed
+			// so clones resolve them against each clone's short-string table / seed.
 			ls.Hash = luaSHash(ls.Str(), si.seed)
 			ls.hdr.Flags &^= strFlagUnhashed
 		}
@@ -657,24 +744,170 @@ func (ft *frozenStringTable) findLong(a *arena.Arena, s string) *LuaString {
 
 //go:noinline
 func (s *State) hashLongStr(ls *LuaString) uint32 {
-	str := ls.Str()
-	if ft := s.intern.frozen; ft != nil && len(ft.longBuckets) > 0 && ft.mayContainLong(str) {
+	str := s.strOf(ls)
+	if len(str) <= maxShortStringLen {
+		if fls, _ := s.intern.findShort(str, false); fls != nil {
+			fh := fls.Hash
+			if ls.self != arena.NullRef && !ls.IsFixed() {
+				ls.Hash = fh
+				ls.hdr.Flags &^= strFlagUnhashed
+			}
+			return fh
+		}
+	} else if ft := s.intern.frozen; ft != nil && len(ft.longBuckets) > 0 && ft.mayContainLong(str) {
 		if fls := ft.findLong(s.intern.frozenArena, str); fls != nil {
 			fh := fls.Hash
-			if ls.self != arena.NullRef {
+			if ls.self != arena.NullRef && !ls.IsFixed() {
 				ls.Hash = fh
 				ls.hdr.Flags &^= strFlagUnhashed
 			}
 			return fh
 		}
 	}
-	if ls.self == arena.NullRef {
+	if ls.self == arena.NullRef || ls.IsFixed() {
 		return luaSHash(str, s.intern.seed)
 	}
 	h := luaSHash(str, ls.Hash)
 	ls.Hash = h
 	ls.hdr.Flags &^= strFlagUnhashed
 	return h
+}
+
+func invokeExtRelease(s *State, data []byte, release func([]byte)) {
+	if release == nil {
+		return
+	}
+	if s != nil {
+		s.mem.EnterStopEmergency()
+		defer s.mem.LeaveStopEmergency()
+	}
+	release(data)
+}
+
+func (s *State) detachExternalString(ls *LuaString) ([]byte, func([]byte)) {
+	h := ls.extHandle()
+	if h == arena.NullGoHandle || s.goRefs == nil {
+		return nil, nil
+	}
+	ls.setExtHandle(arena.NullGoHandle)
+	ext, ok := s.goRefs.GetAs[*externalString](h)
+	s.goRefs.Free(h)
+	s.subExtraMem(externalStringGoBytes)
+	if ok && ext != nil && ext.release != nil {
+		rel := ext.release
+		data := ext.data
+		ext.release = nil
+		ext.data = nil
+		return data, rel
+	}
+	return nil, nil
+}
+
+// NewExternalString creates a zero-copy Lua 5.5 external string backed directly by data
+// (matching PUC-Rio lua_pushexternalstring). All external strings use gcKindLongStr regardless
+// of length and bill only the 48-byte LuaString header plus GoRefs handle/wrapper metadata
+// (never len(data)).
+//
+// If release is non-nil, MoeLua takes ownership of data and guarantees release(data) is
+// invoked exactly once: immediately before returning on creation failure (ErrStateClosed,
+// oversized data, or out-of-memory), or later on GC sweep, State.Close, or Template
+// finalization once creation succeeds.
+func (s *State) NewExternalString(data []byte, release func([]byte)) (*LuaString, error) {
+	if s.IsClosed() {
+		invokeExtRelease(nil, data, release)
+		return nil, ErrStateClosed
+	}
+	if len(data) > maxLuaStringLen {
+		invokeExtRelease(s, data, release)
+		return nil, s.memError()
+	}
+	var (
+		ls  *LuaString
+		err error
+	)
+	if s.allocCanFail() {
+		ls, err = s.newExternalStringLimited(data, release)
+	} else {
+		ls, err = s.newExternalStringInTx(nil, data, release)
+	}
+	if err != nil {
+		invokeExtRelease(s, data, release)
+		return nil, err
+	}
+	s.armGCCheck()
+	return ls, nil
+}
+
+//go:noinline
+func (s *State) newExternalStringLimited(data []byte, release func([]byte)) (*LuaString, error) {
+	sizes := [1]int{luaStringExtSize}
+	var extraBytes int64
+	goRefsCount := 0
+	if len(data) > 0 || release != nil {
+		extraBytes = externalStringGoBytes
+		goRefsCount = 1
+	}
+	for attempt := 0; ; attempt++ {
+		tx, err := s.beginReplaceTx(sizes[:], nil, extraBytes, 0, goRefsCount, NilValue(), NilValue(), NilValue(), nil)
+		if err != nil {
+			return nil, err
+		}
+		ls, err := s.newExternalStringInTx(&tx, data, release)
+		if err == nil {
+			tx.Release(&s.mem)
+			return ls, nil
+		}
+		if s.retryMemResourceTx(attempt, &tx, NilValue(), NilValue(), NilValue(), nil) {
+			continue
+		}
+		return nil, err
+	}
+}
+
+func (s *State) newExternalStringInTx(tx *arena.ReserveTx, data []byte, release func([]byte)) (*LuaString, error) {
+	var (
+		ref arena.ObjRef
+		err error
+	)
+	if tx != nil {
+		ref, err = s.collector.AllocInTx(tx, luaStringExtSize, gcKindLongStr)
+	} else {
+		ref, err = s.collector.Alloc(luaStringExtSize, gcKindLongStr)
+	}
+	if err != nil {
+		return nil, s.memError()
+	}
+	ls := arena.AsSmall[LuaString](s.arena, ref)
+	ls.Hash = s.intern.seed
+	ls.Len = uint64(len(data))
+	ls.self = ref
+	ls.setExtHandle(arena.NullGoHandle)
+	// Leave strFlagExternal unset until GoRef and extraMem accounting both succeed so an
+	// aborted allocation cannot trigger release or subExtraMem when GC later sweeps ref.
+	if len(data) > 0 || release != nil {
+		ext := &externalString{data: data, release: release}
+		var (
+			h    arena.GoHandle
+			herr error
+		)
+		if tx != nil {
+			h, herr = s.goRefs.AllocInTx(tx, ext)
+		} else {
+			h, herr = s.allocGoRefWithRoot(ext, StringValue(ls))
+		}
+		if herr != nil {
+			ls.Len = 0
+			return nil, s.memError()
+		}
+		if err := s.addExtraMemInTx(tx, externalStringGoBytes, true); err != nil {
+			s.goRefs.Free(h)
+			ls.Len = 0
+			return nil, err
+		}
+		ls.setExtHandle(h)
+	}
+	ls.hdr.Flags |= strFlagExternal | strFlagUnhashed
+	return ls, nil
 }
 
 //go:noinline
@@ -985,19 +1218,16 @@ func (si *stringInterner) internShortMiss(tx *arena.ReserveTx, s string, h uint3
 	return ls, nil
 }
 
+// allocLongHeader allocates and initializes a gcKindLongStr Arena slot of length n
+// (matching lstring.c:luaS_createlngstrobj) and returns its header and payload bytes.
+//
 //go:noinline
-func (si *stringInterner) internLong(tx *arena.ReserveTx, s string) (*LuaString, error) {
-	if len(s) > maxLuaStringLen {
-		return nil, arena.ErrOutOfMemory
+func (si *stringInterner) allocLongHeader(tx *arena.ReserveTx, n int) (*LuaString, []byte, error) {
+	if n > maxLuaStringLen {
+		return nil, nil, arena.ErrOutOfMemory
 	}
-	total := luaStringHeaderSize + len(s)
+	total := luaStringHeaderSize + n
 	a := si.arena
-	if tx == nil && si.ledger != nil && (si.ledger.Limit() > 0 || a.HasResource()) {
-		var err error
-		if s, err = si.maybeCloneOnPressure(a, total, s); err != nil {
-			return nil, err
-		}
-	}
 	var (
 		ref arena.ObjRef
 		err error
@@ -1010,21 +1240,40 @@ func (si *stringInterner) internLong(tx *arena.ReserveTx, s string) (*LuaString,
 		ref, err = si.collector.Alloc(total, gcKindLongStr)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ls := arena.AsFast[LuaString](a, ref)
 	ls.Hash = si.seed
 	ls.hdr.Flags |= strFlagUnhashed
-	ls.Len = uint64(len(s))
+	ls.Len = uint64(n)
 	ls.self = ref
 	if si.isBootstrapping() {
 		ls.hdr.Flags |= strFlagFixed
 		ls.hdr.Next = si.bootAll
 		si.bootAll = ref
 	}
-	if len(s) > 0 {
-		copy(a.Bytes(ref, total)[luaStringHeaderSize:], s)
+	if n == 0 {
+		return ls, nil, nil
 	}
+	return ls, a.Bytes(ref, total)[luaStringHeaderSize:], nil
+}
+
+//go:noinline
+func (si *stringInterner) internLong(tx *arena.ReserveTx, s string) (*LuaString, error) {
+	if len(s) > maxLuaStringLen {
+		return nil, arena.ErrOutOfMemory
+	}
+	if tx == nil && si.ledger != nil && (si.ledger.Limit() > 0 || si.arena.HasResource()) {
+		var err error
+		if s, err = si.maybeCloneOnPressure(si.arena, luaStringHeaderSize+len(s), s); err != nil {
+			return nil, err
+		}
+	}
+	ls, dst, err := si.allocLongHeader(tx, len(s))
+	if err != nil {
+		return nil, err
+	}
+	copy(dst, s)
 	return ls, nil
 }
 

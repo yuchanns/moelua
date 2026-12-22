@@ -853,7 +853,7 @@ func nativeCoroWrapIter(s *State, callArgs []Value) ([]Value, error) {
 		}
 		if errVal.IsString() {
 			if where := s.errorWhere(1); where != "" {
-				if ls, ierr := s.InternKey(where + s.asString(errVal).Str()); ierr == nil {
+				if ls, ierr := s.InternKey(where + s.strVal(errVal)); ierr == nil {
 					errVal = StringValue(ls)
 					if hasWrapFrame && caller.top > wrapTop {
 						caller.stackSlice(s.arena)[caller.top-1] = errVal

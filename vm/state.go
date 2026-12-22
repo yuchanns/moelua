@@ -941,13 +941,18 @@ func nativeHostMsgHandler(s *State, args []Value) (Value, error) {
 }
 
 func (s *State) isMemErrString(v Value) bool {
-	return v.IsString() && s.asString(v).Str() == "not enough memory"
+	if !v.IsString() {
+		return false
+	}
+	memErr := s.intern.fixedErrorString("not enough memory")
+	return memErr != nil && s.asString(v) == memErr
 }
 
 // Error wraps an arbitrary Lua Value v as a *LuaError to return from Go callbacks
-// (matching PUC-Rio lapi.c:lua_error). If v equals the State's memory error string
-// ("not enough memory"), it is classified as ErrorMemory (LUA_ERRMEM) and bypasses
-// enclosing message handlers per lapi.c:1264-1265.
+// (matching PUC-Rio lapi.c:lua_error). Only the State's canonical interned short
+// "not enough memory" string object (not an external string with the same bytes) is
+// classified as ErrorMemory (LUA_ERRMEM) and bypasses enclosing message handlers per
+// lapi.c:1264-1265.
 func (s *State) Error(v Value) error {
 	if s.isMemErrString(v) {
 		return s.memError()
@@ -1395,8 +1400,9 @@ func (s *State) SetWarnings(on bool) { s.warnOn = on }
 // EmitWarning emits a Lua warning if warnings are currently enabled (matching lua_warning).
 func (s *State) EmitWarning(msg string) { s.emitWarning(msg) }
 
-// ToStringValue converts v to a Go string honoring __tostring / __name metamethods
-// (matching PUC-Rio luaL_tolstring without consulting global _G.tostring).
+// ToStringValue converts v to an owned Go string honoring __tostring / __name metamethods
+// (matching PUC-Rio luaL_tolstring without consulting global _G.tostring). Returned strings
+// are cloned copies independent of Lua GC, external string release, or State.Close.
 func (s *State) ToStringValue(v Value) (string, error) {
 	b := s.enterHostBoundary()
 	str, err := s.toStringValue(v)
@@ -1710,7 +1716,7 @@ func (s *State) FormatError(err error) string {
 			if le.hasMsg {
 				return le.msg
 			}
-			return strings.Clone(s.asString(v).Str())
+			return strings.Clone(s.strVal(v))
 		}
 		if v.IsNumber() {
 			return s.FormatValue(v)
@@ -1719,7 +1725,7 @@ func (s *State) FormatError(err error) string {
 			th := s.cur()
 			res, terr := s.callOnThreadMode(th, tm, []Value{v}, true)
 			if terr == nil && len(res) > 0 && res[0].IsString() {
-				return strings.Clone(s.asString(res[0]).Str())
+				return strings.Clone(s.strVal(res[0]))
 			}
 		}
 		return fmt.Sprintf("error object is a %s value", v.TypeName())
@@ -3211,7 +3217,7 @@ func (u Unprotected) SetGlobalMM(name string, val Value) error { return u.s.setG
 // TableLen evaluates `#v` honoring `__len` without closing pending `<close>` on error.
 func (u Unprotected) TableLen(v Value) (int64, error) { return u.s.tableLen(v) }
 
-// ToStringValue formats v honoring `__tostring`/`__name` without closing pending `<close>` on error.
+// ToStringValue formats v into an owned Go string honoring __tostring/__name without closing pending `<close>` on error.
 func (u Unprotected) ToStringValue(v Value) (string, error) { return u.s.toStringValue(v) }
 
 // CallToStringMeta invokes v's `__tostring` metamethod via a single-result unprotected call

@@ -862,6 +862,41 @@ func (s *State) NewString(str string) (Value, error) {
 	return v, nil
 }
 
+// NewExternalString creates a zero-copy Lua 5.5 external string backed directly by data
+// (analogous to PUC-Rio lua_pushexternalstring). The caller must keep data immutable while
+// the Lua string remains live.
+//
+// If release is non-nil, MoeLua takes ownership of data and guarantees release(data) is
+// invoked exactly once:
+//   - immediately before returning on creation failure (ErrStateClosed, oversized data,
+//     or out-of-memory);
+//   - once creation succeeds (including if the subsequent luaC_checkGC step unwinds because
+//     a finalizer closes the running coroutine), ownership has transferred to s and
+//     release(data) runs on GC sweep, State.Close, or NewTemplate finalization.
+//
+// If release is nil, data is treated as an unowned fixed external buffer that must outlive
+// the Lua string (analogous to lua_pushexternalstring with falloc == NULL).
+//
+// Memory accounting bills only the Lua string header and Go handle metadata (not len(data)),
+// matching PUC-Rio Lua 5.5.1.
+func (s *State) NewExternalString(data []byte, release func([]byte)) (Value, error) {
+	if !s.ready() {
+		if release != nil {
+			release(data)
+		}
+		return vm.NilValue(), ErrStateClosed
+	}
+	ls, err := s.vm.NewExternalString(data, release)
+	if err != nil {
+		return vm.NilValue(), err
+	}
+	v := vm.StringValue(ls)
+	if err := s.vm.GCCheckHostVal(v); err != nil {
+		return vm.NilValue(), err
+	}
+	return v, nil
+}
+
 // NewUserdata creates a full Lua userdata carrying arbitrary Go data after checking and
 // accounting for its wrapper storage against the State's memory limit.
 func (s *State) NewUserdata(data any) (Value, error) {
@@ -1379,13 +1414,14 @@ func (s *State) ToString(v Value) (string, bool) {
 	if !s.ready() || !v.IsString() {
 		return "", false
 	}
-	return strings.Clone(s.vm.AsString(v).Str()), true
+	return strings.Clone(s.vm.StringData(s.vm.AsString(v))), true
 }
 
 // Error wraps an arbitrary Lua Value v as a *LuaError to return from GoFunc / GoFunc1
-// callbacks (analogous to PUC-Rio lua_error). If v equals the State's memory error string
-// ("not enough memory"), it is classified as ErrorMemory and bypasses enclosing message
-// handlers per Lua 5.5.1 lapi.c:1264-1265.
+// callbacks (analogous to PUC-Rio lua_error). Only the State's canonical interned short
+// "not enough memory" string object (not an external string with the same bytes) is
+// classified as ErrorMemory and bypasses enclosing message handlers per Lua 5.5.1
+// lapi.c:1264-1265.
 func (s *State) Error(v Value) error {
 	if !s.ready() {
 		return ErrStateClosed
