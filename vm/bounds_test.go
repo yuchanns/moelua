@@ -207,10 +207,20 @@ func TestFullHashProbeTerminates(t *testing.T) {
 func TestUserdataValueCountBounds(t *testing.T) {
 	s := NewState()
 	defer s.Close()
-	for _, n := range []int{math.MaxInt, math.MaxInt/16 + 1, int(uint64(math.MaxUint32) + 1)} {
+	for _, n := range []int{-1, math.MaxInt16, 65535, 65536, math.MaxInt} {
 		if _, err := s.NewUserdata(nil, n); err == nil {
-			t.Fatalf("NewUserdata(nil, %d) accepted an unrepresentable value count", n)
+			t.Fatalf("NewUserdata(nil, %d) accepted an invalid value count", n)
 		}
+	}
+	u, err := s.NewUserdata(nil, math.MaxInt16-1)
+	if err != nil {
+		t.Fatalf("NewUserdata(nil, %d) failed: %v", math.MaxInt16-1, err)
+	}
+	if !s.SetUserdataUValue(s.asUserdata(u), math.MaxInt16-2, IntValue(42)) {
+		t.Fatal("SetUserdataUValue failed on max valid slot")
+	}
+	if got, ok := s.UserdataUValue(s.asUserdata(u), math.MaxInt16-2); !ok || got != IntValue(42) {
+		t.Fatalf("UserdataUValue on max valid slot = (%v, %v), want (42, true)", got, ok)
 	}
 }
 

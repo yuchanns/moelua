@@ -532,7 +532,7 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 
 	finalized := int64(0)
 	finalizer, err := s.NewFunc1("gc", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		if c, ok := st.TestUserdata[*counter](args[0], "moelua.Counter"); ok {
+		if c, ok := st.TestUserdata[*counter](args[0], "moelua.Counter"); ok && c != nil {
 			finalized = c.n
 		}
 		return moelua.Nil(), nil
@@ -556,21 +556,84 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 		t.Fatalf("TestUserdata should reject mismatched Go payload type")
 	}
 	nilUD, err := s.NewUserdataWithMeta(nil, mt)
-	if err != nil {
-		t.Fatalf("NewUserdataWithMeta(nil): %v", err)
-	}
+	mustOK(t, err)
+	noMetaNilUD, err := s.NewUserdata(nil)
+	mustOK(t, err)
+	typedNilUD, err := s.NewUserdataWithMeta((*counter)(nil), mt)
+	mustOK(t, err)
 	if _, ok := s.TestUserdata[*counter](nilUD, "moelua.Counter"); ok {
-		t.Fatalf("TestUserdata should reject nil payload")
+		t.Fatal("TestUserdata[*counter] should reject untyped nil payload")
 	}
-	if _, ok := s.TestUserdata[any](nilUD, "moelua.Counter"); ok {
-		t.Fatalf("TestUserdata[any] should reject nil payload")
+	if got, ok := s.TestUserdata[any](nilUD, "moelua.Counter"); !ok || got != nil {
+		t.Fatalf("TestUserdata[any](nilUD) = (%v, %v), want (nil, true)", got, ok)
+	}
+	if _, ok := s.TestUserdata[any](nilUD, "other.Type"); ok {
+		t.Fatal("TestUserdata[any] should reject mismatched metatable")
+	}
+	if _, ok := s.TestUserdata[any](noMetaNilUD, "moelua.Counter"); ok {
+		t.Fatal("TestUserdata[any] should reject userdata without metatable")
+	}
+	if got, ok := s.TestUserdata[*counter](typedNilUD, "moelua.Counter"); !ok || got != nil {
+		t.Fatalf("TestUserdata[*counter](typedNilUD) = (%v, %v), want (nil, true)", got, ok)
 	}
 	if got, ok := s.TestUserdata[any](ud, "moelua.Counter"); !ok || got.(*counter).n != 10 {
 		t.Fatalf("TestUserdata[any] = (%v, %v), want (*counter{10}, true)", got, ok)
 	}
+
+	// Ordinary host userdata payload read/write without requiring a named metatable.
+	if got, ok := s.UserdataData[*counter](ud); !ok || got.n != 10 {
+		t.Fatalf("UserdataData[*counter](ud) = (%v, %v)", got, ok)
+	}
+	if got, ok := s.UserdataData[any](noMetaNilUD); !ok || got != nil {
+		t.Fatalf("UserdataData[any](noMetaNilUD) = (%v, %v), want (nil, true)", got, ok)
+	}
+	if _, ok := s.UserdataData[*counter](noMetaNilUD); ok {
+		t.Fatal("UserdataData[*counter](noMetaNilUD) should return false")
+	}
+	for _, nonHost := range []moelua.Value{moelua.Int(1), moelua.LightUserdata(7)} {
+		if _, ok := s.UserdataData[any](nonHost); ok {
+			t.Fatalf("UserdataData[any](%v) should return false", nonHost)
+		}
+	}
+	mustOK(t, s.SetUserdataData(noMetaNilUD, "attached"))
+	if got, ok := s.UserdataData[string](noMetaNilUD); !ok || got != "attached" {
+		t.Fatalf("UserdataData[string] = (%q, %v), want (attached, true)", got, ok)
+	}
+	mustOK(t, s.SetUserdataData(noMetaNilUD, nil))
+	if got, ok := s.UserdataData[any](noMetaNilUD); !ok || got != nil {
+		t.Fatalf("UserdataData[any] after clear = (%v, %v)", got, ok)
+	}
+	if err := s.SetUserdataData(moelua.LightUserdata(7), "x"); err == nil || !strings.Contains(err.Error(), "light userdata") {
+		t.Fatalf("SetUserdataData(LightUserdata) err = %v", err)
+	}
+
+	// VM-internal userdata (io file, string.gmatch state) must stay isolated from host payload APIs.
+	intRes, err := s.DoString(`F = assert(io.tmpfile()); G = string.gmatch("ab", "."); local _, gu = debug.getupvalue(G, 3); return F, gu`)
+	mustOK(t, err)
+	fileUD, gmatchUD := intRes[0], intRes[1]
+	if _, ok := s.TestUserdata[any](fileUD, "FILE*"); ok {
+		t.Fatal("TestUserdata[any] must not expose internal FILE* payload")
+	}
+	for _, iv := range []moelua.Value{fileUD, gmatchUD} {
+		if _, ok := s.UserdataData[any](iv); ok {
+			t.Fatal("UserdataData[any] must not expose VM-internal userdata")
+		}
+		if err := s.SetUserdataData(iv, "hijack"); err == nil {
+			t.Fatal("SetUserdataData must reject VM-internal userdata")
+		}
+	}
+	_, err = s.DoString(`assert(io.type(F) == "file" and F:write("ok") == F and G() == "a"); F:close()`)
+	mustOK(t, err)
+
 	var nilState *moelua.State
 	if _, ok := nilState.TestUserdata[*counter](ud, "moelua.Counter"); ok {
-		t.Fatalf("nil State.TestUserdata should return false")
+		t.Fatal("nil State.TestUserdata should return false")
+	}
+	if _, ok := nilState.UserdataData[any](ud); ok {
+		t.Fatal("nil State.UserdataData should return false")
+	}
+	if err := nilState.SetUserdataData(ud, "x"); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("nil State.SetUserdataData err = %v, want ErrStateClosed", err)
 	}
 	if err := s.SetGlobal("c", ud); err != nil {
 		t.Fatal(err)
@@ -617,6 +680,259 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	if err := s.SetMetatable(tbl.Value(), otherMT); err == nil {
 		t.Fatalf("expected cross-State SetMetatable error")
 	}
+}
+
+func TestUserdataUVLightTokenAndGC(t *testing.T) {
+	// 1. Multi-uservalue Go API, Lua debug.{get,set}uservalue parity, and LightUserdata tokens.
+	t.Run("uv_and_light_tokens", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		u0, err := s.NewUserdataUV("zero", 0)
+		mustOK(t, err)
+		if _, ok := s.GetUserValue(u0, 1); ok || s.SetUserValue(u0, 1, moelua.Int(1)) {
+			t.Fatal("0-uvalue userdata must reject index 1")
+		}
+
+		u, err := s.NewUserdataUV("multi", 3)
+		mustOK(t, err)
+		mustOK(t, s.SetGlobal("U", u))
+		for _, bad := range []int{-1, 0, 4} {
+			if v, ok := s.GetUserValue(u, bad); ok || !v.IsNil() || s.SetUserValue(u, bad, moelua.Int(1)) {
+				t.Fatalf("out-of-range uservalue index %d unexpectedly succeeded", bad)
+			}
+		}
+		tbl, err := s.NewTable(0, 1)
+		mustOK(t, err)
+		mustOK(t, tbl.SetString("k", moelua.Int(77)))
+		if !s.SetUserValue(u, 1, tbl.Value()) || !s.SetUserValue(u, 3, u) {
+			t.Fatal("SetUserValue failed on valid slots")
+		}
+		if v, ok := s.GetUserValue(u, 1); !ok || !s.RawEqual(v, tbl.Value()) {
+			t.Fatalf("GetUserValue(u, 1) = (%v, %v)", v, ok)
+		}
+		if v, ok := s.GetUserValue(u, 2); !ok || !v.IsNil() {
+			t.Fatalf("GetUserValue(u, 2) = (%v, %v), want (nil, true)", v, ok)
+		}
+		if v, ok := s.GetUserValue(u, 3); !ok || !s.RawEqual(v, u) {
+			t.Fatalf("GetUserValue(u, 3) = (%v, %v)", v, ok)
+		}
+
+		l0, l1, lMax := moelua.LightUserdata(0), moelua.LightUserdata(0x1234), moelua.LightUserdata(^uint64(0))
+		tok0, ok0 := l0.LightUDToken()
+		tokMax, okMax := lMax.LightUDToken()
+		if !l0.IsLightUD() || l0.IsUserdata() || !ok0 || tok0 != 0 || !okMax || tokMax != ^uint64(0) {
+			t.Fatalf("LightUserdata token round-trip failed: (%d,%v) (%x,%v)", tok0, ok0, tokMax, okMax)
+		}
+		if _, ok := moelua.Int(0).LightUDToken(); ok {
+			t.Fatal("Int(0).LightUDToken() should return false")
+		}
+		if _, ok := s.GetUserValue(l1, 1); ok || s.SetUserValue(l1, 1, moelua.Int(1)) {
+			t.Fatal("LightUserdata must reject GetUserValue/SetUserValue")
+		}
+
+		mustOK(t, s.SetGlobal("L0", l0))
+		mustOK(t, s.SetGlobal("L1", l1))
+		mustOK(t, s.SetGlobal("L1B", moelua.LightUserdata(0x1234)))
+		mustOK(t, s.SetGlobal("L2", moelua.LightUserdata(1)))
+		res, err := s.DoString(`
+			-- Go <-> Lua uservalue interop and PUC-Rio ldblib.c (int) index truncation.
+			local v1, ok1 = debug.getuservalue(U, 1)
+			assert(ok1 == true and v1.k == 77)
+			assert(debug.setuservalue(U, 99, 4294967298) == U and debug.getuservalue(U, 2) == 99)
+			assert(debug.setuservalue(U, 101, -4294967294) == U and debug.getuservalue(U, "4294967298") == 101)
+			assert(debug.setuservalue(U, 12, 0x7fffffffffffffff) == nil and debug.getuservalue(L1) == nil)
+
+			-- PUC-Rio ldblib.c:79-85 check order (#3 -> #1 -> #2), callee name, and method self diagnostics.
+			local ok, msg = pcall(debug.setuservalue, U)
+			assert(not ok and msg:find("bad argument #2 to 'debug.setuservalue' (value expected)", 1, true), msg)
+			ok, msg = pcall(debug.setuservalue, "x", 1, "bad")
+			assert(not ok and msg:find("bad argument #3 to 'debug.setuservalue'", 1, true), msg)
+			ok, msg = pcall(debug.setuservalue, L1, {})
+			assert(not ok and msg:find("bad argument #1 to 'debug.setuservalue' (userdata expected, got light userdata)", 1, true), msg)
+			local box = { write = debug.setuservalue }
+			ok, msg = pcall(function() box:write("data") end)
+			assert(not ok and msg:find("calling 'write' on bad self (userdata expected, got table)", 1, true), msg)
+
+			-- Non-zero light userdata tokens: identity, upvalueid isolation, weak table survival, shared type MT.
+			local upv = 1
+			local fn = function() return upv end
+			local upid = debug.upvalueid(fn, 1)
+			assert(rawequal(L1, L1B) and L1 == L1B and L1 ~= L0 and L2 ~= upid)
+			assert(string.format("%p", L1) == "0x1234")
+			local wk = setmetatable({ [L1] = L0 }, { __mode = "kv" })
+			collectgarbage("collect")
+			assert(wk[L1B] == L0)
+
+			local lmt = { __name = "Tok", __eq = function() return true end, __index = { ping = function() return 42 end } }
+			debug.setmetatable(L1, lmt)
+			assert(tostring(L1) == "Tok: 0x1234" and L0.ping() == 42 and L0 ~= L1)
+			return upid
+		`)
+		mustOK(t, err)
+		if !res[0].IsLightUD() {
+			t.Fatal("debug.upvalueid expected light userdata")
+		}
+		if _, ok := res[0].LightUDToken(); ok {
+			t.Fatal("debug.upvalueid internal token must not decode via host LightUDToken")
+		}
+		if v, ok := s.GetUserValue(u, 2); !ok || v.Int() != 101 {
+			t.Fatalf("GetUserValue(u, 2) = (%v, %v), want (101, true)", v, ok)
+		}
+		// Go TestUserdata[T] reads full host userdata payloads only (never light userdata).
+		mt, _, err := s.NewMetatable("TokMT")
+		mustOK(t, err)
+		mustOK(t, s.SetMetatable(l1, mt))
+		if _, ok := s.TestUserdata[any](l1, "TokMT"); ok {
+			t.Fatal("TestUserdata must return false for light userdata")
+		}
+	})
+
+	// 2. Uservalue GC liveness with __gc finalizer across incremental/generational modes,
+	// plus mid-allocation MemoryResource denial rollback (0 B leaked header).
+	for _, tc := range []struct {
+		name string
+		mode moelua.GCMode
+	}{{"incremental", moelua.GCIncremental}, {"generational", moelua.GCGenerational}} {
+		t.Run("gc_"+tc.name, func(t *testing.T) {
+			res := newTestMemResource("ud-uv", 0)
+			s := mustNewState(t, moelua.WithLibs(moelua.LibBase), moelua.WithMemoryResource(res))
+			defer func() {
+				s.Close()
+				res.assertClean(t)
+			}()
+			_, err := s.SetGCMode(tc.mode)
+			mustOK(t, err)
+
+			cur, err := s.NewUserdataUV("root", 1)
+			mustOK(t, err)
+			mustOK(t, s.SetGlobal("CHAIN", cur))
+			leaf, err := s.NewTable(0, 1)
+			mustOK(t, err)
+			mustOK(t, leaf.SetString("x", moelua.Int(100)))
+			if !s.SetUserValue(cur, 1, leaf.Value()) {
+				t.Fatal("SetUserValue(leaf) failed")
+			}
+
+			var finSaw int64
+			mt, err := s.NewTable(0, 1)
+			mustOK(t, err)
+			finFn, err := s.NewFunc1("ud_fin", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
+				if uv, ok := st.GetUserValue(args[0], 1); ok {
+					if tb := st.TableOf(uv); tb != nil {
+						finSaw = tb.GetString("x").Int()
+					}
+				}
+				return moelua.Nil(), nil
+			})
+			mustOK(t, err)
+			mustOK(t, mt.SetString("__gc", finFn))
+			mustOK(t, s.SetMetatable(cur, mt))
+
+			for range 4 {
+				next, err := s.NewUserdataUV(nil, 1)
+				mustOK(t, err)
+				if !s.SetUserValue(next, 1, cur) {
+					t.Fatal("SetUserValue(chain) failed")
+				}
+				mustOK(t, s.SetGlobal("CHAIN", next))
+				cur = next
+			}
+			mustOK(t, s.CollectGarbage())
+			mustOK(t, s.SetGlobal("CHAIN", moelua.Nil()))
+			mustOK(t, s.CollectGarbage())
+			if finSaw != 100 {
+				t.Fatalf("finalizer observed %d, want 100", finSaw)
+			}
+
+			// Single mid-allocation MemoryResource denial retries & succeeds; double denial rolls back cleanly (0 B leaked).
+			if tc.mode == moelua.GCIncremental {
+				mustOK(t, s.CollectGarbage())
+				mustOK(t, s.CollectGarbage())
+				const slots = 8192
+				res.failSizeOnce = slots * 16
+				res.failSizeHits = 0
+				uv, err := s.NewUserdataUV("retry-ok", slots)
+				if err != nil || !s.SetUserValue(uv, slots, moelua.Int(88)) {
+					t.Fatalf("1x deny NewUserdataUV retry failed: err=%v", err)
+				}
+				if got, ok := s.GetUserValue(uv, slots); !ok || got.Int() != 88 {
+					t.Fatalf("1x deny last slot = (%v, %v), want (88, true)", got, ok)
+				}
+				mustOK(t, s.CollectGarbage())
+				mustOK(t, s.CollectGarbage())
+				before := s.MemoryStats()
+				res.failSizeOnce = 0
+				res.failAfter = res.attempts + 1
+				if v, err := s.NewUserdataUV("deny-2x", slots); err == nil || !v.IsNil() {
+					t.Fatalf("2x deny NewUserdataUV unexpectedly succeeded: v=%v err=%v", v, err)
+				}
+				after := s.MemoryStats()
+				res.failAfter = 0
+				if after.Live != before.Live || after.Metadata != before.Metadata || after.Reserved != 0 {
+					t.Fatalf("2x deny leaked memory: live %d->%d meta %d->%d reserved=%d",
+						before.Live, after.Live, before.Metadata, after.Metadata, after.Reserved)
+				}
+			}
+		})
+	}
+
+	// 3. Template cloning isolates multi-uvalue userdata & light userdata across concurrent clones.
+	t.Run("template_concurrent_clones", func(t *testing.T) {
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
+			u, err := s.NewUserdataUV("shared-immutable", 2)
+			if err != nil {
+				return err
+			}
+			if !s.SetUserValue(u, 1, moelua.Int(10)) || !s.SetUserValue(u, 2, moelua.LightUserdata(0xBEEF)) {
+				return errors.New("template SetUserValue failed")
+			}
+			return s.SetGlobal("TUD", u)
+		}, moelua.WithLibs(moelua.LibBase))
+		mustOK(t, err)
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+		for id := range 4 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				cs, err := tmpl.NewState()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer cs.Close()
+				u, err := cs.GetGlobal("TUD")
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if got, ok := cs.UserdataData[string](u); !ok || got != "shared-immutable" {
+					errCh <- fmt.Errorf("clone %d payload = (%q, %v)", id, got, ok)
+					return
+				}
+				v1, ok1 := cs.GetUserValue(u, 1)
+				v2, ok2 := cs.GetUserValue(u, 2)
+				if !ok1 || v1.Int() != 10 || !ok2 || v2 != moelua.LightUserdata(0xBEEF) {
+					errCh <- fmt.Errorf("clone %d uv = (%v,%v) (%v,%v)", id, v1, ok1, v2, ok2)
+					return
+				}
+				if !cs.SetUserValue(u, 1, moelua.Int(int64(100+id))) {
+					errCh <- fmt.Errorf("clone %d SetUserValue failed", id)
+					return
+				}
+				if v1, ok := cs.GetUserValue(u, 1); !ok || v1.Int() != int64(100+id) {
+					errCh <- fmt.Errorf("clone %d mutated uv1 = (%v, %v)", id, v1, ok)
+				}
+			}(id)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestTableNextAndForEach(t *testing.T) {

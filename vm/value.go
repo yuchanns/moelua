@@ -101,6 +101,14 @@ type Userdata struct {
 }
 
 const (
+	// udFlagInternal marks a full Userdata whose GoRefs payload is owned by the VM
+	// itself (e.g. *luaFile or *gmatchState), isolating it from Go host payload APIs.
+	udFlagInternal uint8 = 1 << 0
+)
+
+func (u *Userdata) isInternal() bool { return u.hdr.Flags&udFlagInternal != 0 }
+
+const (
 	_ = uint(48 - unsafe.Sizeof(Userdata{}))
 	_ = uint(unsafe.Sizeof(Userdata{}) - 48)
 )
@@ -343,11 +351,19 @@ func stringRefValue(ref arena.ObjRef, frozen bool) Value {
 }
 
 func LightUDValue(p unsafe.Pointer) Value {
-	return Value{bits: uint64(uintptr(p)), tag: tagLightUD}
+	return LightUD(uint64(uintptr(p)))
 }
 
-// LightUDTokenValue constructs a non-owning light userdata identified by an opaque uint64 token
-// without pinning any Go heap pointer (used by debug.upvalueid).
+// LightUD constructs a non-owning light userdata Value identified by an opaque uint64 token
+// (analogous to PUC-Rio lua_pushlightuserdata without storing Go pointers in noscan Values).
+// Uses tagLightUD so LightUD(0) equals LightUDValue(nil) and never collides with internal
+// debug.upvalueid tokens (tagTokenLightUD).
+func LightUD(token uint64) Value {
+	return Value{bits: token, tag: tagLightUD}
+}
+
+// LightUDTokenValue constructs an internal non-owning light userdata identified by an opaque
+// uint64 token without pinning any Go heap pointer (used by debug.upvalueid).
 func LightUDTokenValue(id uint64) Value {
 	return Value{bits: id, tag: tagTokenLightUD}
 }
@@ -406,6 +422,16 @@ func (v Value) AsLightUD() unsafe.Pointer {
 // LightUDAddr returns the opaque pointer address or token ID of a light userdata Value.
 func (v Value) LightUDAddr() uintptr {
 	return uintptr(v.bits)
+}
+
+// LightUDToken returns the opaque uint64 token of a host light userdata Value
+// constructed by LightUD / LightUDValue and true, or (0, false) for non-light-userdata
+// values and internal debug.upvalueid tokens (so LightUD(tok) == v holds iff ok is true).
+func (v Value) LightUDToken() (uint64, bool) {
+	if v.tag != tagLightUD {
+		return 0, false
+	}
+	return v.bits, true
 }
 
 func (v Value) formatLightUDAddr() string {

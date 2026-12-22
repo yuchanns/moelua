@@ -127,12 +127,29 @@ func (s *State) gcIsOpenUpval(ref arena.ObjRef) bool {
 
 func (s *State) gcMarkLeaf(c *arena.Collector, ref arena.ObjRef) bool {
 	kind := s.arena.Header(ref).Kind
-	switch kind {
-	case gcKindShortStr, gcKindLongStr:
+	if kind <= gcKindLongStr {
 		return true
-	case gcKindUpvalue:
+	}
+	if kind < gcKindUpvalue {
+		return false
+	}
+	return s.gcMarkLeafSlow(c, ref, kind)
+}
+
+//go:noinline
+func (s *State) gcMarkLeafSlow(c *arena.Collector, ref arena.ObjRef, kind uint8) bool {
+	if kind == gcKindUpvalue {
 		s.markValue(c, arena.AsSmall[Upvalue](s.arena, ref).Get(s))
 		return true
+	}
+	if kind == gcKindUserdata {
+		u := arena.AsSmall[Userdata](s.arena, ref)
+		if u.nUValues == 0 && u.nGCRefs == 0 {
+			if u.metaRef != arena.NullRef {
+				c.MarkObject(u.metaRef)
+			}
+			return true
+		}
 	}
 	return false
 }
@@ -1084,7 +1101,9 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 			a.Free(u.gcRefsRef)
 		}
 		if u.dataRef != arena.NullGoHandle && s.goRefs != nil {
-			s.releaseInternalUserdataData(u.dataRef)
+			if u.isInternal() {
+				s.releaseInternalUserdataData(u.dataRef)
+			}
 			s.goRefs.Free(u.dataRef)
 		}
 		a.Free(ref)

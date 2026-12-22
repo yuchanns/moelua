@@ -1466,53 +1466,40 @@ func nativeDebugGetRegistry(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativeDebugGetUserValue(s *State, args []Value) ([]Value, error) {
-	n := int64(1)
-	if len(args) >= 2 && !args[1].IsNil() {
-		var ok bool
-		number := s.coerceNumber(args[1])
-		n, ok = number.ToInt()
-		if !ok {
-			if number.IsFloat() {
-				return nil, fmt.Errorf("bad argument #2 to 'getuservalue' (number has no integer representation)")
-			}
-			return nil, fmt.Errorf("bad argument #2 to 'getuservalue' (number expected, got %s)", s.objTypeName(args[1]))
-		}
+	rawN, err := s.optIntArg(args, 1, 1, "getuservalue")
+	if err != nil {
+		return nil, err
 	}
-	if len(args) == 0 || !args[0].IsUserdata() {
+	n := int(int32(rawN))
+	if len(args) == 0 || n < 1 {
 		return []Value{NilValue()}, nil
 	}
-	u := s.asUserdata(args[0])
-	if n < 1 || int(n) > s.userdataUValCount(u) {
+	val, ok := s.UserdataUValue(s.AsUserdata(args[0]), n-1)
+	if !ok {
 		return []Value{NilValue()}, nil
 	}
-	return []Value{s.userdataUValGet(u, int(n)-1), TrueValue()}, nil
+	return []Value{val, TrueValue()}, nil
 }
 
 func nativeDebugSetUserValue(s *State, args []Value) ([]Value, error) {
-	if len(args) < 2 || !args[0].IsUserdata() {
-		got := "no value"
+	rawN, err := s.optIntArg(args, 2, 1, "setuservalue")
+	if err != nil {
+		return nil, err
+	}
+	n := int(int32(rawN))
+	if len(args) == 0 || !args[0].IsUserdata() {
+		var v Value
 		if len(args) >= 1 {
-			got = s.objTypeName(args[0])
+			v = args[0]
 		}
-		return nil, fmt.Errorf("bad argument #1 to 'setuservalue' (userdata expected, got %s)", got)
+		return nil, s.typeArgErr(1, "setuservalue", "userdata", v, len(args) >= 1)
 	}
-	u := s.asUserdata(args[0])
-	n := int64(1)
-	if len(args) >= 3 && !args[2].IsNil() {
-		var ok bool
-		number := s.coerceNumber(args[2])
-		n, ok = number.ToInt()
-		if !ok {
-			if number.IsFloat() {
-				return nil, fmt.Errorf("bad argument #3 to 'setuservalue' (number has no integer representation)")
-			}
-			return nil, fmt.Errorf("bad argument #3 to 'setuservalue' (number expected, got %s)", s.objTypeName(args[2]))
-		}
+	if len(args) < 2 {
+		return nil, s.badArgErr(2, "setuservalue", "value expected")
 	}
-	if n < 1 || int(n) > s.userdataUValCount(u) {
+	if n < 1 || !s.SetUserdataUValue(s.asUserdata(args[0]), n-1, args[1]) {
 		return []Value{NilValue()}, nil
 	}
-	s.SetUserdataUValue(u, int(n)-1, args[1])
 	return []Value{args[0]}, nil
 }
 

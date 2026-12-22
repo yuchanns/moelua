@@ -280,12 +280,6 @@ func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
 	return ids[idx], nil
 }
 
-func (s *State) userdataUValCount(u *Userdata) int { return int(u.nUValues) }
-
-func (s *State) userdataUValGet(u *Userdata, idx int) Value {
-	return u.uvalsSlice(s.arena)[idx]
-}
-
 // --- Table, Shape & IC accessors ---
 
 func (t *Table) hasMeta() bool { return t.metaRef != arena.NullRef }
