@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/compiler"
@@ -819,6 +820,12 @@ func (s *State) completeFinishOp(th *Thread, cf *callFrame, entryDepth int) (boo
 	cfIdx := th.nframe - 1
 	fk := cf.finish
 	cf.finish = finishNone
+	// Detect yield or coroutine pcall/xpcall precover in O(1) via callDepthGen BEFORE
+	// releaseFrameCallDepth clears cf.callDepthGen (matching ldo.c unroll -> luaV_finishOp
+	// skipping OP_CONCAT's post-instruction checkGC).
+	if fk == finishConcat && cf.callDepthGen != th.callDepthGen {
+		cf.finishFlag = true
+	}
 	s.releaseFrameCallDepth(th, cfIdx, true, true)
 	retSlot := cf.oldTop
 	st := th.stackSlice(s.arena)
@@ -844,17 +851,17 @@ func (s *State) completeFinishOp(th *Thread, cf *callFrame, entryDepth int) (boo
 		return true, nil
 	case finishConcat:
 		// Store metamethod result back at concatIdx, shrink th.top to concatIdx+1
-		// (matching lvm.c:729), and resume remaining right-to-left steps.
+		// (matching lvm.c:729), and resume remaining right-to-left steps. Non-yielding
+		// __concat completions run OP_CONCAT's single post-instruction checkGC (lvm.c:1636);
+		// resumed yields skip checkGC to match luaV_finishOp (lvm.c:888-895).
 		st[cf.concatIdx] = res
 		th.top = cf.concatIdx + 1
-		if cf.concatIdx > cf.concatStart {
-			pushed, err := s.concatStep(th, cf, cf.concatStart, cf.concatIdx, entryDepth)
-			if err != nil {
-				return false, err
-			}
-			if pushed {
-				return false, nil
-			}
+		pushed, err := s.concatStep(th, cf, cf.concatStart, cf.concatIdx, entryDepth, cf.finishFlag)
+		if err != nil {
+			return false, err
+		}
+		if pushed {
+			return false, nil
 		}
 		return true, nil
 	case finishClose:
@@ -3666,7 +3673,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		th.top = ev.base + int(ev.bp.maxStack)
 		if ra.IsString() && rb.IsString() {
-			cond := s.asString(ra).Str() < s.asString(rb).Str()
+			cond := s.strVal(ra) < s.strVal(rb)
 			if cond != w.K() {
 				pc++
 			} else {
@@ -3712,7 +3719,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		th.top = ev.base + int(ev.bp.maxStack)
 		if ra.IsString() && rb.IsString() {
-			cond := s.asString(ra).Str() <= s.asString(rb).Str()
+			cond := s.strVal(ra) <= s.strVal(rb)
 			if cond != w.K() {
 				pc++
 			} else {
@@ -4320,7 +4327,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			} else {
 				regs[a] = NilValue()
 			}
-		} else if rc.IsString() && s.asString(rc).Str() == "n" {
+		} else if rc.IsString() && s.strVal(rc) == "n" {
 			regs[a] = IntValue(int64(cf.nextraargs))
 		} else {
 			regs[a] = NilValue()
@@ -4332,7 +4339,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			th.top = ev.base + int(ev.bp.maxStack)
 			bx := w.Bx()
 			if bx > 0 && bx-1 < len(ev.consts) && ev.consts[bx-1].IsString() {
-				return coldContinue, pc, fmt.Errorf("global '%s' already defined", s.asString(ev.consts[bx-1]).Str())
+				return coldContinue, pc, fmt.Errorf("global '%s' already defined", s.strVal(ev.consts[bx-1]))
 			}
 			return coldContinue, pc, fmt.Errorf("global '?' already defined")
 		}
@@ -4365,7 +4372,7 @@ func (s *State) objTypeNameVal(v Value) (string, Value, error) {
 		if !nm.IsNil() {
 			metaVal = nm
 			if nm.IsString() {
-				return cStringPrefix(s.asString(nm).Str()), metaVal, nil
+				return cStringPrefix(s.strVal(nm)), metaVal, nil
 			}
 		}
 	}
@@ -4387,7 +4394,7 @@ func (s *State) vmObjTypeName(v Value) string {
 	if mt != nil {
 		if key, ok := s.LookupString("__name"); ok {
 			if nm := mt.RawGetStr(s, key); nm.IsString() {
-				return cStringPrefix(s.asString(nm).Str())
+				return cStringPrefix(s.strVal(nm))
 			}
 		}
 	}
@@ -4399,7 +4406,7 @@ func (s *State) objTypeName(v Value) string {
 	if mt := s.getMetatableOf(v); mt != nil {
 		if key, ok := s.LookupString("__name"); ok {
 			if nm := mt.RawGetStr(s, key); nm.IsString() {
-				return cStringPrefix(s.asString(nm).Str())
+				return cStringPrefix(s.strVal(nm))
 			}
 		}
 	}
@@ -4449,7 +4456,7 @@ func (s *State) compareError(a, b Value) error {
 
 func (s *State) lessThan(a, b Value) (bool, error) {
 	if a.IsString() && b.IsString() {
-		return s.asString(a).Str() < s.asString(b).Str(), nil
+		return s.strVal(a) < s.strVal(b), nil
 	}
 	if BothInt(a, b) {
 		return a.Int() < b.Int(), nil
@@ -4498,77 +4505,25 @@ func (s *State) equalValues(a, b Value) (bool, error) {
 	return false, nil
 }
 
-func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n, entryDepth int) (bool, error) {
-	// Match PUC-Rio lvm.c:1635 (OP_CONCAT): mark active concat operand end via ProtectNT.
-	th.top = start + n
-	if n <= 1 {
-		return false, nil
+// isEmptyShortStr mirrors PUC-Rio lvm.c:671 (isemptystr): only interned short empty strings
+// ("") act as a zero-allocation identity in concatenation; empty external strings use
+// gcKindLongStr and concatenate like non-empty strings.
+func (s *State) isEmptyShortStr(v Value) bool {
+	if !v.IsString() {
+		return false
 	}
-	allSimple := true
-	totalLen := 0
-	var numStrs []string
-	st := th.stackSlice(s.arena)
-	for i := 0; i < n; i++ {
-		v := st[start+i]
-		if v.IsString() {
-			n := len(s.asString(v).Str())
-			if n > maxLuaStringLen-totalLen {
-				return false, s.memError()
-			}
-			totalLen += n
-		} else if v.IsNumber() {
-			ns := s.FormatValue(v)
-			if len(ns) > maxLuaStringLen-totalLen {
-				return false, s.memError()
-			}
-			totalLen += len(ns)
-			numStrs = append(numStrs, ns)
-		} else {
-			allSimple = false
-			break
-		}
-	}
-	if allSimple {
-		need := int64(totalLen) + int64(luaStringHeaderSize)
-		if s.memLimit > 0 && !s.mem.CanFit(need) {
-			if err := s.checkMem(need); err != nil {
-				return false, err
-			}
-			st = th.stackSlice(s.arena)
-		}
-		var sb strings.Builder
-		sb.Grow(totalLen)
-		ni := 0
-		for i := 0; i < n; i++ {
-			v := st[start+i]
-			var part string
-			if v.IsString() {
-				part = s.asString(v).Str()
-			} else {
-				part = numStrs[ni]
-				ni++
-			}
-			sb.WriteString(part)
-		}
-		out := sb.String()
-		ls, err := s.Intern(out)
-		if err != nil {
-			return false, err
-		}
-		th.stackSlice(s.arena)[start] = StringValue(ls)
-		th.top = start + 1
-		if s.gcCheckOp() {
-			s.gcStepNow(start + 1)
-			if s.closeSelfPending {
-				return false, errCoroCloseSelf
-			}
-		}
-		return false, nil
-	}
-	return s.concatStep(th, cf, start, start+n-1, entryDepth)
+	ls := s.asString(v)
+	return ls.IsShort() && ls.Len == 0
 }
 
-func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int) (bool, error) {
+func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n, entryDepth int) (bool, error) {
+	// Match PUC-Rio lvm.c:1635-1637 (OP_CONCAT): mark active concat operand end via ProtectNT,
+	// run luaV_concat (n >= 1 verified by bytecode verifier), then run a single checkGC.
+	th.top = start + n
+	return s.concatStep(th, cf, start, start+n-1, entryDepth, false)
+}
+
+func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int, skipGC bool) (bool, error) {
 	cfIdx := th.nframe - 1
 	for cur > start {
 		th.top = cur + 1
@@ -4576,27 +4531,96 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 		lhs := st[cur-1]
 		rhs := st[cur]
 		if (lhs.IsString() || lhs.IsNumber()) && (rhs.IsString() || rhs.IsNumber()) {
-			ls, rs := s.FormatValue(lhs), s.FormatValue(rhs)
-			totalLen := len(ls) + len(rs)
-			if s.memLimit > 0 {
-				if err := s.checkMem(int64(totalLen) + 48); err != nil {
+			// Match lvm.c:696-697: convert rhs number to a short Lua string on the stack
+			// only after confirming lhs is string/number (preserving raw numbers for __concat).
+			if rhs.IsNumber() {
+				ls, err := s.internNumberKey(rhs)
+				if err != nil {
 					return false, err
 				}
+				rhs = StringValue(ls)
+				st = th.stackSlice(s.arena)
+				st[cur] = rhs
+				lhs = st[cur-1]
 			}
-			joined := ls + rs
-			interned, err := s.Intern(joined)
+			// Match lvm.c:699-703: short empty string "" preserves the other operand as-is
+			// (retaining external strings with zero allocation and zero budget charge).
+			if s.isEmptyShortStr(rhs) {
+				if lhs.IsNumber() {
+					ls, err := s.internNumberKey(lhs)
+					if err != nil {
+						return false, err
+					}
+					th.stackSlice(s.arena)[cur-1] = StringValue(ls)
+				}
+				cur--
+				th.top = cur + 1
+				continue
+			}
+			if s.isEmptyShortStr(lhs) {
+				st[cur-1] = rhs
+				cur--
+				th.top = cur + 1
+				continue
+			}
+			// Match lvm.c:705-716: walk right-to-left converting numeric operands to short
+			// Lua strings in-place on the stack and accumulating totalLen.
+			totalLen := int(s.asString(rhs).Len)
+			runStart := cur
+			for runStart > start {
+				prev := st[runStart-1]
+				if prev.IsNumber() {
+					ls, err := s.internNumberKey(prev)
+					if err != nil {
+						return false, err
+					}
+					prev = StringValue(ls)
+					st = th.stackSlice(s.arena)
+					st[runStart-1] = prev
+				} else if !prev.IsString() {
+					break
+				}
+				ln := int(s.asString(prev).Len)
+				if ln > maxLuaStringLen-totalLen {
+					th.top = start
+					return false, fmt.Errorf("string length overflow")
+				}
+				totalLen += ln
+				runStart--
+			}
+			// Match lvm.c:717-726: short results assemble in a stack buffer and look up
+			// the short string table first via InternKey (zero allocation on hit, without
+			// arming gcCheckArmed); long results allocate the final Arena slot directly
+			// via allocLongHeader and copy operands straight into it without a temp buffer.
+			var (
+				interned *LuaString
+				err      error
+			)
+			if totalLen <= maxShortStringLen {
+				var shortBuf [maxShortStringLen]byte
+				pos := 0
+				for i := runStart; i <= cur; i++ {
+					pos += copy(shortBuf[pos:], s.strVal(st[i]))
+				}
+				interned, err = s.InternKey(unsafe.String(&shortBuf[0], pos))
+			} else {
+				var dst []byte
+				interned, dst, err = s.intern.allocLongHeader(nil, totalLen)
+				if err != nil {
+					return false, s.intern.memError()
+				}
+				st = th.stackSlice(s.arena)
+				pos := 0
+				for i := runStart; i <= cur; i++ {
+					pos += copy(dst[pos:], s.strVal(st[i]))
+				}
+			}
 			if err != nil {
 				return false, err
 			}
-			th.stackSlice(s.arena)[cur-1] = StringValue(interned)
-			cur--
+			th.stackSlice(s.arena)[runStart] = StringValue(interned)
+			cur = runStart
 			th.top = cur + 1
-			if s.gcCheckOp() {
-				s.gcStepNow(th.top)
-				if s.closeSelfPending {
-					return false, errCoroCloseSelf
-				}
-			}
 			continue
 		}
 		tm := s.getTMByObj(lhs, TMConcat)
@@ -4649,6 +4673,7 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 			cf.dirty = true
 			cf.oldTop = slot
 			cf.finish = finishConcat
+			cf.finishFlag = skipGC
 			cf.concatStart = start
 			cf.concatIdx = cur - 1
 			cl := s.asClosure(tm)
@@ -4675,6 +4700,7 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 			cf.dirty = true
 			cf.oldTop = slot
 			cf.finish = finishConcat
+			cf.finishFlag = skipGC
 			cf.concatStart = start
 			cf.concatIdx = cur - 1
 			_, perr := s.dispatchFlatIntrinsic(th, intr, slot, nArgs, 1, entryDepth, extraDepth)
@@ -4698,6 +4724,7 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 			cf.dirty = true
 			cf.oldTop = slot
 			cf.finish = finishConcat
+			cf.finishFlag = skipGC
 			cf.concatStart = start
 			cf.concatIdx = cur - 1
 			return true, nil
@@ -4711,6 +4738,7 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 			cf.dirty = true
 			cf.oldTop = slot
 			cf.finish = finishConcat
+			cf.finishFlag = true
 			cf.concatStart = start
 			cf.concatIdx = cur - 1
 			return false, errYieldSentinel
@@ -4725,11 +4753,12 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 		}
 		cur--
 		th.top = cur + 1
-		if s.gcCheckOp() {
-			s.gcStepNow(th.top)
-			if s.closeSelfPending {
-				return false, errCoroCloseSelf
-			}
+	}
+	th.top = start + 1
+	if !skipGC && s.gcCheckOp() {
+		s.gcStepNow(start + 1)
+		if s.closeSelfPending {
+			return false, errCoroCloseSelf
 		}
 	}
 	return false, nil

@@ -226,7 +226,7 @@ func (s *State) findField(tbl *Table, obj Value, level int) (string, bool) {
 		}
 		key = k
 		if k.IsString() {
-			kStr := s.asString(k).Str()
+			kStr := s.strVal(k)
 			if s.RawEqual(obj, v) {
 				return kStr, true
 			}

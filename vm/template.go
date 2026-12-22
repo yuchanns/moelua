@@ -204,18 +204,32 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		}
 	}
 	gcSnap := b.collector.Snapshot()
-	liveLongs, hasHook := scanTemplateObjects(b, gcSnap)
+	liveLongs, extRefs, hasHook := scanTemplateObjects(b, gcSnap)
 	if hasHook {
 		b.Close()
 		return nil, fmt.Errorf("moelua: template setup left active debug hook on a coroutine")
 	}
 
 	// All validation checks that can reject and Close(b) have passed. Lift the memory limit
-	// and restore Go's default heap so GoRefs.Shrink can reclaim high-water slots and
-	// FreezeBootstrap can allocate read-only frozen string bucket tables without touching
-	// caller MemoryResources; CompactSnapshot subsequently returns all remaining custom blocks.
+	// and restore Go's default heap so external string detachment, GoRefs.Shrink, and
+	// FreezeBootstrap can materialize immutable template storage without touching caller
+	// MemoryResources; CompactSnapshot subsequently returns all remaining custom blocks.
 	b.SetMemoryLimit(0)
 	_, _ = b.SetMemoryResource(nil)
+	var pendingExtReleases []externalString
+	if len(extRefs) > 0 {
+		var (
+			extraLongs []arena.ObjRef
+			derr       error
+		)
+		pendingExtReleases, extraLongs, derr = detachTemplateExternalStrings(b, gcSnap, extRefs)
+		if derr != nil {
+			b.Close()
+			return nil, derr
+		}
+		liveLongs = append(liveLongs, extraLongs...)
+		gcSnap = b.collector.Snapshot()
+	}
 	if setup != nil {
 		b.goRefs.Shrink()
 	}
@@ -308,6 +322,7 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 	strArena, frozenStrings, err := b.intern.FreezeBootstrap(liveLongs)
 	if err != nil {
 		b.Close()
+		runExtReleases(pendingExtReleases)
 		return nil, err
 	}
 	var tms [tmCount]*LuaString
@@ -370,10 +385,12 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		builtinIPairsIter: b.builtinIPairsIter,
 	}
 	// Mark bootstrap State closed and detach transferred snapshot buffers so any
-	// escaped setup reference cannot mutate the immutable Template.
+	// escaped setup reference cannot mutate the immutable Template, then invoke
+	// surviving external string release callbacks exactly once.
 	b.collector = nil
 	b.arena = nil
 	b.goRefs = nil
+	runExtReleases(pendingExtReleases)
 	return tmpl, nil
 }
 
@@ -587,41 +604,38 @@ func (s *State) ApplyPackageEnv() error {
 	return nil
 }
 
-// scanTemplateObjects walks live bootstrap GC objects to detect any thread with an active
-// Lua or host debug hook and collect live long strings reachable from the template.
-func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef, bool) {
-	bootArena := b.intern.bootArena
-	var seen map[arena.ObjRef]struct{}
-	var liveLongs []arena.ObjRef
-	visit := func(v Value) {
-		if v.tag != tagFrozenString {
-			return
-		}
-		ref := v.Ref()
-		ls := arena.AsFast[LuaString](bootArena, ref)
-		if ls.IsShort() {
-			return
-		}
-		if seen == nil {
-			seen = make(map[arena.ObjRef]struct{}, 8)
-		}
-		if _, dup := seen[ref]; dup {
-			return
-		}
-		seen[ref] = struct{}{}
-		liveLongs = append(liveLongs, ref)
+func runExtReleases(items []externalString) {
+	for i := range items {
+		rel := items[i].release
+		data := items[i].data
+		items[i].release = nil
+		items[i].data = nil
+		rel(data)
 	}
+}
+
+// forEachTemplateValue walks every reachable Value slot across b's root fields and live
+// GC objects in snap. If onObj is non-nil it is called once per GC object before its slots
+// are visited; returning false aborts traversal immediately.
+func forEachTemplateValue(b *State, snap arena.CollectorSnapshot, onObj func(ref arena.ObjRef, kind uint8) bool, visit func(vp *Value)) bool {
 	visitSlice := func(vs []Value) {
-		for _, v := range vs {
-			visit(v)
+		for i := range vs {
+			visit(&vs[i])
 		}
 	}
-	visit(b.defaultInput)
-	visit(b.defaultOutput)
+	visit(&b.defaultInput)
+	visit(&b.defaultOutput)
+	if le, ok := b.uncaughtErr.(*LuaError); ok {
+		visit(&le.Val)
+	}
 	a := b.arena
 	for _, head := range [3]arena.ObjRef{snap.AllGC, snap.FinObj, snap.FixedGC} {
 		for ref := head; ref != arena.NullRef; ref = a.Header(ref).Next {
-			switch a.Header(ref).Kind {
+			kind := a.Header(ref).Kind
+			if onObj != nil && !onObj(ref, kind) {
+				return false
+			}
+			switch kind {
 			case gcKindTable:
 				t := arena.AsSmall[Table](a, ref)
 				if t.arrKind == arrGeneric && t.arrLen > 0 {
@@ -630,20 +644,24 @@ func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef
 				visitSlice(t.slotsSlice(a))
 				if t.hasHash() {
 					h := arena.AsSmall[tableHash](a, t.storageRef)
-					for _, nd := range h.nodesSlice(a) {
-						if nd.key.IsNil() {
+					nodes := h.nodesSlice(a)
+					for i := range nodes {
+						if nodes[i].key.IsNil() {
 							continue
 						}
-						visit(nd.key)
-						if !nd.val.IsNil() {
-							visit(nd.val)
+						visit(&nodes[i].key)
+						if !nodes[i].val.IsNil() {
+							visit(&nodes[i].val)
 						}
 					}
 				}
+			case gcKindShape:
+				sh := arena.AsSmall[Shape](a, ref)
+				visit(&sh.keyVal)
 			case gcKindUpvalue:
 				uv := arena.AsSmall[Upvalue](a, ref)
 				if uv.ownerRef == arena.NullRef {
-					visit(uv.closed)
+					visit(&uv.closed)
 				}
 			case gcKindNative:
 				visitSlice(arena.AsSmall[ArenaNative](a, ref).upvalsSlice(a))
@@ -653,9 +671,6 @@ func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef
 				visitSlice(u.gcRefsSlice(a))
 			case gcKindThread:
 				th := arena.AsSmall[Thread](a, ref)
-				if th.hasHook() {
-					return nil, true
-				}
 				frames := th.framesSlice(a)
 				lim := th.top
 				for i := range th.nframe {
@@ -666,11 +681,11 @@ func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef
 							lim = end
 						}
 					}
-					visit(cf.closeErr)
-					visit(cf.nativeFn)
+					visit(&cf.closeErr)
+					visit(&cf.nativeFn)
 				}
-				visit(th.errObj)
-				visit(th.hook)
+				visit(&th.errObj)
+				visit(&th.hook)
 				stack := th.stackSlice(a)
 				if lim > len(stack) {
 					lim = len(stack)
@@ -679,7 +694,7 @@ func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef
 				for uvRef := th.openUpval; uvRef != arena.NullRef; {
 					uv := arena.AsSmall[Upvalue](a, uvRef)
 					if idx := int(uv.stackIdx); idx >= lim && idx < len(stack) {
-						visit(stack[idx])
+						visit(&stack[idx])
 					}
 					uvRef = uv.openNext()
 				}
@@ -687,7 +702,7 @@ func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef
 					deltas := th.tbcDeltas(a)
 					for idx := maxTBC; idx >= lim; idx = prevTBC(deltas, idx) {
 						if idx < len(stack) {
-							visit(stack[idx])
+							visit(&stack[idx])
 						}
 					}
 				}
@@ -699,7 +714,100 @@ func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef
 			}
 		}
 	}
-	return liveLongs, false
+	return true
+}
+
+// detachTemplateExternalStrings materializes every surviving setup-time external string
+// into an independent immutable gcKindLongStr in b.intern.bootArena (preserving non-short
+// kind and object identity for <=40 B and empty strings), rewrites all Value references in b,
+// unlinks and frees the external headers and GoRefs entries, and returns any non-nil release
+// callbacks to run once Template construction finishes.
+func detachTemplateExternalStrings(b *State, snap arena.CollectorSnapshot, extRefs []arena.ObjRef) ([]externalString, []arena.ObjRef, error) {
+	remap := make(map[arena.ObjRef]Value, len(extRefs))
+	var newLiveLongs []arena.ObjRef
+	a := b.arena
+	for _, ref := range extRefs {
+		ls := arena.AsSmall[LuaString](a, ref)
+		str := b.strOf(ls)
+		frozenLS, err := b.intern.internLong(nil, str)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(str) > maxShortStringLen {
+			if ls.hdr.Flags&strFlagUnhashed == 0 {
+				frozenLS.Hash = ls.Hash
+				frozenLS.hdr.Flags &^= strFlagUnhashed
+			}
+			newLiveLongs = append(newLiveLongs, frozenLS.self)
+		}
+		remap[ref] = StringValue(frozenLS)
+	}
+
+	forEachTemplateValue(b, snap, nil, func(vp *Value) {
+		if vp.tag != tagString {
+			return
+		}
+		if nv, ok := remap[vp.Ref()]; ok {
+			*vp = nv
+		}
+	})
+
+	b.collector.UnlinkAllGC(func(ref arena.ObjRef) bool {
+		_, ok := remap[ref]
+		return ok
+	})
+	var pending []externalString
+	for _, ref := range extRefs {
+		if data, rel := b.detachExternalString(arena.AsSmall[LuaString](a, ref)); rel != nil {
+			pending = append(pending, externalString{data: data, release: rel})
+		}
+		a.Free(ref)
+	}
+	return pending, newLiveLongs, nil
+}
+
+// scanTemplateObjects walks live bootstrap GC objects to detect any thread with an active
+// Lua or host debug hook, collect live long strings reachable from the template, and
+// identify surviving external strings to detach before freezing.
+func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef, []arena.ObjRef, bool) {
+	bootArena := b.intern.bootArena
+	a := b.arena
+	var seen map[arena.ObjRef]struct{}
+	var liveLongs []arena.ObjRef
+	var extRefs []arena.ObjRef
+	ok := forEachTemplateValue(b, snap, func(ref arena.ObjRef, kind uint8) bool {
+		switch kind {
+		case gcKindLongStr:
+			if a.Header(ref).Flags&strFlagExternal != 0 {
+				extRefs = append(extRefs, ref)
+			}
+		case gcKindThread:
+			if arena.AsSmall[Thread](a, ref).hasHook() {
+				return false
+			}
+		}
+		return true
+	}, func(vp *Value) {
+		if vp.tag != tagFrozenString {
+			return
+		}
+		ref := vp.Ref()
+		if arena.AsFast[LuaString](bootArena, ref).IsShort() {
+			return
+		}
+		if seen == nil {
+			seen = make(map[arena.ObjRef]struct{}, 8)
+		}
+		if _, dup := seen[ref]; dup {
+			return
+		}
+		seen[ref] = struct{}{}
+		liveLongs = append(liveLongs, ref)
+	})
+	if !ok {
+		return nil, nil, true
+	}
+	return liveLongs, extRefs, false
 }
 
 func cloneUpvalTokens(src map[uint32][]uint64) map[uint32][]uint64 {

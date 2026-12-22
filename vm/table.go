@@ -1160,12 +1160,11 @@ func (s *State) mainPosition(h *tableHash, key Value) int {
 func (s *State) equalKeySlow(k1 Value, nd *hashNode, deadOK bool) bool {
 	k2 := nd.key
 	if k1.IsString() && k2.IsString() {
-		s1 := s.asString(k1)
-		if s1.IsShort() {
+		s1, s2 := s.asString(k1), s.asString(k2)
+		if s1.IsShort() && s2.IsShort() {
 			return false
 		}
-		s2 := s.asString(k2)
-		return !s2.IsShort() && s1.Len == s2.Len && s1.Str() == s2.Str()
+		return s.strEq(s1, s2)
 	}
 	return deadOK && k2.tag == tagDeadKey && k1.IsGCObject() && k1.bits == k2.bits
 }
@@ -1277,7 +1276,7 @@ func (t *Table) hashFindStrSlot(s *State, k *LuaString) (int, bool) {
 				return idx, true
 			}
 			other := s.asString(nd.key)
-			if !other.IsShort() && other.Len == k.Len && other.Str() == k.Str() {
+			if s.strEq(other, k) {
 				return idx, true
 			}
 		}
@@ -1830,13 +1829,29 @@ func (t *Table) growShapeSlots(s *State, nextRef arena.ObjRef, val Value, tx *ar
 	return t.commitShape(s, nextRef)
 }
 
+// lookupExistingShortExt resolves a short external LuaString (Len <= maxShortStringLen)
+// to an already-interned short *LuaString without allocating or mutating GC headers.
+//
+//go:noinline
+func (s *State) lookupExistingShortExt(k *LuaString) *LuaString {
+	if k.Len > maxShortStringLen {
+		return nil
+	}
+	shortK, _ := s.intern.lookupExistingShort(s.strOf(k))
+	return shortK
+}
+
 // RawGetStr looks up a LuaString key (fast path for GETFIELD/SELF/GETTABUP).
 func (t *Table) RawGetStr(s *State, k *LuaString) Value {
-	if OptimizeEnabled && t.shapeRef != arena.NullRef {
-		if k.IsShort() {
-			if idx := arena.AsSmall[Shape](s.arena, t.shapeRef).Lookup(s, k); idx >= 0 {
-				return t.slotAt(s.arena, int(idx))
+	if ref := t.shapeRef; OptimizeEnabled && ref != arena.NullRef {
+		if !k.IsShort() {
+			k = s.lookupExistingShortExt(k)
+			if k == nil {
+				return NilValue()
 			}
+		}
+		if idx := arena.AsSmall[Shape](s.arena, ref).Lookup(s, k); idx >= 0 {
+			return t.slotAt(s.arena, int(idx))
 		}
 		return NilValue()
 	}
@@ -1867,31 +1882,37 @@ func (t *Table) beforeSetStr(s *State, k *LuaString, val Value) {
 	}
 }
 
-// RawSetStr stores a LuaString key -> val.
-func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
-	t.beforeSetStr(s, k, val)
-	if OptimizeEnabled && t.shapeRef != arena.NullRef {
-		if k.IsShort() {
-			sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
-			if idx := sh.Lookup(s, k); idx >= 0 {
-				*t.slotPtr(s.arena, int(idx)) = val
-				s.tableBarrier(t, val)
-				return
-			}
-			if val.IsNil() {
-				return
-			}
-			t.setAbsentShortStr(s, sh, k, val)
-			return
-		}
-		if val.IsNil() {
-			return
-		}
-		if t.demoteToDict(s, StringValue(k), val) {
-			t.insertKeyChecked(s, StringValue(k), val)
-		}
-		return
+// normalizeShortStrForSet mirrors PUC-Rio ltable.c:1171-1178 + lstring.c:344-352 (luaS_normstr):
+// short external strings (Len <= maxShortStringLen) are normalized to canonical interned short
+// strings on write before luaH_newkey checks for nil value. Already-interned short keys reuse
+// the existing string with zero allocation.
+//
+//go:noinline
+func (s *State) normalizeShortStrForSet(t *Table, k *LuaString, val Value) (*LuaString, bool) {
+	str := s.strOf(k)
+	existing, h := s.intern.findShort(str, true)
+	if existing != nil {
+		return existing, true
 	}
+	var (
+		shortK *LuaString
+		err    error
+	)
+	if s.allocCanFail() {
+		pin := s.pinTempValues(TableValue(t), StringValue(k), val)
+		shortK, err = s.intern.internMiss(nil, str, h)
+		pin.unpin(s)
+	} else {
+		shortK, err = s.intern.internMiss(nil, str, h)
+	}
+	if err != nil {
+		s.memExceeded = true
+		return nil, false
+	}
+	return shortK, true
+}
+
+func (t *Table) rawSetHashStr(s *State, k *LuaString, val Value) {
 	// Look up via hashFindStrSlot directly so transient non-Arena long strings
 	// from State.LookupString never enter StringValue(k) on update/delete.
 	if slot, ok := t.hashFindStrSlot(s, k); ok {
@@ -1903,6 +1924,53 @@ func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
 		return
 	}
 	t.insertNewKey(s, StringValue(k), val)
+}
+
+// RawSetStr stores a LuaString key -> val.
+func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
+	if !k.IsShort() {
+		t.rawSetNonShortStr(s, k, val)
+		return
+	}
+	t.beforeSetStr(s, k, val)
+	if OptimizeEnabled && t.shapeRef != arena.NullRef {
+		sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
+		if idx := sh.Lookup(s, k); idx >= 0 {
+			*t.slotPtr(s.arena, int(idx)) = val
+			s.tableBarrier(t, val)
+			return
+		}
+		if val.IsNil() {
+			return
+		}
+		t.setAbsentShortStr(s, sh, k, val)
+		return
+	}
+	t.rawSetHashStr(s, k, val)
+}
+
+//go:noinline
+func (t *Table) rawSetNonShortStr(s *State, k *LuaString, val Value) {
+	if k.Len <= maxShortStringLen {
+		var ok bool
+		k, ok = s.normalizeShortStrForSet(t, k, val)
+		if !ok {
+			return
+		}
+		t.RawSetStr(s, k, val)
+		return
+	}
+	t.beforeSetStr(s, k, val)
+	if OptimizeEnabled && t.shapeRef != arena.NullRef {
+		if val.IsNil() {
+			return
+		}
+		if t.demoteToDict(s, StringValue(k), val) {
+			t.insertKeyChecked(s, StringValue(k), val)
+		}
+		return
+	}
+	t.rawSetHashStr(s, k, val)
 }
 
 // RawGetInt looks up integer key i (1-based dense array fast path).
@@ -2387,7 +2455,10 @@ func (t *Table) RawGet(s *State, key Value) Value {
 func (t *Table) trySetExistingStr(s *State, k *LuaString, val Value) (int, bool) {
 	if OptimizeEnabled && t.shapeRef != arena.NullRef {
 		if !k.IsShort() {
-			return -1, false
+			k = s.lookupExistingShortExt(k)
+			if k == nil {
+				return -1, false
+			}
 		}
 		sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
 		idx := sh.Lookup(s, k)
@@ -2412,7 +2483,7 @@ func (t *Table) trySetExistingStr(s *State, k *LuaString, val Value) (int, bool)
 	if nd.val.IsNil() {
 		return -1, false
 	}
-	t.beforeSetStr(s, k, val)
+	t.beforeSetStr(s, s.asString(nd.key), val)
 	t.storeNode(s, nd, val)
 	return slot, true
 }
@@ -2643,14 +2714,19 @@ func (t *Table) Next(s *State, key Value) (Value, Value, error) {
 		}
 		if !found && OptimizeEnabled && t.shapeRef != arena.NullRef && key.IsString() {
 			ls := s.asString(key)
-			if ls.IsShort() {
-				if slot := arena.AsSmall[Shape](s.arena, t.shapeRef).Lookup(s, ls); slot >= 0 {
-					startPhase = 1
-					startIdx = int(slot) + 1
-					found = true
+			if !ls.IsShort() {
+				ls = s.lookupExistingShortExt(ls)
+				if ls == nil {
+					goto hashNext
 				}
 			}
+			if slot := arena.AsSmall[Shape](s.arena, t.shapeRef).Lookup(s, ls); slot >= 0 {
+				startPhase = 1
+				startIdx = int(slot) + 1
+				found = true
+			}
 		}
+	hashNext:
 		if !found {
 			if slot, ok := t.hashFindSlot(s, key, true); ok {
 				startPhase = 2

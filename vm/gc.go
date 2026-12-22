@@ -139,6 +139,11 @@ func (s *State) gcMarkLeaf(c *arena.Collector, ref arena.ObjRef) bool {
 
 func (s *State) gcAuxBytes(a *arena.Arena, ref arena.ObjRef) int64 {
 	switch a.Header(ref).Kind {
+	case gcKindLongStr:
+		if a.Header(ref).Flags&strFlagExternal != 0 && arena.AsSmall[LuaString](a, ref).extHandle() != arena.NullGoHandle {
+			return externalStringGoBytes
+		}
+		return 0
 	case gcKindTable:
 		t := arena.AsSmall[Table](a, ref)
 		var total int64
@@ -344,7 +349,7 @@ func (s *State) weakModeOf(t *Table) (weakK, weakV bool) {
 	if !mv.IsString() {
 		return false, false
 	}
-	ms := s.asString(mv).Str()
+	ms := s.strVal(mv)
 	ms, _, _ = strings.Cut(ms, "\x00")
 	return strings.Contains(ms, "k"), strings.Contains(ms, "v")
 }
@@ -1005,7 +1010,13 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		s.intern.unlinkBucket(ref, ls.Hash)
 		a.Free(ref)
 	case gcKindLongStr:
-		a.Free(ref)
+		if a.Header(ref).Flags&strFlagExternal != 0 {
+			data, rel := s.detachExternalString(arena.AsSmall[LuaString](a, ref))
+			a.Free(ref)
+			invokeExtRelease(s, data, rel)
+		} else {
+			a.Free(ref)
+		}
 	case gcKindTable:
 		t := arena.AsSmall[Table](a, ref)
 		if t.arrRef != arena.NullRef {
@@ -1302,7 +1313,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 		th.suppressHook = savedSuppress
 		th.shrinkStack(s)
 		if ev.IsString() {
-			s.emitWarning("error in __gc (", s.asString(ev).Str(), ")")
+			s.emitWarning("error in __gc (", s.strVal(ev), ")")
 		} else {
 			s.emitWarning("error in __gc (error object is not a string)")
 		}
@@ -1558,18 +1569,9 @@ func (s *State) nativeArgSlot(argIdx int, fallback Value) Value {
 	return fallback
 }
 
-func formatNumberStr(v Value) string {
-	if v.IsInt() {
-		return strconv.FormatInt(v.Int(), 10)
-	}
-	return FormatFloat(v.Float())
-}
-
-// coerceArgString converts numeric argument argIdx to a Lua string via InternKey (charging
-// Arena memory and GC debt), writes the resulting Lua string back into the active native
-// frame's argument slot (matching lapi.c:415-435 lua_tolstring / lobject.c:464-468 luaO_tostring),
-// runs luaC_checkGC if due (rooting pin1 and pin2), and re-reads the live slot if GC ran.
-func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error) {
+// internNumberKey formats numeric Value v into a stack buffer (for integers) and interns
+// it via InternKey without arming gcCheckArmed (matching lobject.c:luaO_tostring).
+func (s *State) internNumberKey(v Value) (*LuaString, error) {
 	var numBuf [20]byte
 	var raw string
 	if v.IsInt() {
@@ -1578,11 +1580,19 @@ func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error)
 	} else {
 		raw = FormatFloat(v.Float())
 	}
+	return s.InternKey(raw)
+}
+
+// coerceArgString converts numeric argument argIdx to a Lua string via internNumberKey
+// (charging Arena memory and GC debt), writes the resulting Lua string back into the active
+// native frame's argument slot (matching lapi.c:415-435 lua_tolstring / lobject.c:464-468),
+// runs luaC_checkGC if due (rooting pin1 and pin2), and re-reads the live slot if GC ran.
+func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error) {
 	var pin tempPin
 	if s.allocCanFail() {
 		pin = s.pinTempValues(pin1, pin2, NilValue())
 	}
-	ls, err := s.InternKey(raw)
+	ls, err := s.internNumberKey(v)
 	if err != nil {
 		pin.unpin(s)
 		return strArg{}, err
@@ -1605,14 +1615,14 @@ func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error)
 					}
 					if nv := th.stackSlice(s.arena)[slot]; nv != sv {
 						if nv.IsString() {
-							return strArg{str: strings.Clone(s.asString(nv).Str()), val: nv, present: true, gcRan: true}, nil
+							return strArg{str: strings.Clone(s.strVal(nv)), val: nv, present: true, gcRan: true}, nil
 						}
 						return strArg{str: s.FormatValue(nv), val: nv, present: true, gcRan: true}, nil
 					}
-					return strArg{str: ls.Str(), val: sv, present: true, gcRan: true}, nil
+					return strArg{str: s.strOf(ls), val: sv, present: true, gcRan: true}, nil
 				}
 				pin.unpin(s)
-				return strArg{str: ls.Str(), val: sv, present: true}, nil
+				return strArg{str: s.strOf(ls), val: sv, present: true}, nil
 			}
 		}
 	}
@@ -1630,7 +1640,7 @@ func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error)
 	} else {
 		pin.unpin(s)
 	}
-	return strArg{str: strings.Clone(ls.Str()), val: sv, present: true, gcRan: gcRan}, nil
+	return strArg{str: strings.Clone(s.strOf(ls)), val: sv, present: true, gcRan: gcRan}, nil
 }
 
 type strArg struct {
@@ -1644,7 +1654,7 @@ type strArg struct {
 // coerceArgString while keeping pin1 and pin2 rooted across any GC triggered by coercion.
 func (s *State) resolveStringArg(v Value, idx int, fnName string, pin1, pin2 Value) (strArg, error) {
 	if v.IsString() {
-		return strArg{str: s.asString(v).Str(), val: v, present: true}, nil
+		return strArg{str: s.strVal(v), val: v, present: true}, nil
 	}
 	if v.IsNumber() {
 		return s.coerceArgString(idx, v, pin1, pin2)
@@ -1883,7 +1893,7 @@ func (b *luaBufBox) prepare(s *State, curLen, extra int, r1, r2 Value) ([]byte, 
 // contiguous run of addLen bytes (used by string.format literal runs and %q), stepping
 // logicalCap along Lua 5.5.1's exact 1.5x sequence (1024 -> 1536 -> 2304 -> ...) so
 // boxed buffer accounting and growth boundaries match C Lua 5.5.1 byte for byte.
-func (b *luaBufBox) prepareStepwise(s *State, curLen, addLen int, r1 Value) ([]byte, error) {
+func (b *luaBufBox) prepareStepwise(s *State, curLen, addLen int, r1, r2 Value) ([]byte, error) {
 	if addLen <= 0 {
 		return nil, nil
 	}
@@ -1909,7 +1919,7 @@ func (b *luaBufBox) prepareStepwise(s *State, curLen, addLen int, r1 Value) ([]b
 		if !ok {
 			return nil, fmt.Errorf("resulting string too large")
 		}
-		nb, err := b.grow(s, nextCap, copyLen, r1, NilValue())
+		nb, err := b.grow(s, nextCap, copyLen, r1, r2)
 		if err != nil {
 			return nil, err
 		}
@@ -1959,8 +1969,8 @@ func (b *luaBufBox) pushResultSlow(s *State, resVal Value) (Value, error) {
 		// Match lauxlib.c:640-642 (lua_pushexternalstring + lua_gc(LUA_GCSTEP, len)):
 		// exclude Arena slab-class rounding slack from GC pacing debt so boxed buffers
 		// cross GC thresholds at the logical string size rather than a rounded slab class.
-		if n := int(s.asString(resVal).Len); n > maxShortStringLen {
-			total := luaStringHeaderSize + n
+		if ls := s.asString(resVal); !ls.IsExternal() && int(ls.Len) > maxShortStringLen {
+			total := luaStringHeaderSize + int(ls.Len)
 			if _, slotBytes := arena.SizeClassFor(total); slotBytes > total {
 				s.collector.AdjustDebt(-int64(slotBytes - total))
 			}
@@ -2088,20 +2098,19 @@ func (s *State) gcStepCoercedStr(ls *LuaString, r1 Value) (string, Value, error)
 	}
 	if nv != sv {
 		if nv.IsString() {
-			return s.asString(nv).Str(), nv, nil
+			return s.strVal(nv), nv, nil
 		}
 		return s.FormatValue(nv), nv, nil
 	}
-	return ls.Str(), sv, nil
+	return s.strOf(ls), sv, nil
 }
 
 // coerceValStringRooted converts a non-slot numeric Lua value (such as a numeric
 // reader piece, gsub callback/table/position result, or table.concat element) to a
-// Lua string via InternKey and runs luaC_checkGC on the active native stack slot
+// Lua string via internNumberKey and runs luaC_checkGC on the active native stack slot
 // while rooting r1, returning the post-GC string, its Value root, and whether GC ran.
 func (s *State) coerceValStringRooted(v, r1 Value) (string, Value, bool, error) {
-	raw := formatNumberStr(v)
-	ls, err := s.InternKey(raw)
+	ls, err := s.internNumberKey(v)
 	if err != nil {
 		return "", NilValue(), false, err
 	}
@@ -2112,14 +2121,7 @@ func (s *State) coerceValStringRooted(v, r1 Value) (string, Value, bool, error) 
 		}
 		return str, nv, true, nil
 	}
-	return raw, StringValue(ls), false, nil
-}
-
-// coerceValString converts a non-slot numeric Lua value to a Lua string via InternKey
-// and runs luaC_checkGC on the active native stack slot.
-func (s *State) coerceValString(v Value) (string, error) {
-	str, _, _, err := s.coerceValStringRooted(v, NilValue())
-	return str, err
+	return s.strOf(ls), StringValue(ls), false, nil
 }
 
 // registerFinalizable marks ref (Table or Userdata) for __gc finalization in strict LIFO order

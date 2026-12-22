@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math"
 	"math/bits"
 	"slices"
@@ -111,11 +110,11 @@ func nativePrint(s *State, args []Value) ([]Value, error) {
 		if i > 0 {
 			_, _ = s.out.Write([]byte{'\t'})
 		}
-		str, err := s.toStringSlot(s.liveNativeArg(args, i, i > 0), i)
+		str, _, err := s.toStringSlot(s.liveNativeArg(args, i, i > 0), i)
 		if err != nil {
 			return nil, err
 		}
-		_, _ = io.WriteString(s.out, str)
+		writeLuaOutput(s.out, str)
 	}
 	_, _ = s.out.Write([]byte{'\n'})
 	return nil, nil
@@ -134,9 +133,9 @@ func (s *State) formatDefaultToString(v Value) (string, error) {
 		}
 		if nm.IsString() {
 			if v.IsLightUD() {
-				return s.joinStrings(s.asString(nm).Str(), ": ", v.formatLightUDAddr())
+				return s.joinStrings(s.strVal(nm), ": ", v.formatLightUDAddr())
 			}
-			return s.joinStrings(s.asString(nm).Str(), ": ", fmt.Sprintf("0x%x", s.valueAddr(v)))
+			return s.joinStrings(s.strVal(nm), ": ", fmt.Sprintf("0x%x", s.valueAddr(v)))
 		}
 	}
 	return s.FormatValue(v), nil
@@ -171,39 +170,50 @@ func (s *State) callToStringMetaSlot(v Value, argSlot int) (Value, Value, bool, 
 }
 
 func (s *State) toStringValue(v Value) (string, error) {
-	return s.toStringSlot(v, -1)
+	str, root, err := s.toStringSlot(v, -1)
+	if err != nil {
+		return "", err
+	}
+	if root.IsString() {
+		return strings.Clone(str), nil
+	}
+	return str, nil
 }
 
 // toStringSlot mirrors lauxlib.c:897-967 (luaL_tolstring), sharing callToStringMetaSlot
-// with tostring, print, format %s, and host CallToStringMeta.
-func (s *State) toStringSlot(v Value, argSlot int) (string, error) {
+// with tostring, print, format %s, and host CallToStringMeta. It returns the string bytes
+// along with the underlying Lua string Value root (when str borrows Arena or external memory)
+// so callers that may trigger GC before consuming str can keep it rooted.
+func (s *State) toStringSlot(v Value, argSlot int) (string, Value, error) {
 	res, liveV, ok, err := s.callToStringMetaSlot(v, argSlot)
 	if err != nil {
-		return "", err
+		return "", NilValue(), err
 	}
 	if ok {
 		if res.IsString() {
-			return s.asString(res).Str(), nil
+			return s.strVal(res), res, nil
 		}
 		if res.IsNumber() {
-			return s.coerceValString(res)
+			str, nv, _, cerr := s.coerceValStringRooted(res, NilValue())
+			return str, nv, cerr
 		}
-		return "", fmt.Errorf("'__tostring' must return a string")
+		return "", NilValue(), fmt.Errorf("'__tostring' must return a string")
 	}
 	if liveV.IsString() {
-		return s.asString(liveV).Str(), nil
+		return s.strVal(liveV), liveV, nil
 	}
 	if liveV.IsNumber() {
-		return s.coerceValString(liveV)
+		str, nv, _, cerr := s.coerceValStringRooted(liveV, NilValue())
+		return str, nv, cerr
 	}
 	str, err := s.formatDefaultToString(liveV)
 	if err != nil {
-		return "", err
+		return "", NilValue(), err
 	}
 	if err := s.gcCheckWithVal(liveV); err != nil {
-		return "", err
+		return "", NilValue(), err
 	}
-	return str, nil
+	return str, NilValue(), nil
 }
 
 // shrinkNativeFrameTop mirrors lua_settop(L, keep) on the active frameNative,
@@ -356,7 +366,7 @@ func nativeError(s *State, args []Value) ([]Value, error) {
 	// concatenated where..msg onto slot 2 even when luaL_where(L, level) is empty.
 	if level > 0 && msgVal.IsString() {
 		if where := s.errorWhere(level); where != "" {
-			msg := s.asString(msgVal).Str()
+			msg := s.strVal(msgVal)
 			joined, err := s.joinStrings(where, msg)
 			if err != nil {
 				return nil, err
@@ -469,7 +479,7 @@ func nativeToNumber(s *State, args []Value) ([]Value, error) {
 	if base < 2 || base > 36 {
 		return nil, fmt.Errorf("bad argument #2 to 'tonumber' (base out of range)")
 	}
-	iv, ok := luastdlib.StrToIntBase(s.asString(v).Str(), int(base))
+	iv, ok := luastdlib.StrToIntBase(s.strVal(v), int(base))
 	if !ok {
 		return []Value{NilValue()}, nil
 	}
@@ -480,7 +490,7 @@ func nativeSelect(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'select'")
 	}
-	if args[0].IsString() && strings.HasPrefix(s.asString(args[0]).Str(), "#") {
+	if args[0].IsString() && strings.HasPrefix(s.strVal(args[0]), "#") {
 		return []Value{IntValue(int64(len(args) - 1))}, nil
 	}
 	idx, ok := s.CoerceInt(args[0])
@@ -1552,7 +1562,7 @@ func (m *concatMem) appendIntSlow(nbStr string, ls *LuaString, h uint32) (string
 		m.extraVal = nv
 		return str, nil
 	}
-	return ls.Str(), nil
+	return s.strOf(ls), nil
 }
 
 func nativeTableConcat(s *State, args []Value) (Value, error) {
@@ -1644,7 +1654,7 @@ func nativeTableConcat(s *State, args []Value) (Value, error) {
 					v := vals[cur-1]
 					if v.IsString() {
 						cm.extraVal = v
-						piece := s.asString(v).Str()
+						piece := s.strVal(v)
 						if len(out)+len(piece) <= cap(out) {
 							out = append(out, piece...)
 						} else {
@@ -1762,7 +1772,7 @@ generalLoop:
 		tab = s.nativeArgSlot(0, tab)
 		if v.IsString() {
 			cm.extraVal = v
-			out, err = cm.appendStr(out, s.asString(v).Str())
+			out, err = cm.appendStr(out, s.strVal(v))
 			if err != nil {
 				goto failConcat
 			}
@@ -2158,7 +2168,7 @@ func (sr *tableSorter) sortComp(relA, relB int) (bool, error) {
 	cfn := sr.st[sr.compSlot]
 	if cfn.IsNil() {
 		if a.IsString() && b.IsString() {
-			return sr.s.asString(a).Str() < sr.s.asString(b).Str(), nil
+			return sr.s.strVal(a) < sr.s.strVal(b), nil
 		}
 		if a.IsInt() && b.IsInt() {
 			return a.Int() < b.Int(), nil
@@ -2725,7 +2735,7 @@ func (s *State) pushNativeArgErr(th *Thread, d nativeArgErr) error {
 }
 
 func nativeStringSub(s *State, args []Value) ([]Value, error) {
-	origWasStr := len(args) > 0 && args[0].IsString()
+	origShort := len(args) > 0 && args[0].IsString() && s.asString(args[0]).IsShort()
 	str, err := s.checkStringArg(args, 0, "sub")
 	if err != nil {
 		return nil, err
@@ -2759,21 +2769,12 @@ func nativeStringSub(s *State, args []Value) ([]Value, error) {
 		return []Value{StringValue(str10)}, nil
 	}
 	sub := str[i-1 : j]
-	if len(sub) == len(str) && origWasStr {
+	// Match lstrlib.c:85-94 (lua_pushlstring): interned short strings can return
+	// themselves directly; external and long strings allocate a normal Lua string
+	// so external backing detaches and MemoryLimit / MemoryResource apply.
+	if len(sub) == len(str) && origShort {
+		s.armGCCheck()
 		return []Value{args[0]}, nil
-	}
-	if len(sub) > maxShortStringLen && len(sub) < len(str) {
-		if s.memLimit > 0 {
-			if err := s.checkMem(int64(len(sub)) + 48); err != nil {
-				return nil, err
-			}
-		}
-		cloned := strings.Clone(sub)
-		ls, err := s.Intern(cloned)
-		if err != nil {
-			return nil, err
-		}
-		return []Value{StringValue(ls)}, nil
 	}
 	ls, err := s.Intern(sub)
 	if err != nil {

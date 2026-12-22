@@ -461,7 +461,7 @@ func (s *State) coerceNumber(v Value) Value {
 	if !v.IsString() {
 		return v
 	}
-	iv, fv, isInt, ok := luastdlib.StrToNum(s.asString(v).Str())
+	iv, fv, isInt, ok := luastdlib.StrToNum(s.strVal(v))
 	if !ok {
 		return v
 	}
@@ -566,19 +566,19 @@ func (s *State) RawEqual(a, b Value) bool {
 		}
 		if a.IsString() {
 			sa, sb := s.asString(a), s.asString(b)
-			if sa.IsShort() || sb.IsShort() {
+			if sa.IsShort() && sb.IsShort() {
 				return false
 			}
-			return sa.Len == sb.Len && sa.Str() == sb.Str()
+			return s.strEq(sa, sb)
 		}
 		return false
 	}
 	if a.IsString() && b.IsString() {
 		sa, sb := s.asString(a), s.asString(b)
-		if sa.IsShort() || sb.IsShort() {
+		if sa.IsShort() && sb.IsShort() {
 			return false
 		}
-		return sa.Len == sb.Len && sa.Str() == sb.Str()
+		return s.strEq(sa, sb)
 	}
 	if a.IsInt() && b.IsFloat() {
 		return eqIntFloat(a.Int(), b.Float())
@@ -842,7 +842,7 @@ func (s *State) FormatValue(v Value) string {
 	case v.IsFloat():
 		return FormatFloat(v.Float())
 	case v.IsString():
-		return strings.Clone(s.asString(v).Str())
+		return strings.Clone(s.strVal(v))
 	case v.IsTable():
 		return fmt.Sprintf("table: 0x%x", s.valueAddr(v))
 	case v.IsClosure(), v.IsNative():
