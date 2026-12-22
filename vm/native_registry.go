@@ -64,7 +64,7 @@ func (r *nativeRegistry) planRegister(nf *NativeFunc) nativeRegPlan {
 		newCap = cap(r.entries)
 	}
 	newMapLen := int64(len(r.byFunc)) + 2
-	newDescBytes := oldDescBytes + nativeFuncStructBytes + int64(len(nf.upvals))*int64(unsafe.Sizeof(Value{}))
+	newDescBytes := oldDescBytes + nativeFuncStructBytes
 	newBytes := int64(newCap)*nativePtrBytes + newMapLen*goMapEntryMetaBytes + newDescBytes
 	return nativeRegPlan{
 		newCap:   newCap,
@@ -92,7 +92,6 @@ func (r *nativeRegistry) commitRegister(nf *NativeFunc, plan nativeRegPlan) uint
 		r.entries = entries
 	}
 	descriptor := *nf
-	descriptor.upvals = slices.Clone(nf.upvals)
 	idx := uint32(len(r.entries))
 	r.entries = append(r.entries, &descriptor)
 	r.byFunc[nf] = idx

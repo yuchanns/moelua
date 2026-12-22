@@ -160,13 +160,12 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 		defer s.Close()
 		s.CollectFull()
 
-		// Create a dynamic native closure with many upvalues so upvalIDsRef is noticeable.
-		ups := make([]Value, 1024)
-		fn, err := s.NewNative(&NativeFunc{
-			Name:   "many_ups",
-			upvals: ups,
-			Fn:     func(*State, []Value) ([]Value, error) { return nil, nil },
-		})
+		// Create a dynamic native closure with MaxNativeUpvals so upvalIDsRef is noticeable.
+		ups := make([]Value, MaxNativeUpvals)
+		fn, err := s.NewNativeWithUpvals(&NativeFunc{
+			Name: "many_ups",
+			Fn:   func(*State, []Value) ([]Value, error) { return nil, nil },
+		}, ups)
 		if err != nil {
 			t.Fatalf("NewNative: %v", err)
 		}
@@ -176,7 +175,7 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 		}
 		defer s.Unref(pin)
 
-		// Tight limit: allocating 1024 * 8 = 8192 bytes for upvalIDsRef must fail with OOM.
+		// Tight limit: allocating 255 * 8 = 2040 bytes (2048 B slot) for upvalIDsRef must fail with OOM.
 		s.SetMemoryLimit(s.MemoryUsage() + 256)
 		if _, err := s.nativeUpvalID(fn, 0); !isMemError(err) {
 			t.Fatalf("expected memory error from nativeUpvalID, got %v", err)
@@ -424,7 +423,7 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 		t.Fatalf("ensureFrameCapWithRoots retry: %v", err)
 	}
 	armPressure(32)
-	if _, err := s.NewNative(&NativeFunc{Name: "pinned_upvals", Collectable: true, upvals: roots[6:], Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}); err != nil {
+	if _, err := s.NewNativeWithUpvals(&NativeFunc{Name: "pinned_upvals", Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}, roots[6:]); err != nil {
 		t.Fatalf("NewNative upvals retry: %v", err)
 	}
 	if s.pins.ref != arena.NullRef || s.tempRoots.len != 6 {

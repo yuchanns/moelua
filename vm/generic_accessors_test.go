@@ -82,30 +82,50 @@ func TestStateGenericHostAndUserdataData(t *testing.T) {
 	}
 }
 
+func mustNoErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func enterSweepAllGC(t *testing.T, s *State) {
+	t.Helper()
+	mustNoErr(t, s.CollectFull())
+	_, err := s.SetGCParam(GCParamStepMul, 1)
+	mustNoErr(t, err)
+	mustNoErr(t, s.StopGC())
+	// Allocate one table ahead of the target on allgc (matching gc.lua:591).
+	a, err := s.NewTable(0, 0)
+	mustNoErr(t, err)
+	s.SetGlobal("A", TableValue(a))
+	for range 10000 {
+		if s.collector.State() == arena.GCSSwpAllGC {
+			return
+		}
+		_, err = s.StepGC(0)
+		mustNoErr(t, err)
+	}
+	t.Fatalf("failed to enter GCSSwpAllGC, state=%d", s.collector.State())
+}
+
 // TestUserdataWriteBarrierAndGC verifies PUC-Rio Lua 5.5.1 userdata GC invariants:
 // generational backward barrier age evolution (testes/gengc.lua:135-159),
 // sweep-phase backward barrier turning black userdata gray (testes/gc.lua:587-599),
 // and 0-uvalue leaf marking + SetMetatableOf forward barrier (lgc.c:356-363, lapi.c:985-991).
 func TestUserdataWriteBarrierAndGC(t *testing.T) {
-	must := func(t *testing.T, err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	// 1. Generational backward barrier (testes/gengc.lua:135-159).
 	t.Run("generational_barrierback", func(t *testing.T) {
 		s, err := NewStateWithLibs(LibBase|LibDebug, true, 0, nil)
-		must(t, err)
+		mustNoErr(t, err)
 		defer s.Close()
 		_, err = s.SetGCMode(GCGenerational)
-		must(t, err)
+		mustNoErr(t, err)
 
 		uVal, err := s.NewUserdata("gen", 1)
-		must(t, err)
+		mustNoErr(t, err)
 		s.SetGlobal("U", uVal)
-		must(t, s.CollectFull())
+		mustNoErr(t, s.CollectFull())
 		u := s.asUserdata(uVal)
 		if u.hdr.Age() != arena.AgeOld || !u.hdr.IsBlack() {
 			t.Fatalf("after full GC: age=%d black=%v, want AgeOld black", u.hdr.Age(), u.hdr.IsBlack())
@@ -113,16 +133,16 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 
 		// Storing an old/black value must leave U at AgeOld (lgc.h:luaC_barrierback).
 		oldTbl, err := s.NewTable(0, 1)
-		must(t, err)
+		mustNoErr(t, err)
 		s.SetGlobal("OLD_T", TableValue(oldTbl))
-		must(t, s.CollectFull())
+		mustNoErr(t, s.CollectFull())
 		if !s.SetUserdataUValue(u, 0, TableValue(oldTbl)) || u.hdr.Age() != arena.AgeOld || !u.hdr.IsBlack() {
 			t.Fatalf("storing black value mutated U: age=%d black=%v", u.hdr.Age(), u.hdr.IsBlack())
 		}
 
 		// Storing a new/white table turns U gray/AgeTouched1 while keeping table AgeNew/white.
 		newTbl, err := s.NewTable(1, 0)
-		must(t, err)
+		mustNoErr(t, err)
 		newTbl.RawSetInt(s, 1, IntValue(234))
 		if !s.SetUserdataUValue(u, 0, TableValue(newTbl)) {
 			t.Fatal("SetUserdataUValue(newTbl) failed")
@@ -134,14 +154,14 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 
 		// Minor 1: U -> AgeTouched2 (black), T -> AgeSurvival.
 		_, err = s.StepGC(0)
-		must(t, err)
+		mustNoErr(t, err)
 		if u.hdr.Age() != arena.AgeTouched2 || !u.hdr.IsBlack() || newTbl.hdr.Age() != arena.AgeSurvival {
 			t.Fatalf("after minor 1: U(age=%d,black=%v) T(age=%d)", u.hdr.Age(), u.hdr.IsBlack(), newTbl.hdr.Age())
 		}
 
 		// Minor 2: U -> AgeOld (black), T -> AgeOld1, payload intact.
 		_, err = s.StepGC(0)
-		must(t, err)
+		mustNoErr(t, err)
 		if u.hdr.Age() != arena.AgeOld || !u.hdr.IsBlack() || newTbl.hdr.Age() != arena.AgeOld1 {
 			t.Fatalf("after minor 2: U(age=%d,black=%v) T(age=%d)", u.hdr.Age(), u.hdr.IsBlack(), newTbl.hdr.Age())
 		}
@@ -153,33 +173,15 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 	// 2. Sweep-phase backward barrier (testes/gc.lua:587-599).
 	t.Run("incremental_sweep_barrierback", func(t *testing.T) {
 		s, err := NewStateWithLibs(LibBase|LibDebug, true, 0, nil)
-		must(t, err)
+		mustNoErr(t, err)
 		defer s.Close()
 		uVal, err := s.NewUserdata(nil, 1)
-		must(t, err)
+		mustNoErr(t, err)
 		s.SetGlobal("U", uVal)
-		must(t, s.CollectFull())
-		_, err = s.SetGCParam(GCParamStepMul, 1)
-		must(t, err)
-		must(t, s.StopGC())
-
-		// Allocate one table ahead of U on allgc (matching gc.lua:591).
-		a, err := s.NewTable(0, 0)
-		must(t, err)
-		s.SetGlobal("A", TableValue(a))
-		for range 10000 {
-			if s.collector.State() == arena.GCSSwpAllGC {
-				break
-			}
-			_, err = s.StepGC(0)
-			must(t, err)
-		}
-		if s.collector.State() != arena.GCSSwpAllGC {
-			t.Fatalf("failed to enter GCSSwpAllGC, state=%d", s.collector.State())
-		}
+		enterSweepAllGC(t, s)
 		u := s.asUserdata(uVal)
 		x, err := s.NewTable(1, 0)
-		must(t, err)
+		mustNoErr(t, err)
 		x.RawSetInt(s, 1, IntValue(99))
 		if !u.hdr.IsBlack() || !x.hdr.IsWhite() {
 			t.Fatalf("unexpected pre-barrier colors: U.black=%v x.white=%v", u.hdr.IsBlack(), x.hdr.IsWhite())
@@ -187,8 +189,8 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 		if !s.SetUserdataUValue(u, 0, TableValue(x)) || !u.hdr.IsGray() {
 			t.Fatalf("expected sweep-phase SetUserdataUValue to turn U gray (gc.lua:598), mark=0x%x", u.hdr.Mark)
 		}
-		must(t, s.RestartGC())
-		must(t, s.CollectFull())
+		mustNoErr(t, s.RestartGC())
+		mustNoErr(t, s.CollectFull())
 		if got, ok := s.UserdataUValue(u, 0); !ok || s.asTable(got).RawGetInt(s, 1) != IntValue(99) {
 			t.Fatalf("x lost after sweep-phase barrier: %v (%v)", got, ok)
 		}
@@ -197,17 +199,17 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 	// 3. 0-uvalue leaf marking + SetMetatableOf forward barrier before finalizer registration.
 	t.Run("zero_uv_metatable_forward_barrier", func(t *testing.T) {
 		s, err := NewStateWithLibs(LibBase, true, 0, nil)
-		must(t, err)
+		mustNoErr(t, err)
 		defer s.Close()
 		_, err = s.SetGCMode(GCGenerational)
-		must(t, err)
+		mustNoErr(t, err)
 		uVal, err := s.NewUserdata(nil, 0)
-		must(t, err)
+		mustNoErr(t, err)
 		s.SetGlobal("U0", uVal)
-		must(t, s.CollectFull())
+		mustNoErr(t, s.CollectFull())
 
 		mt, err := s.NewTable(0, 2)
-		must(t, err)
+		mustNoErr(t, err)
 		finRan := false
 		finFn, err := s.NewNative(&NativeFunc{
 			Name: "fin",
@@ -216,21 +218,101 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 				return nil, nil
 			},
 		})
-		must(t, err)
+		mustNoErr(t, err)
 		mt.RawSetStr(s, s.intern.tms[TMGC], finFn)
 		s.SetMetatableOf(uVal, mt)
 		if mt.hdr.Age() != arena.AgeOld0 {
 			t.Fatalf("expected forward barrier to promote white mt to AgeOld0, got age=%d", mt.hdr.Age())
 		}
 		_, err = s.StepGC(0)
-		must(t, err)
+		mustNoErr(t, err)
 		if s.GetMetatableOf(uVal) != mt {
 			t.Fatal("metatable lost after minor GC")
 		}
 		s.SetGlobal("U0", NilValue())
-		must(t, s.CollectFull())
+		mustNoErr(t, s.CollectFull())
 		if !finRan {
 			t.Fatal("expected __gc finalizer on 0-uvalue userdata to run")
+		}
+	})
+}
+
+// TestNativeUpvalueWriteBarrier verifies PUC-Rio Lua 5.5.1 C-closure upvalue forward write
+// barrier invariants (lapi.c:261 luaC_barrier / lgc.c:236-247) in both generational and
+// incremental sweep phases.
+func TestNativeUpvalueWriteBarrier(t *testing.T) {
+	newSetter := func(s *State) (Value, error) {
+		return s.NewNativeWithUpvals(&NativeFunc{
+			Name: "set_uv",
+			FastFn: func(st *State, args []Value) (Value, error) {
+				if len(args) > 0 {
+					if !st.SetCurrentUpvalue(0, args[0]) {
+						return NilValue(), errors.New("SetCurrentUpvalue failed")
+					}
+				}
+				v, _ := st.CurrentUpvalue(0)
+				return v, nil
+			},
+		}, []Value{NilValue()})
+	}
+
+	t.Run("generational_forward_barrier", func(t *testing.T) {
+		s, err := NewStateWithLibs(LibBase, true, 0, nil)
+		mustNoErr(t, err)
+		defer s.Close()
+		_, err = s.SetGCMode(GCGenerational)
+		mustNoErr(t, err)
+		fn, err := newSetter(s)
+		mustNoErr(t, err)
+		s.SetGlobal("FN", fn)
+		mustNoErr(t, s.CollectFull())
+		an := s.asArenaNative(fn)
+		if an.hdr.Age() != arena.AgeOld || !an.hdr.IsBlack() {
+			t.Fatalf("after full GC: age=%d black=%v, want AgeOld black", an.hdr.Age(), an.hdr.IsBlack())
+		}
+		tbl, err := s.NewTable(1, 0)
+		mustNoErr(t, err)
+		tbl.RawSetInt(s, 1, IntValue(321))
+		_, err = s.Call1(fn, TableValue(tbl))
+		mustNoErr(t, err)
+		if tbl.hdr.Age() != arena.AgeOld0 {
+			t.Fatalf("expected forward barrier to promote white upvalue table to AgeOld0, got age=%d", tbl.hdr.Age())
+		}
+		_, err = s.StepGC(0)
+		mustNoErr(t, err)
+		got, err := s.Call1(fn)
+		mustNoErr(t, err)
+		if s.asTable(got).RawGetInt(s, 1) != IntValue(321) {
+			t.Fatalf("upvalue table lost after minor GC: %v", got)
+		}
+	})
+
+	t.Run("incremental_sweep_forward_barrier", func(t *testing.T) {
+		s, err := NewStateWithLibs(LibBase, true, 0, nil)
+		mustNoErr(t, err)
+		defer s.Close()
+		fn, err := newSetter(s)
+		mustNoErr(t, err)
+		s.SetGlobal("FN", fn)
+		enterSweepAllGC(t, s)
+		an := s.asArenaNative(fn)
+		tbl, err := s.NewTable(1, 0)
+		mustNoErr(t, err)
+		tbl.RawSetInt(s, 1, IntValue(654))
+		if !an.hdr.IsBlack() || !tbl.hdr.IsWhite() {
+			t.Fatalf("pre-barrier colors: fn.black=%v tbl.white=%v", an.hdr.IsBlack(), tbl.hdr.IsWhite())
+		}
+		_, err = s.Call1(fn, TableValue(tbl))
+		mustNoErr(t, err)
+		if !an.hdr.IsWhite() {
+			t.Fatalf("expected sweep-phase forward barrier to turn black closure white (lgc.c:245), mark=0x%x", an.hdr.Mark)
+		}
+		mustNoErr(t, s.RestartGC())
+		mustNoErr(t, s.CollectFull())
+		got, err := s.Call1(fn)
+		mustNoErr(t, err)
+		if s.asTable(got).RawGetInt(s, 1) != IntValue(654) {
+			t.Fatalf("upvalue table lost after sweep-phase barrier: %v", got)
 		}
 	})
 }

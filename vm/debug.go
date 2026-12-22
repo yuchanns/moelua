@@ -420,10 +420,6 @@ func nativeDebugTraceback(s *State, args []Value) ([]Value, error) {
 	return []Value{StringValue(ls)}, nil
 }
 
-func (s *State) nativeUpvalueCountVal(fn Value) int {
-	return s.nativeUpvalCount(fn)
-}
-
 const (
 	infoFlagS uint8 = 1 << iota
 	infoFlagL
@@ -480,7 +476,7 @@ func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, 
 	if err := s.PinTemp(TableValue(info)); err != nil {
 		return nil, err
 	}
-	nups := int64(s.nativeUpvalueCountVal(cfunc))
+	nups := int64(s.nativeUpvalCount(cfunc))
 	if flags&infoFlagS != 0 {
 		if err := s.rawSetStrStr(info, "what", "C"); err != nil {
 			return nil, err
@@ -768,7 +764,7 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			}
 		}
 		if flags&infoFlagU != 0 {
-			nups := int64(s.nativeUpvalueCountVal(fn))
+			nups := int64(s.nativeUpvalCount(fn))
 			if err := s.rawSetStrVal(info, "nups", IntValue(nups)); err != nil {
 				return nil, err
 			}
@@ -1280,7 +1276,7 @@ func nativeDebugGetUpvalue(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #1 to 'getupvalue' (function expected, got %s)", s.objTypeName(args[0]))
 	}
 	if args[0].IsNative() {
-		n := s.nativeUpvalueCountVal(args[0])
+		n := s.nativeUpvalCount(args[0])
 		if idx >= 1 && int(idx) <= n {
 			val, _ := s.nativeUpvalGet(args[0], int(idx)-1)
 			str71, err := s.Intern("")
@@ -1323,7 +1319,7 @@ func nativeDebugSetUpvalue(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #1 to 'setupvalue' (function expected, got %s)", s.objTypeName(args[0]))
 	}
 	if args[0].IsNative() {
-		n := s.nativeUpvalueCountVal(args[0])
+		n := s.nativeUpvalCount(args[0])
 		if idx >= 1 && int(idx) <= n {
 			s.nativeUpvalSet(args[0], int(idx)-1, args[2])
 			str73, err := s.Intern("")
@@ -1365,7 +1361,7 @@ func nativeDebugUpvalueID(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #2 to 'upvalueid'")
 	}
 	if args[0].IsNative() {
-		n := s.nativeUpvalueCountVal(args[0])
+		n := s.nativeUpvalCount(args[0])
 		if idx < 1 || int(idx) > n {
 			return []Value{NilValue()}, nil
 		}
@@ -1397,7 +1393,7 @@ func nativeDebugUpvalueJoin(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #1 to 'upvaluejoin' (function expected, got %s)", s.objTypeName(args[0]))
 	}
 	if !args[0].IsClosure() {
-		if n1 < 1 || int(n1) > s.nativeUpvalueCountVal(args[0]) {
+		if n1 < 1 || int(n1) > s.nativeUpvalCount(args[0]) {
 			return nil, fmt.Errorf("bad argument #2 to 'upvaluejoin' (invalid upvalue index)")
 		}
 	} else if n1 < 1 || int(n1) > s.closureUpvalCount(s.asClosure(args[0])) {
@@ -1414,7 +1410,7 @@ func nativeDebugUpvalueJoin(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #3 to 'upvaluejoin' (function expected, got %s)", s.objTypeName(args[2]))
 	}
 	if !args[2].IsClosure() {
-		if n2 < 1 || int(n2) > s.nativeUpvalueCountVal(args[2]) {
+		if n2 < 1 || int(n2) > s.nativeUpvalCount(args[2]) {
 			return nil, fmt.Errorf("bad argument #4 to 'upvaluejoin' (invalid upvalue index)")
 		}
 	} else if n2 < 1 || int(n2) > s.closureUpvalCount(s.asClosure(args[2])) {

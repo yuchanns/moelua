@@ -499,12 +499,18 @@ func (c *Collector) AllocInTx(tx *ReserveTx, size int, kind uint8) (ObjRef, erro
 	if size < int(unsafe.Sizeof(GCHeader{})) || size > MaxAllocSize {
 		return NullRef, ErrOutOfMemory
 	}
-	cls, need := SizeClassFor(size)
 	ref, err := c.arena.AllocInTx(tx, size, true)
 	if err != nil {
 		return NullRef, err
 	}
-	return c.linkNewGCObject(ref, AsFast[GCHeader](c.arena, ref), cls, need, kind), nil
+	return c.LinkNewGCObject(ref, size, kind), nil
+}
+
+// LinkNewGCObject initializes hdr on an already-allocated zeroed Arena object and links
+// it onto allgc with the current post-allocation white bit and AgeNew.
+func (c *Collector) LinkNewGCObject(ref ObjRef, size int, kind uint8) ObjRef {
+	cls, need := SizeClassFor(size)
+	return c.linkNewGCObject(ref, AsFast[GCHeader](c.arena, ref), cls, need, kind)
 }
 
 func (c *Collector) linkNewGCObject(ref ObjRef, hdr *GCHeader, cls uint8, need int, kind uint8) ObjRef {

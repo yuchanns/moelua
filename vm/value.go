@@ -115,6 +115,9 @@ const (
 
 const (
 	natFlagCollectable uint8 = 1 << 0
+	// natFlagInternal marks a VM-owned ArenaNative closure (e.g. coroutine.wrap,
+	// io.lines, string.gmatch) whose upvalues must not be accessed by host Upvalue APIs.
+	natFlagInternal uint8 = 1 << 1
 )
 
 // ArenaNative is a 32-byte noscan Lua C-closure / dynamic native function stored in State.arena.
@@ -125,9 +128,8 @@ type ArenaNative struct {
 	upvalsRef   arena.ObjRef     // 4B: raw Arena []Value of captured C upvalues
 	goRef       arena.GoHandle   // 8B: GoRefs handle for *NativeFunc
 	upvalIDsRef arena.ObjRef     // 4B: raw Arena []uint64 of lazy debug.upvalueid tokens
-	nUpvals     uint16           // 2B: actual captured upvals length
-	numUpvals   uint8            // 1B: logical C closure upvalue count
-	_           uint8
+	nUpvals     uint16           // 2B: actual captured upvals length (0..MaxNativeUpvals)
+	_           uint16
 }
 
 const (
@@ -137,6 +139,10 @@ const (
 
 func (an *ArenaNative) isCollectable() bool {
 	return an != nil && an.hdr.Flags&natFlagCollectable != 0
+}
+
+func (an *ArenaNative) isInternal() bool {
+	return an.hdr.Flags&natFlagInternal != 0
 }
 
 // ErrorKind classifies Lua 5.5.1 errors (matching lua.h LUA_ERR* and lauxlib.h LUA_ERRFILE).

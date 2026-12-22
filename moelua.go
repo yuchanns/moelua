@@ -371,6 +371,14 @@ type Template struct {
 // single Template can safely back concurrent independent States. Setup must not leave open
 // OS file handles, unreleased Pin handles, or active debug hooks. The setup *State handle is
 // invalidated when NewTemplate returns.
+//
+// GC & Clone Liveness in Setup Callbacks: Lua strings (like tables, closures, userdata, and
+// coroutines) are GC-managed objects, and Go closure variables captured during setup do not
+// act as Lua GC roots and are shared across clones. Do not capture builder-State Values
+// (including Lua string Values) in Go closures; instead bind per-clone rooted Values as Lua
+// upvalues via NewFunc/NewFunc1/RegisterFunc/RegisterFunc1, read rooted values from the
+// active cloned cur *State (e.g. globals, tables, or cur.Upvalue(n)), or capture Go strings
+// and materialize them on demand with cur.NewString.
 func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) {
 	var cfg stateConfig
 	for _, opt := range opts {
@@ -825,12 +833,14 @@ func (c *Chunk) Proto() *bytecode.Proto {
 
 // Value is a tagged Lua 5.5 value.
 //
-// GC Anchoring Rule: Go variables holding a Value pointing to a Lua table, closure,
-// userdata, string, or coroutine are invisible to MoeLua's per-State Lua GC tracer.
-// If a Go value must stay alive across Lua execution or CollectGarbage() without
-// being stored in Lua globals/tables, anchor it with (*State).Pin(v) (or (*State).PinAll(vals...)
-// when anchoring multiple unpinned values together so pin-table growth under SetMemoryLimit
-// keeps the whole batch reachable) and call (*Handle).Release() when done.
+// GC Anchoring Rule: Lua strings (other than immutable template-frozen strings) are GC-managed
+// objects subject to the same liveness rules as tables, closures, userdata, and coroutines.
+// Go variables—including variables captured by Go closures—holding a Value are invisible to
+// MoeLua's per-State Lua GC tracer and do not constitute Lua GC roots. To keep a Lua Value
+// alive across Lua execution or CollectGarbage(), bind it as a Lua upvalue via
+// NewFunc/NewFunc1/RegisterFunc/RegisterFunc1, store it in Lua globals/tables/registry, or
+// anchor it with (*State).Pin(v) (or (*State).PinAll(vals...) when anchoring multiple unpinned
+// values together under SetMemoryLimit) and call (*Handle).Release() when done.
 type Value = vm.Value
 
 // Nil returns the Lua nil value.
@@ -1330,16 +1340,21 @@ type GoFunc func(s *State, args []Value) ([]Value, error)
 // GoFunc1 is a zero-allocation single-return Go function callable from Lua.
 type GoFunc1 func(s *State, args []Value) (Value, error)
 
-// NewFunc wraps a GoFunc as a Lua callable Value after checking and accounting for
-// the dynamically allocated native closure against the State's memory limit.
-func (s *State) NewFunc(name string, fn GoFunc) (Value, error) {
+// NewFunc wraps a GoFunc as a Lua callable Value with optional Lua-visible, GC-traced
+// upvalues (analogous to PUC-Rio lua_pushcclosure) after checking and accounting against
+// the State's memory limit. At most 255 upvalues (vm.MaxNativeUpvals) may be bound;
+// callbacks read and mutate their bound upvalues via (*State).Upvalue and (*State).SetUpvalue.
+// The returned closure Value itself must remain reachable in Lua (or pinned via (*State).Pin)
+// for the closure and its upvalue slots to stay alive; holding it only in a Go variable does
+// not root it.
+func (s *State) NewFunc(name string, fn GoFunc, upvals ...Value) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
 	if fn == nil {
 		return vm.NilValue(), nil
 	}
-	v, err := s.vm.NewNative(newNativeGoFunc(name, fn))
+	v, err := s.vm.NewNativeWithUpvals(newNativeGoFunc(name, fn), upvals)
 	if err != nil {
 		return vm.NilValue(), err
 	}
@@ -1350,21 +1365,24 @@ func (s *State) NewFunc(name string, fn GoFunc) (Value, error) {
 }
 
 // NewFunc1 wraps a single-return GoFunc1 as a Lua callable Value with zero per-call
-// return-slice allocation after checking and accounting against the State's memory limit.
-func (s *State) NewFunc1(name string, fn GoFunc1) (Value, error) {
+// return-slice allocation and optional Lua-visible, GC-traced upvalues (analogous to
+// PUC-Rio lua_pushcclosure). At most 255 upvalues (vm.MaxNativeUpvals) may be bound.
+// Like NewFunc, the returned closure Value must stay reachable in Lua (or pinned) to keep
+// the closure and its bound upvalues alive.
+func (s *State) NewFunc1(name string, fn GoFunc1, upvals ...Value) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
 	if fn == nil {
 		return vm.NilValue(), nil
 	}
-	v, err := s.vm.NewNative(&vm.NativeFunc{
+	v, err := s.vm.NewNativeWithUpvals(&vm.NativeFunc{
 		Name:        name,
 		Collectable: true,
 		FastFn: func(raw *vm.State, args []vm.Value) (vm.Value, error) {
 			return fn(wrapVMState(raw), args)
 		},
-	})
+	}, upvals)
 	if err != nil {
 		return vm.NilValue(), err
 	}
@@ -1374,30 +1392,55 @@ func (s *State) NewFunc1(name string, fn GoFunc1) (Value, error) {
 	return v, nil
 }
 
-// RegisterFunc installs a GoFunc as a global variable in _G.
-func (s *State) RegisterFunc(name string, fn GoFunc) error {
+// Upvalue returns the 1-based n-th Lua upvalue of the currently executing host Go callback
+// and true, or (Nil(), false) if s is closed, no host Go callback is active, or n is outside
+// [1, nUpvals]. A valid slot holding nil returns (Nil(), true). Unlike C lua_upvalueindex
+// inside debug hooks, Go host hooks are intentionally isolated from the hooked frame's
+// upvalues (returning false), while nested Call/Call1 callbacks invoked from a hook still
+// access their own upvalues.
+func (s *State) Upvalue(n int) (Value, bool) {
+	if !s.ready() || n < 1 {
+		return vm.NilValue(), false
+	}
+	return s.vm.CurrentUpvalue(n - 1)
+}
+
+// SetUpvalue stores val in the 1-based n-th Lua upvalue slot of the currently executing
+// host Go callback with Lua 5.5.1's forward GC write barrier, returning false if s is
+// closed, no host Go callback is active (including inside Go host hooks), or n is outside
+// [1, nUpvals].
+func (s *State) SetUpvalue(n int, val Value) bool {
+	if !s.ready() || n < 1 {
+		return false
+	}
+	return s.vm.SetCurrentUpvalue(n-1, val)
+}
+
+// RegisterFunc installs a GoFunc with optional Lua upvalues as a global variable in _G.
+func (s *State) RegisterFunc(name string, fn GoFunc, upvals ...Value) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
 	if fn == nil {
 		return nil
 	}
-	v, err := s.NewFunc(name, fn)
+	v, err := s.NewFunc(name, fn, upvals...)
 	if err != nil {
 		return err
 	}
 	return s.SetGlobal(name, v)
 }
 
-// RegisterFunc1 installs a zero-allocation single-return GoFunc1 as a global variable in _G.
-func (s *State) RegisterFunc1(name string, fn GoFunc1) error {
+// RegisterFunc1 installs a zero-allocation single-return GoFunc1 with optional Lua upvalues
+// as a global variable in _G.
+func (s *State) RegisterFunc1(name string, fn GoFunc1, upvals ...Value) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
 	if fn == nil {
 		return nil
 	}
-	v, err := s.NewFunc1(name, fn)
+	v, err := s.NewFunc1(name, fn, upvals...)
 	if err != nil {
 		return err
 	}

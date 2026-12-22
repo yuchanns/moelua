@@ -217,8 +217,8 @@ const gmatchStateBytes = int64(unsafe.Sizeof(gmatchState{})) + int64(unsafe.Size
 
 var gmatchIterDesc = NativeFunc{
 	Name:        "gmatch_iter",
-	NumUpvals:   3,
 	Collectable: true,
+	internal:    true,
 	Fn:          nativeGMatchIter,
 }
 

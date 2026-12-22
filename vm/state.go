@@ -60,9 +60,8 @@ type NativeFunc struct {
 	Fn          func(s *State, args []Value) ([]Value, error)
 	FastFn      func(s *State, args []Value) (Value, error) // optional zero-alloc single-return fast path
 	Intrinsic   uint8
-	NumUpvals   uint8   // logical C closure upvalue count (e.g. string.gmatch = 3)
-	Collectable bool    // true for dynamic C closures (coroutine.wrap, gmatch, io.lines, utf8.codes)
-	upvals      []Value // initial captured C closure upvalues copied into ArenaNative on allocation
+	Collectable bool // true for dynamic C closures without upvalues (e.g. Go callbacks)
+	internal    bool // true for VM-owned closures whose upvalues are inaccessible to host Upvalue APIs
 }
 
 func (nf *NativeFunc) callMulti(s *State, args []Value) ([]Value, error) {
@@ -237,7 +236,7 @@ func (an *ArenaNative) upvalsSlice(a *arena.Arena) []Value {
 }
 
 func (an *ArenaNative) upvalID(s *State, fn Value, idx int) (uint64, error) {
-	total := max(int(an.nUpvals), int(an.numUpvals))
+	total := int(an.nUpvals)
 	if idx < 0 || idx >= total {
 		return 0, nil
 	}
@@ -308,8 +307,7 @@ type State struct {
 	builtinNext       *NativeFunc
 	builtinIPairsIter *NativeFunc
 
-	openFiles      []*fileInner        // open non-std file handles flushed on os.exit / closed LIFO on State.Close
-	immUpvalTokens map[uint32][]uint64 // lazy debug.upvalueid tokens for shared static builtins
+	openFiles []*fileInner // open non-std file handles flushed on os.exit / closed LIFO on State.Close
 
 	// Optional back-pointer to the owning high-level host wrapper (e.g. *moelua.State)
 	// so callbacks registered inside a reusable Template resolve the active cloned State.
@@ -1604,7 +1602,6 @@ func (s *State) vmMetadataBytes() int64 {
 		s.protoTableMetaBytes() +
 		s.openFilesMetaBytes() +
 		s.protMetaBytes() +
-		immUpvalTokensMetaBytes(s.immUpvalTokens) +
 		s.jitMetaBytes()
 }
 
@@ -1641,17 +1638,54 @@ func (s *State) currentNativeVal() Value {
 	}
 	frames := th.framesSlice(s.arena)
 	cf := &frames[th.nframe-1]
-	if cf.kind != frameNative {
+	if cf.kind != frameNative || cf.isHooked {
 		return NilValue()
 	}
 	return cf.nativeFn
 }
 
-func (s *State) allocArenaNative(nf *NativeFunc) (Value, error) {
-	return s.allocArenaNativeWithUpvals(nf, nf.upvals)
+func (s *State) currentHostArenaNative() *ArenaNative {
+	if s.IsClosed() {
+		return nil
+	}
+	fn := s.currentNativeVal()
+	if !fn.IsDynNative() {
+		return nil
+	}
+	an := s.asArenaNative(fn)
+	if an.isInternal() {
+		return nil
+	}
+	return an
+}
+
+// CurrentUpvalue returns the 0-based Lua upvalue at idx of the currently executing host
+// Go callback and true, or (NilValue(), false) if s is closed, no host callback is active
+// (including inside hooks or non-native frames), or idx is outside [0, nUpvals).
+func (s *State) CurrentUpvalue(idx int) (Value, bool) {
+	an := s.currentHostArenaNative()
+	if an == nil {
+		return NilValue(), false
+	}
+	return an.getUpval(s.arena, idx)
+}
+
+// SetCurrentUpvalue stores val in the 0-based Lua upvalue slot idx of the currently
+// executing host Go callback with Lua 5.5.1's forward GC write barrier (lapi.c:261
+// luaC_barrier), returning false if s is closed, no host callback is active, or idx is
+// outside [0, nUpvals).
+func (s *State) SetCurrentUpvalue(idx int, val Value) bool {
+	an := s.currentHostArenaNative()
+	if an == nil {
+		return false
+	}
+	return an.setUpval(s, idx, val)
 }
 
 func (s *State) allocArenaNativeWithUpvals(nf *NativeFunc, upvals []Value) (Value, error) {
+	if len(upvals) > MaxNativeUpvals {
+		return NilValue(), fmt.Errorf("too many upvalues: %d (max %d)", len(upvals), MaxNativeUpvals)
+	}
 	var sizesBuf [2]int
 	sizes := sizesBuf[:1]
 	sizes[0] = int(unsafe.Sizeof(ArenaNative{}))
@@ -1675,33 +1709,44 @@ func (s *State) allocArenaNativeWithUpvals(nf *NativeFunc, upvals []Value) (Valu
 	}
 }
 
-func (s *State) allocArenaNativeInTx(tx *arena.ReserveTx, nf *NativeFunc) (Value, error) {
-	return s.allocArenaNativeWithUpvalsInTx(tx, nf, nf.upvals)
-}
-
 func (s *State) allocArenaNativeWithUpvalsInTx(tx *arena.ReserveTx, nf *NativeFunc, upvals []Value) (Value, error) {
-	h, herr := s.goRefs.AllocInTx(tx, nf)
-	if herr != nil {
-		return NilValue(), s.memError()
-	}
-	ref, err := s.collector.AllocInTx(tx, int(unsafe.Sizeof(ArenaNative{})), gcKindNative)
-	if err != nil {
-		s.goRefs.Free(h)
-		return NilValue(), s.memError()
-	}
-	an := arena.AsSmall[ArenaNative](s.arena, ref)
-	an.goRef = h
-	an.numUpvals = max(nf.NumUpvals, uint8(min(len(upvals), 255)))
-	if nf.Collectable {
-		an.hdr.Flags |= natFlagCollectable
-	}
+	// Allocate upvalues slice and unlinked zeroed ArenaNative header BEFORE touching
+	// GoRefs so a header-page denial cannot leave grown GoRefs metadata behind, and link
+	// onto allgc only after every allocation succeeds.
+	var uref arena.ObjRef
 	if len(upvals) > 0 {
-		uref, uerr := s.arena.AllocInTx(tx, len(upvals)*int(unsafe.Sizeof(Value{})), false)
+		var uerr error
+		uref, uerr = s.arena.AllocInTx(tx, len(upvals)*int(unsafe.Sizeof(Value{})), false)
 		if uerr != nil {
-			s.goRefs.Free(h)
-			an.goRef = arena.NullGoHandle
 			return NilValue(), s.memError()
 		}
+	}
+	const natSize = int(unsafe.Sizeof(ArenaNative{}))
+	ref, err := s.arena.AllocInTx(tx, natSize, true)
+	if err != nil {
+		if uref != arena.NullRef {
+			s.arena.Free(uref)
+		}
+		return NilValue(), s.memError()
+	}
+	h, herr := s.goRefs.AllocInTx(tx, nf)
+	if herr != nil {
+		s.arena.Free(ref)
+		if uref != arena.NullRef {
+			s.arena.Free(uref)
+		}
+		return NilValue(), s.memError()
+	}
+	s.collector.LinkNewGCObject(ref, natSize, gcKindNative)
+	an := arena.AsSmall[ArenaNative](s.arena, ref)
+	an.goRef = h
+	if nf.Collectable || len(upvals) > 0 {
+		an.hdr.Flags |= natFlagCollectable
+	}
+	if nf.internal {
+		an.hdr.Flags |= natFlagInternal
+	}
+	if len(upvals) > 0 {
 		copy(arena.SliceFast[Value](s.arena, uref, 0, len(upvals)), upvals)
 		an.upvalsRef = uref
 		an.nUpvals = uint16(len(upvals))
@@ -4347,17 +4392,31 @@ func (s *State) Intern(str string) (*LuaString, error) {
 	return s.intern.internInTx(nil, str)
 }
 
+// MaxNativeUpvals matches PUC-Rio lfunc.h:29 / lapi.c:619 (MAXUPVAL = 255).
+const MaxNativeUpvals = 255
+
 // NewNative returns an existing static builtin or allocates a native callback in this State.
 // Dynamic allocation failures are returned to the caller.
 func (s *State) NewNative(nf *NativeFunc) (Value, error) {
+	return s.NewNativeWithUpvals(nf, nil)
+}
+
+// NewNativeWithUpvals allocates a dynamic ArenaNative closure carrying upvals (copied into
+// State.arena and traced by Lua's GC), rejecting len(upvals) > MaxNativeUpvals (matching
+// PUC-Rio lua_pushcclosure). When len(upvals) == 0, registered static natives are reused.
+func (s *State) NewNativeWithUpvals(nf *NativeFunc, upvals []Value) (Value, error) {
+	if s.IsClosed() {
+		return NilValue(), ErrStateClosed
+	}
 	if nf == nil {
 		return NilValue(), nil
 	}
-	idx, ok := s.natives.byFunc[nf]
-	if ok {
-		return staticNativeValue(idx), nil
+	if len(upvals) == 0 {
+		if idx, ok := s.natives.byFunc[nf]; ok {
+			return staticNativeValue(idx), nil
+		}
 	}
-	return s.allocArenaNative(nf)
+	return s.allocArenaNativeWithUpvals(nf, upvals)
 }
 
 // ObjTypeName returns Lua 5.5's human-readable type name for v, honoring mt.__name
