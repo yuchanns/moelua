@@ -1656,7 +1656,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 		th.top = funcIdx + 1 + nargs
 		th.noteStack(th.top)
 		nfIdx := th.nframe
-		origFramesRef := th.framesRef
+		origFramesGen := th.framesGen
 		origStackGen := th.stackGen
 		var cf *callFrame
 		if nfIdx < th.framesCap {
@@ -1736,7 +1736,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 					return s.catchSlow(th, ev, false, herr)
 				}
 				th.popNativeFrameClean(s)
-			} else if cf != nil && !hookCall && th.framesRef == origFramesRef {
+			} else if cf != nil && !hookCall && th.framesGen == origFramesGen {
 				th.nframe = nfIdx
 				cf.kind = frameLua
 				cf.nativeFn = Value{}
@@ -1818,7 +1818,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 				return s.catchSlow(th, ev, false, herr)
 			}
 			th.popNativeFrameClean(s)
-		} else if cf != nil && !hookCall && th.framesRef == origFramesRef {
+		} else if cf != nil && !hookCall && th.framesGen == origFramesGen {
 			th.nframe = nfIdx
 			cf.kind = frameLua
 			cf.nativeFn = Value{}

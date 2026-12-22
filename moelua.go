@@ -25,6 +25,16 @@ var ErrHookYield = vm.ErrHookYield
 // lua_gc returning -1 under GCSTPGC | GCSTPCLS.
 var ErrGCStopped = vm.ErrGCStopped
 
+// ErrMemoryResourceBusy is returned when replacing a State's MemoryResource is attempted
+// from inside a MemoryResource callback, during active GC mark/sweep or emergency GC, or
+// during State.Close teardown.
+var ErrMemoryResourceBusy = vm.ErrMemoryResourceBusy
+
+// MemoryResource supplies, resizes, and reclaims 8-byte-aligned backing byte blocks for a
+// State's noscan Arena (slab pages, large spans, and per-State template clones) and
+// external Lua byte buffers. A nil MemoryResource uses Go's default heap allocator.
+type MemoryResource = vm.MemoryResource
+
 // GCMode selects the Lua 5.5.1 garbage collection mode (matching LUA_GCINC / LUA_GCGEN).
 type GCMode = vm.GCMode
 
@@ -164,6 +174,7 @@ type stateConfig struct {
 	out         io.Writer
 	errOut      io.Writer
 	memLimit    int64
+	memRes      MemoryResource
 	fsList      []fs.FS
 	preloads    []preloadSpec
 	hasLibs     bool
@@ -191,6 +202,17 @@ func WithErrorOutput(w io.Writer) Option {
 // "not enough memory" error. It is a soft VM-level resource guard rather than an OS RSS cgroup.
 func WithMemoryLimit(bytes int64) Option {
 	return func(c *stateConfig) { c.memLimit = bytes }
+}
+
+// WithMemoryResource configures a custom per-State MemoryResource supplying backing byte
+// blocks for the State's noscan Arena and external Lua byte buffers (nil uses Go's default
+// heap allocator). When passed to NewTemplate, the resource is used during template
+// bootstrap/setup and all its blocks are released before NewTemplate returns so the
+// resulting Template holds zero references to the caller's resource. When passed to
+// Template.NewState, shared immutable Template data is excluded and only per-State clone
+// and runtime blocks are allocated from res.
+func WithMemoryResource(res MemoryResource) Option {
+	return func(c *stateConfig) { c.memRes = res }
 }
 
 // WithFS registers an io/fs.FS (such as embed.FS or os.DirFS) as a Lua require() module searcher
@@ -317,7 +339,7 @@ func New(opts ...Option) (*State, error) {
 	if cfg.hasLibs {
 		mask = cfg.libs
 	}
-	raw, err := vm.NewStateWithLibs(mask, cfg.noEnv, cfg.memLimit)
+	raw, err := vm.NewStateWithLibs(mask, cfg.noEnv, cfg.memLimit, cfg.memRes)
 	if err != nil {
 		return nil, err
 	}
@@ -360,7 +382,7 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 	if cfg.hasLibs {
 		mask = cfg.libs
 	}
-	rawTmpl, err := vm.BuildTemplate(mask, cfg.memLimit, func(raw *vm.State) error {
+	rawTmpl, err := vm.BuildTemplate(mask, cfg.memLimit, cfg.memRes, func(raw *vm.State) error {
 		st := &State{vm: raw}
 		bindState(raw, st)
 		if cfg.noEnv {
@@ -402,7 +424,7 @@ func (t *Template) NewState(opts ...Option) (*State, error) {
 			opt(&cfg)
 		}
 	}
-	raw, err := t.raw.Clone(cfg.noEnv, cfg.memLimit)
+	raw, err := t.raw.Clone(cfg.noEnv, cfg.memLimit, cfg.memRes)
 	if err != nil {
 		return nil, err
 	}
@@ -503,6 +525,31 @@ func (s *State) MemoryStats() MemoryStats {
 		return MemoryStats{}
 	}
 	return s.vm.MemoryStats()
+}
+
+// MemoryResource returns the State's currently active MemoryResource (nil for Go's default
+// heap allocator or a closed State).
+func (s *State) MemoryResource() MemoryResource {
+	if !s.ready() {
+		return nil
+	}
+	return s.vm.MemoryResource()
+}
+
+// SetMemoryResource replaces the State's active MemoryResource and returns the previous one.
+// Passing nil restores Go's default heap allocator. Existing live blocks stay valid and are
+// released back to their original owning MemoryResource on free, cross-resource realloc, or
+// State.Close; all subsequent allocations route to res.
+//
+// Replacement is rejected with ErrStateClosed on a closed State, or ErrMemoryResourceBusy
+// while executing inside a MemoryResource callback, during active GC mark/sweep or
+// emergency GC, or during State.Close teardown. Replacement is permitted during normal Go
+// callbacks and normal (non-closing) __gc finalizers.
+func (s *State) SetMemoryResource(res MemoryResource) (MemoryResource, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	return s.vm.SetMemoryResource(res)
 }
 
 // AddFS registers an io/fs.FS module searcher into package.searchers.

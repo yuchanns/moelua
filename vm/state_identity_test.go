@@ -21,7 +21,7 @@ func identityRun(s *State, source string) ([]Value, error) {
 }
 
 func TestTemplateUpvalueIdentityWatermark(t *testing.T) {
-	tmpl, err := BuildTemplate(LibAll, 0, func(s *State) error {
+	tmpl, err := BuildTemplate(LibAll, 0, nil, func(s *State) error {
 		_, err := identityRun(s, `
             local x = 1
             function captured() return x end
@@ -34,7 +34,7 @@ func TestTemplateUpvalueIdentityWatermark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := tmpl.Clone(true, 0)
+	s, err := tmpl.Clone(true, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,11 +66,11 @@ func TestStateNativeMathIndices(t *testing.T) {
 	}
 	for _, jit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("jit_%t", jit), func(t *testing.T) {
-			s0, err := NewStateWithLibs(LibMath, true, 0)
+			s0, err := NewStateWithLibs(LibMath, true, 0, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			s1, err := NewStateWithLibs(LibBase|LibString, true, 0)
+			s1, err := NewStateWithLibs(LibBase|LibString, true, 0, nil)
 			if err != nil {
 				s0.Close()
 				t.Fatal(err)
@@ -107,7 +107,7 @@ func TestStateNativeMathIndices(t *testing.T) {
 }
 
 func TestNativeRegistryCopyOnWrite(t *testing.T) {
-	tmpl, err := BuildTemplate(LibBase, 0, nil)
+	tmpl, err := BuildTemplate(LibBase, 0, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestNativeRegistryCopyOnWrite(t *testing.T) {
 	errCh := make(chan error, 8)
 	for i := range 8 {
 		wg.Go(func() {
-			s, err := tmpl.Clone(true, 0)
+			s, err := tmpl.Clone(true, 0, nil)
 			if err != nil {
 				errCh <- err
 				return

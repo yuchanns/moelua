@@ -269,7 +269,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		}
 		strVal = StringValue(ls)
 		str = ls.Str()
-		if s.memLimit > 0 {
+		if s.allocCanFail() {
 			if err := s.PinTemp(strVal); err != nil {
 				return nil, err
 			}
@@ -285,60 +285,63 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 		}
 		patVal = StringValue(ls)
 		pat = ls.Str()
-		if s.memLimit > 0 {
+		if s.allocCanFail() {
 			if err := s.PinTemp(patVal); err != nil {
 				return nil, err
 			}
 		}
 	}
-	var tx arena.ReserveTx
-	if s.memLimit > 0 {
-		sizes := [4]int{
-			int(unsafe.Sizeof(Userdata{})),
-			2 * int(unsafe.Sizeof(Value{})),
-			int(unsafe.Sizeof(ArenaNative{})),
-			3 * int(unsafe.Sizeof(Value{})),
+	for attempt := 0; ; attempt++ {
+		var tx arena.ReserveTx
+		if s.allocCanFail() {
+			sizes := [4]int{
+				int(unsafe.Sizeof(Userdata{})),
+				2 * int(unsafe.Sizeof(Value{})),
+				int(unsafe.Sizeof(ArenaNative{})),
+				3 * int(unsafe.Sizeof(Value{})),
+			}
+			var err error
+			tx, err = s.beginReplaceTx(sizes[:], nil, gmatchStateBytes, 0, 2, strVal, patVal, NilValue(), nil)
+			if err != nil {
+				return nil, err
+			}
 		}
-		var err error
-		tx, err = s.beginReplaceTx(sizes[:], nil, gmatchStateBytes, 0, 2, strVal, patVal, NilValue(), nil)
-		if err != nil {
-			return nil, err
+		it := luastdlib.GMatch(str, pat, initPos)
+		// Trace subject and pattern through immutable internal gcRefs so extracting upvalue #3
+		// via debug.getupvalue(iter, 3) still accounts for both retained strings under memLimit
+		// without exposing or allowing mutation via debug.getuservalue/setuservalue.
+		stateUD, uerr := s.newUserdataInTx(&tx, &gmatchState{it: it, srcLen: len(str)}, 0)
+		if uerr == nil {
+			rollbackGMatchUD := func(subExtra bool) {
+				u := s.asUserdata(stateUD)
+				if !u.dataRef.IsNull() {
+					s.goRefs.Free(u.dataRef)
+					u.dataRef = arena.NullGoHandle
+				}
+				if subExtra {
+					s.subExtraMem(gmatchStateBytes)
+				}
+			}
+			if uerr = s.addExtraMemInTx(&tx, gmatchStateBytes, true); uerr != nil {
+				rollbackGMatchUD(false)
+			} else if uerr = s.setUserdataGCRefsInTx(&tx, s.asUserdata(stateUD), []Value{strVal, patVal}); uerr != nil {
+				rollbackGMatchUD(true)
+			} else {
+				upvals := [3]Value{strVal, patVal, stateUD}
+				var val Value
+				val, uerr = s.allocArenaNativeWithUpvalsInTx(&tx, &gmatchIterDesc, upvals[:])
+				if uerr == nil {
+					tx.Release(&s.mem)
+					return []Value{val}, nil
+				}
+				rollbackGMatchUD(true)
+			}
 		}
-		defer tx.Release(&s.mem)
-	}
-	it := luastdlib.GMatch(str, pat, initPos)
-	// Trace subject and pattern through immutable internal gcRefs so extracting upvalue #3
-	// via debug.getupvalue(iter, 3) still accounts for both retained strings under memLimit
-	// without exposing or allowing mutation via debug.getuservalue/setuservalue.
-	stateUD, uerr := s.newUserdataInTx(&tx, &gmatchState{it: it, srcLen: len(str)}, 0)
-	if uerr != nil {
+		if s.retryMemResourceTx(attempt, &tx, strVal, patVal, NilValue(), nil) {
+			continue
+		}
 		return nil, uerr
 	}
-	rollbackGMatchUD := func(subExtra bool) {
-		u := s.asUserdata(stateUD)
-		if !u.dataRef.IsNull() {
-			s.goRefs.Free(u.dataRef)
-			u.dataRef = arena.NullGoHandle
-		}
-		if subExtra {
-			s.subExtraMem(gmatchStateBytes)
-		}
-	}
-	if err := s.addExtraMemInTx(&tx, gmatchStateBytes, true); err != nil {
-		rollbackGMatchUD(false)
-		return nil, err
-	}
-	if err := s.setUserdataGCRefsInTx(&tx, s.asUserdata(stateUD), []Value{strVal, patVal}); err != nil {
-		rollbackGMatchUD(true)
-		return nil, err
-	}
-	upvals := [3]Value{strVal, patVal, stateUD}
-	val, nerr := s.allocArenaNativeWithUpvalsInTx(&tx, &gmatchIterDesc, upvals[:])
-	if nerr != nil {
-		rollbackGMatchUD(true)
-		return nil, nerr
-	}
-	return []Value{val}, nil
 }
 
 func (s *State) gsubReplacementVal(val Value) (string, Value, bool, error) {
@@ -396,13 +399,13 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	cfg := luastdlib.GSubConfig{
 		MaxRepl: maxRepl,
 		MaxLen:  maxLuaStringLen,
-		OnGrow: func(newCap int) error {
+		OnGrow: func(newCap, curLen int) ([]byte, error) {
 			prevGC := box.gcRan
-			gerr := box.grow(s, newCap, lastRep, NilValue())
+			nb, gerr := box.grow(s, newCap, curLen, lastRep, NilValue())
 			if box.gcRan && !prevGC {
 				replDirty = true
 			}
-			return gerr
+			return nb, gerr
 		},
 	}
 	switch {
@@ -512,9 +515,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, box.fail(s, err)
 	}
-	if box.temp.held != 0 {
-		box.temp.release(s)
-	}
+	box.temp.release(s)
 	if !changed {
 		box.release(s)
 		if cur, ok := s.nativeArgSlotOK(0); ok {
@@ -525,6 +526,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	ls, err := s.Intern(outStr)
+	box.freeResBuf(s)
 	if err != nil {
 		box.release(s)
 		return nil, err
@@ -600,8 +602,10 @@ func nativeStringPack(s *State, args []Value) (Value, error) {
 			return box.finishBytes(s, out)
 		}
 		if step.Align > 0 {
-			if err := box.prepare(s, len(out), int(step.Align), fmtVal, NilValue()); err != nil {
+			if nb, err := box.prepare(s, len(out), int(step.Align), fmtVal, NilValue()); err != nil {
 				return NilValue(), box.fail(s, err)
+			} else if nb != nil {
+				out = adoptLuaBuf(out, nb)
 			}
 			out = luastdlib.AppendPackZeros(out, int(step.Align))
 		}
@@ -609,8 +613,10 @@ func nativeStringPack(s *State, args []Value) (Value, error) {
 			continue
 		}
 		if step.Opt == luastdlib.PackOptPadding {
-			if err := box.prepare(s, len(out), 1, fmtVal, NilValue()); err != nil {
+			if nb, err := box.prepare(s, len(out), 1, fmtVal, NilValue()); err != nil {
 				return NilValue(), box.fail(s, err)
+			} else if nb != nil {
+				out = adoptLuaBuf(out, nb)
 			}
 			out = append(out, 0)
 			continue
@@ -625,8 +631,10 @@ func nativeStringPack(s *State, args []Value) (Value, error) {
 			if perr != nil {
 				return NilValue(), box.fail(s, perr)
 			}
-			if err := box.prepare(s, len(out), n, fmtVal, NilValue()); err != nil {
+			if nb, err := box.prepare(s, len(out), n, fmtVal, NilValue()); err != nil {
 				return NilValue(), box.fail(s, err)
+			} else if nb != nil {
+				out = adoptLuaBuf(out, nb)
 			}
 			out = append(out, tmp[:n]...)
 		case luastdlib.PackOptChar:
@@ -638,8 +646,10 @@ func nativeStringPack(s *State, args []Value) (Value, error) {
 				return NilValue(), box.fail(s, fmt.Errorf("bad argument #%d to 'pack' (string longer than given size)", step.ArgIdx+2))
 			}
 			if len(str) > 0 {
-				if err := box.prepare(s, len(out), len(str), fmtVal, NilValue()); err != nil {
+				if nb, err := box.prepare(s, len(out), len(str), fmtVal, NilValue()); err != nil {
 					return NilValue(), box.fail(s, err)
+				} else if nb != nil {
+					out = adoptLuaBuf(out, nb)
 				}
 				out = append(out, str...)
 			}
@@ -647,8 +657,10 @@ func nativeStringPack(s *State, args []Value) (Value, error) {
 				if pad > uint64(math.MaxInt) {
 					return NilValue(), box.fail(s, errors.New("result too long"))
 				}
-				if err := box.prepare(s, len(out), int(pad), fmtVal, NilValue()); err != nil {
+				if nb, err := box.prepare(s, len(out), int(pad), fmtVal, NilValue()); err != nil {
 					return NilValue(), box.fail(s, err)
+				} else if nb != nil {
+					out = adoptLuaBuf(out, nb)
 				}
 				out = luastdlib.AppendPackZeros(out, int(pad))
 			}
@@ -664,13 +676,17 @@ func nativeStringPack(s *State, args []Value) (Value, error) {
 			if aerr := sc.AdvanceTotal(uint64(len(str))); aerr != nil {
 				return NilValue(), box.fail(s, aerr)
 			}
-			if err := box.prepare(s, len(out), n, fmtVal, NilValue()); err != nil {
+			if nb, err := box.prepare(s, len(out), n, fmtVal, NilValue()); err != nil {
 				return NilValue(), box.fail(s, err)
+			} else if nb != nil {
+				out = adoptLuaBuf(out, nb)
 			}
 			out = append(out, tmp[:n]...)
 			if len(str) > 0 {
-				if err := box.prepare(s, len(out), len(str), fmtVal, NilValue()); err != nil {
+				if nb, err := box.prepare(s, len(out), len(str), fmtVal, NilValue()); err != nil {
 					return NilValue(), box.fail(s, err)
+				} else if nb != nil {
+					out = adoptLuaBuf(out, nb)
 				}
 				out = append(out, str...)
 			}
@@ -686,13 +702,17 @@ func nativeStringPack(s *State, args []Value) (Value, error) {
 				return NilValue(), box.fail(s, aerr)
 			}
 			if len(str) > 0 {
-				if err := box.prepare(s, len(out), len(str), fmtVal, NilValue()); err != nil {
+				if nb, err := box.prepare(s, len(out), len(str), fmtVal, NilValue()); err != nil {
 					return NilValue(), box.fail(s, err)
+				} else if nb != nil {
+					out = adoptLuaBuf(out, nb)
 				}
 				out = append(out, str...)
 			}
-			if err := box.prepare(s, len(out), 1, fmtVal, NilValue()); err != nil {
+			if nb, err := box.prepare(s, len(out), 1, fmtVal, NilValue()); err != nil {
 				return NilValue(), box.fail(s, err)
+			} else if nb != nil {
+				out = adoptLuaBuf(out, nb)
 			}
 			out = append(out, 0)
 		}
@@ -757,12 +777,14 @@ func nativeStringUnpack(s *State, args []Value) ([]Value, error) {
 				return err
 			}
 		}
-		if s.memLimit > 0 {
+		if s.allocCanFail() {
 			if !argPin.pinned && argPin.node == nil {
 				argPin = s.pinTempValues(fmtRes.val, dataRes.val, NilValue())
 			}
-			if err := s.checkMem(int64(written+2) * 16); err != nil {
-				return err
+			if s.memLimit > 0 {
+				if err := s.checkMem(int64(written+2) * 16); err != nil {
+					return err
+				}
 			}
 		}
 		var v Value
@@ -893,20 +915,26 @@ func nativeStringFormatStdlib(s *State, args []Value) (Value, error) {
 		case luastdlib.FormatTokLit:
 			// Match lstrlib.c:1294-1297 (luaL_addchar per literal byte): step logicalCap
 			// along Lua 5.5.1's 1.5x sequence while bulk-copying the literal run.
-			if err := box.prepareStepwise(s, len(out), len(tok.Lit), fmtVal); err != nil {
+			if nb, err := box.prepareStepwise(s, len(out), len(tok.Lit), fmtVal); err != nil {
 				return NilValue(), box.fail(s, err)
+			} else if nb != nil {
+				out = adoptLuaBuf(out, nb)
 			}
 			out = append(out, tok.Lit...)
 		case luastdlib.FormatTokPercent:
-			if err := box.prepareStepwise(s, len(out), 1, fmtVal); err != nil {
+			if nb, err := box.prepareStepwise(s, len(out), 1, fmtVal); err != nil {
 				return NilValue(), box.fail(s, err)
+			} else if nb != nil {
+				out = adoptLuaBuf(out, nb)
 			}
 			out = append(out, '%')
 		case luastdlib.FormatTokConv:
 			// Match lstrlib.c:1299-1304: reserve MAX_ITEM on the buffer before reading the
 			// conversion argument so first-box expansion runs GC before argument access.
-			if err := box.prepare(s, len(out), luastdlib.FormatMaxItem, fmtVal, NilValue()); err != nil {
+			if nb, err := box.prepare(s, len(out), luastdlib.FormatMaxItem, fmtVal, NilValue()); err != nil {
 				return NilValue(), box.fail(s, err)
+			} else if nb != nil {
+				out = adoptLuaBuf(out, nb)
 			}
 			if idx := sc.NextArgIdx(); idx >= nargs {
 				return NilValue(), box.fail(s, fmt.Errorf("bad argument #%d to 'format' (no value)", idx+2))
@@ -916,15 +944,17 @@ func nativeStringFormatStdlib(s *State, args []Value) (Value, error) {
 				return NilValue(), box.fail(s, serr)
 			}
 			if conv.Spec == 'f' {
-				if err := box.prepare(s, len(out), luastdlib.FormatMaxItemF, fmtVal, NilValue()); err != nil {
+				if nb, err := box.prepare(s, len(out), luastdlib.FormatMaxItemF, fmtVal, NilValue()); err != nil {
 					return NilValue(), box.fail(s, err)
+				} else if nb != nil {
+					out = adoptLuaBuf(out, nb)
 				}
 			}
 			argSlot := conv.ArgIdx + 1
 			a := s.liveNativeArg(args, argSlot, box.gcRan)
 			if conv.Spec == 's' {
 				var str string
-				if a.IsString() && s.memLimit <= 0 && !s.gcNeedsCheck() &&
+				if a.IsString() && !s.allocCanFail() && !s.gcNeedsCheck() &&
 					(s.stringMetaRef == arena.NullRef || arena.AsSmall[Table](s.arena, s.stringMetaRef).RawGetStr(s, s.intern.tms[TMToString]).IsNil()) {
 					str = s.asString(a).Str()
 				} else {
@@ -938,8 +968,10 @@ func nativeStringFormatStdlib(s *State, args []Value) (Value, error) {
 				if perr != nil {
 					return NilValue(), box.fail(s, perr)
 				}
-				if err := box.prepare(s, len(out), extra, fmtVal, NilValue()); err != nil {
+				if nb, err := box.prepare(s, len(out), extra, fmtVal, NilValue()); err != nil {
 					return NilValue(), box.fail(s, err)
+				} else if nb != nil {
+					out = adoptLuaBuf(out, nb)
 				}
 				out = luastdlib.AppendFormattedString(out, ps, pf, len(conv.Form) != 2)
 				continue
@@ -948,14 +980,18 @@ func nativeStringFormatStdlib(s *State, args []Value) (Value, error) {
 				// Match lstrlib.c:1132-1155 (addquoted via luaL_addchar) in a single pass
 				// directly into out: no length pre-scan and no intermediate Builder copy.
 				str := s.asString(a).Str()
-				if err := box.prepareStepwise(s, len(out), 1, fmtVal); err != nil {
+				if nb, err := box.prepareStepwise(s, len(out), 1, fmtVal); err != nil {
 					return NilValue(), box.fail(s, err)
+				} else if nb != nil {
+					out = adoptLuaBuf(out, nb)
 				}
 				out = append(out, '"')
 				for pos := 0; pos < len(str); {
 					if run := luastdlib.ScanQuotedRun(str, pos); run > 0 {
-						if err := box.prepareStepwise(s, len(out), run, fmtVal); err != nil {
+						if nb, err := box.prepareStepwise(s, len(out), run, fmtVal); err != nil {
 							return NilValue(), box.fail(s, err)
+						} else if nb != nil {
+							out = adoptLuaBuf(out, nb)
 						}
 						out = append(out, str[pos:pos+run]...)
 						pos += run
@@ -963,14 +999,18 @@ func nativeStringFormatStdlib(s *State, args []Value) (Value, error) {
 					}
 					var escBuf [4]byte
 					esc := luastdlib.AppendQuotedEscape(escBuf[:0], str, pos)
-					if err := box.prepareStepwise(s, len(out), len(esc), fmtVal); err != nil {
+					if nb, err := box.prepareStepwise(s, len(out), len(esc), fmtVal); err != nil {
 						return NilValue(), box.fail(s, err)
+					} else if nb != nil {
+						out = adoptLuaBuf(out, nb)
 					}
 					out = append(out, esc...)
 					pos++
 				}
-				if err := box.prepareStepwise(s, len(out), 1, fmtVal); err != nil {
+				if nb, err := box.prepareStepwise(s, len(out), 1, fmtVal); err != nil {
 					return NilValue(), box.fail(s, err)
+				} else if nb != nil {
+					out = adoptLuaBuf(out, nb)
 				}
 				out = append(out, '"')
 				continue
@@ -1160,7 +1200,7 @@ func nativeUTF8Codes(s *State, args []Value) ([]Value, error) {
 			return nil, ierr
 		}
 		strVal = StringValue(ls)
-		if s.memLimit > 0 {
+		if s.allocCanFail() {
 			mark = s.PinTempMark()
 			if err := s.PinTemp(strVal); err != nil {
 				s.UnpinTemp(mark)
@@ -1245,7 +1285,6 @@ func nativeStringDump(s *State, args []Value) ([]Value, error) {
 		return nil, errCoroCloseSelf
 	}
 	var temp tempMemTracker
-	defer temp.release(s)
 	roots := args[:1]
 	w := limitedStringWriter{
 		s: s,
@@ -1255,6 +1294,7 @@ func nativeStringDump(s *State, args []Value) ([]Value, error) {
 			maxLen: maxLuaStringLen,
 		},
 	}
+	defer w.buf.release(s)
 	var checkDumpMem func(int64) error
 	if s.memLimit > 0 {
 		checkDumpMem = func(n int64) error {

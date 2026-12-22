@@ -312,7 +312,7 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 		if !OptimizeEnabled {
 			t.Skip("typed arrays disabled under moeluafaithful")
 		}
-		s, err := NewStateWithLibs(LibBase|LibPackageSafe, true, 0)
+		s, err := NewStateWithLibs(LibBase|LibPackageSafe, true, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -547,7 +547,7 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 	// 1. Precomputed cloneInitLive/cloneInitMeta match exact initial MemoryStats across
 	// empty, full-stdlib, and rich custom templates (protos, gmatch, GoRefs, immUpvalTokens).
 	staticWithUpval := &NativeFunc{Name: "upv_probe", NumUpvals: 2, Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}
-	richTmpl, err := BuildTemplate(LibAll, 0, func(s *State) error {
+	richTmpl, err := BuildTemplate(LibAll, 0, nil, func(s *State) error {
 		s.registerStaticFunc(s.GlobalEnv(), staticWithUpval)
 		if err := s.ConsumeMemErr(); err != nil {
 			return err
@@ -595,12 +595,12 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 		{"RichCustom", richTmpl},
 	} {
 		wantTotal := tc.tmpl.cloneInitLive + tc.tmpl.cloneInitMeta
-		if _, err := tc.tmpl.Clone(false, wantTotal-1); err == nil {
+		if _, err := tc.tmpl.Clone(false, wantTotal-1, nil); err == nil {
 			t.Fatalf("%s: Clone(wantTotal-1) succeeded", tc.name)
 		} else if kind, ok := ErrorKindOf(err); !ok || kind != ErrorMemory {
 			t.Fatalf("%s: Clone(wantTotal-1) err = %v", tc.name, err)
 		}
-		s, err := tc.tmpl.Clone(false, wantTotal)
+		s, err := tc.tmpl.Clone(false, wantTotal, nil)
 		if err != nil {
 			t.Fatalf("%s: Clone(wantTotal=%d): %v", tc.name, wantTotal, err)
 		}
@@ -612,23 +612,23 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 	}
 
 	// 2. BuildTemplate(setup == nil) enforces memLimit across bootstrap stages, nil Clone & closed VM methods error.
-	unlim, err := newBootstrapStateWithLibs(LibBase, 0)
+	unlim, err := newBootstrapStateWithLibs(LibBase, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	bootNeed := unlim.MemoryUsage()
 	unlim.Close()
 	for _, lim := range []int64{1, 1024, 3072, 6144, 12288, bootNeed / 2} {
-		if _, err := BuildTemplate(LibBase, lim, nil); err == nil {
+		if _, err := BuildTemplate(LibBase, lim, nil, nil); err == nil {
 			t.Fatalf("BuildTemplate(LibBase, %d, nil) succeeded", lim)
 		} else if kind, ok := ErrorKindOf(err); !ok || kind != ErrorMemory {
 			t.Fatalf("BuildTemplate(LibBase, %d, nil) err = %v", lim, err)
 		}
 	}
-	if _, err := BuildTemplate(LibBase, bootNeed, nil); err != nil {
+	if _, err := BuildTemplate(LibBase, bootNeed, nil, nil); err != nil {
 		t.Fatalf("BuildTemplate(LibBase, bootNeed=%d, nil): %v", bootNeed, err)
 	}
-	if _, err := (*Template)(nil).Clone(false, 0); err == nil {
+	if _, err := (*Template)(nil).Clone(false, 0, nil); err == nil {
 		t.Fatalf("(*Template)(nil).Clone succeeded")
 	}
 	cs := NewState()
@@ -647,12 +647,12 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 	}
 
 	// Idempotent SetNoEnv on a WithNoEnv template does 0 allocs at exact clone budget.
-	noEnvTmpl, err := BuildTemplate(LibAll, 0, func(s *State) error { return s.SetNoEnv() })
+	noEnvTmpl, err := BuildTemplate(LibAll, 0, nil, func(s *State) error { return s.SetNoEnv() })
 	if err != nil {
 		t.Fatal(err)
 	}
 	exactNoEnv := noEnvTmpl.cloneInitLive + noEnvTmpl.cloneInitMeta
-	sn, err := noEnvTmpl.Clone(true, exactNoEnv)
+	sn, err := noEnvTmpl.Clone(true, exactNoEnv, nil)
 	if err != nil || sn.MemoryUsage() != exactNoEnv {
 		if sn != nil {
 			sn.Close()
@@ -673,7 +673,7 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 		{"LibString_owned", LibTable, LibString, 5500},
 		{"LibPackage_shared", LibNone, LibPackage, 4352},
 	} {
-		ref, err := NewStateWithLibs(LibBase, true, 0)
+		ref, err := NewStateWithLibs(LibBase, true, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -692,7 +692,7 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 		wantMeta := ref.MemoryStats().Metadata
 		ref.Close()
 
-		retry, err := NewStateWithLibs(LibBase, true, 0)
+		retry, err := NewStateWithLibs(LibBase, true, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -14,7 +14,7 @@ type gcGraph struct {
 
 func newGCGraph(t *testing.T, width int, old bool) gcGraph {
 	t.Helper()
-	s, err := NewStateWithLibs(0, true, 0)
+	s, err := NewStateWithLibs(0, true, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestGCWorkAtLimit(t *testing.T) {
 }
 
 func TestCloseMarkedUpvalue(t *testing.T) {
-	s, err := NewStateWithLibs(0, true, 0)
+	s, err := NewStateWithLibs(0, true, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

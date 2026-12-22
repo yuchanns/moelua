@@ -1485,6 +1485,13 @@ type concatMem struct {
 	gcRan      bool
 }
 
+func adoptLuaBuf(out, nb []byte) []byte {
+	if len(nb) < len(out) {
+		copy(nb[:len(out)], out)
+	}
+	return nb[:len(out):cap(nb)]
+}
+
 //go:noinline
 func (m *concatMem) growAndAppend(out []byte, str string) ([]byte, error) {
 	addLen := len(str)
@@ -1495,13 +1502,17 @@ func (m *concatMem) growAndAppend(out []byte, str string) ([]byte, error) {
 			return nil, fmt.Errorf("resulting string too large")
 		}
 		prevGC := m.box.gcRan
-		if err := m.box.grow(m.s, nextCap, m.sepVal, m.extraVal); err != nil {
+		nb, err := m.box.grow(m.s, nextCap, len(out), m.sepVal, m.extraVal)
+		if err != nil {
 			return nil, err
 		}
 		if m.box.gcRan && !prevGC {
 			m.gcRan = true
 		}
 		m.logicalCap = nextCap
+		if nb != nil {
+			return append(adoptLuaBuf(out, nb), str...), nil
+		}
 		next := make([]byte, len(out), nextCap)
 		copy(next, out)
 		return append(next, str...), nil
@@ -1795,9 +1806,7 @@ generalLoop:
 
 finishConcat:
 	{
-		if cm.box.temp.held != 0 {
-			cm.box.temp.release(s)
-		}
+		cm.box.temp.release(s)
 		var outStr string
 		if len(out) > 0 {
 			outStr = unsafe.String(unsafe.SliceData(out), len(out))
@@ -1812,6 +1821,7 @@ finishConcat:
 		} else {
 			ls, err = s.Intern(outStr)
 		}
+		cm.box.freeResBuf(s)
 		if err != nil {
 			cm.box.release(s)
 			return NilValue(), err
@@ -2488,12 +2498,15 @@ func nativeStringByte(s *State, args []Value) ([]Value, error) {
 
 func nativeStringChar(s *State, args []Value) (Value, error) {
 	var box luaBufBox
-	if err := box.initSize(s, int64(len(args)), NilValue(), NilValue()); err != nil {
+	boxBuf, err := box.initSize(s, int64(len(args)), NilValue(), NilValue())
+	if err != nil {
 		return NilValue(), box.fail(s, err)
 	}
 	var stackBuf [64]byte
 	var buf []byte
-	if len(args) <= len(stackBuf) {
+	if boxBuf != nil {
+		buf = boxBuf[:len(args)]
+	} else if len(args) <= len(stackBuf) {
 		buf = stackBuf[:len(args)]
 	} else {
 		buf = make([]byte, len(args))
@@ -2817,7 +2830,8 @@ func nativeStringRep(s *State, args []Value) (Value, error) {
 	// Match lstrlib.c:150-161 (luaL_buffinitsize + luaL_pushresultsize): expand the
 	// buffer box (running pending GC before accounting totalBytes) before building out.
 	var box luaBufBox
-	if err := box.initSize(s, totalBytes, strRes.val, sepRes.val); err != nil {
+	boxBuf, err := box.initSize(s, totalBytes, strRes.val, sepRes.val)
+	if err != nil {
 		box.release(s)
 		return NilValue(), err
 	}
@@ -2825,7 +2839,9 @@ func nativeStringRep(s *State, args []Value) (Value, error) {
 	var buf []byte
 	if totalBytes > 0 {
 		nBytes := int(totalBytes)
-		if nBytes <= len(stackBuf) {
+		if boxBuf != nil {
+			buf = boxBuf[:nBytes]
+		} else if nBytes <= len(stackBuf) {
 			buf = stackBuf[:nBytes]
 		} else {
 			buf = make([]byte, nBytes)
@@ -2853,13 +2869,16 @@ func nativeStringReverse(s *State, args []Value) (Value, error) {
 	}
 	str := strRes.str
 	var box luaBufBox
-	if err := box.initSize(s, int64(len(str)), strRes.val, NilValue()); err != nil {
+	boxBuf, err := box.initSize(s, int64(len(str)), strRes.val, NilValue())
+	if err != nil {
 		box.release(s)
 		return NilValue(), err
 	}
 	var stackBuf [64]byte
 	var b []byte
-	if len(str) <= len(stackBuf) {
+	if boxBuf != nil {
+		b = boxBuf[:len(str)]
+	} else if len(str) <= len(stackBuf) {
 		b = stackBuf[:len(str)]
 	} else {
 		b = make([]byte, len(str))
@@ -2878,13 +2897,16 @@ func nativeStringLower(s *State, args []Value) (Value, error) {
 	}
 	str := strRes.str
 	var box luaBufBox
-	if err := box.initSize(s, int64(len(str)), strRes.val, NilValue()); err != nil {
+	boxBuf, err := box.initSize(s, int64(len(str)), strRes.val, NilValue())
+	if err != nil {
 		box.release(s)
 		return NilValue(), err
 	}
 	var stackBuf [64]byte
 	var b []byte
-	if len(str) <= len(stackBuf) {
+	if boxBuf != nil {
+		b = boxBuf[:len(str)]
+	} else if len(str) <= len(stackBuf) {
 		b = stackBuf[:len(str)]
 	} else {
 		b = make([]byte, len(str))
@@ -2906,13 +2928,16 @@ func nativeStringUpper(s *State, args []Value) (Value, error) {
 	}
 	str := strRes.str
 	var box luaBufBox
-	if err := box.initSize(s, int64(len(str)), strRes.val, NilValue()); err != nil {
+	boxBuf, err := box.initSize(s, int64(len(str)), strRes.val, NilValue())
+	if err != nil {
 		box.release(s)
 		return NilValue(), err
 	}
 	var stackBuf [64]byte
 	var b []byte
-	if len(str) <= len(stackBuf) {
+	if boxBuf != nil {
+		b = boxBuf[:len(str)]
+	} else if len(str) <= len(stackBuf) {
 		b = stackBuf[:len(str)]
 	} else {
 		b = make([]byte, len(str))

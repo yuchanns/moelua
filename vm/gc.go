@@ -778,6 +778,7 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 				th.framesRef = arena.NullRef
 				th.framesCap = 0
 				th.highFrames = 0
+				th.framesGen++
 			}
 		} else if !c.IsEmergency() && !th.inErrHandler {
 			keepEnd := max(lim, maxFrameEnd, th.top)
@@ -1578,7 +1579,7 @@ func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error)
 		raw = FormatFloat(v.Float())
 	}
 	var pin tempPin
-	if s.memLimit > 0 {
+	if s.allocCanFail() {
 		pin = s.pinTempValues(pin1, pin2, NilValue())
 	}
 	ls, err := s.InternKey(raw)
@@ -1594,7 +1595,7 @@ func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error)
 			if slot >= cf.base && slot < th.top {
 				th.stackSlice(s.arena)[slot] = sv
 				if s.gcNeedsCheck() {
-					if s.memLimit <= 0 {
+					if !s.allocCanFail() {
 						pin = s.pinTempValues(pin1, pin2, NilValue())
 					}
 					err = s.gcStepAtCurSlow()
@@ -1618,7 +1619,7 @@ func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error)
 	gcRan := false
 	if s.gcNeedsCheck() {
 		gcRan = true
-		if s.memLimit <= 0 {
+		if !s.allocCanFail() {
 			pin = s.pinTempValues(pin1, pin2, NilValue())
 		}
 		err = s.gcStepCurValSlow(sv)
@@ -1714,6 +1715,7 @@ func (p *tempPin) unpin(s *State) {
 //   - release frees Temporary accounting and pops the frame slot on return, error, or self-close.
 type luaBufBox struct {
 	temp       tempMemTracker
+	ext        arena.ExternalBuf
 	slot       int
 	logicalCap int
 	extraSlots uint8
@@ -1749,7 +1751,19 @@ func (b *luaBufBox) ensureSlotSlow(s *State, r1, r2 Value) error {
 	return nil
 }
 
+func (b *luaBufBox) freeResBuf(s *State) {
+	if !b.ext.Active() {
+		return
+	}
+	if s.arena != nil {
+		s.arena.FreeExternal(&b.ext)
+	} else {
+		b.ext.FreeDirect()
+	}
+}
+
 func (b *luaBufBox) release(s *State) {
+	b.freeResBuf(s)
 	if b.temp.held != 0 {
 		b.temp.release(s)
 	}
@@ -1785,18 +1799,25 @@ func (b *luaBufBox) fail(s *State, err error) error {
 // On first box creation (lauxlib.c:589-593), any pending GC runs BEFORE accounting
 // newCap so finalizers observe Temporary==0 and can tighten or lift MemoryLimit before
 // the allocation check. Box storage is tracked as external temporary memory (matching
-// lauxlib.c:484-500 resizebox calling allocf directly): every growth enforces MemoryLimit
-// without advancing Collector GC debt ahead of pushResult.
-func (b *luaBufBox) grow(s *State, newCap int, r1, r2 Value) error {
+// lauxlib.c:484-500 resizebox calling allocf directly without an emergency-GC retry):
+// every growth enforces MemoryLimit without advancing Collector GC debt ahead of
+// pushResult.
+//
+// When a custom MemoryResource is active (or b.ext is migrating back to Go's default
+// heap), grow returns a backing slice of cap == newCap for the caller to write into:
+// len == curLen when existing bytes were already preserved via ext, or len == 0 when
+// freshly allocated from a custom resource so the caller copies its prior slice once.
+// On the pure default-heap path, grow returns (nil, nil) so callers keep stack buffers.
+func (b *luaBufBox) grow(s *State, newCap, curLen int, r1, r2 Value) ([]byte, error) {
 	if !b.hasSlot {
 		if err := b.ensureSlotSlow(s, r1, r2); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if !b.onBox {
 		if s.gcNeedsCheck() {
 			if err := s.gcStepCurRootsSlow(r1, r2, NilValue()); err != nil {
-				return err
+				return nil, err
 			}
 			b.gcRan = true
 		}
@@ -1813,79 +1834,109 @@ func (b *luaBufBox) grow(s *State, newCap int, r1, r2 Value) error {
 		rootBuf[len(roots)] = r2
 		roots = rootBuf[:len(roots)+1]
 	}
+	prevHeld := b.temp.held
 	if err := b.temp.setWithRoots(s, int64(newCap), roots); err != nil {
-		return err
+		return nil, err
+	}
+	var out []byte
+	if s.hasMemResource || b.ext.Active() {
+		wasActive := b.ext.Active()
+		nextBuf, err := s.arena.ReallocExternal(&b.ext, newCap, curLen)
+		if err != nil {
+			b.temp.setNoGC(s, prevHeld)
+			return nil, s.memError()
+		}
+		if wasActive {
+			out = nextBuf[:curLen:newCap]
+		} else {
+			out = nextBuf[:0:newCap]
+		}
 	}
 	b.logicalCap = newCap
-	return nil
+	return out, nil
 }
 
-// prepare mirrors lauxlib.c:577-600 (prepbuffsize): fast-returns when remaining logical
-// capacity (starting at LUAL_BUFFERSIZE = 1024 B stack space) covers extra without
-// checking MemoryLimit on unboxed scratch reservations; otherwise expands using Lua 5.5.1's
-// NextBufferSize (1.5x growth and +1 NUL) and enforces the active MemoryLimit on every growth.
-func (b *luaBufBox) prepare(s *State, curLen, extra int, r1, r2 Value) error {
+// prepare mirrors lauxlib.c:577-600 (prepbuffsize): fast-returns (nil, nil) when
+// remaining logical capacity (starting at LUAL_BUFFERSIZE = 1024 B stack space) covers
+// extra without checking MemoryLimit on unboxed scratch reservations; otherwise expands
+// using Lua 5.5.1's NextBufferSize (1.5x growth and +1 NUL) and returns any resource-backed
+// working buffer produced by grow.
+func (b *luaBufBox) prepare(s *State, curLen, extra int, r1, r2 Value) ([]byte, error) {
 	if extra <= 0 {
-		return nil
+		return nil, nil
 	}
 	capNow := b.logicalCap
 	if capNow == 0 {
 		capNow = luastdlib.LuaBufferSize
 	}
 	if capNow-curLen >= extra {
-		return nil
+		return nil, nil
 	}
 	nextCap, ok := luastdlib.NextBufferSize(capNow, curLen, extra, maxLuaStringLen)
 	if !ok {
-		return fmt.Errorf("resulting string too large")
+		return nil, fmt.Errorf("resulting string too large")
 	}
-	return b.grow(s, nextCap, r1, r2)
+	return b.grow(s, nextCap, curLen, r1, r2)
 }
 
 // prepareStepwise mirrors repeated luaL_addchar calls (lauxlib.h:201-203) over a
 // contiguous run of addLen bytes (used by string.format literal runs and %q), stepping
 // logicalCap along Lua 5.5.1's exact 1.5x sequence (1024 -> 1536 -> 2304 -> ...) so
 // boxed buffer accounting and growth boundaries match C Lua 5.5.1 byte for byte.
-func (b *luaBufBox) prepareStepwise(s *State, curLen, addLen int, r1 Value) error {
+func (b *luaBufBox) prepareStepwise(s *State, curLen, addLen int, r1 Value) ([]byte, error) {
 	if addLen <= 0 {
-		return nil
+		return nil, nil
 	}
 	capNow := b.logicalCap
 	if capNow == 0 {
 		capNow = luastdlib.LuaBufferSize
 	}
 	if capNow-curLen >= addLen {
-		return nil
+		return nil, nil
 	}
 	if int64(addLen) > int64(maxLuaStringLen)-int64(curLen) {
-		return fmt.Errorf("resulting string too large")
+		return nil, fmt.Errorf("resulting string too large")
 	}
 	target := curLen + addLen
+	hadExt := b.ext.Active()
+	copyLen := 0
+	if hadExt {
+		copyLen = curLen
+	}
+	var out []byte
 	for capNow < target {
 		nextCap, ok := luastdlib.NextBufferSize(capNow, capNow, 1, maxLuaStringLen)
 		if !ok {
-			return fmt.Errorf("resulting string too large")
+			return nil, fmt.Errorf("resulting string too large")
 		}
-		if err := b.grow(s, nextCap, r1, NilValue()); err != nil {
-			return err
+		nb, err := b.grow(s, nextCap, copyLen, r1, NilValue())
+		if err != nil {
+			return nil, err
+		}
+		if nb != nil {
+			out = nb
 		}
 		capNow = nextCap
 	}
-	return nil
+	if !hadExt && out != nil {
+		out = out[:0:cap(out)]
+	}
+	return out, nil
 }
 
 // initSize mirrors lauxlib.c:683-686 (luaL_buffinitsize): expands into a boxed buffer
 // using NextBufferSize when size exceeds LUAL_BUFFERSIZE, and leaves unboxed sizes
 // (<= LUAL_BUFFERSIZE) to final string interning so stack-backed buffers never suffer
-// spurious pre-allocation rejections.
-func (b *luaBufBox) initSize(s *State, size int64, r1, r2 Value) error {
+// spurious pre-allocation rejections. Returns the backing working slice when a custom
+// MemoryResource allocated the box (nil on the default-heap / unboxed path).
+func (b *luaBufBox) initSize(s *State, size int64, r1, r2 Value) ([]byte, error) {
 	if size > int64(luastdlib.LuaBufferSize) {
 		if size > int64(maxLuaStringLen) {
-			return fmt.Errorf("resulting string too large")
+			return nil, fmt.Errorf("resulting string too large")
 		}
 		return b.prepare(s, 0, int(size), r1, r2)
 	}
-	return nil
+	return nil, nil
 }
 
 // pushResult delivers the interned result string across luaL_pushresult's post-push
@@ -1893,6 +1944,9 @@ func (b *luaBufBox) initSize(s *State, size int64, r1, r2 Value) error {
 // on the active native frame slot, re-reads any debug.setlocal mutation, and releases
 // the buffer slot. Fast path is a single inline check when no slot is open and GC is not due.
 func (b *luaBufBox) pushResult(s *State, resVal Value) (Value, error) {
+	if b.ext.Active() {
+		b.freeResBuf(s)
+	}
 	if !b.hasSlot && !s.gcNeedsCheck() {
 		return resVal, nil
 	}
@@ -1927,12 +1981,12 @@ func (b *luaBufBox) pushResultSlow(s *State, resVal Value) (Value, error) {
 	return resVal, err
 }
 
-// finishValue releases Temporary box accounting, interns out, and delivers it via pushResult.
+// finishValue releases Temporary box accounting, interns out while any custom-resource
+// working buffer stays live, releases that resource buffer, and delivers the result via pushResult.
 func (b *luaBufBox) finishValue(s *State, out string) (Value, error) {
-	if b.temp.held != 0 {
-		b.temp.release(s)
-	}
+	b.temp.release(s)
 	ls, err := s.Intern(out)
+	b.freeResBuf(s)
 	if err != nil {
 		b.release(s)
 		return NilValue(), err
@@ -2398,6 +2452,8 @@ func (s *State) releaseResources() {
 	s.mem.SetLimit(0)
 	s.memLimit = 0
 	s.memExceeded = false
+	s.hasMemResource = false
+	s.allocGuarded = false
 	s.extraMemBytes = 0
 }
 

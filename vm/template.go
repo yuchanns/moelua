@@ -103,7 +103,7 @@ func getStdTemplate(mask LibMask) *Template {
 	mask = normalizeLibMask(mask)
 	if mask == LibAll {
 		stdTmplAllOnce.Do(func() {
-			t, err := BuildTemplate(LibAll, 0, nil)
+			t, err := BuildTemplate(LibAll, 0, nil, nil)
 			if err != nil {
 				panic(err)
 			}
@@ -118,7 +118,7 @@ func getStdTemplate(mask LibMask) *Template {
 	}
 	stdTmplMu.RUnlock()
 
-	t, err := BuildTemplate(mask, 0, nil)
+	t, err := BuildTemplate(mask, 0, nil, nil)
 	if err != nil {
 		panic(err)
 	}
@@ -134,13 +134,14 @@ func getStdTemplate(mask LibMask) *Template {
 	return t
 }
 
-// BuildTemplate constructs a fresh bootstrap State with the selected standard libraries
-// and optional construction-time memory limit (<= 0 disables), runs optional host setup
-// (e.g. Preload, RequireLib, RegisterFunc, AddFS, Lua modules), collects temporary setup
-// garbage, freezes bootstrap strings, and compacts the Arena snapshot into a
-// concurrency-safe reusable *Template.
-func BuildTemplate(mask LibMask, memLimit int64, setup func(*State) error) (*Template, error) {
-	b, err := newBootstrapStateWithLibs(mask, memLimit)
+// BuildTemplate constructs a fresh bootstrap State with the selected standard libraries,
+// optional construction-time memory limit (<= 0 disables), and optional MemoryResource
+// (nil uses Go's default heap), runs optional host setup (e.g. Preload, RequireLib,
+// RegisterFunc, AddFS, Lua modules), collects temporary setup garbage, freezes bootstrap
+// strings, and compacts the Arena snapshot into a concurrency-safe reusable *Template
+// holding zero references to any caller MemoryResource.
+func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup func(*State) error) (*Template, error) {
+	b, err := newBootstrapStateWithLibs(mask, memLimit, memRes)
 	if err != nil {
 		return nil, err
 	}
@@ -210,9 +211,11 @@ func BuildTemplate(mask LibMask, memLimit int64, setup func(*State) error) (*Tem
 	}
 
 	// All validation checks that can reject and Close(b) have passed. Lift the memory limit
-	// so GoRefs.Shrink can reclaim high-water slots and FreezeBootstrap can allocate the
-	// read-only frozen string bucket tables.
+	// and restore Go's default heap so GoRefs.Shrink can reclaim high-water slots and
+	// FreezeBootstrap can allocate read-only frozen string bucket tables without touching
+	// caller MemoryResources; CompactSnapshot subsequently returns all remaining custom blocks.
 	b.SetMemoryLimit(0)
+	_, _ = b.SetMemoryResource(nil)
 	if setup != nil {
 		b.goRefs.Shrink()
 	}
@@ -292,6 +295,14 @@ func BuildTemplate(mask LibMask, memLimit int64, setup func(*State) error) (*Tem
 	}
 	tmplExtraMemBytes := liveProtoCount*boundProtoStructBytes + clonedGMatchCount*gmatchStateBytes
 
+	// Capture metamethod ObjRefs BEFORE FreezeBootstrap compacts and releases any custom
+	// bootstrap MemoryResource pages so tms rebinding never reads freed backing memory.
+	var tmRefs [tmCount]arena.ObjRef
+	for i := range tmCount {
+		if b.intern.tms[i] != nil {
+			tmRefs[i] = b.intern.tms[i].self
+		}
+	}
 	// Freeze all bootstrap strings and buckets into the template's read-only string arena
 	// and compact both snapshot arenas so Clone() copies one flat slab with zero pointer relocation.
 	strArena, frozenStrings, err := b.intern.FreezeBootstrap(liveLongs)
@@ -301,8 +312,8 @@ func BuildTemplate(mask LibMask, memLimit int64, setup func(*State) error) (*Tem
 	}
 	var tms [tmCount]*LuaString
 	for i := range tmCount {
-		if b.intern.tms[i] != nil {
-			tms[i] = arena.AsFast[LuaString](strArena, b.intern.tms[i].self)
+		if tmRefs[i] != arena.NullRef {
+			tms[i] = arena.AsFast[LuaString](strArena, tmRefs[i])
 		}
 	}
 	b.arena.CompactSnapshot()
@@ -368,15 +379,23 @@ func BuildTemplate(mask LibMask, memLimit int64, setup func(*State) error) (*Tem
 
 // Clone instantiates an isolated Lua 5.5.1 State from tmpl via zero-relocation Arena copy,
 // enforcing memLimit (> 0) across per-State private clone allocations (excluding shared
-// frozen Template data) and initial environment setup. Safe to call concurrently.
-func (tmpl *Template) Clone(noEnv bool, memLimit int64) (*State, error) {
+// frozen Template data) and routing per-State Arena backing blocks through memRes
+// (nil uses Go's default heap). Safe to call concurrently.
+func (tmpl *Template) Clone(noEnv bool, memLimit int64, memRes MemoryResource) (*State, error) {
 	if tmpl == nil {
 		return nil, fmt.Errorf("moelua: nil template")
 	}
-	if memLimit > 0 && tmpl.cloneInitLive+tmpl.cloneInitMeta > memLimit {
+	initMeta := tmpl.cloneInitMeta
+	if memRes != nil {
+		initMeta += tmpl.arena.CloneSnapshotMetaBytesWithResource(true) - tmpl.arena.CloneSnapshotMetaBytes()
+	}
+	if memLimit > 0 && tmpl.cloneInitLive+initMeta > memLimit {
 		return nil, newOutOfMemoryError()
 	}
-	a := tmpl.arena.CloneSnapshot()
+	a, err := tmpl.arena.CloneSnapshotWithResource(memRes)
+	if err != nil {
+		return nil, newOutOfMemoryError()
+	}
 
 	var protos []*boundProto
 	var freeProtoIDs []uint32
@@ -424,6 +443,8 @@ func (tmpl *Template) Clone(noEnv bool, memLimit int64) (*State, error) {
 		natives:          tmpl.natives,
 		lastUpvalTokenID: tmpl.lastUpvalTokenID,
 		arena:            a,
+		hasMemResource:   memRes != nil,
+		allocGuarded:     memRes != nil,
 		mainThreadRef:    tmpl.mainThreadRef,
 		curRef:           tmpl.mainThreadRef,
 		registryRef:      tmpl.registryRef,
@@ -698,8 +719,8 @@ func cloneUpvalTokens(src map[uint32][]uint64) map[uint32][]uint64 {
 	return dst
 }
 
-func cloneFromStdTemplate(mask LibMask, noEnv bool, memLimit int64) (*State, error) {
-	return getStdTemplate(mask).Clone(noEnv, memLimit)
+func cloneFromStdTemplate(mask LibMask, noEnv bool, memLimit int64, memRes MemoryResource) (*State, error) {
+	return getStdTemplate(mask).Clone(noEnv, memLimit, memRes)
 }
 
 const (

@@ -769,7 +769,7 @@ func commitMetaInsert(s *State, ref *arena.ObjRef, plan shapeHashPlan, newHashRe
 // free capacity without full-table resize counting or allocation so optional shortcuts never
 // consume budget or displace required metaRoots.
 func (sr *shapeRegistry) tryMetaTransPutNoGC(s *State, key Value, valRef arena.ObjRef) {
-	if s.memLimit > 0 {
+	if s.allocCanFail() {
 		if sr.metaTransRef == arena.NullRef {
 			return
 		}
@@ -1036,69 +1036,75 @@ func (sr *shapeRegistry) withMetaSlow(s *State, shRef, metaRef arena.ObjRef, met
 			s.memExceeded = true
 			return shRef, false
 		}
-		if s.memLimit <= 0 {
-			break
-		}
-		var sizesBuf [maxShapeProps + 3]int
-		var oldBuf [1]arena.ObjRef
-		sizes, oldRefs := appendShapeHashPlan(sizesBuf[:0], oldBuf[:0], plan, false)
-		needShapes := len(keys) - missIdx
-		if rootCreated {
-			needShapes++
-		}
-		for range needShapes {
-			sizes = append(sizes, int(unsafe.Sizeof(Shape{})))
-		}
-		var rerr error
-		tx, rerr = s.tryBeginReplaceNoGC(sizes, oldRefs, 0, 0, 0)
-		if rerr == nil {
-			break
-		}
-		if rerr == errReserveNeedGC && !rootCreated && plan.mode == shapeHashRehash &&
-			arena.AsSmall[Shape](s.arena, curRef).nTrans() < len(arena.AsSmall[Shape](s.arena, curRef).transKeys) {
-			plan = shapeHashPlan{mode: shapeHashInlineOverflow, slot: shapeSlotAbsent}
-			sizes = sizesBuf[:0]
+		if !s.allocCanFail() {
+			tx = arena.ReserveTx{}
+		} else if s.memLimit <= 0 {
+			tx, _ = s.mem.BeginReserveNoGC(0, 0)
+		} else {
+			var sizesBuf [maxShapeProps + 3]int
+			var oldBuf [1]arena.ObjRef
+			sizes, oldRefs := appendShapeHashPlan(sizesBuf[:0], oldBuf[:0], plan, false)
+			needShapes := len(keys) - missIdx
+			if rootCreated {
+				needShapes++
+			}
 			for range needShapes {
 				sizes = append(sizes, int(unsafe.Sizeof(Shape{})))
 			}
-			tx, rerr = s.tryBeginReplaceNoGC(sizes, nil, 0, 0, 0)
-			if rerr == nil {
-				break
+			var rerr error
+			tx, rerr = s.tryBeginReplaceNoGC(sizes, oldRefs, 0, 0, 0)
+			if rerr == errReserveNeedGC && !rootCreated && plan.mode == shapeHashRehash &&
+				arena.AsSmall[Shape](s.arena, curRef).nTrans() < len(arena.AsSmall[Shape](s.arena, curRef).transKeys) {
+				plan = shapeHashPlan{mode: shapeHashInlineOverflow, slot: shapeSlotAbsent}
+				sizes = sizesBuf[:0]
+				for range needShapes {
+					sizes = append(sizes, int(unsafe.Sizeof(Shape{})))
+				}
+				tx, rerr = s.tryBeginReplaceNoGC(sizes, nil, 0, 0, 0)
+			}
+			if rerr != nil {
+				if attempt > 0 || rerr != errReserveNeedGC {
+					s.memExceeded = true
+					return shRef, false
+				}
+				if !s.tryEmergencyGCWithRefs(gcRefOf(rootObj), gcRefOf(metaRoot), shRef, metaRef, arena.NullRef) {
+					s.memExceeded = true
+					return shRef, false
+				}
+				continue
 			}
 		}
-		if attempt > 0 || rerr != errReserveNeedGC {
-			s.memExceeded = true
-			return shRef, false
-		}
-		if !s.tryEmergencyGCWithRefs(gcRefOf(rootObj), gcRefOf(metaRoot), shRef, metaRef, arena.NullRef) {
-			s.memExceeded = true
-			return shRef, false
-		}
-	}
 
-	newHashRef, newNodesRef, ok := allocShapeHashBufsInTx(s, &tx, plan)
-	if !ok {
+		newHashRef, newNodesRef, ok := allocShapeHashBufsInTx(s, &tx, plan)
+		if !ok {
+			tx.Release(&s.mem)
+			if attempt == 0 && s.hasMemResource && s.tryEmergencyGCWithRefs(gcRefOf(rootObj), gcRefOf(metaRoot), shRef, metaRef, arena.NullRef) {
+				continue
+			}
+			s.memExceeded = true
+			return shRef, false
+		}
+		firstRef, finalRef, err := sr.allocMetaChainInTx(s, &tx, curRef, metaRef, metaProxy, rootCreated, keys, missIdx)
+		if err != nil {
+			freeShapeHashBufs(s.arena, newHashRef, newNodesRef)
+			tx.Release(&s.mem)
+			if attempt == 0 && s.hasMemResource && s.tryEmergencyGCWithRefs(gcRefOf(rootObj), gcRefOf(metaRoot), shRef, metaRef, arena.NullRef) {
+				continue
+			}
+			s.memExceeded = true
+			return shRef, false
+		}
+		if rootCreated {
+			commitMetaInsert(s, &sr.metaCacheRef, plan, newHashRef, newNodesRef, rootKey, firstRef)
+		} else {
+			sr.linkTransition(s, arena.AsSmall[Shape](s.arena, curRef), s.asString(keys[missIdx]).ID, firstRef, plan, newHashRef, newNodesRef)
+		}
 		tx.Release(&s.mem)
-		s.memExceeded = true
-		return shRef, false
+		if !rootCreated && !key.IsNil() {
+			sr.tryMetaTransPutNoGC(s, key, finalRef)
+		}
+		return finalRef, true
 	}
-	firstRef, finalRef, err := sr.allocMetaChainInTx(s, &tx, curRef, metaRef, metaProxy, rootCreated, keys, missIdx)
-	if err != nil {
-		freeShapeHashBufs(s.arena, newHashRef, newNodesRef)
-		tx.Release(&s.mem)
-		s.memExceeded = true
-		return shRef, false
-	}
-	if rootCreated {
-		commitMetaInsert(s, &sr.metaCacheRef, plan, newHashRef, newNodesRef, rootKey, firstRef)
-	} else {
-		sr.linkTransition(s, arena.AsSmall[Shape](s.arena, curRef), s.asString(keys[missIdx]).ID, firstRef, plan, newHashRef, newNodesRef)
-	}
-	tx.Release(&s.mem)
-	if !rootCreated && !key.IsNil() {
-		sr.tryMetaTransPutNoGC(s, key, finalRef)
-	}
-	return finalRef, true
 }
 
 // icKind identifies what a per-PC inline cache entry caches.

@@ -348,19 +348,21 @@ type State struct {
 	registryRef         arena.ObjRef
 	twups               arena.ObjRef // intrusive head of threads with open upvalues (lstate.h:global_State.twups)
 	uncaughtErrThread   arena.ObjRef
+	openedLibs          LibMask
 	memExceeded         bool
+	hasMemResource      bool
+	allocGuarded        bool // true iff memLimit > 0 || hasMemResource (1-byte fast-path check)
 	closeSelfPending    bool // coroutine.close on the running thread can unwind through a callback
 	gcCheckArmed        bool // set by official luaC_checkGC object-creation/push entry points
 	preserveFramesInGC  bool
 	lastResumeErrStatus closeStatus
 	warnOn              bool
 	pkgAllowOS          bool
-	applyEnvInSetup     bool
-	customCompiler      bool
-	openedLibs          LibMask
 	protErrKind         ErrorKind
 	protErrCallDepth    bool
 	protoShrinkArmed    bool
+	customCompiler      bool
+	applyEnvInSetup     bool
 	extraMemBytes       int64
 
 	pins             pinTable      // noscan Arena-backed persistent host pins (State.Ref / moelua.Pin)
@@ -593,7 +595,7 @@ func (s *State) Host[T any]() (T, bool) {
 
 // NewState creates a new Lua 5.5.1 State cloned rapidly from the frozen full-stdlib template.
 func NewState() *State {
-	s, err := cloneFromStdTemplate(LibAll, false, 0)
+	s, err := cloneFromStdTemplate(LibAll, false, 0, nil)
 	if err != nil {
 		panic(err)
 	}
@@ -602,17 +604,18 @@ func NewState() *State {
 
 // NewStateNoEnv creates a new Lua 5.5.1 State ignoring LUA_PATH/LUA_CPATH environment variables (CLI -E).
 func NewStateNoEnv() *State {
-	s, err := cloneFromStdTemplate(LibAll, true, 0)
+	s, err := cloneFromStdTemplate(LibAll, true, 0, nil)
 	if err != nil {
 		panic(err)
 	}
 	return s
 }
 
-// NewStateWithLibs creates a new Lua 5.5.1 State with only the standard libraries selected by mask
-// and optional per-State VM memory limit in bytes (<= 0 disables the cap).
-func NewStateWithLibs(mask LibMask, noEnv bool, memLimit int64) (*State, error) {
-	return cloneFromStdTemplate(mask, noEnv, memLimit)
+// NewStateWithLibs creates a new Lua 5.5.1 State with only the standard libraries selected by mask,
+// optional per-State VM memory limit in bytes (<= 0 disables the cap), and optional MemoryResource
+// (nil uses Go's default heap).
+func NewStateWithLibs(mask LibMask, noEnv bool, memLimit int64, memRes MemoryResource) (*State, error) {
+	return cloneFromStdTemplate(mask, noEnv, memLimit, memRes)
 }
 
 // ArenaStats reports live memory and handle-table diagnostics for a State's noscan Arena.
@@ -653,10 +656,10 @@ func (s *State) IsLive(v Value) bool {
 
 // newBootstrapStateWithLibs builds a fresh State from scratch with the selected stdlibs;
 // used once to construct a reusable Template snapshot.
-func newBootstrapStateWithLibs(mask LibMask, memLimit int64) (*State, error) {
-	a := arena.New()
+func newBootstrapStateWithLibs(mask LibMask, memLimit int64, memRes MemoryResource) (*State, error) {
+	a := arena.NewWithResource(memRes)
 	goRefs := arena.NewGoRefs()
-	boot := arena.New()
+	boot := arena.NewWithResource(memRes)
 	initLive := a.AllocBytes() + boot.AllocBytes()
 	initMeta := a.MetadataBytes() + goRefs.MetadataBytes() + boot.MetadataBytes()
 	if memLimit > 0 && initLive+initMeta > memLimit {
@@ -666,11 +669,13 @@ func newBootstrapStateWithLibs(mask LibMask, memLimit int64) (*State, error) {
 		return nil, newOutOfMemoryError()
 	}
 	s := &State{
-		arena:     a,
-		goRefs:    goRefs,
-		out:       os.Stdout,
-		errOut:    os.Stderr,
-		startTime: time.Now(),
+		arena:          a,
+		goRefs:         goRefs,
+		out:            os.Stdout,
+		errOut:         os.Stderr,
+		startTime:      time.Now(),
+		hasMemResource: memRes != nil,
+		allocGuarded:   memRes != nil,
 	}
 	s.mem.Init(initLive, initMeta)
 	if memLimit > 0 {
@@ -1618,12 +1623,21 @@ func (s *State) allocArenaNativeWithUpvals(nf *NativeFunc, upvals []Value) (Valu
 	if len(upvals) > 0 {
 		sizes = append(sizes, len(upvals)*int(unsafe.Sizeof(Value{})))
 	}
-	tx, err := s.beginReplaceTx(sizes, nil, 0, 0, 1, NilValue(), NilValue(), NilValue(), upvals)
-	if err != nil {
+	for attempt := 0; ; attempt++ {
+		tx, err := s.beginReplaceTx(sizes, nil, 0, 0, 1, NilValue(), NilValue(), NilValue(), upvals)
+		if err != nil {
+			return NilValue(), err
+		}
+		v, err := s.allocArenaNativeWithUpvalsInTx(&tx, nf, upvals)
+		if err == nil {
+			tx.Release(&s.mem)
+			return v, nil
+		}
+		if s.retryMemResourceTx(attempt, &tx, NilValue(), NilValue(), NilValue(), upvals) {
+			continue
+		}
 		return NilValue(), err
 	}
-	defer tx.Release(&s.mem)
-	return s.allocArenaNativeWithUpvalsInTx(&tx, nf, upvals)
 }
 
 func (s *State) allocArenaNativeInTx(tx *arena.ReserveTx, nf *NativeFunc) (Value, error) {
@@ -2783,7 +2797,7 @@ func (s *State) allocClosedUpvalInTx(tx *arena.ReserveTx, val Value) (*Upvalue, 
 }
 
 func (s *State) allocClosure(ap *ArenaProto, bp *boundProto, nUpvals int) (*Closure, error) {
-	if s.memLimit > 0 {
+	if s.allocCanFail() {
 		return s.allocClosureLimited(ap, bp, nUpvals)
 	}
 	return s.allocClosureInTx(nil, ap, bp, nUpvals)
@@ -2797,12 +2811,21 @@ func (s *State) allocClosureLimited(ap *ArenaProto, bp *boundProto, nUpvals int)
 	if nUpvals > 0 {
 		sizes = append(sizes, nUpvals*int(unsafe.Sizeof(arena.ObjRef(0))))
 	}
-	tx, err := s.beginReplaceTxWithRoots(sizes, nil, 0, 0, NilValue(), NilValue(), NilValue())
-	if err != nil {
+	for attempt := 0; ; attempt++ {
+		tx, err := s.beginReplaceTxWithRoots(sizes, nil, 0, 0, NilValue(), NilValue(), NilValue())
+		if err != nil {
+			return nil, err
+		}
+		cl, err := s.allocClosureInTx(&tx, ap, bp, nUpvals)
+		if err == nil {
+			tx.Release(&s.mem)
+			return cl, nil
+		}
+		if s.retryMemResourceTxRef(attempt, &tx, ap.self) {
+			continue
+		}
 		return nil, err
 	}
-	defer tx.Release(&s.mem)
-	return s.allocClosureInTx(&tx, ap, bp, nUpvals)
 }
 
 func (s *State) allocClosureInTx(tx *arena.ReserveTx, ap *ArenaProto, bp *boundProto, nUpvals int) (*Closure, error) {
@@ -2914,6 +2937,7 @@ func (s *State) beginLoadTx(p *bytecode.Proto, owned bool, env Value, hasEnv boo
 		return plan, baseLive, baseNeed, longStrTemp, true
 	}
 	plan, baseLive, baseNeed, longStrTemp, fits := tryPlan()
+	gcTried := false
 	if !fits {
 		availBefore := availNow()
 		shortBefore := s.intern.nuse
@@ -2923,6 +2947,7 @@ func (s *State) beginLoadTx(p *bytecode.Proto, owned bool, env Value, hasEnv boo
 		} else {
 			ran = s.mem.TryEmergencyGC()
 		}
+		gcTried = ran
 		if !ran || (availNow() <= availBefore && s.intern.nuse >= shortBefore) {
 			return loadTxResult{}, s.memError()
 		}
@@ -2972,6 +2997,9 @@ func (s *State) beginLoadTx(p *bytecode.Proto, owned bool, env Value, hasEnv boo
 				(*bucketSizes)[slotIdx] = targetBytes
 				if _, tryNeed, tok := batchNeed(&plan); tok && s.mem.CanFit(safeAddInt64(tryNeed, longStrTemp)) {
 					if rtx, rok := s.mem.BeginReserveNoGC(tryNeed, 0); rok {
+						if gcTried {
+							rtx.MarkGCTried()
+						}
 						return loadTxResult{
 							tx:             rtx,
 							hasOwnedPlan:   hasOwnedPlan,
@@ -2989,6 +3017,9 @@ func (s *State) beginLoadTx(p *bytecode.Proto, owned bool, env Value, hasEnv boo
 	rtx, rok := s.mem.BeginReserveNoGC(baseNeed, 0)
 	if !rok {
 		return loadTxResult{}, s.memError()
+	}
+	if gcTried {
+		rtx.MarkGCTried()
 	}
 	return loadTxResult{
 		tx:           rtx,
@@ -3013,6 +3044,27 @@ func (s *State) LoadOwned(p *bytecode.Proto) (*Closure, error) {
 }
 
 func (s *State) loadProto(p *bytecode.Proto, owned bool, env Value, hasEnv bool) (*Closure, error) {
+	for attempt := 0; ; attempt++ {
+		cl, gcTried, err := s.loadProtoOnce(p, owned, env, hasEnv)
+		if err == nil {
+			return cl, nil
+		}
+		if attempt == 0 && s.hasMemResource && !gcTried {
+			var ran bool
+			if hasEnv && env.IsGCObject() {
+				ran = s.tryEmergencyGCWithRoots(env, NilValue(), NilValue(), nil)
+			} else {
+				ran = s.mem.TryEmergencyGC()
+			}
+			if ran {
+				continue
+			}
+		}
+		return nil, err
+	}
+}
+
+func (s *State) loadProtoOnce(p *bytecode.Proto, owned bool, env Value, hasEnv bool) (*Closure, bool, error) {
 	var (
 		res       loadTxResult
 		ownedPlan ownedProtoPlan
@@ -3023,7 +3075,7 @@ func (s *State) loadProto(p *bytecode.Proto, owned bool, env Value, hasEnv bool)
 		var err error
 		res, err = s.beginLoadTx(p, owned, env, hasEnv, &ownedPlan)
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		txPtr = &res.tx
 		defer res.tx.Release(&s.mem)
@@ -3032,6 +3084,11 @@ func (s *State) loadProto(p *bytecode.Proto, owned bool, env Value, hasEnv bool)
 			defer temp.release(s)
 		}
 	} else {
+		if s.hasMemResource {
+			res.tx, _ = s.mem.BeginReserveNoGC(0, 0)
+			txPtr = &res.tx
+			defer res.tx.Release(&s.mem)
+		}
 		if len(p.Protos) == 0 {
 			res.numProtos = 1
 			for _, c := range p.Consts {
@@ -3052,9 +3109,10 @@ func (s *State) loadProto(p *bytecode.Proto, owned bool, env Value, hasEnv bool)
 			defer temp.release(s)
 		}
 	}
+	gcTried := txPtr != nil && txPtr.GCTried()
 	if len(s.freeProtoIDs) < res.numProtos && (len(s.protos) == 0 || len(s.protos)+res.numProtos-len(s.freeProtoIDs) > cap(s.protos)) {
 		if err := s.ensureProtoSlotsInTx(txPtr, res.numProtos); err != nil {
-			return nil, err
+			return nil, gcTried, err
 		}
 	}
 	var oldBucketsRef arena.ObjRef
@@ -3062,7 +3120,7 @@ func (s *State) loadProto(p *bytecode.Proto, owned bool, env Value, hasEnv bool)
 		var ok bool
 		oldBucketsRef, ok = s.intern.pregrowBucketsInTx(txPtr, res.pregrowBuckets)
 		if !ok {
-			return nil, s.memError()
+			return nil, gcTried, s.memError()
 		}
 		if oldBucketsRef != arena.NullRef {
 			defer func() {
@@ -3082,11 +3140,11 @@ func (s *State) loadProto(p *bytecode.Proto, owned bool, env Value, hasEnv bool)
 	}
 	ap, bp, err := s.bindProtoWithCache(p, owned, ownedPlanPtr, longStrs, txPtr)
 	if err != nil {
-		return nil, s.memError()
+		return nil, gcTried, s.memError()
 	}
 	cl, err := s.allocClosureInTx(txPtr, ap, bp, len(p.Upvalues))
 	if err != nil {
-		return nil, s.memError()
+		return nil, gcTried, s.memError()
 	}
 	if cl.nUpvals > 0 {
 		ups := cl.upvalsSlice(s.arena)
@@ -3096,13 +3154,13 @@ func (s *State) loadProto(p *bytecode.Proto, owned bool, env Value, hasEnv bool)
 		}
 		u0, uerr := s.allocClosedUpvalInTx(txPtr, u0Val)
 		if uerr != nil {
-			return nil, s.memError()
+			return nil, gcTried, s.memError()
 		}
 		ups[0] = u0.self
 		for i := 1; i < len(ups); i++ {
 			ui, uerr := s.allocClosedUpvalInTx(txPtr, NilValue())
 			if uerr != nil {
-				return nil, s.memError()
+				return nil, gcTried, s.memError()
 			}
 			ups[i] = ui.self
 		}
@@ -3119,7 +3177,7 @@ func (s *State) loadProto(p *bytecode.Proto, owned bool, env Value, hasEnv bool)
 		s.intern.growBucketsIfNeeded()
 	}
 	s.armGCCheck()
-	return cl, nil
+	return cl, gcTried, nil
 }
 
 // UndumpAndLoad decodes, verifies, and loads a Lua 5.5.1 binary chunk.
@@ -4276,7 +4334,7 @@ func (s *State) NewUserdata(data any, nUValues int) (Value, error) {
 	if uint64(nUValues) > math.MaxUint32 || nUValues > arena.MaxAllocSize/int(unsafe.Sizeof(Value{})) {
 		return NilValue(), s.memError()
 	}
-	if s.memLimit > 0 && (nUValues > 0 || (data != nil && !s.goRefs.CanAllocFast())) {
+	if s.allocCanFail() && (nUValues > 0 || (data != nil && !s.goRefs.CanAllocFast())) {
 		return s.newUserdataLimited(data, nUValues)
 	}
 	return s.newUserdataInTx(nil, data, nUValues)
@@ -4294,12 +4352,21 @@ func (s *State) newUserdataLimited(data any, nUValues int) (Value, error) {
 	if data != nil {
 		goRefsCount = 1
 	}
-	tx, err := s.beginReplaceTx(sizes, nil, 0, 0, goRefsCount, NilValue(), NilValue(), NilValue(), nil)
-	if err != nil {
+	for attempt := 0; ; attempt++ {
+		tx, err := s.beginReplaceTx(sizes, nil, 0, 0, goRefsCount, NilValue(), NilValue(), NilValue(), nil)
+		if err != nil {
+			return NilValue(), err
+		}
+		v, err := s.newUserdataInTx(&tx, data, nUValues)
+		if err == nil {
+			tx.Release(&s.mem)
+			return v, nil
+		}
+		if s.retryMemResourceTx(attempt, &tx, NilValue(), NilValue(), NilValue(), nil) {
+			continue
+		}
 		return NilValue(), err
 	}
-	defer tx.Release(&s.mem)
-	return s.newUserdataInTx(&tx, data, nUValues)
 }
 
 func (s *State) newUserdataInTx(tx *arena.ReserveTx, data any, nUValues int) (Value, error) {
