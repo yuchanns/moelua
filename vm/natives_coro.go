@@ -887,35 +887,40 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 	}
 	// Match lcorolib.c:99-101: re-read argument slot 1 after lua_newthread's GC check.
 	fn := s.nativeArgSlot(0, args[0])
-	var tx arena.ReserveTx
-	if s.memLimit > 0 {
-		sizes := [5]int{
-			int(unsafe.Sizeof(Thread{})),
-			stackBytesForSlots(defaultStackSlots),
-			defaultFrameCap * int(unsafe.Sizeof(callFrame{})),
-			int(unsafe.Sizeof(ArenaNative{})),
-			int(unsafe.Sizeof(Value{})),
+	for attempt := 0; ; attempt++ {
+		var tx arena.ReserveTx
+		if s.allocCanFail() {
+			sizes := [5]int{
+				int(unsafe.Sizeof(Thread{})),
+				stackBytesForSlots(defaultStackSlots),
+				defaultFrameCap * int(unsafe.Sizeof(callFrame{})),
+				int(unsafe.Sizeof(ArenaNative{})),
+				int(unsafe.Sizeof(Value{})),
+			}
+			var err error
+			tx, err = s.beginReplaceTx(sizes[:], nil, 0, 0, 1, fn, NilValue(), NilValue(), nil)
+			if err != nil {
+				return nil, err
+			}
 		}
-		var err error
-		tx, err = s.beginReplaceTx(sizes[:], nil, 0, 0, 1, fn, NilValue(), NilValue(), nil)
-		if err != nil {
-			return nil, err
+		co, err := s.newThreadInTx(&tx, defaultStackSlots, defaultFrameCap)
+		if err == nil {
+			co.stackSlice(s.arena)[0] = fn
+			co.top = 1
+			co.noteStack(1)
+			upvals := [1]Value{ThreadValue(co)}
+			var val Value
+			val, err = s.allocArenaNativeWithUpvalsInTx(&tx, &coroWrapDesc, upvals[:])
+			if err == nil {
+				tx.Release(&s.mem)
+				return []Value{val}, nil
+			}
 		}
-		defer tx.Release(&s.mem)
-	}
-	co, err := s.newThreadInTx(&tx, defaultStackSlots, defaultFrameCap)
-	if err != nil {
+		if s.retryMemResourceTx(attempt, &tx, fn, NilValue(), NilValue(), nil) {
+			continue
+		}
 		return nil, err
 	}
-	co.stackSlice(s.arena)[0] = fn
-	co.top = 1
-	co.noteStack(1)
-	upvals := [1]Value{ThreadValue(co)}
-	val, err := s.allocArenaNativeWithUpvalsInTx(&tx, &coroWrapDesc, upvals[:])
-	if err != nil {
-		return nil, err
-	}
-	return []Value{val}, nil
 }
 
 func nativeCoroClose(s *State, args []Value) ([]Value, error) {

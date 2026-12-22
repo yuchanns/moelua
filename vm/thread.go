@@ -219,7 +219,8 @@ type Thread struct {
 	// Active hook transfer range on this Thread (matching PUC-Rio lstate.h:L->transferinfo).
 	ftransfer        int
 	ntransfer        int
-	deferredStackLen int32 // Value slot count of head deferredStacks entry (0 when empty)
+	deferredStackLen int32  // Value slot count of head deferredStacks entry (0 when empty)
+	framesGen        uint32 // generation counter incremented whenever framesRef reallocates or frees (uses trailing 4B pad)
 }
 
 const _ = uint(256 - unsafe.Sizeof(Thread{})) // Thread stays inside the 256 B Arena slab class
@@ -277,12 +278,21 @@ func (s *State) newThreadWithRoot(stackCap, frameCap int, root Value) (*Thread, 
 	sizes[0] = int(unsafe.Sizeof(Thread{}))
 	sizes[1] = stackBytesForSlots(stackCap)
 	sizes[2] = frameCap * int(unsafe.Sizeof(callFrame{}))
-	tx, err := s.beginReplaceTxWithRoots(sizes[:], nil, 0, 0, root, NilValue(), NilValue())
-	if err != nil {
+	for attempt := 0; ; attempt++ {
+		tx, err := s.beginReplaceTxWithRoots(sizes[:], nil, 0, 0, root, NilValue(), NilValue())
+		if err != nil {
+			return nil, err
+		}
+		th, err := s.newThreadInTx(&tx, stackCap, frameCap)
+		if err == nil {
+			tx.Release(&s.mem)
+			return th, nil
+		}
+		if s.retryMemResourceTx(attempt, &tx, root, NilValue(), NilValue(), nil) {
+			continue
+		}
 		return nil, err
 	}
-	defer tx.Release(&s.mem)
-	return s.newThreadInTx(&tx, stackCap, frameCap)
 }
 
 func (s *State) newThreadInTx(tx *arena.ReserveTx, stackCap, frameCap int) (*Thread, error) {
@@ -534,6 +544,7 @@ func (th *Thread) ensureFrameCapWithRoots(s *State, need int, extra Value, args 
 	}
 	th.framesRef = newRef
 	th.framesCap = newCap
+	th.framesGen++
 	th.noteFrame(need)
 	return nil
 }
@@ -826,6 +837,7 @@ func (th *Thread) shrinkStackWithKeep(s *State, keepEnd int) {
 			if fref, ok := s.tryReallocArenaNoGC(th.framesRef, th.nframe*int(unsafe.Sizeof(callFrame{})), newCap*int(unsafe.Sizeof(callFrame{})), true); ok {
 				th.framesRef = fref
 				th.framesCap = newCap
+				th.framesGen++
 				if th.highFrames > newCap {
 					th.highFrames = newCap
 				}
@@ -932,7 +944,7 @@ func (th *Thread) findOrCreateUpvalPinned(s *State, stackIdx int, pin Value) *Up
 		return uv
 	}
 	var cycles uint64
-	if s.memLimit > 0 {
+	if s.allocCanFail() {
 		cycles = s.collector.MajorCycles() + s.collector.MinorCycles()
 	}
 	uvRef, err := s.allocGCWithRoots(int(unsafe.Sizeof(Upvalue{})), gcKindUpvalue, threadRefValue(th.self), pin, NilValue())
@@ -940,7 +952,7 @@ func (th *Thread) findOrCreateUpvalPinned(s *State, stackIdx int, pin Value) *Up
 		s.memExceeded = true
 		return nil
 	}
-	if s.memLimit > 0 && s.collector.MajorCycles()+s.collector.MinorCycles() != cycles {
+	if s.allocCanFail() && s.collector.MajorCycles()+s.collector.MinorCycles() != cycles {
 		prevRef, nextRef, uv = th.findOpenUpval(a, stackIdx)
 		if uv != nil {
 			return uv
@@ -1436,6 +1448,7 @@ func (th *Thread) clearDeadRefs(s *State) {
 			a.Free(th.framesRef)
 			th.framesRef = arena.NullRef
 			th.framesCap = 0
+			th.framesGen++
 		}
 	} else {
 		if stack := th.stackSlice(a); len(stack) > 0 {

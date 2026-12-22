@@ -242,7 +242,7 @@ func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 		t   *Table
 		err error
 	)
-	if s.memLimit > 0 {
+	if s.allocCanFail() {
 		t, err = s.newTableLimited(nseq, nrec)
 	} else {
 		t, err = s.newTableInTx(nil, nseq, nrec)
@@ -281,12 +281,21 @@ func (s *State) newTableLimited(nseq, nrec int) (*Table, error) {
 		}
 		sizes = append(sizes, sz*int(unsafe.Sizeof(hashNode{})), int(unsafe.Sizeof(tableHash{})))
 	}
-	tx, err := s.beginReplaceTxWithRoots(sizes, nil, 0, 0, NilValue(), NilValue(), NilValue())
-	if err != nil {
+	for attempt := 0; ; attempt++ {
+		tx, err := s.beginReplaceTxWithRoots(sizes, nil, 0, 0, NilValue(), NilValue(), NilValue())
+		if err != nil {
+			return nil, err
+		}
+		t, err := s.newTableInTx(&tx, nseq, nrec)
+		if err == nil {
+			tx.Release(&s.mem)
+			return t, nil
+		}
+		if s.retryMemResourceTx(attempt, &tx, NilValue(), NilValue(), NilValue(), nil) {
+			continue
+		}
 		return nil, err
 	}
-	defer tx.Release(&s.mem)
-	return s.newTableInTx(&tx, nseq, nrec)
 }
 
 func (s *State) newTableInTx(tx *arena.ReserveTx, nseq, nrec int) (*Table, error) {
@@ -364,35 +373,42 @@ func (s *State) NewDictTable(nrec int) *Table {
 		nrec = 16
 	}
 	sz := hashSizeFor(int64(nrec))
-	var tx arena.ReserveTx
-	if s.memLimit > 0 {
-		if sz > arena.MaxAllocSize/int(unsafe.Sizeof(hashNode{})) {
-			s.memExceeded = true
-			return nil
+	for attempt := 0; ; attempt++ {
+		var tx arena.ReserveTx
+		if s.allocCanFail() {
+			if sz > arena.MaxAllocSize/int(unsafe.Sizeof(hashNode{})) {
+				s.memExceeded = true
+				return nil
+			}
+			var sizes [3]int
+			sizes[0] = int(unsafe.Sizeof(Table{}))
+			sizes[1] = sz * int(unsafe.Sizeof(hashNode{}))
+			sizes[2] = int(unsafe.Sizeof(tableHash{}))
+			var err error
+			tx, err = s.beginReplaceTxWithRoots(sizes[:], nil, 0, 0, NilValue(), NilValue(), NilValue())
+			if err != nil {
+				s.memExceeded = true
+				return nil
+			}
 		}
-		var sizes [3]int
-		sizes[0] = int(unsafe.Sizeof(Table{}))
-		sizes[1] = sz * int(unsafe.Sizeof(hashNode{}))
-		sizes[2] = int(unsafe.Sizeof(tableHash{}))
-		var err error
-		tx, err = s.beginReplaceTxWithRoots(sizes[:], nil, 0, 0, NilValue(), NilValue(), NilValue())
-		if err != nil {
-			s.memExceeded = true
-			return nil
+		ref, err := s.collector.AllocInTx(&tx, int(unsafe.Sizeof(Table{})), gcKindTable)
+		if err == nil {
+			t := arena.AsSmall[Table](s.arena, ref)
+			t.self = ref
+			t.inlineSlots[0] = NilValue()
+			t.inlineSlots[1] = NilValue()
+			if t.setNodeVectorInTx(s, &tx, sz) {
+				tx.Release(&s.mem)
+				return t
+			}
 		}
-		defer tx.Release(&s.mem)
-	}
-	ref, err := s.collector.AllocInTx(&tx, int(unsafe.Sizeof(Table{})), gcKindTable)
-	if err != nil {
+		s.memExceeded = false
+		if s.retryMemResourceTx(attempt, &tx, NilValue(), NilValue(), NilValue(), nil) {
+			continue
+		}
 		s.memExceeded = true
 		return nil
 	}
-	t := arena.AsSmall[Table](s.arena, ref)
-	t.self = ref
-	t.inlineSlots[0] = NilValue()
-	t.inlineSlots[1] = NilValue()
-	t.setNodeVectorInTx(s, &tx, sz)
-	return t
 }
 
 func fillNil(vs []Value) {
@@ -849,94 +865,104 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 	}
 
 	var tx arena.ReserveTx
-	if s.memLimit > 0 {
-		var newSizesBuf [3]int
-		newSizes := newSizesBuf[:0]
-		var oldRefsBuf [3]arena.ObjRef
-		oldRefs := oldRefsBuf[:0]
+	var newNodesRef arena.ObjRef
+	var newArrRef arena.ObjRef
+	var newHashHdrRef arena.ObjRef
+	for attempt := 0; ; attempt++ {
+		tx = arena.ReserveTx{}
+		if s.allocCanFail() {
+			var newSizesBuf [3]int
+			newSizes := newSizesBuf[:0]
+			var oldRefsBuf [3]arena.ObjRef
+			oldRefs := oldRefsBuf[:0]
+			if newHashCap > 0 {
+				if newHashCap > arena.MaxAllocSize/int(unsafe.Sizeof(hashNode{})) {
+					s.memExceeded = true
+					return false
+				}
+				newSizes = append(newSizes, newHashCap*int(unsafe.Sizeof(hashNode{})))
+				if !t.hasHash() {
+					newSizes = append(newSizes, int(unsafe.Sizeof(tableHash{})))
+				}
+			}
+			switch arrAction {
+			case arrActionAlloc:
+				if uint64(newArrCap) > uint64(arena.MaxAllocSize/int(arrElemSize)) {
+					s.memExceeded = true
+					return false
+				}
+				newSizes = append(newSizes, int(newArrCap)*int(arrElemSize))
+				if oldArrRef != arena.NullRef {
+					oldRefs = append(oldRefs, oldArrRef)
+				}
+			case arrActionFree:
+				if oldArrRef != arena.NullRef {
+					oldRefs = append(oldRefs, oldArrRef)
+				}
+			}
+			if oldNodesRef != arena.NullRef {
+				oldRefs = append(oldRefs, oldNodesRef)
+			}
+			if newHashCap == 0 && t.hasHash() {
+				oldRefs = append(oldRefs, oldStorage)
+			} else if demoteShape && t.storageRef != arena.NullRef {
+				oldRefs = append(oldRefs, t.storageRef)
+			}
+			var err error
+			tx, err = s.beginReplaceTxWithRoots(newSizes, oldRefs, 0, 0, TableValue(t), key, val)
+			if err != nil {
+				s.memExceeded = true
+				return false
+			}
+		}
+
+		// Atomically allocate all required new buffers before mutating t.
+		newNodesRef = arena.NullRef
+		newArrRef = arena.NullRef
+		newHashHdrRef = arena.NullRef
+		allocOK := true
 		if newHashCap > 0 {
 			if newHashCap > arena.MaxAllocSize/int(unsafe.Sizeof(hashNode{})) {
+				tx.Release(&s.mem)
 				s.memExceeded = true
 				return false
 			}
-			newSizes = append(newSizes, newHashCap*int(unsafe.Sizeof(hashNode{})))
-			if !t.hasHash() {
-				newSizes = append(newSizes, int(unsafe.Sizeof(tableHash{})))
+			var err error
+			newNodesRef, err = s.arena.AllocInTx(&tx, newHashCap*int(unsafe.Sizeof(hashNode{})), false)
+			if err != nil {
+				allocOK = false
 			}
 		}
-		switch arrAction {
-		case arrActionAlloc:
-			if uint64(newArrCap) > uint64(arena.MaxAllocSize/int(arrElemSize)) {
-				s.memExceeded = true
-				return false
-			}
-			newSizes = append(newSizes, int(newArrCap)*int(arrElemSize))
-			if oldArrRef != arena.NullRef {
-				oldRefs = append(oldRefs, oldArrRef)
-			}
-		case arrActionFree:
-			if oldArrRef != arena.NullRef {
-				oldRefs = append(oldRefs, oldArrRef)
+		if allocOK && arrAction == arrActionAlloc {
+			var err error
+			newArrRef, err = s.allocArrBufInTx(&tx, int(arrElemSize), int(newArrCap))
+			if err != nil {
+				allocOK = false
 			}
 		}
-		if oldNodesRef != arena.NullRef {
-			oldRefs = append(oldRefs, oldNodesRef)
+		if allocOK && newHashCap > 0 && !t.hasHash() {
+			var err error
+			newHashHdrRef, err = s.arena.AllocInTx(&tx, int(unsafe.Sizeof(tableHash{})), true)
+			if err != nil {
+				allocOK = false
+			}
 		}
-		if newHashCap == 0 && t.hasHash() {
-			oldRefs = append(oldRefs, oldStorage)
-		} else if demoteShape && t.storageRef != arena.NullRef {
-			oldRefs = append(oldRefs, t.storageRef)
+		if allocOK {
+			break
 		}
-		var err error
-		tx, err = s.beginReplaceTxWithRoots(newSizes, oldRefs, 0, 0, TableValue(t), key, val)
-		if err != nil {
-			s.memExceeded = true
-			return false
+		if newArrRef != arena.NullRef {
+			s.arena.Free(newArrRef)
 		}
-		defer tx.Release(&s.mem)
+		if newNodesRef != arena.NullRef {
+			s.arena.Free(newNodesRef)
+		}
+		if s.retryMemResourceTx(attempt, &tx, TableValue(t), key, val, nil) {
+			continue
+		}
+		s.memExceeded = true
+		return false
 	}
-
-	// Atomically allocate all required new buffers before mutating t.
-	var newNodesRef arena.ObjRef
-	if newHashCap > 0 {
-		if newHashCap > arena.MaxAllocSize/int(unsafe.Sizeof(hashNode{})) {
-			s.memExceeded = true
-			return false
-		}
-		var err error
-		newNodesRef, err = s.arena.AllocInTx(&tx, newHashCap*int(unsafe.Sizeof(hashNode{})), false)
-		if err != nil {
-			s.memExceeded = true
-			return false
-		}
-	}
-	var newArrRef arena.ObjRef
-	if arrAction == arrActionAlloc {
-		var err error
-		newArrRef, err = s.allocArrBufInTx(&tx, int(arrElemSize), int(newArrCap))
-		if err != nil {
-			if newNodesRef != arena.NullRef {
-				s.arena.Free(newNodesRef)
-			}
-			s.memExceeded = true
-			return false
-		}
-	}
-	var newHashHdrRef arena.ObjRef
-	if newHashCap > 0 && !t.hasHash() {
-		var err error
-		newHashHdrRef, err = s.arena.AllocInTx(&tx, int(unsafe.Sizeof(tableHash{})), true)
-		if err != nil {
-			if newArrRef != arena.NullRef {
-				s.arena.Free(newArrRef)
-			}
-			if newNodesRef != arena.NullRef {
-				s.arena.Free(newNodesRef)
-			}
-			s.memExceeded = true
-			return false
-		}
-	}
+	defer tx.Release(&s.mem)
 
 	// Point of no return: install or release hash header (keeping oldNodesRef until migrated).
 	if newHashHdrRef != arena.NullRef {
@@ -1440,30 +1466,41 @@ func (t *Table) demoteSlotsInTx(s *State, tx *arena.ReserveTx, sz int) bool {
 // demoteToDict converts a Shape-mode table (t.shapeRef != arena.NullRef) into a dict-mode hash table.
 func (t *Table) demoteToDict(s *State, key, val Value) bool {
 	sz := t.shapeDemoteCap(s.arena)
-	var tx arena.ReserveTx
-	if s.memLimit > 0 {
-		if sz > arena.MaxAllocSize/int(unsafe.Sizeof(hashNode{})) {
-			s.memExceeded = true
-			return false
+	for attempt := 0; ; attempt++ {
+		var tx arena.ReserveTx
+		if s.allocCanFail() {
+			if sz > arena.MaxAllocSize/int(unsafe.Sizeof(hashNode{})) {
+				s.memExceeded = true
+				return false
+			}
+			var sizes [2]int
+			sizes[0] = sz * int(unsafe.Sizeof(hashNode{}))
+			sizes[1] = int(unsafe.Sizeof(tableHash{}))
+			var oldBuf [1]arena.ObjRef
+			var oldRefs []arena.ObjRef
+			if t.storageRef != arena.NullRef {
+				oldBuf[0] = t.storageRef
+				oldRefs = oldBuf[:]
+			}
+			var err error
+			tx, err = s.beginReplaceTxWithRoots(sizes[:], oldRefs, 0, 0, TableValue(t), key, val)
+			if err != nil {
+				s.memExceeded = true
+				return false
+			}
 		}
-		var sizes [2]int
-		sizes[0] = sz * int(unsafe.Sizeof(hashNode{}))
-		sizes[1] = int(unsafe.Sizeof(tableHash{}))
-		var oldBuf [1]arena.ObjRef
-		var oldRefs []arena.ObjRef
-		if t.storageRef != arena.NullRef {
-			oldBuf[0] = t.storageRef
-			oldRefs = oldBuf[:]
+		ok := t.demoteSlotsInTx(s, &tx, sz)
+		if ok {
+			tx.Release(&s.mem)
+			return true
 		}
-		var err error
-		tx, err = s.beginReplaceTxWithRoots(sizes[:], oldRefs, 0, 0, TableValue(t), key, val)
-		if err != nil {
-			s.memExceeded = true
-			return false
+		s.memExceeded = false
+		if s.retryMemResourceTx(attempt, &tx, TableValue(t), key, val, nil) {
+			continue
 		}
-		defer tx.Release(&s.mem)
+		s.memExceeded = true
+		return false
 	}
-	return t.demoteSlotsInTx(s, &tx, sz)
 }
 
 // tryDemoteFullShapeUnlimited demotes a full external-slot Shape table with deleted slots
@@ -1538,7 +1575,10 @@ func (t *Table) setAbsentShortStrLimited(s *State, sh *Shape, k *LuaString, val 
 					tx := s.reserveVerifiedNoGC(need, 0)
 					res := t.growShapeSlots(s, nextRef, val, &tx)
 					tx.Release(&s.mem)
-					return res
+					if res != arena.NullRef || !s.hasMemResource {
+						return res
+					}
+					s.memExceeded = false
 				}
 			}
 		} else {
@@ -1551,7 +1591,10 @@ func (t *Table) setAbsentShortStrLimited(s *State, sh *Shape, k *LuaString, val 
 						tx := s.reserveVerifiedNoGC(max(reNet, 0), 0)
 						res := t.growShapeSlots(s, nextRef, val, &tx)
 						tx.Release(&s.mem)
-						return res
+						if res != arena.NullRef || !s.hasMemResource {
+							return res
+						}
+						s.memExceeded = false
 					}
 				}
 			}
@@ -1635,8 +1678,21 @@ func (t *Table) setAbsentShortStrLimited(s *State, sh *Shape, k *LuaString, val 
 			ok := t.demoteSlotsInTx(s, &tx, sz)
 			if ok {
 				t.insertKeyChecked(s, StringValue(k), val)
+				tx.Release(&s.mem)
+				return arena.NullRef
 			}
 			tx.Release(&s.mem)
+			if attempt == 0 && s.hasMemResource {
+				s.memExceeded = false
+				var metaRef arena.ObjRef
+				if sh.isMetaProxy() {
+					metaRef = sh.metaRef
+				}
+				if s.tryEmergencyGCWithRefs(t.self, gcRefOf(StringValue(k)), gcRefOf(val), sh.self, metaRef) {
+					continue
+				}
+			}
+			s.memExceeded = true
 			return arena.NullRef
 		}
 		if shapeFits {
@@ -1645,6 +1701,15 @@ func (t *Table) setAbsentShortStrLimited(s *State, sh *Shape, k *LuaString, val 
 				next, serr := s.shapes.commitTransitionInTx(s, &tx, sh.self, k, k.ID, plan)
 				tx.Release(&s.mem)
 				if serr != nil {
+					if attempt == 0 && s.hasMemResource {
+						var metaRef arena.ObjRef
+						if sh.isMetaProxy() {
+							metaRef = sh.metaRef
+						}
+						if s.tryEmergencyGCWithRefs(t.self, gcRefOf(StringValue(k)), gcRefOf(val), sh.self, metaRef) {
+							continue
+						}
+					}
 					s.memExceeded = true
 					return arena.NullRef
 				}
@@ -1657,6 +1722,17 @@ func (t *Table) setAbsentShortStrLimited(s *State, sh *Shape, k *LuaString, val 
 			tx2 := s.reserveVerifiedNoGC(max(s2Net, 0), 0)
 			res := t.growShapeSlots(s, nextRef, val, &tx2)
 			tx2.Release(&s.mem)
+			if res == arena.NullRef && attempt == 0 && s.hasMemResource {
+				s.memExceeded = false
+				var metaRef arena.ObjRef
+				if sh.isMetaProxy() {
+					metaRef = sh.metaRef
+				}
+				if s.tryEmergencyGCWithRefs(t.self, gcRefOf(StringValue(k)), gcRefOf(val), sh.self, metaRef) {
+					continue
+				}
+				s.memExceeded = true
+			}
 			return res
 		}
 		if attempt > 0 || (!okDict && !okShape) {
@@ -1689,7 +1765,7 @@ func (t *Table) setAbsentShortStr(s *State, sh *Shape, k *LuaString, val Value) 
 		t.appendShapeSlot(s.arena, val)
 		return t.commitShape(s, nextRef)
 	}
-	if s.memLimit > 0 {
+	if s.allocCanFail() {
 		return t.setAbsentShortStrLimited(s, sh, k, val, nextRef, knownSlot)
 	}
 	if t.slotsLen == t.slotsCap && t.storageRef != arena.NullRef {
@@ -1876,29 +1952,38 @@ func (t *Table) promoteArrToGeneric(s *State, val Value) bool {
 		s.memExceeded = true
 		return false
 	}
+	var newRef arena.ObjRef
 	var tx arena.ReserveTx
-	if s.memLimit > 0 {
-		var sizes [1]int
-		sizes[0] = capN * 16
-		var oldBuf [1]arena.ObjRef
-		var oldRefs []arena.ObjRef
-		if oldRef != arena.NullRef {
-			oldBuf[0] = oldRef
-			oldRefs = oldBuf[:]
+	for attempt := 0; ; attempt++ {
+		tx = arena.ReserveTx{}
+		if s.allocCanFail() {
+			var sizes [1]int
+			sizes[0] = capN * 16
+			var oldBuf [1]arena.ObjRef
+			var oldRefs []arena.ObjRef
+			if oldRef != arena.NullRef {
+				oldBuf[0] = oldRef
+				oldRefs = oldBuf[:]
+			}
+			var err error
+			tx, err = s.beginReplaceTxWithRoots(sizes[:], oldRefs, 0, 0, TableValue(t), val, NilValue())
+			if err != nil {
+				s.memExceeded = true
+				return false
+			}
 		}
 		var err error
-		tx, err = s.beginReplaceTxWithRoots(sizes[:], oldRefs, 0, 0, TableValue(t), val, NilValue())
-		if err != nil {
-			s.memExceeded = true
-			return false
+		newRef, err = s.allocArrBufInTx(&tx, 16, capN)
+		if err == nil {
+			break
 		}
-		defer tx.Release(&s.mem)
-	}
-	newRef, err := s.allocArrBufInTx(&tx, 16, capN)
-	if err != nil {
+		if s.retryMemResourceTx(attempt, &tx, TableValue(t), val, NilValue(), nil) {
+			continue
+		}
 		s.memExceeded = true
 		return false
 	}
+	defer tx.Release(&s.mem)
 	g := arena.SliceFast[Value](s.arena, newRef, 0, capN)
 	switch oldKind {
 	case arrInt:

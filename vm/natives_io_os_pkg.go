@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -986,7 +987,15 @@ func (s *State) readBoundedStream(r io.Reader, temp *tempMemTracker, roots []Val
 		maxLen: maxLuaStringLen,
 	}
 	if err := b.readFrom(s, r, -1, 4096); err != nil {
+		b.release(s)
 		return "", err
+	}
+	if b.ext.Active() {
+		out := string(b.buf)
+		b.freeResBuf(s)
+		b.buf = nil
+		b.temp.setNoGC(s, int64(len(out)))
+		return out, nil
 	}
 	return unsafe.String(unsafe.SliceData(b.buf), len(b.buf)), nil
 }
@@ -1087,7 +1096,7 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 	var fn Value
 	if isStr {
 		var pin tempPin
-		if s.gcNeedsCheck() || s.memLimit > 0 || s.customCompiler {
+		if s.gcNeedsCheck() || s.allocCanFail() || s.customCompiler {
 			pin = s.pinTempValues(srcVal, mode.val, name.val)
 		}
 		fn, err = s.loadChunkString(strSrc, chunkName, mode.str, NilValue(), false, false, true)
@@ -1557,7 +1566,7 @@ func (s *State) appendOpenFileInTx(tx *arena.ReserveTx, fi *fileInner) error {
 }
 
 func (s *State) beginFileUDTx(isStd, hasWriter bool, ownedGoBytes int64, roots []Value) (arena.ReserveTx, error) {
-	if s.memLimit <= 0 {
+	if !s.allocCanFail() {
 		return arena.ReserveTx{}, nil
 	}
 	var sizes [1]int
@@ -1638,6 +1647,25 @@ func (s *State) allocFileUDInTx(tx *arena.ReserveTx, lf *luaFile) (Value, error)
 	return UserdataValue(u), nil
 }
 
+func (s *State) allocFileUDRetry(tx *arena.ReserveTx, lf *luaFile, roots []Value) (Value, error) {
+	v, err := s.allocFileUDInTx(tx, lf)
+	if err == nil || !s.hasMemResource || (tx != nil && tx.GCTried()) {
+		return v, err
+	}
+	if tx != nil {
+		tx.Release(&s.mem)
+	}
+	if !s.tryEmergencyGCWithRoots(NilValue(), NilValue(), NilValue(), roots) {
+		return NilValue(), err
+	}
+	ntx, berr := s.beginFileUDTx(lf.isStd, lf.w != nil, int64(len(lf.removePath))+lf.ownedGoBytes, roots)
+	if berr != nil {
+		return NilValue(), berr
+	}
+	defer ntx.Release(&s.mem)
+	return s.allocFileUDInTx(&ntx, lf)
+}
+
 func (s *State) newFileUD(lf *luaFile) (Value, error) {
 	tx, err := s.beginFileUDTx(lf.isStd, lf.w != nil, int64(len(lf.removePath))+lf.ownedGoBytes, nil)
 	if err != nil {
@@ -1645,7 +1673,7 @@ func (s *State) newFileUD(lf *luaFile) (Value, error) {
 		return NilValue(), err
 	}
 	defer tx.Release(&s.mem)
-	v, err := s.allocFileUDInTx(&tx, lf)
+	v, err := s.allocFileUDRetry(&tx, lf, nil)
 	if err != nil {
 		closeUnregisteredFile(lf)
 		return NilValue(), err
@@ -1844,7 +1872,7 @@ func nativeIOOpen(s *State, args []Value) ([]Value, error) {
 		tx.Release(&s.mem)
 		return ioFail(s, err)
 	}
-	ud, err := s.allocFileUDInTx(&tx, lf)
+	ud, err := s.allocFileUDRetry(&tx, lf, args[:1])
 	if err != nil {
 		closeUnregisteredFile(lf)
 		return nil, err
@@ -1874,7 +1902,7 @@ func nativeIOInput(s *State, args []Value) ([]Value, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cannot open file '%s' (%v)", fname, err)
 		}
-		ud, err := s.allocFileUDInTx(&tx, lf)
+		ud, err := s.allocFileUDRetry(&tx, lf, args[:1])
 		if err != nil {
 			closeUnregisteredFile(lf)
 			return nil, err
@@ -1908,7 +1936,7 @@ func nativeIOOutput(s *State, args []Value) ([]Value, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cannot open file '%s' (%v)", fname, err)
 		}
-		ud, err := s.allocFileUDInTx(&tx, lf)
+		ud, err := s.allocFileUDRetry(&tx, lf, args[:1])
 		if err != nil {
 			closeUnregisteredFile(lf)
 			return nil, err
@@ -1978,7 +2006,7 @@ func nativeIOTmpfile(s *State, _ []Value) ([]Value, error) {
 		removePath:   remPath,
 		ownedGoBytes: int64(len(f.Name())),
 	}
-	ud, err := s.allocFileUDInTx(&tx, lf)
+	ud, err := s.allocFileUDRetry(&tx, lf, nil)
 	if err != nil {
 		closeUnregisteredFile(lf)
 		return nil, err
@@ -2125,7 +2153,7 @@ func nativeIOPopen(s *State, args []Value) ([]Value, error) {
 		f = pr
 	}
 	lf := &luaFile{f: f, cmd: cmd, ownedGoBytes: pipeOwned}
-	ud, err := s.allocFileUDInTx(&tx, lf)
+	ud, err := s.allocFileUDRetry(&tx, lf, args[:1])
 	if err != nil {
 		closeUnregisteredFile(lf)
 		return nil, err
@@ -2417,11 +2445,14 @@ func (s *State) ReadStdinLine() (string, error) {
 			return string(frag), rerr
 		}
 		var temp tempMemTracker
-		defer temp.release(s)
 		b := tempByteBuf{temp: &temp}
+		defer b.release(s)
 		rerr = readLineSpill(s, r, frag, &b)
 		if isMemError(rerr) {
 			return "", rerr
+		}
+		if b.ext.Active() {
+			return string(b.buf), rerr
 		}
 		return unsafe.String(unsafe.SliceData(b.buf), len(b.buf)), rerr
 	}
@@ -2452,10 +2483,13 @@ func (s *State) ReadAllStdin() ([]byte, error) {
 			return nil, err
 		}
 		var temp tempMemTracker
-		defer temp.release(s)
 		b := tempByteBuf{temp: &temp}
+		defer b.release(s)
 		if err := b.readFrom(s, r, -1, 4096); err != nil {
 			return nil, err
+		}
+		if b.ext.Active() {
+			return slices.Clone(b.buf), nil
 		}
 		return b.buf, nil
 	}
@@ -2512,11 +2546,11 @@ func readLineValue(s *State, r *bufio.Reader, keepNL bool) (Value, bool, error) 
 		return NilValue(), false, ioReadErr{err}
 	}
 	var temp tempMemTracker
-	defer temp.release(s)
 	b := tempByteBuf{
 		temp:   &temp,
 		maxLen: maxLuaStringLen,
 	}
+	defer b.release(s)
 	if rerr := readLineSpill(s, r, frag, &b); rerr != nil && !errors.Is(rerr, io.EOF) {
 		if isMemError(rerr) {
 			return NilValue(), false, rerr
@@ -2556,11 +2590,11 @@ func readAllValue(s *State, r *bufio.Reader) (Value, error) {
 		return NilValue(), ioReadErr{err}
 	}
 	var temp tempMemTracker
-	defer temp.release(s)
 	b := tempByteBuf{
 		temp:   &temp,
 		maxLen: maxLuaStringLen,
 	}
+	defer b.release(s)
 	if merr := b.appendBytes(s, peek, len(peek)); merr != nil {
 		return NilValue(), merr
 	}
@@ -2598,11 +2632,11 @@ func readFixedBytes(s *State, r *bufio.Reader, n int64) (Value, bool, error) {
 		return StringValue(ls), true, nil
 	}
 	var temp tempMemTracker
-	defer temp.release(s)
 	b := tempByteBuf{
 		temp:   &temp,
 		maxLen: maxLuaStringLen,
 	}
+	defer b.release(s)
 	if rerr := b.readFrom(s, r, n, min(int(n), 32768)); rerr != nil {
 		if isMemError(rerr) {
 			return NilValue(), false, rerr
@@ -3069,7 +3103,7 @@ func nativeIOLines(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot open file '%s' (%v)", fname, err)
 	}
-	ud, err := s.allocFileUDInTx(&tx, lf)
+	ud, err := s.allocFileUDRetry(&tx, lf, args[:1])
 	if err != nil {
 		closeUnregisteredFile(lf)
 		return nil, err
@@ -4277,7 +4311,7 @@ func nativePackageLoadLib(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	pinned := s.memLimit > 0
+	pinned := s.allocCanFail()
 	var mark int
 	if pinned {
 		mark = s.PinTempMark()

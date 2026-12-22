@@ -70,6 +70,7 @@ type ReserveTx struct {
 	reserved int64
 	credit   int64
 	active   bool
+	gcTried  bool
 }
 
 // Init resets the ledger to initial live and Arena-metadata totals (preserving bindings/limit).
@@ -288,10 +289,17 @@ func (tx *ReserveTx) Release(l *Ledger) {
 	tx.reserved = 0
 	tx.credit = 0
 	tx.active = false
+	tx.gcTried = false
 }
 
 // Active reports whether tx is an active ledger reservation transaction.
 func (tx *ReserveTx) Active() bool { return tx.active }
+
+// GCTried reports whether an emergency GC retry has already been attempted for tx.
+func (tx *ReserveTx) GCTried() bool { return tx.gcTried }
+
+// MarkGCTried records that an emergency GC pass was attempted for this transaction.
+func (tx *ReserveTx) MarkGCTried() { tx.gcTried = true }
 
 // reserveForAlloc attempts to reserve totalDelta bytes (without GC retry; caller handles retry).
 func (l *Ledger) reserveNoGC(totalDelta int64) bool {

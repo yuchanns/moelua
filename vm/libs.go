@@ -461,7 +461,7 @@ func (s *State) isNoEnv() bool {
 // matching luaL_requiref) so module identity survives even before LibPackage is opened or
 // if globals are later cleared.
 func (s *State) syncLoadedLib(name string, v Value) {
-	pinned := s.memLimit > 0 && v.IsGCObject()
+	pinned := s.allocCanFail() && v.IsGCObject()
 	var mark int
 	if pinned {
 		mark = s.PinTempMark()

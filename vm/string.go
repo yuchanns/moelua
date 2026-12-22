@@ -397,7 +397,7 @@ func (si *stringInterner) resizeBuckets(newSize int, allowEmergencyGC bool) bool
 	if newSize < osize {
 		rehashBuckets(a, si.buckets, osize, newSize)
 	}
-	if !allowEmergencyGC && si.ledger != nil && si.ledger.Limit() > 0 {
+	if !allowEmergencyGC && si.ledger != nil {
 		si.ledger.EnterStopEmergency()
 		defer si.ledger.LeaveStopEmergency()
 	}
@@ -776,7 +776,8 @@ func (si *stringInterner) lookupExistingShort(s string) (*LuaString, bool) {
 
 // maybeCloneOnPressure clones s onto the Go heap before an allocation that may trigger
 // emergency GC, only when s aliases an Arena slot and the retry can plausibly fit within
-// the memory limit (so Go-heap strings and inevitably over-limit strings incur zero copy).
+// the memory limit or a custom MemoryResource is active (so Go-heap strings and inevitably
+// over-limit strings incur zero copy).
 func (si *stringInterner) maybeCloneOnPressure(a *arena.Arena, total int, s string) (string, error) {
 	if len(s) == 0 || a.CanAllocFast(total) {
 		return s, nil
@@ -785,7 +786,7 @@ func (si *stringInterner) maybeCloneOnPressure(a *arena.Arena, total int, s stri
 	if !ok {
 		return "", arena.ErrOutOfMemory
 	}
-	if !si.ledger.CanFit(liveDelta+metaDelta) && liveDelta+metaDelta <= si.ledger.Limit() && a.OwnsStringData(s) {
+	if (a.HasResource() || (!si.ledger.CanFit(liveDelta+metaDelta) && liveDelta+metaDelta <= si.ledger.Limit())) && a.OwnsStringData(s) {
 		return strings.Clone(s), nil
 	}
 	return s, nil
@@ -834,35 +835,72 @@ func (si *stringInterner) internFirstShort(tx *arena.ReserveTx, s string) (*LuaS
 	a := si.arena
 	total := luaStringHeaderSize + len(s)
 	initBytes := minStrBuckets * int(unsafe.Sizeof(arena.ObjRef(0)))
-	var localTx arena.ReserveTx
-	if tx == nil && si.ledger != nil && si.ledger.Limit() > 0 {
-		liveDelta, metaDelta, ok := a.AllocBatchCost(initBytes, total)
-		if !ok {
-			return nil, arena.ErrOutOfMemory
+	if tx == nil && si.ledger != nil && (si.ledger.Limit() > 0 || a.HasResource()) {
+		for attempt := 0; ; attempt++ {
+			var localTx arena.ReserveTx
+			gcTried := attempt > 0
+			if si.ledger.Limit() > 0 {
+				liveDelta, metaDelta, ok := a.AllocBatchCost(initBytes, total)
+				if !ok {
+					return nil, arena.ErrOutOfMemory
+				}
+				need := liveDelta + metaDelta
+				if !si.ledger.CanFit(need) {
+					if gcTried {
+						return nil, arena.ErrOutOfMemory
+					}
+					if len(s) > 0 && liveDelta <= si.ledger.Limit() && a.OwnsStringData(s) {
+						s = strings.Clone(s)
+					}
+					if !si.ledger.TryEmergencyGC() {
+						return nil, arena.ErrOutOfMemory
+					}
+					gcTried = true
+					if si.bucketsRef != arena.NullRef {
+						return si.internInTx(nil, s)
+					}
+					liveDelta, metaDelta, ok = a.AllocBatchCost(initBytes, total)
+					if !ok {
+						return nil, arena.ErrOutOfMemory
+					}
+					need = liveDelta + metaDelta
+				}
+				localTx, ok = si.ledger.BeginReserveNoGC(need, 0)
+				if !ok {
+					return nil, arena.ErrOutOfMemory
+				}
+			} else {
+				localTx, _ = si.ledger.BeginReserveNoGC(0, 0)
+			}
+			var ls *LuaString
+			var err error
+			if !si.initBucketsInTx(&localTx, minStrBuckets) {
+				err = arena.ErrOutOfMemory
+			} else {
+				ls, err = si.internShortMiss(&localTx, s, h)
+				if err != nil && si.nuse == 0 && si.bucketsRef != arena.NullRef {
+					a.Free(si.bucketsRef)
+					si.bucketsRef = arena.NullRef
+					si.buckets = nil
+				}
+			}
+			localTx.Release(si.ledger)
+			if err == nil {
+				return ls, nil
+			}
+			if !gcTried && a.HasResource() {
+				if len(s) > 0 && a.OwnsStringData(s) {
+					s = strings.Clone(s)
+				}
+				if si.ledger.TryEmergencyGC() {
+					if si.bucketsRef != arena.NullRef {
+						return si.internInTx(nil, s)
+					}
+					continue
+				}
+			}
+			return nil, err
 		}
-		need := liveDelta + metaDelta
-		if !si.ledger.CanFit(need) {
-			if len(s) > 0 && liveDelta <= si.ledger.Limit() && a.OwnsStringData(s) {
-				s = strings.Clone(s)
-			}
-			if !si.ledger.TryEmergencyGC() {
-				return nil, arena.ErrOutOfMemory
-			}
-			if si.bucketsRef != arena.NullRef {
-				return si.internInTx(nil, s)
-			}
-			liveDelta, metaDelta, ok = a.AllocBatchCost(initBytes, total)
-			if !ok {
-				return nil, arena.ErrOutOfMemory
-			}
-			need = liveDelta + metaDelta
-		}
-		localTx, ok = si.ledger.BeginReserveNoGC(need, 0)
-		if !ok {
-			return nil, arena.ErrOutOfMemory
-		}
-		defer localTx.Release(si.ledger)
-		tx = &localTx
 	}
 	if !si.initBucketsInTx(tx, minStrBuckets) {
 		return nil, arena.ErrOutOfMemory
@@ -896,9 +934,9 @@ func (si *stringInterner) internShortMiss(tx *arena.ReserveTx, s string, h uint3
 	}
 	if (tx == nil || !tx.Active()) && int(si.nuse) >= len(si.buckets) && len(si.buckets) <= maxStrBuckets/2 {
 		newSize := len(si.buckets) * 2
-		if si.ledger != nil && si.ledger.Limit() > 0 && len(s) > 0 {
+		if si.ledger != nil && (si.ledger.Limit() > 0 || a.HasResource()) && len(s) > 0 {
 			liveD, metaD, ok := a.ReallocCost(si.bucketsRef, newSize*int(unsafe.Sizeof(arena.ObjRef(0))))
-			if (!ok || !si.ledger.CanFitRealloc(liveD+metaD)) && a.OwnsStringData(s) {
+			if (a.HasResource() || !ok || !si.ledger.CanFitRealloc(liveD+metaD)) && a.OwnsStringData(s) {
 				s = strings.Clone(s)
 			}
 		}
@@ -906,7 +944,7 @@ func (si *stringInterner) internShortMiss(tx *arena.ReserveTx, s string, h uint3
 		// keep the existing bucket array intact and still intern s if it fits.
 		_ = si.resizeBuckets(newSize, true)
 	}
-	if tx == nil && si.ledger != nil && si.ledger.Limit() > 0 {
+	if tx == nil && si.ledger != nil && (si.ledger.Limit() > 0 || a.HasResource()) {
 		var err error
 		if s, err = si.maybeCloneOnPressure(a, total, s); err != nil {
 			return nil, err
@@ -954,7 +992,7 @@ func (si *stringInterner) internLong(tx *arena.ReserveTx, s string) (*LuaString,
 	}
 	total := luaStringHeaderSize + len(s)
 	a := si.arena
-	if tx == nil && si.ledger != nil && si.ledger.Limit() > 0 {
+	if tx == nil && si.ledger != nil && (si.ledger.Limit() > 0 || a.HasResource()) {
 		var err error
 		if s, err = si.maybeCloneOnPressure(a, total, s); err != nil {
 			return nil, err

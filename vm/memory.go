@@ -16,6 +16,90 @@ var (
 // MemoryStats reports a State's O(1) incremental memory accounting breakdown.
 type MemoryStats = arena.MemoryStats
 
+// MemoryResource supplies, resizes, and reclaims 8-byte-aligned backing byte blocks for a
+// State's noscan Arena (slab pages, large spans, and per-State template clones) and
+// external Lua byte buffers. A nil MemoryResource uses Go's default heap allocator.
+type MemoryResource = arena.MemoryResource
+
+// ErrMemoryResourceBusy is returned when replacing a State's MemoryResource is attempted
+// from inside a MemoryResource callback, during active GC mark/sweep or emergency GC, or
+// during State.Close teardown.
+var ErrMemoryResourceBusy = arena.ErrMemoryResourceBusy
+
+func (s *State) allocCanFail() bool {
+	return s.allocGuarded
+}
+
+// MemoryResource returns the State's currently active MemoryResource (nil for Go's default
+// heap allocator or a closed State).
+func (s *State) MemoryResource() MemoryResource {
+	if s.IsClosed() {
+		return nil
+	}
+	return s.arena.Resource()
+}
+
+// SetMemoryResource replaces the State's active MemoryResource and returns the previous one.
+// Passing nil restores Go's default heap allocator. Existing live blocks stay valid and are
+// released back to their original owning MemoryResource on free, cross-resource realloc, or
+// State.Close; all subsequent allocations route to res.
+//
+// Replacement is rejected with ErrStateClosed on a closed State, or ErrMemoryResourceBusy
+// while executing inside a MemoryResource callback, during active GC mark/sweep or
+// emergency GC, or during State.Close teardown. Replacement is allowed during normal Go
+// callbacks and normal (non-closing) __gc finalizers.
+func (s *State) SetMemoryResource(res MemoryResource) (MemoryResource, error) {
+	if s.IsClosed() {
+		return nil, ErrStateClosed
+	}
+	if s.collector.InGC() || s.collector.IsEmergency() || s.collector.IsClosing() {
+		return nil, ErrMemoryResourceBusy
+	}
+	delta, err := s.arena.PrepareSetResource(res)
+	if err != nil {
+		return nil, err
+	}
+	if s.intern.bootArena != nil {
+		bdelta, berr := s.intern.bootArena.PrepareSetResource(res)
+		if berr != nil {
+			return nil, berr
+		}
+		delta += bdelta
+	}
+	if s.memLimit > 0 && delta > 0 && !s.mem.CanFit(delta) {
+		if !s.mem.TryEmergencyGC() {
+			return nil, s.memError()
+		}
+		delta, err = s.arena.PrepareSetResource(res)
+		if err != nil {
+			return nil, err
+		}
+		if s.intern.bootArena != nil {
+			bdelta, berr := s.intern.bootArena.PrepareSetResource(res)
+			if berr != nil {
+				return nil, berr
+			}
+			delta += bdelta
+		}
+		if delta > 0 && !s.mem.CanFit(delta) {
+			return nil, s.memError()
+		}
+	}
+	prev, err := s.arena.SetResource(res)
+	if err != nil {
+		return nil, err
+	}
+	if s.intern.bootArena != nil {
+		if _, berr := s.intern.bootArena.SetResource(res); berr != nil {
+			_, _ = s.arena.SetResource(prev)
+			return nil, berr
+		}
+	}
+	s.hasMemResource = res != nil
+	s.allocGuarded = s.memLimit > 0 || s.hasMemResource
+	return prev, nil
+}
+
 // SetMemoryLimit sets a per-State VM memory limit in bytes (<= 0 disables the limit).
 // Enforcement checks MemoryStats.Budget() (Live + Metadata + Reserved + Temporary);
 // allocations exceeding the limit trigger at most one emergency GC cycle (without
@@ -34,6 +118,7 @@ func (s *State) setMemoryLimit(limit int64) {
 		limit = 0
 	}
 	s.memLimit = limit
+	s.allocGuarded = limit > 0 || s.hasMemResource
 	s.mem.SetLimit(limit)
 	s.memExceeded = false
 }
@@ -227,8 +312,11 @@ func (t *tempMemTracker) release(s *State) {
 
 // tempByteBuf manages a byte staging buffer whose exact backing capacity is budgeted in
 // State.mem.Temporary before each growth (shared by I/O reads, stream loading, and dump).
+// When a custom MemoryResource is active, backing blocks are allocated/resized/freed through
+// the State's Arena external-buffer hooks with per-block owner tracking across replacement.
 type tempByteBuf struct {
 	buf       []byte
+	ext       arena.ExternalBuf
 	temp      *tempMemTracker
 	roots     []Value
 	baseBytes int64
@@ -237,6 +325,25 @@ type tempByteBuf struct {
 
 func (b *tempByteBuf) syncTemp(s *State) error {
 	return b.temp.setWithRoots(s, b.baseBytes+int64(cap(b.buf)), b.roots)
+}
+
+func (b *tempByteBuf) freeResBuf(s *State) {
+	if !b.ext.Active() {
+		return
+	}
+	if s.arena != nil {
+		s.arena.FreeExternal(&b.ext)
+	} else {
+		b.ext.FreeDirect()
+	}
+}
+
+func (b *tempByteBuf) release(s *State) {
+	b.freeResBuf(s)
+	b.buf = nil
+	if b.temp != nil {
+		b.temp.release(s)
+	}
 }
 
 func (b *tempByteBuf) grow(s *State, extra, minCap int) error {
@@ -254,12 +361,32 @@ func (b *tempByteBuf) grow(s *State, extra, minCap int) error {
 	if b.maxLen > 0 && newCap > b.maxLen {
 		newCap = b.maxLen
 	}
+	prevHeld := b.temp.held
 	if err := b.temp.setWithRoots(s, b.baseBytes+int64(newCap), b.roots); err != nil {
 		return err
 	}
-	next := make([]byte, len(b.buf), newCap)
-	copy(next, b.buf)
-	b.buf = next
+	if !s.hasMemResource && !b.ext.Active() {
+		next := make([]byte, len(b.buf), newCap)
+		copy(next, b.buf)
+		b.buf = next
+		return nil
+	}
+	wasActive := b.ext.Active()
+	curLen := len(b.buf)
+	nextRaw, err := s.arena.ReallocExternal(&b.ext, newCap, curLen)
+	if err != nil {
+		if s.tryEmergencyGCWithRoots(NilValue(), NilValue(), NilValue(), b.roots) {
+			nextRaw, err = s.arena.ReallocExternal(&b.ext, newCap, curLen)
+		}
+		if err != nil {
+			b.temp.setNoGC(s, prevHeld)
+			return s.memError()
+		}
+	}
+	if !wasActive && curLen > 0 {
+		copy(nextRaw[:curLen], b.buf)
+	}
+	b.buf = nextRaw[:curLen:newCap]
 	return nil
 }
 
@@ -444,7 +571,7 @@ func (s *State) allocArena(size int, zero bool) (arena.ObjRef, error) {
 }
 
 func (s *State) tryAllocArenaNoGC(size int, zero bool) (arena.ObjRef, bool) {
-	if s.memLimit > 0 {
+	if s.allocCanFail() {
 		s.mem.EnterStopEmergency()
 		defer s.mem.LeaveStopEmergency()
 	}
@@ -461,35 +588,48 @@ func (s *State) tryAllocArenaNoGC(size int, zero bool) (arena.ObjRef, bool) {
 }
 
 func (s *State) allocArenaWithRoots(size int, zero bool, r1, r2, r3 Value) (arena.ObjRef, error) {
-	if s.memLimit <= 0 {
+	if !s.allocCanFail() {
 		return s.allocArena(size, zero)
 	}
 	return s.allocArenaRootedSlow(size, zero, r1, r2, r3, nil)
 }
 
 func (s *State) allocArenaWithRootSlice(size int, zero bool, r1, r2, r3 Value, extra []Value) (arena.ObjRef, error) {
-	if s.memLimit <= 0 {
+	if !s.allocCanFail() {
 		return s.allocArena(size, zero)
 	}
 	return s.allocArenaRootedSlow(size, zero, r1, r2, r3, extra)
 }
 
+func (s *State) preCheckAllocRooted(size int, r1, r2, r3 Value, extra []Value) (triedGC bool, ok bool) {
+	if s.memLimit <= 0 {
+		return false, true
+	}
+	liveDelta, metaDelta, costOK := s.arena.AllocCost(size)
+	if !costOK {
+		return false, false
+	}
+	if s.mem.CanFit(liveDelta + metaDelta) {
+		return false, true
+	}
+	return true, s.tryEmergencyGCWithRoots(r1, r2, r3, extra)
+}
+
 //go:noinline
 func (s *State) allocArenaRootedSlow(size int, zero bool, r1, r2, r3 Value, extra []Value) (arena.ObjRef, error) {
-	liveDelta, metaDelta, ok := s.arena.AllocCost(size)
+	triedGC, ok := s.preCheckAllocRooted(size, r1, r2, r3, extra)
 	if !ok {
 		return arena.NullRef, s.memError()
 	}
-	if !s.mem.CanFit(liveDelta + metaDelta) {
-		if !s.tryEmergencyGCWithRoots(r1, r2, r3, extra) {
-			return arena.NullRef, s.memError()
+	if ref, allocOK := s.tryAllocArenaNoGC(size, zero); allocOK {
+		return ref, nil
+	}
+	if !triedGC && s.hasMemResource && s.tryEmergencyGCWithRoots(r1, r2, r3, extra) {
+		if ref, allocOK := s.tryAllocArenaNoGC(size, zero); allocOK {
+			return ref, nil
 		}
 	}
-	ref, ok := s.tryAllocArenaNoGC(size, zero)
-	if !ok {
-		return arena.NullRef, s.memError()
-	}
-	return ref, nil
+	return arena.NullRef, s.memError()
 }
 
 func (s *State) reallocArena(oldRef arena.ObjRef, oldUsed, newSize int, zeroTail bool) (arena.ObjRef, error) {
@@ -501,7 +641,7 @@ func (s *State) reallocArena(oldRef arena.ObjRef, oldUsed, newSize int, zeroTail
 }
 
 func (s *State) tryReallocArenaNoGC(oldRef arena.ObjRef, oldUsed, newSize int, zeroTail bool) (arena.ObjRef, bool) {
-	if s.memLimit > 0 {
+	if s.allocCanFail() {
 		s.mem.EnterStopEmergency()
 		defer s.mem.LeaveStopEmergency()
 	}
@@ -510,7 +650,7 @@ func (s *State) tryReallocArenaNoGC(oldRef arena.ObjRef, oldUsed, newSize int, z
 }
 
 func (s *State) reallocArenaWithRoots(oldRef arena.ObjRef, oldUsed, newSize int, zeroTail bool, r1, r2, r3 Value) (arena.ObjRef, error) {
-	if s.memLimit <= 0 {
+	if !s.allocCanFail() {
 		ref, err := s.arena.Realloc(oldRef, oldUsed, newSize, zeroTail)
 		if err != nil {
 			return arena.NullRef, s.memError()
@@ -521,7 +661,7 @@ func (s *State) reallocArenaWithRoots(oldRef arena.ObjRef, oldUsed, newSize int,
 }
 
 func (s *State) reallocArenaWithRootSlice(oldRef arena.ObjRef, oldUsed, newSize int, zeroTail bool, r1, r2, r3 Value, extra []Value) (arena.ObjRef, error) {
-	if s.memLimit <= 0 {
+	if !s.allocCanFail() {
 		ref, err := s.arena.Realloc(oldRef, oldUsed, newSize, zeroTail)
 		if err != nil {
 			return arena.NullRef, s.memError()
@@ -533,20 +673,31 @@ func (s *State) reallocArenaWithRootSlice(oldRef arena.ObjRef, oldUsed, newSize 
 
 //go:noinline
 func (s *State) reallocArenaRootedSlow(oldRef arena.ObjRef, oldUsed, newSize int, zeroTail bool, r1, r2, r3 Value, extra []Value) (arena.ObjRef, error) {
-	liveDelta, metaDelta, ok := s.arena.ReallocCost(oldRef, newSize)
-	if !ok {
-		return arena.NullRef, s.memError()
-	}
-	if !s.mem.CanFitRealloc(liveDelta + metaDelta) {
-		if !s.tryEmergencyGCWithRoots(r1, r2, r3, extra) {
+	triedGC := false
+	if s.memLimit > 0 {
+		liveDelta, metaDelta, ok := s.arena.ReallocCost(oldRef, newSize)
+		if !ok {
 			return arena.NullRef, s.memError()
+		}
+		if !s.mem.CanFitRealloc(liveDelta + metaDelta) {
+			if !s.tryEmergencyGCWithRoots(r1, r2, r3, extra) {
+				return arena.NullRef, s.memError()
+			}
+			triedGC = true
 		}
 	}
 	ref, ok := s.tryReallocArenaNoGC(oldRef, oldUsed, newSize, zeroTail)
-	if !ok {
-		return arena.NullRef, s.memError()
+	if ok {
+		return ref, nil
 	}
-	return ref, nil
+	if !triedGC && s.hasMemResource {
+		if s.tryEmergencyGCWithRoots(r1, r2, r3, extra) {
+			if ref, ok = s.tryReallocArenaNoGC(oldRef, oldUsed, newSize, zeroTail); ok {
+				return ref, nil
+			}
+		}
+	}
+	return arena.NullRef, s.memError()
 }
 
 func (s *State) allocGC(size int, kind uint8) (arena.ObjRef, error) {
@@ -558,7 +709,7 @@ func (s *State) allocGC(size int, kind uint8) (arena.ObjRef, error) {
 }
 
 func (s *State) tryAllocGCNoGC(size int, kind uint8) (arena.ObjRef, bool) {
-	if s.memLimit > 0 {
+	if s.allocCanFail() {
 		s.mem.EnterStopEmergency()
 		defer s.mem.LeaveStopEmergency()
 	}
@@ -567,23 +718,49 @@ func (s *State) tryAllocGCNoGC(size int, kind uint8) (arena.ObjRef, bool) {
 }
 
 func (s *State) allocGCWithRoots(size int, kind uint8, r1, r2, r3 Value) (arena.ObjRef, error) {
-	if s.memLimit > 0 {
-		liveDelta, metaDelta, ok := s.arena.AllocCost(size)
-		if !ok {
-			return arena.NullRef, s.memError()
-		}
-		if !s.mem.CanFit(liveDelta + metaDelta) {
-			if !s.tryEmergencyGCWithRoots(r1, r2, r3, nil) {
-				return arena.NullRef, s.memError()
-			}
-		}
-		ref, ok := s.tryAllocGCNoGC(size, kind)
-		if !ok {
-			return arena.NullRef, s.memError()
-		}
+	if !s.allocCanFail() {
+		return s.allocGC(size, kind)
+	}
+	return s.allocGCRootedSlow(size, kind, r1, r2, r3)
+}
+
+//go:noinline
+func (s *State) allocGCRootedSlow(size int, kind uint8, r1, r2, r3 Value) (arena.ObjRef, error) {
+	triedGC, ok := s.preCheckAllocRooted(size, r1, r2, r3, nil)
+	if !ok {
+		return arena.NullRef, s.memError()
+	}
+	if ref, allocOK := s.tryAllocGCNoGC(size, kind); allocOK {
 		return ref, nil
 	}
-	return s.allocGC(size, kind)
+	if !triedGC && s.hasMemResource && s.tryEmergencyGCWithRoots(r1, r2, r3, nil) {
+		if ref, allocOK := s.tryAllocGCNoGC(size, kind); allocOK {
+			return ref, nil
+		}
+	}
+	return arena.NullRef, s.memError()
+}
+
+// retryMemResourceTx releases tx after a failed in-transaction allocation and runs at most
+// one emergency GC cycle when a custom MemoryResource is active and tx did not already
+// trigger emergency GC. Returns true if the caller should retry once.
+func (s *State) retryMemResourceTx(attempt int, tx *arena.ReserveTx, r1, r2, r3 Value, extra []Value) bool {
+	gcTried := tx.GCTried()
+	tx.Release(&s.mem)
+	if attempt != 0 || !s.hasMemResource || gcTried {
+		return false
+	}
+	if r1.IsGCObject() || r2.IsGCObject() || r3.IsGCObject() || len(extra) > 0 {
+		return s.tryEmergencyGCWithRoots(r1, r2, r3, extra)
+	}
+	return s.mem.TryEmergencyGC()
+}
+
+func (s *State) retryMemResourceTxRef(attempt int, tx *arena.ReserveTx, ref arena.ObjRef) bool {
+	gcTried := tx.GCTried()
+	tx.Release(&s.mem)
+	return attempt == 0 && s.hasMemResource && !gcTried &&
+		s.tryEmergencyGCWithRefs(ref, arena.NullRef, arena.NullRef, arena.NullRef, arena.NullRef)
 }
 
 // reserveVerifiedNoGC reserves a pre-checked (totalNeed, credit) pair that the caller
@@ -640,8 +817,12 @@ func (s *State) beginReplaceTxWithRoots(newSizes []int, oldRefs []arena.ObjRef, 
 }
 
 func (s *State) beginReplaceTx(newSizes []int, oldRefs []arena.ObjRef, extraNeed, extraCredit int64, goRefsCount int, r1, r2, r3 Value, extra []Value) (arena.ReserveTx, error) {
-	if s.memLimit <= 0 {
+	if !s.allocCanFail() {
 		return arena.ReserveTx{}, nil
+	}
+	if s.memLimit <= 0 {
+		tx, _ := s.mem.BeginReserveNoGC(0, 0)
+		return tx, nil
 	}
 	tx, err := s.tryBeginReplaceNoGC(newSizes, oldRefs, extraNeed, extraCredit, goRefsCount)
 	if err == nil {
@@ -657,6 +838,7 @@ func (s *State) beginReplaceTx(newSizes []int, oldRefs []arena.ObjRef, extraNeed
 	if err != nil {
 		return arena.ReserveTx{}, s.memError()
 	}
+	tx.MarkGCTried()
 	return tx, nil
 }
 
@@ -687,9 +869,9 @@ func (s *State) allocGoRefWithRoot(v any, root Value) (arena.GoHandle, error) {
 }
 
 // rawSetStrVal interns key and stores val on t, pinning t and val across the
-// key allocation when a memory limit is active so emergency GC cannot sweep them.
+// key allocation when allocation can trigger emergency GC so GC cannot sweep them.
 func (s *State) rawSetStrVal(t *Table, key string, val Value) error {
-	pinned := s.memLimit > 0
+	pinned := s.allocCanFail()
 	var mark int
 	if pinned {
 		mark = s.PinTempMark()
@@ -710,9 +892,9 @@ func (s *State) rawSetStrVal(t *Table, key string, val Value) error {
 }
 
 // rawSetStrStr interns key and val and stores key -> val on t, pinning t and
-// the interned key across the second string allocation under memory limits.
+// the interned key across the second string allocation when allocation can trigger emergency GC.
 func (s *State) rawSetStrStr(t *Table, key, val string) error {
-	pinned := s.memLimit > 0
+	pinned := s.allocCanFail()
 	var mark int
 	if pinned {
 		mark = s.PinTempMark()

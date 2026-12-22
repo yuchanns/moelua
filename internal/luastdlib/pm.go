@@ -646,7 +646,7 @@ func (it *GMatchIter) Next() (captures []CaptureVal, ok bool, err error) {
 type GSubConfig struct {
 	MaxRepl   int
 	MaxLen    int
-	OnGrow    func(newCap int) error
+	OnGrow    func(newCap, curLen int) ([]byte, error)
 	GetRepl   func() (string, error)
 	FormatPos func(pos int64) (string, error)
 	Lookup    func(key CaptureVal) (string, bool, error)
@@ -656,42 +656,51 @@ type GSubConfig struct {
 // gsubState separates Lua 5.5.1's logical luaL_Buffer threshold (LuaBufferSize + NextBufferSize,
 // triggering OnGrow/box creation at the exact official point) from Go's physical staging slice
 // (which stays on the stack for short strings and avoids copying unmatched prefixes until a
-// replacement actually changes the string).
+// replacement actually changes the string). When OnGrow returns a backing slice, gsubState
+// switches directly to it so custom MemoryResource allocations hold the actual working buffer.
 type gsubState struct {
 	logicalCap int
 	logicalLen int
 	maxLen     int
 	srcHint    int
 	heapBuf    []byte
-	onGrow     func(newCap int) error
+	onGrow     func(newCap, curLen int) ([]byte, error)
 	formatPos  func(pos int64) (string, error)
 }
 
 //go:noinline
-func (g *gsubState) growLogicalSlow(extra int) error {
+func (g *gsubState) growLogicalSlow(buf []byte, extra int) ([]byte, error) {
 	nextCap, ok := NextBufferSize(g.logicalCap, g.logicalLen, extra, g.maxLen)
 	if !ok {
-		return errResultTooLarge
+		return nil, errResultTooLarge
 	}
 	if g.onGrow != nil {
-		if err := g.onGrow(nextCap); err != nil {
-			return err
+		nb, err := g.onGrow(nextCap, len(buf))
+		if err != nil {
+			return nil, err
+		}
+		if nb != nil {
+			if len(nb) < len(buf) {
+				copy(nb[:len(buf)], buf)
+			}
+			buf = nb[:len(buf):cap(nb)]
+			g.heapBuf = buf
 		}
 	}
 	g.logicalCap = nextCap
 	g.logicalLen += extra
-	return nil
+	return buf, nil
 }
 
-func (g *gsubState) advanceLogical(extra int) error {
+func (g *gsubState) advanceLogical(buf []byte, extra int) ([]byte, error) {
 	if extra <= 0 {
-		return nil
+		return buf, nil
 	}
 	if g.logicalLen+extra <= g.logicalCap {
 		g.logicalLen += extra
-		return nil
+		return buf, nil
 	}
-	return g.growLogicalSlow(extra)
+	return g.growLogicalSlow(buf, extra)
 }
 
 //go:noinline
@@ -721,14 +730,16 @@ func (g *gsubState) appendPiece(buf []byte, str string) ([]byte, error) {
 	if len(str) == 0 {
 		return buf, nil
 	}
-	if err := g.advanceLogical(len(str)); err != nil {
+	var err error
+	if buf, err = g.advanceLogical(buf, len(str)); err != nil {
 		return nil, err
 	}
 	return g.appendPhysStr(buf, str), nil
 }
 
 func (g *gsubState) appendByte(buf []byte, c byte) ([]byte, error) {
-	if err := g.advanceLogical(1); err != nil {
+	var err error
+	if buf, err = g.advanceLogical(buf, 1); err != nil {
 		return nil, err
 	}
 	if len(buf)+1 > cap(buf) {
@@ -856,21 +867,21 @@ func GSubRun(s, pattern string, cfg GSubConfig) (string, int, bool, error) {
 					return "", 0, false, err
 				}
 				if ok {
-					if err = gs.advanceLogical(len(rep)); err != nil {
+					if buf, err = gs.advanceLogical(buf, len(rep)); err != nil {
 						return "", 0, false, err
 					}
 					buf = gs.appendPhysStr(buf, s[copied:src])
 					buf = gs.appendPhysStr(buf, rep)
 					changed = true
 					copied = e
-				} else if err = gs.advanceLogical(e - src); err != nil {
+				} else if buf, err = gs.advanceLogical(buf, e-src); err != nil {
 					return "", 0, false, err
 				}
 			}
 			src = e
 			lastMatch = e
 		} else if src < len(s) {
-			if err = gs.advanceLogical(1); err != nil {
+			if buf, err = gs.advanceLogical(buf, 1); err != nil {
 				return "", 0, false, err
 			}
 			src++
@@ -884,12 +895,13 @@ func GSubRun(s, pattern string, cfg GSubConfig) (string, int, bool, error) {
 	if !changed {
 		return s, n, false, nil
 	}
-	if err := gs.advanceLogical(len(s) - src); err != nil {
-		return "", 0, false, err
+	var tailErr error
+	if buf, tailErr = gs.advanceLogical(buf, len(s)-src); tailErr != nil {
+		return "", 0, false, tailErr
 	}
 	buf = gs.appendPhysStr(buf, s[copied:])
 	if gs.heapBuf != nil {
-		return unsafe.String(unsafe.SliceData(gs.heapBuf), len(buf)), n, true, nil
+		return unsafe.String(unsafe.SliceData(buf), len(buf)), n, true, nil
 	}
 	return string(buf), n, true, nil
 }

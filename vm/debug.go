@@ -1686,7 +1686,7 @@ func nativeDebugGetHook(s *State, args []Value) ([]Value, error) {
 	} else {
 		hookVal = s.lookupLuaHook(th)
 	}
-	pinned := s.memLimit > 0 && hookVal.IsGCObject()
+	pinned := s.allocCanFail() && hookVal.IsGCObject()
 	var mark int
 	if pinned {
 		mark = s.PinTempMark()

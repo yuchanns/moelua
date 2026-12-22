@@ -217,11 +217,11 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 }
 
 func TestOpenUpvalTwupsZeroAllocAndResurrection(t *testing.T) {
-	s0, err := NewStateWithLibs(0, true, 0)
+	s0, err := NewStateWithLibs(0, true, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s1, err := NewStateWithLibs(0, true, 0)
+	s1, err := NewStateWithLibs(0, true, 0, nil)
 	if err != nil {
 		s0.Close()
 		t.Fatal(err)

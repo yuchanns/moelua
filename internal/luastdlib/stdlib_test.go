@@ -184,11 +184,11 @@ func TestStdlibLiveEdgeBranches(t *testing.T) {
 
 func TestGSubRunBoundsOutput(t *testing.T) {
 	limitErr := fmt.Errorf("size limit exceeded")
-	onGrow := func(n int) error {
+	onGrow := func(n, _ int) ([]byte, error) {
 		if n > 2048 {
-			return limitErr
+			return nil, limitErr
 		}
-		return nil
+		return nil, nil
 	}
 	src := strings.Repeat("x", 1000)
 	if _, _, _, err := GSubRun(src, ".", GSubConfig{
