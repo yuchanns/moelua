@@ -418,7 +418,7 @@ func (g *GoRefs) NeedsShrink() bool {
 		return false
 	}
 	if g.shrinkState == shrinkWaitBudget && g.ledger != nil && g.ledger.limit > 0 {
-		return int64(g.shrink.needCap)*goRefSlotBytes <= g.ledger.limit-(g.ledger.used+g.ledger.reserved)
+		return int64(g.shrink.needCap)*goRefSlotBytes <= g.ledger.limit-(g.ledger.Used()+g.ledger.reserved)
 	}
 	return true
 }

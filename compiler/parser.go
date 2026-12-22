@@ -177,6 +177,14 @@ func (ls *lexState) newLocalVar(name string) int {
 	return ls.newVarKind(name, true, vdkReg)
 }
 
+// newLocalVarLiteral mirrors lparser.c:215-217 (new_localvarliteral): anchors
+// parser-synthesized local names ("(for state)", "self", "(vararg table)") via
+// anchorName before registering the local variable.
+func (ls *lexState) newLocalVarLiteral(name string) int {
+	ls.anchorName(name)
+	return ls.newLocalVar(name)
+}
+
 func (fs *funcState) getLocalVarDesc(vidx int) *varDesc {
 	return &fs.ls.dyd.actvar[fs.firstlocal+vidx]
 }
@@ -615,6 +623,11 @@ func (ls *lexState) closeFunc() {
 	fs.leaveBlock()
 	fs.finish()
 	ls.fs = fs.prev
+	if ls.checkGC != nil {
+		if err := ls.checkGC(); err != nil {
+			panic(compilePanic{err: err})
+		}
+	}
 }
 
 func (ls *lexState) blockFollow(withUntil bool) bool {
@@ -792,7 +805,7 @@ func (ls *lexState) parList() {
 				if ls.t.tok == tkName {
 					ls.newVarKind(ls.strCheckName(), true, rdkVaVar)
 				} else {
-					ls.newLocalVar("(vararg table)")
+					ls.newLocalVarLiteral("(vararg table)")
 				}
 			default:
 				ls.syntaxError("<name> or '...' expected")
@@ -819,7 +832,7 @@ func (ls *lexState) body(e *expDesc, isMethod bool, line int) {
 	ls.openFunc(&newFS, &bl)
 	ls.checkNext('(')
 	if isMethod {
-		ls.newLocalVar("self")
+		ls.newLocalVarLiteral("self")
 		ls.adjustLocalVars(1)
 	}
 	ls.parList()
@@ -927,10 +940,10 @@ func (ls *lexState) simpleExp(v *expDesc) {
 	switch ls.t.tok {
 	case tkFlt:
 		initExp(v, vKFlt, 0)
-		v.nval = ls.t.r
+		v.nval = math.Float64frombits(ls.t.num)
 	case tkInt:
 		initExp(v, vKInt, 0)
-		v.ival = ls.t.i
+		v.ival = int64(ls.t.num)
 	case tkString:
 		codeString(v, ls.t.s)
 	case tkNil:
@@ -1289,8 +1302,8 @@ func (ls *lexState) forBody(base, line, nvars int, isGen bool) {
 func (ls *lexState) forNum(varname string, line int) {
 	fs := ls.fs
 	base := int(fs.freereg)
-	ls.newLocalVar("(for state)")
-	ls.newLocalVar("(for state)")
+	ls.newLocalVarLiteral("(for state)")
+	ls.newLocalVarLiteral("(for state)")
 	ls.newVarKind(varname, true, rdkConst)
 	ls.checkNext('=')
 	ls.exp1()
@@ -1311,9 +1324,9 @@ func (ls *lexState) forList(indexname string) {
 	var e expDesc
 	nvars := 4
 	base := int(fs.freereg)
-	ls.newLocalVar("(for state)")
-	ls.newLocalVar("(for state)")
-	ls.newLocalVar("(for state)")
+	ls.newLocalVarLiteral("(for state)")
+	ls.newLocalVarLiteral("(for state)")
+	ls.newLocalVarLiteral("(for state)")
 	ls.newVarKind(indexname, true, rdkConst)
 	for ls.testNext(',') {
 		ls.newLocalVar(ls.strCheckName())

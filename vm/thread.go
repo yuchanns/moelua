@@ -1223,6 +1223,10 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 				closeIsCallDepth = errors.Is(err, compiler.ErrCStackOverflow)
 			}
 			conv := s.convertRuntimeError(th, err, true)
+			if s.closeSelfPending {
+				unwindCloseCall()
+				return res
+			}
 			res.errVal = conv.val
 			res.status = conv.status
 			if conv.status == closeErrRun && !closeXPHandled {

@@ -132,7 +132,7 @@ func (s *State) initDebugLib() *Table {
 // as its own metatable (matching PUC-Rio ldblib.c:checkstack/makemask/db_sethook).
 func (s *State) getOrCreateHookTable() (*Table, error) {
 	reg := s.registry()
-	key, err := s.Intern("_HOOKKEY")
+	key, err := s.InternKey("_HOOKKEY")
 	if err != nil {
 		return nil, err
 	}

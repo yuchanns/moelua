@@ -23,7 +23,7 @@ func (s *State) registerStaticFunc(tbl *Table, nf *NativeFunc) *NativeFunc {
 	if val.IsNil() {
 		return nil
 	}
-	str1, err := s.Intern(nf.Name)
+	str1, err := s.InternKey(nf.Name)
 	if err != nil {
 		s.memExceeded = true
 		return nil
@@ -50,8 +50,14 @@ func makeStringBinArith(tm TM, op string, iop func(int64, int64) (int64, error),
 		if !n1.IsNumber() || !n2.IsNumber() {
 			// Per Lua 5.5 lstrlib.c:trymt — if the 2nd operand is NOT a string and has the metamethod, call it!
 			if !args[1].IsString() {
-				if other := st.getTMByObj(args[1], tm); !other.IsNil() {
-					return st.callUnprotected(other, args[0], args[1])
+				if mt := st.getMetatableOf(args[1]); mt != nil {
+					other, gerr := st.getMetafieldTMIn(args[1], mt, tm)
+					if gerr != nil {
+						return nil, gerr
+					}
+					if !other.IsNil() {
+						return st.callUnprotected(other, args[0], args[1])
+					}
 				}
 			}
 			return nil, fmt.Errorf("attempt to %s a '%s' with a '%s'", op, args[0].TypeName(), args[1].TypeName())
@@ -101,11 +107,11 @@ func (s *State) initStringArithMetamethods(mt *Table) {
 }
 
 func nativePrint(s *State, args []Value) ([]Value, error) {
-	for i, a := range args {
+	for i := range args {
 		if i > 0 {
 			_, _ = s.out.Write([]byte{'\t'})
 		}
-		str, err := s.toStringValue(a)
+		str, err := s.toStringSlot(s.liveNativeArg(args, i, i > 0), i)
 		if err != nil {
 			return nil, err
 		}
@@ -122,11 +128,11 @@ func (s *State) formatDefaultToString(v Value) (string, error) {
 		return s.FormatValue(v), nil
 	}
 	if mt := s.getMetatableOf(v); mt != nil {
-		str2, err := s.Intern("__name")
+		nm, err := s.getMetafieldIn(v, mt, "__name")
 		if err != nil {
 			return "", err
 		}
-		if nm := mt.RawGetStr(s, str2); nm.IsString() {
+		if nm.IsString() {
 			if v.IsLightUD() {
 				return s.joinStrings(s.asString(nm).Str(), ": ", v.formatLightUDAddr())
 			}
@@ -136,27 +142,68 @@ func (s *State) formatDefaultToString(v Value) (string, error) {
 	return s.FormatValue(v), nil
 }
 
-// callToStringMM invokes v's __tostring metamethod when present.
-// Returns (NilValue(), nil) when v has no __tostring metamethod; otherwise
-// returns the metamethod's string or number result Value or an error.
-func (s *State) callToStringMM(v Value) (Value, error) {
-	res, ok, err := s.Unprotected().CallToStringMeta(v)
-	if err != nil || !ok {
-		return NilValue(), err
+// callToStringMetaSlot mirrors lauxlib.c:897-967 (luaL_callmeta "__tostring"): checks
+// __tostring on the initial value's metatable, then re-reads the live native argument
+// slot (when argSlot >= 0) after getMetafieldTMIn's GC check before invoking __tostring
+// or returning the updated live value for fallback formatting.
+func (s *State) callToStringMetaSlot(v Value, argSlot int) (Value, Value, bool, error) {
+	mt := s.getMetatableOf(v)
+	if mt == nil {
+		return NilValue(), v, false, nil
 	}
-	if res.IsString() || res.IsNumber() {
-		return res, nil
+	tm, err := s.getMetafieldTMIn(v, mt, TMToString)
+	if err != nil {
+		return NilValue(), v, true, err
 	}
-	return NilValue(), fmt.Errorf("'__tostring' must return a string")
+	if argSlot >= 0 {
+		v = s.nativeArgSlot(argSlot, v)
+	}
+	if tm.IsNil() {
+		return NilValue(), v, false, nil
+	}
+	var arg [1]Value
+	arg[0] = v
+	res, err := s.call1OnThreadMode(s.cur(), tm, arg[:], false)
+	if err != nil {
+		return NilValue(), v, true, err
+	}
+	return res, v, true, nil
 }
 
 func (s *State) toStringValue(v Value) (string, error) {
-	if res, err := s.callToStringMM(v); err != nil {
+	return s.toStringSlot(v, -1)
+}
+
+// toStringSlot mirrors lauxlib.c:897-967 (luaL_tolstring), sharing callToStringMetaSlot
+// with tostring, print, format %s, and host CallToStringMeta.
+func (s *State) toStringSlot(v Value, argSlot int) (string, error) {
+	res, liveV, ok, err := s.callToStringMetaSlot(v, argSlot)
+	if err != nil {
 		return "", err
-	} else if !res.IsNil() {
-		return s.FormatValue(res), nil
 	}
-	return s.formatDefaultToString(v)
+	if ok {
+		if res.IsString() {
+			return s.asString(res).Str(), nil
+		}
+		if res.IsNumber() {
+			return s.coerceValString(res)
+		}
+		return "", fmt.Errorf("'__tostring' must return a string")
+	}
+	if liveV.IsString() {
+		return s.asString(liveV).Str(), nil
+	}
+	if liveV.IsNumber() {
+		return s.coerceValString(liveV)
+	}
+	str, err := s.formatDefaultToString(liveV)
+	if err != nil {
+		return "", err
+	}
+	if err := s.gcCheckWithVal(liveV); err != nil {
+		return "", err
+	}
+	return str, nil
 }
 
 // shrinkNativeFrameTop mirrors lua_settop(L, keep) on the active frameNative,
@@ -207,14 +254,46 @@ func nativeAssert(s *State, args []Value) ([]Value, error) {
 		return nil, s.badArgErr(1, "assert", "value expected")
 	}
 	if args[0].IsFalsy() {
-		var msg Value
-		if len(args) == 1 {
-			str3, err := s.Intern("assertion failed!")
-			if err != nil {
-				return nil, err
+		// Match lbaselib.c:432-436: remove the condition from slot 1, push "assertion failed!"
+		// (running luaC_checkGC while slot 1 already holds the user message if supplied),
+		// keep only slot 1, and delegate to nativeError.
+		if th := s.cur(); th != nil && th.nframe > 0 {
+			frames := th.framesSlice(s.arena)
+			if cf := &frames[th.nframe-1]; cf.kind == frameNative && th.top > cf.base {
+				st := th.stackSlice(s.arena)
+				if th.top > cf.base+1 {
+					copy(st[cf.base:th.top-1], st[cf.base+1:th.top])
+				}
+				th.top--
+				st[th.top] = NilValue()
+				defMsg, err := s.InternKey("assertion failed!")
+				if err != nil {
+					return nil, err
+				}
+				defVal := StringValue(defMsg)
+				if err := s.ensureStackWithRoots(th, th.top+1, defVal, nil); err != nil {
+					return nil, err
+				}
+				th.stackSlice(s.arena)[th.top] = defVal
+				th.top++
+				th.noteStack(th.top)
+				if err := s.gcCheckAtCur(); err != nil {
+					return nil, err
+				}
+				msg := s.nativeArgSlot(0, defVal)
+				return nativeError(s, []Value{msg})
 			}
-			msg = StringValue(str3)
-		} else {
+		}
+		defMsg, err := s.InternKey("assertion failed!")
+		if err != nil {
+			return nil, err
+		}
+		defVal := StringValue(defMsg)
+		if err := s.gcCheckWithVal(defVal); err != nil {
+			return nil, err
+		}
+		msg := defVal
+		if len(args) > 1 {
 			msg = args[1]
 		}
 		return nativeError(s, []Value{msg})
@@ -253,18 +332,11 @@ func (s *State) errorWhere(level int) string {
 }
 
 func nativeError(s *State, args []Value) ([]Value, error) {
-	level := 1
-	if len(args) >= 2 && !args[1].IsNil() {
-		number := s.coerceNumber(args[1])
-		lv, ok := number.ToInt()
-		if !ok {
-			if number.IsFloat() {
-				return nil, s.badArgErr(2, "error", "number has no integer representation")
-			}
-			return nil, s.typeArgErr(2, "error", "number", args[1], true)
-		}
-		level = int(lv)
+	lv, err := s.optIntArg(args, 1, 1, "error")
+	if err != nil {
+		return nil, err
 	}
+	level := int(lv)
 	// Match lbaselib.c:118 (lua_settop(L, 1)): discard level and any excess arguments immediately
 	// so dead-coroutine inspection and GC never retain arguments beyond slot 1.
 	msgVal := NilValue()
@@ -289,12 +361,13 @@ func nativeError(s *State, args []Value) ([]Value, error) {
 			if err != nil {
 				return nil, err
 			}
-			ls, err := s.Intern(joined)
+			ls, err := s.InternKey(joined)
 			if err != nil {
 				return nil, err
 			}
 			msgVal = StringValue(ls)
 		}
+		checked := false
 		if th := s.cur(); th != nil && th.nframe > 0 {
 			frames := th.framesSlice(s.arena)
 			if cf := &frames[th.nframe-1]; cf.kind == frameNative {
@@ -304,6 +377,15 @@ func nativeError(s *State, args []Value) ([]Value, error) {
 				th.stackSlice(s.arena)[cf.base+1] = msgVal
 				th.top = cf.base + 2
 				th.noteStack(th.top)
+				if err := s.gcCheckAtCur(); err != nil {
+					return nil, err
+				}
+				checked = true
+			}
+		}
+		if !checked {
+			if err := s.gcCheckWithVal(msgVal); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -328,18 +410,22 @@ func nativeToString(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'tostring' (value expected)")
 	}
-	v := args[0]
-	if res, err := s.callToStringMM(v); err != nil {
+	res, v, ok, err := s.callToStringMetaSlot(args[0], 0)
+	if err != nil {
 		return nil, err
-	} else if !res.IsNil() {
+	}
+	if ok {
 		if res.IsString() {
 			return []Value{res}, nil
 		}
-		ls, err := s.Intern(s.FormatValue(res))
-		if err != nil {
-			return nil, err
+		if res.IsNumber() {
+			ls, err := s.Intern(s.FormatValue(res))
+			if err != nil {
+				return nil, err
+			}
+			return []Value{StringValue(ls)}, nil
 		}
-		return []Value{StringValue(ls)}, nil
+		return nil, fmt.Errorf("'__tostring' must return a string")
 	}
 	if v.IsString() {
 		return []Value{v}, nil
@@ -490,12 +576,14 @@ func nativeSetMetatable(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #2 to 'setmetatable' (nil or table expected, got %s)", got)
 	}
 	t := s.asTable(args[0])
-	str5, err := s.Intern("__metatable")
-	if err != nil {
-		return nil, err
-	}
-	if mt := t.Metatable(s); mt != nil && !mt.RawGetStr(s, str5).IsNil() {
-		return nil, fmt.Errorf("cannot change a protected metatable")
+	if mt := t.Metatable(s); mt != nil {
+		prot, err := s.getMetafieldIn(args[0], mt, "__metatable")
+		if err != nil {
+			return nil, err
+		}
+		if !prot.IsNil() {
+			return nil, fmt.Errorf("cannot change a protected metatable")
+		}
 	}
 	if args[1].IsNil() {
 		s.SetMetatable(t, nil)
@@ -521,11 +609,11 @@ func nativeGetMetatable(s *State, args []Value) ([]Value, error) {
 	if mt == nil {
 		return []Value{NilValue()}, nil
 	}
-	str6, err := s.Intern("__metatable")
+	protected, err := s.getMetafieldIn(args[0], mt, "__metatable")
 	if err != nil {
 		return nil, err
 	}
-	if protected := mt.RawGetStr(s, str6); !protected.IsNil() {
+	if !protected.IsNil() {
 		return []Value{protected}, nil
 	}
 	return []Value{TableValue(mt)}, nil
@@ -1066,12 +1154,32 @@ func (s *State) checkTab(v Value, what int, argNum int, globalName string) error
 	if v.IsTable() {
 		return nil
 	}
-	mt := s.getMetatableOf(v)
-	if mt != nil &&
-		(what&tabR == 0 || !s.getTM(mt, TMIndex).IsNil()) &&
-		(what&tabW == 0 || !s.getTM(mt, TMNewIndex).IsNil()) &&
-		(what&tabL == 0 || v.IsString() || !s.getTM(mt, TMLen).IsNil()) {
-		return nil
+	if mt := s.getMetatableOf(v); mt != nil {
+		ok := true
+		if what&tabR != 0 {
+			mf, err := s.getMetafieldTMIn(v, mt, TMIndex)
+			if err != nil {
+				return err
+			}
+			ok = !mf.IsNil()
+		}
+		if ok && what&tabW != 0 {
+			mf, err := s.getMetafieldTMIn(v, mt, TMNewIndex)
+			if err != nil {
+				return err
+			}
+			ok = !mf.IsNil()
+		}
+		if ok && what&tabL != 0 && !v.IsString() {
+			mf, err := s.getMetafieldTMIn(v, mt, TMLen)
+			if err != nil {
+				return err
+			}
+			ok = !mf.IsNil()
+		}
+		if ok {
+			return nil
+		}
 	}
 	return s.typeArgErr(argNum, globalName, "table", v, true)
 }
@@ -1324,95 +1432,395 @@ func nativeTableRemove(s *State, args []Value) ([]Value, error) {
 	return []Value{res}, nil
 }
 
-func nativeTableConcat(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, s.typeArgErr(1, "table.concat", "table", NilValue(), false)
+const smallDigits = "0001020304050607080910111213141516171819" +
+	"2021222324252627282930313233343536373839" +
+	"4041424344454647484950515253545556575859" +
+	"6061626364656667686970717273747576777879" +
+	"8081828384858687888990919293949596979899"
+
+// formatIntBufSlow formats n in base 10 into buf without heap allocation for integers
+// outside the inline 0..99 fast path.
+//
+//go:noinline
+func formatIntBufSlow(buf *[20]byte, n int64) string {
+	neg := n < 0
+	u := uint64(n)
+	if neg {
+		u = -u
 	}
-	rawFast := args[0].IsTable() && !s.asTable(args[0]).hasMeta()
-	var defaultLast int64
-	if !rawFast {
-		if err := s.checkTab(args[0], tabR|tabL, 1, "table.concat"); err != nil {
+	pos := len(buf)
+	for u >= 100 {
+		q := u / 100
+		r := (u - q*100) * 2
+		u = q
+		pos -= 2
+		buf[pos] = smallDigits[r]
+		buf[pos+1] = smallDigits[r+1]
+	}
+	if u >= 10 {
+		r := u * 2
+		pos -= 2
+		buf[pos] = smallDigits[r]
+		buf[pos+1] = smallDigits[r+1]
+	} else {
+		pos--
+		buf[pos] = byte('0' + u)
+	}
+	if neg {
+		pos--
+		buf[pos] = '-'
+	}
+	return unsafe.String(&buf[pos], len(buf)-pos)
+}
+
+// concatMem mirrors Lua 5.5.1's luaL_Buffer logical growth (LuaBufferSize + NextBufferSize),
+// Temporary accounting, and first-box GC check (lauxlib.c:530-645) while keeping the
+// physical stackBuf slice unescaped on the caller's stack for short outputs.
+type concatMem struct {
+	s          *State
+	box        luaBufBox
+	sepVal     Value
+	extraVal   Value
+	logicalCap int
+	gcRan      bool
+}
+
+//go:noinline
+func (m *concatMem) growAndAppend(out []byte, str string) ([]byte, error) {
+	addLen := len(str)
+	need := len(out) + addLen
+	if need > m.logicalCap {
+		nextCap, ok := luastdlib.NextBufferSize(m.logicalCap, len(out), addLen, maxLuaStringLen)
+		if !ok {
+			return nil, fmt.Errorf("resulting string too large")
+		}
+		prevGC := m.box.gcRan
+		if err := m.box.grow(m.s, nextCap, m.sepVal, m.extraVal); err != nil {
 			return nil, err
 		}
+		if m.box.gcRan && !prevGC {
+			m.gcRan = true
+		}
+		m.logicalCap = nextCap
+		next := make([]byte, len(out), nextCap)
+		copy(next, out)
+		return append(next, str...), nil
+	}
+	physCap := min(max(cap(out)*2, need), m.logicalCap)
+	next := make([]byte, len(out), physCap)
+	copy(next, out)
+	return append(next, str...), nil
+}
+
+func (m *concatMem) appendStr(out []byte, str string) ([]byte, error) {
+	if len(out)+len(str) <= cap(out) {
+		return append(out, str...), nil
+	}
+	return m.growAndAppend(out, str)
+}
+
+//go:noinline
+func (m *concatMem) appendIntSlow(nbStr string, ls *LuaString, h uint32) (string, error) {
+	s := m.s
+	if ls == nil {
 		var err error
-		defaultLast, err = s.tableLen(args[0])
+		ls, err = s.intern.internMiss(nil, nbStr, h)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
+	}
+	if s.collector != nil && s.collector.NeedsStep() {
+		if err := m.box.ensureSlot(s); err != nil {
+			return "", err
+		}
+		str, nv, err := s.gcStepCoercedStr(ls, m.sepVal)
+		if err != nil {
+			return "", err
+		}
+		m.gcRan = true
+		m.extraVal = nv
+		return str, nil
+	}
+	return ls.Str(), nil
+}
+
+func nativeTableConcat(s *State, args []Value) (Value, error) {
+	if len(args) == 0 {
+		return NilValue(), s.typeArgErr(1, "table.concat", "table", NilValue(), false)
+	}
+	tab := args[0]
+	var defaultLast int64
+	var err error
+	mayMutate := false
+	if tab.IsTable() {
+		if t := s.asTable(tab); !t.hasMeta() {
+			defaultLast = t.Len(s)
+		} else {
+			mayMutate = true
+			defaultLast, err = s.tableLen(tab)
+			if err != nil {
+				return NilValue(), err
+			}
+			tab = s.nativeArgSlot(0, tab)
+		}
+	} else {
+		mayMutate = true
+		if err = s.checkTab(tab, tabR|tabL, 1, "table.concat"); err != nil {
+			return NilValue(), err
+		}
+		tab = s.nativeArgSlot(0, tab)
+		defaultLast, err = s.tableLen(tab)
+		if err != nil {
+			return NilValue(), err
+		}
+		tab = s.nativeArgSlot(0, tab)
 	}
 	sep := ""
-	if len(args) >= 2 && !args[1].IsNil() {
-		if !args[1].IsString() && !args[1].IsNumber() {
-			return nil, fmt.Errorf("bad argument #2 to 'concat' (string expected)")
+	cm := concatMem{s: s, logicalCap: luastdlib.LuaBufferSize}
+	if len(args) >= 2 {
+		sepRes, serr := s.optStringArg(args, 1, "", "table.concat", mayMutate, tab, NilValue())
+		if serr != nil {
+			return NilValue(), serr
 		}
-		sep = s.FormatValue(args[1])
+		sep = sepRes.str
+		cm.sepVal = sepRes.val
+		if sepRes.gcRan {
+			tab = s.nativeArgSlot(0, tab)
+		}
 	}
 	i := int64(1)
-	if len(args) >= 3 && !args[2].IsNil() {
-		var ok bool
-
-		i, ok = s.CoerceInt(args[2])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'concat' (number expected)")
+	if len(args) >= 3 {
+		i, err = s.optIntArg(args, 2, 1, "table.concat")
+		if err != nil {
+			return NilValue(), err
 		}
 	}
-	var j int64
-	if len(args) >= 4 && !args[3].IsNil() {
-		var ok bool
-
-		j, ok = s.CoerceInt(args[3])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #4 to 'concat' (number expected)")
+	j := defaultLast
+	if len(args) >= 4 {
+		j, err = s.optIntArg(args, 3, defaultLast, "table.concat")
+		if err != nil {
+			return NilValue(), err
 		}
-	} else if rawFast {
-		j = s.asTable(args[0]).Len(s)
-	} else {
-		j = defaultLast
 	}
-	var sb strings.Builder
-	var t *Table
-	if rawFast {
-		t = s.asTable(args[0])
-	}
-	for k := i; k <= j; k++ {
-		if k > i && sep != "" {
-			if s.memLimit > 0 {
-				if err := s.checkMem(int64(sb.Len()) + int64(len(sep)) + 48); err != nil {
-					return nil, err
+	var stackBuf [64]byte
+	var numBuf [20]byte
+	out := stackBuf[:0]
+	cur := i
+
+	// Unified fast path for plain dense tables without metatables (both arrInt and
+	// arrGeneric): hoists the Arena array slice once, shares inline integer/string
+	// handling with zero per-element call overhead, appends sep after each element
+	// (ltablib.c:175-182), and refreshes slot 1 + slice immediately if GC runs.
+	if cur <= j && cur >= 1 && tab.IsTable() {
+		if t := s.asTable(tab); !t.hasMeta() && uint64(j) <= uint64(t.arrLen) &&
+			((OptimizeEnabled && t.arrKind == arrInt) || !OptimizeEnabled || t.arrKind == arrGeneric) {
+			isIntArr := OptimizeEnabled && t.arrKind == arrInt
+			var ints []int64
+			var vals []Value
+			if isIntArr {
+				ints = t.arrIntSlice(s.arena)
+			} else {
+				vals = t.arrValSlice(s.arena)
+			}
+			col := s.collector
+			si := &s.intern
+			for ; cur <= j; cur++ {
+				var n int64
+				isStr := false
+				if isIntArr {
+					n = ints[cur-1]
+				} else {
+					v := vals[cur-1]
+					if v.IsString() {
+						cm.extraVal = v
+						piece := s.asString(v).Str()
+						if len(out)+len(piece) <= cap(out) {
+							out = append(out, piece...)
+						} else {
+							out, err = cm.growAndAppend(out, piece)
+							if err != nil {
+								goto failConcat
+							}
+						}
+						isStr = true
+					} else if v.IsInt() {
+						n = v.Int()
+					} else {
+						goto generalLoop
+					}
+				}
+				if !isStr {
+					var nbStr string
+					start := len(out)
+					appended := false
+					if uint64(n) < 10 {
+						if start+1 <= cap(out) {
+							out = append(out, byte('0'+n))
+							nbStr = unsafe.String(&out[start], 1)
+							appended = true
+						} else {
+							numBuf[0] = byte('0' + n)
+							nbStr = unsafe.String(&numBuf[0], 1)
+						}
+					} else if uint64(n) < 100 {
+						idx := n * 2
+						if start+2 <= cap(out) {
+							out = append(out, smallDigits[idx], smallDigits[idx+1])
+							nbStr = unsafe.String(&out[start], 2)
+							appended = true
+						} else {
+							numBuf[0], numBuf[1] = smallDigits[idx], smallDigits[idx+1]
+							nbStr = unsafe.String(&numBuf[0], 2)
+						}
+					} else {
+						nbStr = formatIntBufSlow(&numBuf, n)
+					}
+					ls, h := si.findShort(nbStr, true)
+					if ls == nil || (col != nil && col.NeedsStep()) {
+						if appended {
+							out = out[:start]
+							appended = false
+						}
+						nbStr, err = cm.appendIntSlow(nbStr, ls, h)
+						if err != nil {
+							goto failConcat
+						}
+					}
+					if !appended {
+						if len(out)+len(nbStr) <= cap(out) {
+							out = append(out, nbStr...)
+						} else {
+							out, err = cm.growAndAppend(out, nbStr)
+							if err != nil {
+								goto failConcat
+							}
+						}
+					}
+				}
+				cm.extraVal = NilValue()
+				if cur < j && sep != "" {
+					if len(out)+len(sep) <= cap(out) {
+						out = append(out, sep...)
+					} else {
+						out, err = cm.growAndAppend(out, sep)
+						if err != nil {
+							goto failConcat
+						}
+					}
+				}
+				if cm.gcRan {
+					cm.gcRan = false
+					tab = s.nativeArgSlot(0, tab)
+					if cur < j {
+						if !tab.IsTable() {
+							cur++
+							goto generalLoop
+						}
+						t = s.asTable(tab)
+						if t.hasMeta() || uint64(j) > uint64(t.arrLen) ||
+							(isIntArr && t.arrKind != arrInt) ||
+							(!isIntArr && OptimizeEnabled && t.arrKind != arrGeneric) {
+							cur++
+							goto generalLoop
+						}
+						if isIntArr {
+							ints = t.arrIntSlice(s.arena)
+						} else {
+							vals = t.arrValSlice(s.arena)
+						}
+					}
 				}
 			}
-			sb.WriteString(sep)
+			goto finishConcat
 		}
+	}
+
+generalLoop:
+	if cur <= j {
+		if err = cm.box.ensureSlot(s); err != nil {
+			goto failConcat
+		}
+	}
+	for k := cur; k <= j; k++ {
+		cm.extraVal = NilValue()
 		var v Value
-		if rawFast {
-			v = t.RawGetInt(s, k)
-		} else {
-			var err error
-			v, err = s.tableGetInt(args[0], k)
+		v, err = s.tableGetInt(tab, k)
+		if err != nil {
+			goto failConcat
+		}
+		tab = s.nativeArgSlot(0, tab)
+		if v.IsString() {
+			cm.extraVal = v
+			out, err = cm.appendStr(out, s.asString(v).Str())
 			if err != nil {
-				return nil, err
+				goto failConcat
+			}
+		} else if v.IsNumber() {
+			var (
+				raw   string
+				nv    Value
+				gcRan bool
+			)
+			raw, nv, gcRan, err = s.coerceValStringRooted(v, cm.sepVal)
+			if err != nil {
+				goto failConcat
+			}
+			if gcRan {
+				tab = s.nativeArgSlot(0, tab)
+			}
+			cm.extraVal = nv
+			out, err = cm.appendStr(out, raw)
+			if err != nil {
+				goto failConcat
+			}
+		} else {
+			err = fmt.Errorf("invalid value (%s) at index %d in table for 'concat'", v.TypeName(), k)
+			goto failConcat
+		}
+		cm.extraVal = NilValue()
+		if k < j && sep != "" {
+			out, err = cm.appendStr(out, sep)
+			if err != nil {
+				goto failConcat
 			}
 		}
-		if !v.IsString() && !v.IsNumber() {
-			return nil, fmt.Errorf("invalid value (%s) at index %d in table for 'concat'", v.TypeName(), k)
+		if cm.gcRan {
+			cm.gcRan = false
+			tab = s.nativeArgSlot(0, tab)
 		}
-		piece := s.FormatValue(v)
-		if s.memLimit > 0 {
-			if err := s.checkMem(int64(sb.Len()) + int64(len(piece)) + 48); err != nil {
-				return nil, err
-			}
-		}
-		sb.WriteString(piece)
 		if k == math.MaxInt64 {
 			break
 		}
 	}
-	outStr := sb.String()
-	ls, err := s.Intern(outStr)
-	if err != nil {
-		return nil, err
+
+finishConcat:
+	{
+		if cm.box.temp.held != 0 {
+			cm.box.temp.release(s)
+		}
+		var outStr string
+		if len(out) > 0 {
+			outStr = unsafe.String(unsafe.SliceData(out), len(out))
+		}
+		var ls *LuaString
+		if len(outStr) <= maxShortStringLen {
+			s.armGCCheck()
+			var h uint32
+			if ls, h = s.intern.findShort(outStr, true); ls == nil {
+				ls, err = s.intern.internMiss(nil, outStr, h)
+			}
+		} else {
+			ls, err = s.Intern(outStr)
+		}
+		if err != nil {
+			cm.box.release(s)
+			return NilValue(), err
+		}
+		return cm.box.pushResult(s, StringValue(ls))
 	}
-	return []Value{StringValue(ls)}, nil
+
+failConcat:
+	return NilValue(), cm.box.fail(s, err)
 }
 
 func nativeTableMove(s *State, args []Value) ([]Value, error) {
@@ -2033,47 +2441,25 @@ func nativeStringLen(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeStringByte(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, s.typeArgErr(1, "byte", "string", NilValue(), false)
-	}
-	var str string
-	if args[0].IsString() {
-		str = s.asString(args[0]).Str()
-	} else if args[0].IsNumber() {
-		str = s.FormatValue(args[0])
-	} else {
-		return nil, s.typeArgErr(1, "byte", "string", args[0], true)
+	str, err := s.checkStringArg(args, 0, "byte")
+	if err != nil {
+		return nil, err
 	}
 	n := int64(len(str))
-	i := int64(1)
-	if len(args) >= 2 && !args[1].IsNil() {
-		var ok bool
-		number := s.coerceNumber(args[1])
-		i, ok = number.ToInt()
-		if !ok {
-			if number.IsFloat() {
-				return nil, s.badArgErr(2, "byte", "number has no integer representation")
-			}
-			return nil, s.typeArgErr(2, "byte", "number", args[1], true)
-		}
+	rawI, err := s.optIntArg(args, 1, 1, "byte")
+	if err != nil {
+		return nil, err
 	}
+	i := rawI
 	if i < 0 {
 		i = n + i + 1
 	}
-	j := i
-	if len(args) >= 3 && !args[2].IsNil() {
-		var ok bool
-		number := s.coerceNumber(args[2])
-		j, ok = number.ToInt()
-		if !ok {
-			if number.IsFloat() {
-				return nil, s.badArgErr(3, "byte", "number has no integer representation")
-			}
-			return nil, s.typeArgErr(3, "byte", "number", args[2], true)
-		}
-		if j < 0 {
-			j = n + j + 1
-		}
+	j, err := s.optIntArg(args, 2, rawI, "byte")
+	if err != nil {
+		return nil, err
+	}
+	if j < 0 {
+		j = n + j + 1
 	}
 	if i < 1 {
 		i = 1
@@ -2100,39 +2486,81 @@ func nativeStringByte(s *State, args []Value) ([]Value, error) {
 	return out, nil
 }
 
-func nativeStringChar(s *State, args []Value) ([]Value, error) {
-	checkByte := func(i int, a Value) (byte, error) {
-		number := s.coerceNumber(a)
-		v, ok := number.ToInt()
-		if !ok {
-			if number.IsFloat() {
-				return 0, fmt.Errorf("bad argument #%d to 'char' (number has no integer representation)", i+1)
+func nativeStringChar(s *State, args []Value) (Value, error) {
+	var box luaBufBox
+	if err := box.initSize(s, int64(len(args)), NilValue(), NilValue()); err != nil {
+		return NilValue(), box.fail(s, err)
+	}
+	var stackBuf [64]byte
+	var buf []byte
+	if len(args) <= len(stackBuf) {
+		buf = stackBuf[:len(args)]
+	} else {
+		buf = make([]byte, len(args))
+	}
+	for i, a := range args {
+		if box.gcRan {
+			a = s.nativeArgSlot(i, a)
+		}
+		var v int64
+		if a.IsInt() {
+			v = a.Int()
+		} else {
+			number := s.coerceNumber(a)
+			var ok bool
+			v, ok = number.ToInt()
+			if !ok {
+				if number.IsFloat() {
+					return NilValue(), box.fail(s, fmt.Errorf("bad argument #%d to 'char' (number has no integer representation)", i+1))
+				}
+				return NilValue(), box.fail(s, fmt.Errorf("bad argument #%d to 'char' (number expected, got %s)", i+1, s.objTypeName(a)))
 			}
-			return 0, fmt.Errorf("bad argument #%d to 'char' (number expected, got %s)", i+1, s.objTypeName(a))
 		}
 		if v < 0 || v > 255 {
-			return 0, fmt.Errorf("bad argument #%d to 'char' (value out of range)", i+1)
+			return NilValue(), box.fail(s, fmt.Errorf("bad argument #%d to 'char' (value out of range)", i+1))
 		}
-		return byte(v), nil
+		buf[i] = byte(v)
 	}
-	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(args)) + 48); err != nil {
-			return nil, err
+	return box.finishBytes(s, buf)
+}
+
+// checkIntArg mirrors lauxlib.c:440-455 (luaL_checkinteger / interror): reads the live
+// argument slot idx (0-based), distinguishes non-integer numbers from non-numbers, and
+// delegates to badArgErr / typeArgErr.
+func (s *State) checkIntArg(args []Value, idx int, fnName string) (int64, error) {
+	if idx >= len(args) {
+		return 0, s.typeArgErr(idx+1, fnName, "number", NilValue(), false)
+	}
+	return s.checkIntVal(s.nativeArgSlot(idx, args[idx]), idx+1, fnName)
+}
+
+// optIntArg mirrors lauxlib.c:458-461 (luaL_optinteger): reads the live argument slot idx
+// (0-based) before checking for nil so debug.setlocal mutations during prior coercions or GC
+// take effect, returning def when absent or nil.
+func (s *State) optIntArg(args []Value, idx int, def int64, fnName string) (int64, error) {
+	if idx >= len(args) {
+		return def, nil
+	}
+	v := s.nativeArgSlot(idx, args[idx])
+	if v.IsNil() {
+		return def, nil
+	}
+	return s.checkIntVal(v, idx+1, fnName)
+}
+
+func (s *State) checkIntVal(v Value, argNum int, fnName string) (int64, error) {
+	if v.IsInt() {
+		return v.Int(), nil
+	}
+	number := s.coerceNumber(v)
+	iv, ok := number.ToInt()
+	if !ok {
+		if number.IsFloat() {
+			return 0, s.badArgErr(argNum, fnName, "number has no integer representation")
 		}
+		return 0, s.typeArgErr(argNum, fnName, "number", v, true)
 	}
-	buf := make([]byte, len(args))
-	for i, a := range args {
-		b, err := checkByte(i, a)
-		if err != nil {
-			return nil, err
-		}
-		buf[i] = b
-	}
-	ls, err := s.Intern(string(buf))
-	if err != nil {
-		return nil, err
-	}
-	return []Value{StringValue(ls)}, nil
+	return iv, nil
 }
 
 // typeArgErr mirrors Lua 5.5 lauxlib.c:197-208 (luaL_typeerror): looks up mt.__name
@@ -2142,7 +2570,11 @@ func (s *State) typeArgErr(argNum int, globalName, expected string, v Value, has
 	typeArg := "no value"
 	metaVal := NilValue()
 	if hasArg {
-		typeArg, metaVal = s.objTypeNameVal(v)
+		var err error
+		typeArg, metaVal, err = s.objTypeNameVal(v)
+		if err != nil {
+			return err
+		}
 	}
 	return s.argErr(argNum, globalName, expected+" expected, got "+typeArg, metaVal, true)
 }
@@ -2250,7 +2682,7 @@ func (s *State) pushNativeArgErr(th *Thread, d nativeArgErr) error {
 		th.top++
 	}
 	if d.hasDetail {
-		ls, err := s.Intern(d.detailSlot)
+		ls, err := s.InternKey(d.detailSlot)
 		if err != nil {
 			return err
 		}
@@ -2258,14 +2690,14 @@ func (s *State) pushNativeArgErr(th *Thread, d nativeArgErr) error {
 		th.top++
 	}
 	if d.hasLookup {
-		ls, err := s.Intern(d.lookupSlot)
+		ls, err := s.InternKey(d.lookupSlot)
 		if err != nil {
 			return err
 		}
 		th.stackSlice(s.arena)[th.top] = StringValue(ls)
 		th.top++
 	}
-	ls, err := s.Intern(fullMsg)
+	ls, err := s.InternKey(fullMsg)
 	if err != nil {
 		return err
 	}
@@ -2273,49 +2705,32 @@ func (s *State) pushNativeArgErr(th *Thread, d nativeArgErr) error {
 	th.stackSlice(s.arena)[th.top] = errVal
 	th.top++
 	th.noteStack(th.top)
+	if gerr := s.gcCheckAtCur(); gerr != nil {
+		return gerr
+	}
 	return &LuaError{Val: errVal, onStack: true}
 }
 
 func nativeStringSub(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, s.typeArgErr(1, "sub", "string", NilValue(), false)
-	}
-	var str string
-	if args[0].IsString() {
-		str = s.asString(args[0]).Str()
-	} else if args[0].IsNumber() {
-		str = s.FormatValue(args[0])
-	} else {
-		return nil, s.typeArgErr(1, "sub", "string", args[0], true)
+	origWasStr := len(args) > 0 && args[0].IsString()
+	str, err := s.checkStringArg(args, 0, "sub")
+	if err != nil {
+		return nil, err
 	}
 	n := int64(len(str))
-	if len(args) < 2 {
-		return nil, s.typeArgErr(2, "sub", "number", NilValue(), false)
-	}
-	number := s.coerceNumber(args[1])
-	i, ok := number.ToInt()
-	if !ok {
-		if number.IsFloat() {
-			return nil, s.badArgErr(2, "sub", "number has no integer representation")
-		}
-		return nil, s.typeArgErr(2, "sub", "number", args[1], true)
+	i, err := s.checkIntArg(args, 1, "sub")
+	if err != nil {
+		return nil, err
 	}
 	if i < 0 {
 		i = n + i + 1
 	}
-	j := n
-	if len(args) >= 3 && !args[2].IsNil() {
-		number := s.coerceNumber(args[2])
-		j, ok = number.ToInt()
-		if !ok {
-			if number.IsFloat() {
-				return nil, s.badArgErr(3, "sub", "number has no integer representation")
-			}
-			return nil, s.typeArgErr(3, "sub", "number", args[2], true)
-		}
-		if j < 0 {
-			j = n + j + 1
-		}
+	j, err := s.optIntArg(args, 2, -1, "sub")
+	if err != nil {
+		return nil, err
+	}
+	if j < 0 {
+		j = n + j + 1
 	}
 	if i < 1 {
 		i = 1
@@ -2331,7 +2746,7 @@ func nativeStringSub(s *State, args []Value) ([]Value, error) {
 		return []Value{StringValue(str10)}, nil
 	}
 	sub := str[i-1 : j]
-	if len(sub) == len(str) && args[0].IsString() {
+	if len(sub) == len(str) && origWasStr {
 		return []Value{args[0]}, nil
 	}
 	if len(sub) > maxShortStringLen && len(sub) < len(str) {
@@ -2354,161 +2769,162 @@ func nativeStringSub(s *State, args []Value) ([]Value, error) {
 	return []Value{StringValue(ls)}, nil
 }
 
-func nativeStringRep(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'rep' (string expected, got no value)")
+func nativeStringRep(s *State, args []Value) (Value, error) {
+	strRes, err := s.firstStringArg(args, "rep")
+	if err != nil {
+		return NilValue(), err
 	}
-	var str string
-	if args[0].IsString() {
-		str = s.asString(args[0]).Str()
-	} else if args[0].IsNumber() {
-		str = s.FormatValue(args[0])
+	var n int64
+	if !strRes.gcRan && len(args) >= 2 && args[1].IsInt() {
+		n = args[1].Int()
 	} else {
-		return nil, fmt.Errorf("bad argument #1 to 'rep' (string expected, got %s)", s.objTypeName(args[0]))
-	}
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad argument #2 to 'rep' (number expected, got no value)")
-	}
-	number := s.coerceNumber(args[1])
-	n, ok := number.ToInt()
-	if !ok {
-		if number.IsFloat() {
-			return nil, fmt.Errorf("bad argument #2 to 'rep' (number has no integer representation)")
-		}
-		return nil, fmt.Errorf("bad argument #2 to 'rep' (number expected, got %s)", s.objTypeName(args[1]))
-	}
-	sep := ""
-	if len(args) >= 3 && !args[2].IsNil() {
-		if args[2].IsString() {
-			sep = s.asString(args[2]).Str()
-		} else if args[2].IsNumber() {
-			sep = s.FormatValue(args[2])
-		} else {
-			return nil, fmt.Errorf("bad argument #3 to 'rep' (string expected, got %s)", s.objTypeName(args[2]))
-		}
-	}
-	if n <= 0 {
-		str11, err := s.Intern("")
+		n, err = s.checkIntArg(args, 1, "rep")
 		if err != nil {
-			return nil, err
+			return NilValue(), err
 		}
-		return []Value{StringValue(str11)}, nil
 	}
-	const maxRepSize = int64(maxLuaStringLen)
+	var sepRes strArg
+	if len(args) >= 3 {
+		sepRes, err = s.optStringArg(args, 2, "", "rep", strRes.gcRan, strRes.val, NilValue())
+		if err != nil {
+			return NilValue(), err
+		}
+	}
+	str := strRes.str
+	sep := sepRes.str
 	l := int64(len(str))
 	ls := int64(len(sep))
-	if l == 0 && ls == 0 {
-		str12, err := s.Intern("")
+	// Match lstrlib.c:143-145: push literal "" directly (without luaL_Buffer) when
+	// n <= 0 or both input and separator are empty.
+	if n <= 0 || (l == 0 && ls == 0) {
+		str11, err := s.Intern("")
 		if err != nil {
-			return nil, err
+			return NilValue(), err
 		}
-		return []Value{StringValue(str12)}, nil
+		return StringValue(str11), nil
 	}
-	var totalBytes int64
-	if l != 0 || ls != 0 {
-		// Check both products before evaluating them, then check their sum by
-		// subtraction. maxRepSize also leaves room for the Lua string header
-		// and arena alignment, so the complete allocation fits in an int.
-		// This is a representation bound, not a memory quota or a promise that
-		// Go can allocate the result. MemoryLimit is checked separately; Go
-		// allocation-size panics and fatal OOM are not translated here.
-		if n > maxRepSize || (l > 0 && n > maxRepSize/l) || (ls > 0 && n-1 > maxRepSize/ls) || n*l > maxRepSize-(n-1)*ls {
-			return nil, fmt.Errorf("resulting string too large")
+	const maxRepSize = int64(maxLuaStringLen)
+	// Check both products before evaluating them, then check their sum by
+	// subtraction. maxRepSize also leaves room for the Lua string header
+	// and arena alignment, so the complete allocation fits in an int.
+	// This is a representation bound, not a memory quota or a promise that
+	// Go can allocate the result. MemoryLimit is checked separately; Go
+	// allocation-size panics and fatal OOM are not translated here.
+	if n > maxRepSize || (l > 0 && n > maxRepSize/l) || (ls > 0 && n-1 > maxRepSize/ls) || n*l > maxRepSize-(n-1)*ls {
+		return NilValue(), fmt.Errorf("resulting string too large")
+	}
+	totalBytes := n*l + (n-1)*ls
+	// Match lstrlib.c:150-161 (luaL_buffinitsize + luaL_pushresultsize): expand the
+	// buffer box (running pending GC before accounting totalBytes) before building out.
+	var box luaBufBox
+	if err := box.initSize(s, totalBytes, strRes.val, sepRes.val); err != nil {
+		box.release(s)
+		return NilValue(), err
+	}
+	var stackBuf [64]byte
+	var buf []byte
+	if totalBytes > 0 {
+		nBytes := int(totalBytes)
+		if nBytes <= len(stackBuf) {
+			buf = stackBuf[:nBytes]
+		} else {
+			buf = make([]byte, nBytes)
 		}
-		totalBytes = n*l + (n-1)*ls
-		if s.memLimit > 0 {
-			if err := s.checkMem(totalBytes + int64(luaStringHeaderSize)); err != nil {
-				return nil, err
+		if sep == "" {
+			written := copy(buf, str)
+			for written < nBytes {
+				written += copy(buf[written:], buf[:written])
+			}
+		} else {
+			pos := copy(buf, str)
+			for i := int64(1); i < n; i++ {
+				pos += copy(buf[pos:], sep)
+				pos += copy(buf[pos:], str)
 			}
 		}
 	}
-	var out string
-	if sep == "" {
-		out = strings.Repeat(str, int(n))
+	return box.finishBytes(s, buf)
+}
+
+func nativeStringReverse(s *State, args []Value) (Value, error) {
+	strRes, err := s.firstStringArg(args, "reverse")
+	if err != nil {
+		return NilValue(), err
+	}
+	str := strRes.str
+	var box luaBufBox
+	if err := box.initSize(s, int64(len(str)), strRes.val, NilValue()); err != nil {
+		box.release(s)
+		return NilValue(), err
+	}
+	var stackBuf [64]byte
+	var b []byte
+	if len(str) <= len(stackBuf) {
+		b = stackBuf[:len(str)]
 	} else {
-		var sb strings.Builder
-		sb.Grow(int(totalBytes))
-		for i := int64(0); i < n; i++ {
-			if i > 0 {
-				sb.WriteString(sep)
-			}
-			sb.WriteString(str)
-		}
-		out = sb.String()
+		b = make([]byte, len(str))
 	}
-	interned, err := s.Intern(out)
-	if err != nil {
-		return nil, err
+	for i, j := 0, len(str)-1; i < len(str); i, j = i+1, j-1 {
+		b[i] = str[j]
 	}
-	return []Value{StringValue(interned)}, nil
+	return box.finishBytes(s, b)
 }
 
-func nativeStringReverse(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return nil, fmt.Errorf("bad argument #1 to 'reverse' (string expected)")
-	}
-	str := s.FormatValue(args[0])
-	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
-			return nil, err
-		}
-	}
-	b := []byte(str)
-	for i, j := 0, len(b)-1; i < j; i, j = i+1, j-1 {
-		b[i], b[j] = b[j], b[i]
-	}
-	ls, err := s.Intern(string(b))
-	if err != nil {
-		return nil, err
-	}
-	return []Value{StringValue(ls)}, nil
-}
-
-func nativeStringLower(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return nil, fmt.Errorf("bad argument #1 to 'lower' (string expected)")
-	}
+func nativeStringLower(s *State, args []Value) (Value, error) {
 	// ASCII-only tolower matching C locale (Lua 5.5 default locale)
-	str := s.FormatValue(args[0])
-	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
-			return nil, err
-		}
-	}
-	b := []byte(str)
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] = c + ('a' - 'A')
-		}
-	}
-	ls, err := s.Intern(string(b))
+	strRes, err := s.firstStringArg(args, "lower")
 	if err != nil {
-		return nil, err
+		return NilValue(), err
 	}
-	return []Value{StringValue(ls)}, nil
+	str := strRes.str
+	var box luaBufBox
+	if err := box.initSize(s, int64(len(str)), strRes.val, NilValue()); err != nil {
+		box.release(s)
+		return NilValue(), err
+	}
+	var stackBuf [64]byte
+	var b []byte
+	if len(str) <= len(stackBuf) {
+		b = stackBuf[:len(str)]
+	} else {
+		b = make([]byte, len(str))
+	}
+	for i := range len(str) {
+		c := str[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return box.finishBytes(s, b)
 }
 
-func nativeStringUpper(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || (!args[0].IsString() && !args[0].IsNumber()) {
-		return nil, fmt.Errorf("bad argument #1 to 'upper' (string expected)")
-	}
-	str := s.FormatValue(args[0])
-	if s.memLimit > 0 {
-		if err := s.checkMem(int64(len(str)) + 48); err != nil {
-			return nil, err
-		}
-	}
-	b := []byte(str)
-	for i, c := range b {
-		if c >= 'a' && c <= 'z' {
-			b[i] = c - ('a' - 'A')
-		}
-	}
-	ls, err := s.Intern(string(b))
+func nativeStringUpper(s *State, args []Value) (Value, error) {
+	strRes, err := s.firstStringArg(args, "upper")
 	if err != nil {
-		return nil, err
+		return NilValue(), err
 	}
-	return []Value{StringValue(ls)}, nil
+	str := strRes.str
+	var box luaBufBox
+	if err := box.initSize(s, int64(len(str)), strRes.val, NilValue()); err != nil {
+		box.release(s)
+		return NilValue(), err
+	}
+	var stackBuf [64]byte
+	var b []byte
+	if len(str) <= len(stackBuf) {
+		b = stackBuf[:len(str)]
+	} else {
+		b = make([]byte, len(str))
+	}
+	for i := range len(str) {
+		c := str[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return box.finishBytes(s, b)
 }
 
 func nativeOSClock(s *State, _ []Value) ([]Value, error) {

@@ -19,7 +19,9 @@ func newGCGraph(t *testing.T, width int, old bool) gcGraph {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
-	s.collector.Stop()
+	if err := s.StopGC(); err != nil {
+		t.Fatal(err)
+	}
 	table := func(n int) *Table {
 		tab, err := s.NewTable(n, 0)
 		if err != nil {
@@ -39,8 +41,12 @@ func newGCGraph(t *testing.T, width int, old bool) gcGraph {
 		root.RawSetInt(s, int64(i+1), TableValue(child))
 	}
 	if old {
-		s.collector.SetParam(arena.ParamMinorMajor, 0, true)
-		s.collector.SetMode(arena.ModeGenMinor)
+		if _, err := s.SetGCParam(GCParamMinorMajor, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.SetGCMode(GCGenerational); err != nil {
+			t.Fatal(err)
+		}
 		g.value = TableValue(table(0))
 	}
 	if err := s.ConsumeMemErr(); err != nil {
@@ -61,12 +67,17 @@ func TestGCWorkAtLimit(t *testing.T) {
 			warm := newGCGraph(t, width, name == "BarrierBack")
 			fresh := newGCGraph(t, width, name == "BarrierBack")
 			g := &warm
+			var runErr error
 			run := func() {
 				switch name {
 				case "Step":
-					g.state.collector.StepBytes(0)
+					if _, err := g.state.StepGC(0); err != nil {
+						runErr = err
+					}
 				case "Full":
-					g.state.CollectFull()
+					if err := g.state.CollectFull(); err != nil {
+						runErr = err
+					}
 				case "BarrierBack":
 					for _, child := range g.children {
 						child.RawSetInt(g.state, 1, g.value)
@@ -76,6 +87,9 @@ func TestGCWorkAtLimit(t *testing.T) {
 			}
 			if n := testing.AllocsPerRun(1, run); n != 0 {
 				t.Fatalf("first operation at the memory limit allocated %v times", n)
+			}
+			if runErr != nil {
+				t.Fatalf("%s failed: %v", name, runErr)
 			}
 			s := fresh.state
 			if err := s.ConsumeMemErr(); err != nil {
@@ -87,16 +101,30 @@ func TestGCWorkAtLimit(t *testing.T) {
 						t.Fatal("missed old-to-young write")
 					}
 				}
-				if n := testing.AllocsPerRun(2, func() { s.collector.StepBytes(0) }); n != 0 {
+				if n := testing.AllocsPerRun(2, func() {
+					if _, err := s.StepGC(0); err != nil {
+						runErr = err
+					}
+				}); n != 0 {
 					t.Fatalf("minor collections allocated %v times", n)
+				}
+				if runErr != nil {
+					t.Fatalf("minor collections failed: %v", runErr)
 				}
 				if !s.arena.IsLive(fresh.value.Ref()) {
 					t.Fatal("lost shared child")
 				}
 			}
 			if name == "Full" {
-				if n := testing.AllocsPerRun(3, s.CollectFull); n != 0 {
+				if n := testing.AllocsPerRun(3, func() {
+					if err := s.CollectFull(); err != nil {
+						runErr = err
+					}
+				}); n != 0 {
 					t.Fatalf("repeated full collections allocated %v times", n)
+				}
+				if runErr != nil {
+					t.Fatalf("repeated full collections failed: %v", runErr)
 				}
 			}
 			if name == "Step" && s.collector.State() == arena.GCSPause {
@@ -123,8 +151,12 @@ func TestCloseMarkedUpvalue(t *testing.T) {
 	ref := uv.self
 	s.tempRoots.inline[0] = ref
 	s.tempRoots.len = 1
-	s.collector.SetParam(arena.ParamMinorMajor, 0, true)
-	s.collector.SetMode(arena.ModeGenMinor)
+	if _, err := s.SetGCParam(GCParamMinorMajor, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetGCMode(GCGenerational); err != nil {
+		t.Fatal(err)
+	}
 	child, err := s.NewTable(0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +169,9 @@ func TestCloseMarkedUpvalue(t *testing.T) {
 	th.stackSlice(s.arena)[0] = NilValue()
 	th.top = 0
 	for _, want := range []uint8{arena.AgeOld1, arena.AgeOld} {
-		s.collector.StepBytes(0)
+		if _, err := s.StepGC(0); err != nil {
+			t.Fatal(err)
+		}
 		if !s.IsLive(uv.closed) || child.hdr.Age() != want {
 			t.Fatalf("expected a live captured table of age %d", want)
 		}

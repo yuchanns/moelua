@@ -331,7 +331,9 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 		for _, gen := range []bool{false, true} {
 			s := NewState()
 			if gen {
-				s.collector.SetMode(arena.ModeGenMinor)
+				if _, err := s.SetGCMode(GCGenerational); err != nil {
+					t.Fatal(err)
+				}
 			}
 			tbl, _ := s.NewTable(0, 0)
 			k1, _ := s.NewTable(0, 0)

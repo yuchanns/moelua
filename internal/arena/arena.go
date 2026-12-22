@@ -1065,7 +1065,7 @@ func (a *Arena) CanAllocFast(size int) bool {
 		return false
 	}
 	if l := a.ledger; l != nil && l.limit > 0 {
-		return int64(need) <= l.limit && l.used+l.reserved <= l.limit-int64(need)
+		return int64(need) <= l.limit && l.Used()+l.reserved <= l.limit-int64(need)
 	}
 	return true
 }
@@ -1151,7 +1151,7 @@ func (a *Arena) allocClass(size int, cls uint8, need int, zero bool) (ObjRef, er
 		if pid := a.classAvail[cls]; pid != 0 && a.allocBytes <= math.MaxInt64-int64(need) {
 			if l := a.ledger; l == nil {
 				return a.allocSmallFromPage(pid, cls, need, zero), nil
-			} else if l.limit <= 0 || (int64(need) <= l.limit && l.used+l.reserved <= l.limit-int64(need)) {
+			} else if l.limit <= 0 || (int64(need) <= l.limit && l.Used()+l.reserved <= l.limit-int64(need)) {
 				ref := a.allocSmallFromPage(pid, cls, need, zero)
 				l.addLiveFast(int64(need))
 				return ref, nil
@@ -2139,7 +2139,7 @@ func (a *Arena) NeedsShrinkIndex() bool {
 	if l == nil || l.limit <= 0 {
 		return true
 	}
-	free := l.limit - l.used - l.reserved
+	free := l.limit - l.Used() - l.reserved
 	return (a.pageShrinkState == shrinkWaitBudget && int64(a.pageShrink.needCap)*pageIndexEntryBytes <= free) ||
 		(a.largeShrinkState == shrinkWaitBudget && int64(a.largeShrink.needCap)*largeSpanEntryBytes <= free)
 }

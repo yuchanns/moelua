@@ -87,33 +87,199 @@ var reservedWords = func() map[string]int {
 
 type token struct {
 	tok int
-	r   float64
-	i   int64
+	num uint64 // float64 bits for tkFlt, int64 bits for tkInt (mirrors C SemInfo union)
 	s   string
 }
 
-type lexState struct {
-	src        string // string fast path (r == nil)
-	pos        int
-	r          io.Reader // streaming ZIO path (nil on string fast path)
-	rbuf       []byte    // 4 KiB chunk buffer when r != nil
-	rlen       int       // valid bytes in rbuf[0:rlen]
-	pendingErr error     // deferred non-EOF error from r after draining buffered bytes
-	current    int       // current byte (0..255) or eoz (-1)
-	linenumber int
-	lastline   int
-	t          token
-	lookahead  token
-	buff       []byte
-	source     string
+// parseAnchor tracks streaming per-parse anchored names beyond lexState.anchorFirst
+// (matching llex.c:anchorstr) in a small inline buffer before spilling into an explicitly
+// sized open-addressing string table whose exact backing capacity is accounted against
+// CheckMem. Lookups match []byte directly and return the previously anchored string
+// without reallocating.
+const (
+	anchorInlineCap = 7 // plus lexState.anchorFirst = 8 inline distinct names
+	anchorInitSlots = 16
+	anchorSlotSize  = int64(unsafe.Sizeof(""))
+)
 
-	reof         bool // true once r has returned io.EOF
-	compatGlobal bool
+type parseAnchor struct {
+	small  [anchorInlineCap]string
+	slots  []string // power-of-2 linear-probing table; nil while nSmall <= anchorInlineCap
+	nSmall int32
+	count  int32
+}
+
+func hashAnchorBytes(b []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= prime64
+	}
+	return h
+}
+
+func hashAnchorStr(s string) uint64 {
+	return hashAnchorBytes(unsafe.Slice(unsafe.StringData(s), len(s)))
+}
+
+func anchorInsertSlot(slots []string, s string) {
+	mask := uint64(len(slots) - 1)
+	i := hashAnchorStr(s) & mask
+	for slots[i] != "" {
+		i = (i + 1) & mask
+	}
+	slots[i] = s
+}
+
+func (a *parseAnchor) spill(ls *lexState, extraBytes int64) {
+	ls.accountMem(anchorInitSlots*anchorSlotSize + extraBytes)
+	slots := make([]string, anchorInitSlots)
+	for i := int32(0); i < a.nSmall; i++ {
+		anchorInsertSlot(slots, a.small[i])
+		a.small[i] = ""
+	}
+	a.slots = slots
+	a.count = a.nSmall
+	a.nSmall = 0
+}
+
+func (a *parseAnchor) grow(ls *lexState, extraBytes int64) {
+	oldCap := len(a.slots)
+	newCap := oldCap * 2
+	if ls.checkMem != nil {
+		if err := ls.checkMem(ls.memUsed + int64(newCap)*anchorSlotSize + extraBytes); err != nil {
+			panic(compilePanic{err: err})
+		}
+	}
+	slots := make([]string, newCap)
+	for _, s := range a.slots {
+		if s != "" {
+			anchorInsertSlot(slots, s)
+		}
+	}
+	a.slots = slots
+	if ls.checkMem != nil {
+		ls.memUsed += int64(newCap-oldCap)*anchorSlotSize + extraBytes
+		if err := ls.checkMem(ls.memUsed); err != nil {
+			panic(compilePanic{err: err})
+		}
+	}
+}
+
+// anchor looks up or inserts a non-empty key (either an existing string when fromBytes is
+// false, or b when fromBytes is true, copying b only on a miss). On a table miss without
+// resize, the key is written directly to the probed empty slot without re-hashing.
+func (a *parseAnchor) anchor(ls *lexState, name string, b []byte, fromBytes bool) string {
+	charge := int64(0)
+	if fromBytes {
+		charge = int64(len(b))
+	}
+	if a.slots == nil {
+		for i := int32(0); i < a.nSmall; i++ {
+			cur := a.small[i]
+			if (!fromBytes && cur == name) || (fromBytes && cur == string(b)) {
+				return cur
+			}
+		}
+		if int(a.nSmall) < anchorInlineCap {
+			if fromBytes {
+				ls.accountMem(charge)
+				name = string(b)
+			}
+			a.small[a.nSmall] = name
+			a.nSmall++
+			if err := ls.checkGC(); err != nil {
+				panic(compilePanic{err: err})
+			}
+			return name
+		}
+		a.spill(ls, charge)
+		if fromBytes {
+			name = string(b)
+		}
+		anchorInsertSlot(a.slots, name)
+		a.count++
+		if err := ls.checkGC(); err != nil {
+			panic(compilePanic{err: err})
+		}
+		return name
+	}
+	var h uint64
+	if fromBytes {
+		h = hashAnchorBytes(b)
+	} else {
+		h = hashAnchorStr(name)
+	}
+	mask := uint64(len(a.slots) - 1)
+	idx := h & mask
+	for {
+		cur := a.slots[idx]
+		if cur == "" {
+			break
+		}
+		if (!fromBytes && cur == name) || (fromBytes && cur == string(b)) {
+			return cur
+		}
+		idx = (idx + 1) & mask
+	}
+	if (int(a.count)+1)*4 > len(a.slots)*3 {
+		a.grow(ls, charge)
+		if fromBytes {
+			name = string(b)
+		}
+		anchorInsertSlot(a.slots, name)
+	} else {
+		if fromBytes {
+			ls.accountMem(charge)
+			name = string(b)
+		}
+		a.slots[idx] = name
+	}
+	a.count++
+	if err := ls.checkGC(); err != nil {
+		panic(compilePanic{err: err})
+	}
+	return name
+}
+
+// peekDiscarder matches *bufio.Reader (and thin wrappers) so streaming compilation reuses
+// the caller's existing 4 KiB read buffer directly without allocating a second rbuf.
+type peekDiscarder interface {
+	Buffered() int
+	Peek(n int) ([]byte, error)
+	Discard(n int) (int, error)
+}
+
+type lexState struct {
+	src            string // full source (r == nil) or active stream chunk view (r != nil)
+	pos            int
+	r              io.Reader   // streaming ZIO path (nil on string fast path)
+	rbuf           *[4096]byte // allocated only when r does not implement peekDiscarder
+	reof           bool        // true once r has returned io.EOF
+	compatGlobal   bool
+	anchorHasFirst bool
+	anchorHasEmpty bool
+	pendingErr     error // deferred non-EOF error from r after draining buffered bytes
+	current        int   // current byte (0..255) or eoz (-1)
+	linenumber     int
+	lastline       int
+	t              token
+	lookahead      token
+	buff           []byte
+	source         string
+
 	maxRecursion int
 	localDepth   int
 	callDepth    *int
 	recursion    RecursionCounter
 	checkMem     func(int64) error
+	checkGC      func() error
+	anchorFirst  string
+	anchor       *parseAnchor
 	memUsed      int64
 
 	fs  *funcState
@@ -138,6 +304,14 @@ func (ls *lexState) initRecursion(cfg *Config, callDepth *int) {
 	}
 }
 
+func (ls *lexState) ensureAnchor() *parseAnchor {
+	if ls.anchor == nil {
+		ls.accountMem(int64(unsafe.Sizeof(parseAnchor{})))
+		ls.anchor = &parseAnchor{}
+	}
+	return ls.anchor
+}
+
 func newLexState(name string, src string, cfg *Config, callDepth *int) *lexState {
 	const initBuffCap = 64
 	ls := &lexState{
@@ -146,6 +320,7 @@ func newLexState(name string, src string, cfg *Config, callDepth *int) *lexState
 		lastline:     1,
 		compatGlobal: cfg.CompatGlobal,
 		checkMem:     cfg.CheckMem,
+		checkGC:      cfg.CheckGC,
 	}
 	ls.accountMem(int64(unsafe.Sizeof(lexState{})) + initBuffCap + int64(len(name)))
 	if cfg.CloneSource && name != "" {
@@ -199,15 +374,23 @@ func newLexStateReader(name string, r io.Reader, cfg *Config, callDepth *int) *l
 		lastline:     1,
 		compatGlobal: cfg.CompatGlobal,
 		checkMem:     cfg.CheckMem,
+		checkGC:      cfg.CheckGC,
 	}
-	ls.accountMem(int64(unsafe.Sizeof(lexState{})) + rbufSize + initBuffCap + int64(len(name)))
+	_, isBuffered := r.(peekDiscarder)
+	initBytes := int64(unsafe.Sizeof(lexState{})) + initBuffCap + int64(len(name))
+	if !isBuffered {
+		initBytes += rbufSize
+	}
+	ls.accountMem(initBytes)
 	if cfg.CloneSource && name != "" {
 		ls.source = strings.Clone(name)
 	} else {
 		ls.source = name
 	}
 	ls.buff = make([]byte, 0, initBuffCap)
-	ls.rbuf = make([]byte, rbufSize)
+	if !isBuffered {
+		ls.rbuf = new([rbufSize]byte)
+	}
 	ls.initRecursion(cfg, callDepth)
 	ls.lookahead.tok = tkEOS
 
@@ -222,14 +405,14 @@ func newLexStateReader(name string, r io.Reader, cfg *Config, callDepth *int) *l
 
 	if allowBOM {
 		ls.ensureStreamBytes(3)
-		if ls.rlen-ls.pos >= 3 && ls.rbuf[ls.pos] == 0xef && ls.rbuf[ls.pos+1] == 0xbb && ls.rbuf[ls.pos+2] == 0xbf {
+		if len(ls.src)-ls.pos >= 3 && ls.src[ls.pos] == 0xef && ls.src[ls.pos+1] == 0xbb && ls.src[ls.pos+2] == 0xbf {
 			ls.pos += 3
 		}
 	}
 	if allowAnyHash || allowShebang {
 		ls.ensureStreamBytes(2)
-		if ls.pos < ls.rlen && ls.rbuf[ls.pos] == '#' {
-			isShebang := ls.pos+1 < ls.rlen && ls.rbuf[ls.pos+1] == '!'
+		if ls.pos < len(ls.src) && ls.src[ls.pos] == '#' {
+			isShebang := ls.pos+1 < len(ls.src) && ls.src[ls.pos+1] == '!'
 			if allowAnyHash || (allowShebang && isShebang) {
 				ls.nextChar()
 				for ls.current != eoz && ls.current != '\n' {
@@ -257,7 +440,51 @@ func (ls *lexState) accountMem(delta int64) {
 	ls.memUsed += delta
 }
 
+// recordAnchor mirrors llex.c:135-158 (anchorstr / luaX_newstring): records a key in the
+// per-parse anchor set (copying b only on a miss when fromBytes is true) and runs CheckGC
+// on its first occurrence. Shared by parser-synthesized names and lexer tokens.
+func (ls *lexState) recordAnchor(name string, b []byte, fromBytes bool) string {
+	n := len(name)
+	if fromBytes {
+		n = len(b)
+	}
+	if n == 0 {
+		if !ls.anchorHasEmpty {
+			ls.anchorHasEmpty = true
+			if err := ls.checkGC(); err != nil {
+				panic(compilePanic{err: err})
+			}
+		}
+		return ""
+	}
+	if !ls.anchorHasFirst {
+		if fromBytes {
+			ls.accountMem(int64(n))
+			name = string(b)
+		}
+		ls.anchorFirst = name
+		ls.anchorHasFirst = true
+		if err := ls.checkGC(); err != nil {
+			panic(compilePanic{err: err})
+		}
+		return name
+	}
+	if (!fromBytes && ls.anchorFirst == name) || (fromBytes && ls.anchorFirst == string(b)) {
+		return ls.anchorFirst
+	}
+	return ls.ensureAnchor().anchor(ls, name, b, fromBytes)
+}
+
+func (ls *lexState) anchorName(name string) {
+	if ls.checkGC != nil {
+		ls.recordAnchor(name, nil, false)
+	}
+}
+
 func (ls *lexState) copyTokenBytes(b []byte) string {
+	if ls.checkGC != nil {
+		return ls.recordAnchor("", b, true)
+	}
 	if ls.checkMem != nil && len(b) > 0 {
 		if err := ls.checkMem(ls.memUsed + int64(len(b)) + 48); err != nil {
 			panic(compilePanic{err: err})
@@ -266,26 +493,49 @@ func (ls *lexState) copyTokenBytes(b []byte) string {
 	return string(b)
 }
 
-// ensureStreamBytes fills ls.rbuf until at least need unread bytes are buffered or EOF is reached.
+// ensureStreamBytes fills ls.src until at least need unread bytes are buffered or EOF is reached.
 func (ls *lexState) ensureStreamBytes(need int) {
-	emptyReads := 0
-	for ls.rlen-ls.pos < need && !ls.reof {
+	if ls.rbuf == nil {
+		br := ls.r.(peekDiscarder)
 		if ls.pos > 0 {
-			rem := copy(ls.rbuf, ls.rbuf[ls.pos:ls.rlen])
+			_, _ = br.Discard(ls.pos)
 			ls.pos = 0
-			ls.rlen = rem
+			ls.src = ""
+		}
+		if len(ls.src) >= need || ls.reof {
+			return
+		}
+		b, err := br.Peek(need)
+		if len(b) > 0 {
+			ls.src = unsafe.String(unsafe.SliceData(b), len(b))
+			return
+		}
+		if err == nil || errors.Is(err, io.EOF) {
+			ls.reof = true
+			return
+		}
+		panic(compilePanic{err: err})
+	}
+	emptyReads := 0
+	for len(ls.src)-ls.pos < need && !ls.reof {
+		rlen := len(ls.src)
+		if ls.pos > 0 {
+			rlen = copy(ls.rbuf[:], ls.rbuf[ls.pos:rlen])
+			ls.pos = 0
+			ls.src = unsafe.String(&ls.rbuf[0], rlen)
 		}
 		if ls.pendingErr != nil {
-			if ls.rlen > 0 {
+			if rlen > 0 {
 				return
 			}
 			err := ls.pendingErr
 			ls.pendingErr = nil
 			panic(compilePanic{err: err})
 		}
-		n, err := ls.r.Read(ls.rbuf[ls.rlen:])
+		n, err := ls.r.Read(ls.rbuf[rlen:])
 		if n > 0 {
-			ls.rlen += n
+			rlen += n
+			ls.src = unsafe.String(&ls.rbuf[0], rlen)
 			emptyReads = 0
 		}
 		if err != nil {
@@ -293,7 +543,7 @@ func (ls *lexState) ensureStreamBytes(need int) {
 				ls.reof = true
 				return
 			}
-			if ls.rlen-ls.pos > 0 {
+			if rlen-ls.pos > 0 {
 				ls.pendingErr = err
 				return
 			}
@@ -309,22 +559,47 @@ func (ls *lexState) ensureStreamBytes(need int) {
 }
 
 func (ls *lexState) nextChar() int {
-	if ls.r == nil {
-		if ls.pos >= len(ls.src) {
-			ls.current = eoz
-		} else {
-			ls.current = int(ls.src[ls.pos])
-			ls.pos++
-		}
+	if ls.pos < len(ls.src) {
+		ls.current = int(ls.src[ls.pos])
+		ls.pos++
 		return ls.current
+	}
+	if ls.r == nil {
+		ls.current = eoz
+		return eoz
 	}
 	return ls.nextCharStream()
 }
 
 func (ls *lexState) nextCharStream() int {
-	if ls.pos < ls.rlen {
-		ls.current = int(ls.rbuf[ls.pos])
-		ls.pos++
+	if ls.rbuf == nil {
+		br := ls.r.(peekDiscarder)
+		if ls.pos > 0 {
+			_, _ = br.Discard(ls.pos)
+			ls.pos = 0
+			ls.src = ""
+		}
+		if ls.reof {
+			ls.current = eoz
+			return eoz
+		}
+		avail := br.Buffered()
+		if avail == 0 {
+			b, err := br.Peek(1)
+			if len(b) == 0 {
+				if err == nil || errors.Is(err, io.EOF) {
+					ls.reof = true
+					ls.current = eoz
+					return eoz
+				}
+				panic(compilePanic{err: err})
+			}
+			avail = br.Buffered()
+		}
+		chunk, _ := br.Peek(avail)
+		ls.src = unsafe.String(unsafe.SliceData(chunk), len(chunk))
+		ls.pos = 1
+		ls.current = int(ls.src[0])
 		return ls.current
 	}
 	if ls.pendingErr != nil {
@@ -338,11 +613,11 @@ func (ls *lexState) nextCharStream() int {
 	}
 	emptyReads := 0
 	for {
-		n, err := ls.r.Read(ls.rbuf)
+		n, err := ls.r.Read(ls.rbuf[:])
 		if n > 0 {
-			ls.rlen = n
+			ls.src = unsafe.String(&ls.rbuf[0], n)
 			ls.pos = 1
-			ls.current = int(ls.rbuf[0])
+			ls.current = int(ls.src[0])
 			if err != nil {
 				if errors.Is(err, io.EOF) {
 					ls.reof = true
@@ -502,10 +777,10 @@ func (ls *lexState) readNumeral(tok *token) int {
 		ls.lexError("malformed number", tkFlt)
 	}
 	if isInt {
-		tok.i = iv
+		tok.num = uint64(iv)
 		return tkInt
 	}
-	tok.r = fv
+	tok.num = math.Float64bits(fv)
 	return tkFlt
 }
 

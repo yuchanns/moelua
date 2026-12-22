@@ -361,6 +361,9 @@ func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
 	}
 
 	p := s.prepareCloseError(th, err)
+	if s.closeSelfPending {
+		return errCoroCloseSelf
+	}
 	closeRes := th.closeAllSync(s, hookBase, p.status, p.ev)
 	if s.IsClosed() {
 		return ErrStateClosed
@@ -387,11 +390,15 @@ func (s *State) finishHostHookErr(th *Thread, event HookEvent, savedTop, savedNF
 			if (event == HookLine || event == HookCount) && s.isMainThread(th) {
 				msg = "attempt to yield from outside a coroutine"
 			}
-			str, ierr := s.Intern(msg)
+			str, ierr := s.InternKey(msg)
 			if ierr != nil {
 				return ierr
 			}
-			return &LuaError{Val: StringValue(str)}
+			sv := StringValue(str)
+			if gerr := s.gcCheckWithVal(sv); gerr != nil {
+				return gerr
+			}
+			return &LuaError{Val: sv}
 		}
 		th.hookYielded = true
 		th.yieldStart = 0

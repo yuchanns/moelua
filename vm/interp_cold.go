@@ -400,6 +400,9 @@ func (s *State) callXPCallHandler(th *Thread, msgh Value, errVal Value, errOnSta
 		// Fallback if a non-xpHandled error escaped callOnThreadMode: re-enter at +1 call-depth level
 		// unless converting the error itself failed with LUA_ERRMEM.
 		conv := s.convertRuntimeError(th, herr, false)
+		if s.closeSelfPending {
+			return NilValue(), closeErrRun, errCoroCloseSelf
+		}
 		if conv.status == closeErrMem {
 			return conv.val, closeErrMem, nil
 		}
@@ -451,11 +454,15 @@ func (s *State) luaGRunError(th *Thread, msg string) error {
 			msg = joined
 		}
 	}
-	ls, err := s.Intern(msg)
+	ls, err := s.InternKey(msg)
 	if err != nil {
 		return s.memError()
 	}
-	return &LuaError{Val: StringValue(ls)}
+	sv := StringValue(ls)
+	if gerr := s.gcCheckWithVal(sv); gerr != nil {
+		return gerr
+	}
+	return &LuaError{Val: sv}
 }
 
 // pushFormatVarInfo mirrors PUC-Rio ldebug.c:715-721 (formatvarinfo): formats
@@ -467,7 +474,7 @@ func (s *State) pushFormatVarInfo(th *Thread, kind, name string) string {
 	}
 	info := fmt.Sprintf(" (%s '%s')", kind, cStringPrefix(name))
 	if th != nil {
-		if ls, err := s.Intern(info); err == nil {
+		if ls, err := s.InternKey(info); err == nil {
 			top := th.top
 			if top >= th.stackLen {
 				_ = s.ensureStackWithRoots(th, top+1, StringValue(ls), nil)
@@ -600,8 +607,10 @@ func (s *State) convertRuntimeError(th *Thread, err error, normalize bool) runti
 			}
 		}
 	}
-	if ls, ierr := s.Intern(msg); ierr == nil {
-		return runtimeErrVal{val: StringValue(ls), status: closeStatusFromErr(err), modified: modified}
+	if ls, ierr := s.InternKey(msg); ierr == nil {
+		sv := StringValue(ls)
+		_ = s.gcCheckWithVal(sv)
+		return runtimeErrVal{val: sv, status: closeStatusFromErr(err), modified: modified}
 	}
 	return runtimeErrVal{
 		val:      StringValue(s.intern.fixedErrorString("not enough memory")),
@@ -869,12 +878,6 @@ func (s *State) completeFinishOp(th *Thread, cf *callFrame, entryDepth int) (boo
 			return false, err
 		}
 		th.nframe--
-		if s.gcNeedsCheck() {
-			s.gcCheckStep(th.top)
-			if s.closeSelfPending {
-				return false, errCoroCloseSelf
-			}
-		}
 		return false, nil
 	case finishCallDepth:
 		if cf.closeRetN >= 0 && s.frameClosure(cf) != nil {
@@ -1008,12 +1011,6 @@ func (s *State) pushMetamethodFrame(th *Thread, ev *frameEnv, tm Value, args []V
 			cf.pc++
 		} else {
 			cf.pc += 1 + s.boundProtoOf(s.frameClosure(cf)).proto.Code[cf.pc].SJ()
-		}
-	}
-	if s.gcNeedsCheck() {
-		s.gcCheckStep(th.top)
-		if s.closeSelfPending {
-			return false, errCoroCloseSelf
 		}
 	}
 	return false, nil
@@ -1634,16 +1631,8 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 				if pushed {
 					return true, nil
 				}
-				liveTop := th.top
 				if nresults >= 0 {
-					liveTop = funcIdx + nresults
 					th.top = ev.base + int(ev.bp.maxStack)
-				}
-				if s.gcNeedsCheck() {
-					s.gcCheckStep(liveTop)
-					if s.closeSelfPending {
-						return false, errCoroCloseSelf
-					}
 				}
 				return false, nil
 			}
@@ -1658,16 +1647,8 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 				if pushed {
 					return true, nil
 				}
-				liveTop := th.top
 				if nresults >= 0 {
-					liveTop = funcIdx + nresults
 					th.top = ev.base + int(ev.bp.maxStack)
-				}
-				if s.gcNeedsCheck() {
-					s.gcCheckStep(liveTop)
-					if s.closeSelfPending {
-						return false, errCoroCloseSelf
-					}
 				}
 				return false, nil
 			}
@@ -1738,6 +1719,13 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 				}
 				return s.catchSlow(th, ev, false, err)
 			}
+			if s.gcCheckArmed {
+				var gerr error
+				rv, gerr = s.gcStepNativeVal(rv)
+				if gerr != nil {
+					return false, gerr
+				}
+			}
 			if th.hasTBCAtOrAbove(funcIdx + 1) {
 				return s.finishCallSlowTBC(th, ev, funcIdx, nargs, nresults, nil, rv, true)
 			}
@@ -1757,7 +1745,6 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 			} else {
 				th.popNativeFrameClean(s)
 			}
-			liveTop := funcIdx + 1
 			switch nresults {
 			case 1:
 				if th.stackGen == origStackGen {
@@ -1767,7 +1754,6 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 				}
 				th.top = ev.base + int(ev.bp.maxStack)
 			case 0:
-				liveTop = funcIdx
 				th.top = ev.base + int(ev.bp.maxStack)
 			case -1:
 				if th.stackGen == origStackGen {
@@ -1783,15 +1769,8 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 				st := th.stackSlice(s.arena)
 				st[funcIdx] = rv
 				fillNil(st[funcIdx+1 : funcIdx+nresults])
-				liveTop = funcIdx + nresults
-				th.noteStack(liveTop)
+				th.noteStack(funcIdx + nresults)
 				th.top = ev.base + int(ev.bp.maxStack)
-			}
-			if s.gcNeedsCheck() {
-				s.gcCheckStep(liveTop)
-				if s.closeSelfPending {
-					return false, errCoroCloseSelf
-				}
 			}
 			return false, nil
 		}
@@ -1822,6 +1801,13 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 			}
 			return s.catchSlow(th, ev, false, err)
 		}
+		if s.gcCheckArmed {
+			var gerr error
+			res, gerr = s.gcStepNativeSlice(th, res)
+			if gerr != nil {
+				return false, gerr
+			}
+		}
 		if th.hasTBCAtOrAbove(funcIdx + 1) {
 			return s.finishCallSlowTBC(th, ev, funcIdx, nargs, nresults, res, NilValue(), false)
 		}
@@ -1844,27 +1830,13 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 		if nresults == 1 && len(res) >= 1 {
 			th.stackSlice(s.arena)[funcIdx] = res[0]
 			th.top = ev.base + int(ev.bp.maxStack)
-			if s.gcNeedsCheck() {
-				s.gcCheckStep(funcIdx + 1)
-				if s.closeSelfPending {
-					return false, errCoroCloseSelf
-				}
-			}
 			return false, nil
 		}
 		if err := th.placeResults(s, funcIdx, res, nresults); err != nil {
 			return s.catchSlow(th, ev, false, err)
 		}
-		liveTop := th.top
 		if nresults >= 0 {
-			liveTop = funcIdx + nresults
 			th.top = ev.base + int(ev.bp.maxStack)
-		}
-		if s.gcNeedsCheck() {
-			s.gcCheckStep(liveTop)
-			if s.closeSelfPending {
-				return false, errCoroCloseSelf
-			}
 		}
 		return false, nil
 	}
@@ -1969,16 +1941,8 @@ func (s *State) finishCallSlowTBC(th *Thread, ev *frameEnv, funcIdx, nargs, nres
 	if pushed {
 		return true, nil
 	}
-	liveTop := th.top
 	if nresults >= 0 {
-		liveTop = funcIdx + nresults
 		th.top = ev.base + int(ev.bp.maxStack)
-	}
-	if s.gcNeedsCheck() {
-		s.gcCheckStep(liveTop)
-		if s.closeSelfPending {
-			return false, errCoroCloseSelf
-		}
 	}
 	return false, nil
 }
@@ -2041,6 +2005,13 @@ func (s *State) callNativeFrame(th *Thread, fn Value, funcIdx, nargs, nresults i
 	if err != nil {
 		return nil, false, s.finishNativeFrameErr(th, funcIdx, nargs, err)
 	}
+	if s.gcCheckArmed {
+		var gerr error
+		res, gerr = s.gcStepNativeSlice(th, res)
+		if gerr != nil {
+			return nil, false, gerr
+		}
+	}
 	if th.hasTBCAtOrAbove(funcIdx + 1) {
 		return s.finishNativeReturnTBC(th, funcIdx, nargs, res, entryDepth)
 	}
@@ -2079,6 +2050,13 @@ func (s *State) callNativeFrameFast(th *Thread, fn Value, funcIdx, nargs, nresul
 	}
 	if err != nil {
 		return NilValue(), false, s.finishNativeFrameErr(th, funcIdx, nargs, err)
+	}
+	if s.gcCheckArmed {
+		var gerr error
+		rv, gerr = s.gcStepNativeVal(rv)
+		if gerr != nil {
+			return NilValue(), false, gerr
+		}
 	}
 	if th.hasTBCAtOrAbove(funcIdx + 1) {
 		return s.finishNativeReturnTBCFast(th, funcIdx, nargs, rv, entryDepth)
@@ -2149,11 +2127,9 @@ func (s *State) dispatchFlatSlow(th *Thread, intr uint8, slot, nargs, nresults, 
 				return false, s.typeArgErr(1, "dofile", "string", st[slot+1], true)
 			}
 			if st[slot+1].IsNumber() {
-				ls, ierr := s.Intern(s.FormatValue(st[slot+1]))
-				if ierr != nil {
+				if _, ierr := s.coerceArgString(0, st[slot+1], NilValue(), NilValue()); ierr != nil {
 					return false, ierr
 				}
-				th.stackSlice(s.arena)[slot+1] = StringValue(ls)
 			}
 		}
 		if err := th.ensureStack(s, slot+3+4); err != nil {
@@ -2203,6 +2179,12 @@ func (s *State) dispatchFlatSlow(th *Thread, intr uint8, slot, nargs, nresults, 
 		dfCF.oldTop = childSlot
 		th.stackSlice(s.arena)[childSlot] = loaded[0]
 		th.top = childSlot + 1
+		if s.gcCheckArmed {
+			s.gcCheckArmed = false
+			if err := s.gcCheckAtCur(); err != nil {
+				return false, err
+			}
+		}
 		cl := s.asClosure(loaded[0])
 		if err := th.pushLuaFrame(s, cl, childSlot, 0, -1); err != nil {
 			s.releaseFrameCallDepth(th, dfIdx, false, true)
@@ -2231,7 +2213,15 @@ func (s *State) dispatchFlatSlow(th *Thread, intr uint8, slot, nargs, nresults, 
 		st = th.stackSlice(s.arena)
 		obj := st[slot+1]
 		childSlot := slot + 1 + nargs
-		tm := s.getTMByObj(obj, TMPairs)
+		tm := NilValue()
+		if mt := s.getMetatableOf(obj); mt != nil {
+			var gerr error
+			tm, gerr = s.getMetafieldTMIn(obj, mt, TMPairs)
+			if gerr != nil {
+				return false, gerr
+			}
+			st = th.stackSlice(s.arena)
+		}
 		if tm.IsNil() {
 			if err := th.ensureStack(s, childSlot+4+4); err != nil {
 				return false, err
@@ -2603,12 +2593,6 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 					}
 					return false, s.uncaughtProtectedErr(th, ferr)
 				}
-				if s.gcNeedsCheck() {
-					s.gcCheckStep(th.top)
-					if s.closeSelfPending {
-						return false, errCoroCloseSelf
-					}
-				}
 				return false, nil
 			}
 			return ok, nil
@@ -2655,12 +2639,6 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 				return th.nframe != outerDepth-1, nil
 			}
 			return false, s.uncaughtProtectedErr(th, ferr)
-		}
-		if s.gcNeedsCheck() {
-			s.gcCheckStep(th.top)
-			if s.closeSelfPending {
-				return false, errCoroCloseSelf
-			}
 		}
 		return false, nil
 	}
@@ -2744,15 +2722,8 @@ func (s *State) tforCallSlow(th *Thread, ev *frameEnv, a uint8, c int) (bool, er
 		if err := th.placeResults(s, fnIdx, res, c); err != nil {
 			return s.catchSlow(th, ev, false, err)
 		}
-		liveTop := max(th.top, fnIdx+c)
 		if end := ev.base + int(ev.bp.maxStack); th.top < end {
 			th.top = end
-		}
-		if s.gcNeedsCheck() {
-			s.gcCheckStep(liveTop)
-			if s.closeSelfPending {
-				return false, errCoroCloseSelf
-			}
 		}
 		return false, nil
 	}
@@ -3214,8 +3185,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		if s.closeSelfPending {
 			return coldContinue, pc, errCoroCloseSelf
 		}
-		if s.gcNeedsCheck() {
-			s.gcCheckStep(ev.base + int(a) + 1)
+		if s.gcCheckOp() {
+			s.gcStepNow(ev.base + int(a) + 1)
 			if s.closeSelfPending {
 				return coldContinue, pc, errCoroCloseSelf
 			}
@@ -3919,12 +3890,6 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			if pushed || !nextIsMatchingRet {
 				return coldReload, 0, nil
 			}
-			if s.gcNeedsCheck() {
-				s.gcCheckStep(th.top)
-				if s.closeSelfPending {
-					return coldContinue, pc, errCoroCloseSelf
-				}
-			}
 			return coldContinue, pc, nil
 		}
 		nres := th.framesSlice(s.arena)[ev.ci].nresults
@@ -4007,12 +3972,6 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, err
 		}
 		th.nframe--
-		if s.gcNeedsCheck() {
-			s.gcCheckStep(th.top)
-			if s.closeSelfPending {
-				return coldContinue, pc, errCoroCloseSelf
-			}
-		}
 		if th.nframe <= entryDepth {
 			return coldReturn, 0, nil
 		}
@@ -4150,8 +4109,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		if s.closeSelfPending {
 			return coldContinue, pc, errCoroCloseSelf
 		}
-		if s.gcNeedsCheck() {
-			s.gcCheckStep(ev.base + int(a) + 1)
+		if s.gcCheckOp() {
+			s.gcStepNow(ev.base + int(a) + 1)
 			if s.closeSelfPending {
 				return coldContinue, pc, errCoroCloseSelf
 			}
@@ -4203,8 +4162,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			th.top = oldBase + maxStack
 			th.noteStack(th.top)
 			needReload := false
-			if s.gcNeedsCheck() {
-				s.gcCheckStep(th.top)
+			if s.gcCheckOp() {
+				s.gcStepNow(th.top)
 				if s.closeSelfPending {
 					return coldContinue, pc, errCoroCloseSelf
 				}
@@ -4283,7 +4242,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				return coldContinue, pc, fmt.Errorf("vararg table expected")
 			}
 			vt := s.asTable(vtv)
-			str2, err := s.Intern("n")
+			str2, err := s.InternKey("n")
 			if err != nil {
 				return coldContinue, pc, err
 			}
@@ -4396,22 +4355,24 @@ func cStringPrefix(s string) string {
 // returns the C-string display type name (truncated at first NUL when sourced from
 // mt.__name) together with any non-nil mt.__name Value left on the stack by
 // luaL_getmetafield.
-func (s *State) objTypeNameVal(v Value) (string, Value) {
+func (s *State) objTypeNameVal(v Value) (string, Value, error) {
 	metaVal := NilValue()
 	if mt := s.getMetatableOf(v); mt != nil {
-		if key, ok := s.LookupString("__name"); ok {
-			if nm := mt.RawGetStr(s, key); !nm.IsNil() {
-				metaVal = nm
-				if nm.IsString() {
-					return cStringPrefix(s.asString(nm).Str()), metaVal
-				}
+		nm, err := s.getMetafieldIn(v, mt, "__name")
+		if err != nil {
+			return "", NilValue(), err
+		}
+		if !nm.IsNil() {
+			metaVal = nm
+			if nm.IsString() {
+				return cStringPrefix(s.asString(nm).Str()), metaVal, nil
 			}
 		}
 	}
 	if v.IsLightUD() {
-		return "light userdata", metaVal
+		return "light userdata", metaVal, nil
 	}
-	return v.TypeName(), metaVal
+	return v.TypeName(), metaVal, nil
 }
 
 // vmObjTypeName mirrors PUC-Rio ltm.c:91-100 (luaT_objtypename): uses mt.__name
@@ -4435,8 +4396,17 @@ func (s *State) vmObjTypeName(v Value) string {
 
 // objTypeName returns Lua 5.5's human-readable type name, honoring mt.__name and "light userdata".
 func (s *State) objTypeName(v Value) string {
-	name, _ := s.objTypeNameVal(v)
-	return name
+	if mt := s.getMetatableOf(v); mt != nil {
+		if key, ok := s.LookupString("__name"); ok {
+			if nm := mt.RawGetStr(s, key); nm.IsString() {
+				return cStringPrefix(s.asString(nm).Str())
+			}
+		}
+	}
+	if v.IsLightUD() {
+		return "light userdata"
+	}
+	return v.TypeName()
 }
 
 func (s *State) mmBinError(th *Thread, p *bytecode.Proto, pc int, tm TM, p1, p2 Value, r1, r2 int) error {
@@ -4587,8 +4557,8 @@ func (s *State) concatYieldable(th *Thread, cf *callFrame, start, n, entryDepth 
 		}
 		th.stackSlice(s.arena)[start] = StringValue(ls)
 		th.top = start + 1
-		if s.gcNeedsCheck() {
-			s.gcCheckStep(start + 1)
+		if s.gcCheckOp() {
+			s.gcStepNow(start + 1)
 			if s.closeSelfPending {
 				return false, errCoroCloseSelf
 			}
@@ -4621,8 +4591,8 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 			th.stackSlice(s.arena)[cur-1] = StringValue(interned)
 			cur--
 			th.top = cur + 1
-			if s.gcNeedsCheck() {
-				s.gcCheckStep(th.top)
+			if s.gcCheckOp() {
+				s.gcStepNow(th.top)
 				if s.closeSelfPending {
 					return false, errCoroCloseSelf
 				}
@@ -4755,8 +4725,8 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 		}
 		cur--
 		th.top = cur + 1
-		if s.gcNeedsCheck() {
-			s.gcCheckStep(th.top)
+		if s.gcCheckOp() {
+			s.gcStepNow(th.top)
 			if s.closeSelfPending {
 				return false, errCoroCloseSelf
 			}

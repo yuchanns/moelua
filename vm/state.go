@@ -350,6 +350,7 @@ type State struct {
 	uncaughtErrThread   arena.ObjRef
 	memExceeded         bool
 	closeSelfPending    bool // coroutine.close on the running thread can unwind through a callback
+	gcCheckArmed        bool // set by official luaC_checkGC object-creation/push entry points
 	preserveFramesInGC  bool
 	lastResumeErrStatus closeStatus
 	warnOn              bool
@@ -673,7 +674,7 @@ func newBootstrapStateWithLibs(mask LibMask, memLimit int64) (*State, error) {
 	}
 	s.mem.Init(initLive, initMeta)
 	if memLimit > 0 {
-		s.SetMemoryLimit(memLimit)
+		s.setMemoryLimit(memLimit)
 	}
 	a.BindLedger(&s.mem)
 	goRefs.BindLedger(&s.mem)
@@ -1039,6 +1040,9 @@ func (s *State) applyActiveErrHandler(err error) (Value, error) {
 	}
 	th := s.cur()
 	conv := s.convertRuntimeError(th, err, false)
+	if s.closeSelfPending {
+		return NilValue(), errCoroCloseSelf
+	}
 	if conv.status == closeErrMem || conv.status == closeErrErr {
 		return s.normalizeErrVal(conv.val), nil
 	}
@@ -1070,6 +1074,9 @@ func (s *State) handleNativeCallError(th *Thread, err error) error {
 		return err
 	}
 	conv := s.convertRuntimeError(th, err, false)
+	if s.closeSelfPending {
+		return errCoroCloseSelf
+	}
 	if conv.status == closeErrMem {
 		return s.memError()
 	}
@@ -1108,8 +1115,11 @@ func (s *State) checkCallDepth() error {
 	msgVal := StringValue(s.intern.fixedErrorString("C stack overflow"))
 	if prefix := s.luaTopFramePrefix(th); prefix != "" {
 		msgStr = prefix + "C stack overflow"
-		if ls, ierr := s.Intern(msgStr); ierr == nil {
+		if ls, ierr := s.InternKey(msgStr); ierr == nil {
 			msgVal = StringValue(ls)
+			if gerr := s.gcCheckWithVal(msgVal); gerr != nil {
+				return gerr
+			}
 		} else {
 			return s.memError()
 		}
@@ -1380,13 +1390,6 @@ func (s *State) SetWarnings(on bool) { s.warnOn = on }
 // EmitWarning emits a Lua warning if warnings are currently enabled (matching lua_warning).
 func (s *State) EmitWarning(msg string) { s.emitWarning(msg) }
 
-// SetGCGenerational switches this State's GC mode to generational (matching lua.c startup).
-func (s *State) SetGCGenerational() {
-	if s.collector != nil {
-		s.collector.SetMode(arena.ModeGenMinor)
-	}
-}
-
 // ToStringValue converts v to a Go string honoring __tostring / __name metamethods
 // (matching PUC-Rio luaL_tolstring without consulting global _G.tostring).
 func (s *State) ToStringValue(v Value) (string, error) {
@@ -1654,6 +1657,7 @@ func (s *State) allocArenaNativeWithUpvalsInTx(tx *arena.ReserveTx, nf *NativeFu
 		an.upvalsRef = uref
 		an.nUpvals = uint16(len(upvals))
 	}
+	s.armGCCheck()
 	return Value{bits: uint64(ref), tag: tagNative}, nil
 }
 
@@ -1736,7 +1740,7 @@ func (s *State) PreloadTable() *Table {
 	if reg == nil {
 		return nil
 	}
-	key, err := s.Intern("_PRELOAD")
+	key, err := s.InternKey("_PRELOAD")
 	if err != nil {
 		s.memExceeded = true
 		return nil
@@ -3114,6 +3118,7 @@ func (s *State) loadProto(p *bytecode.Proto, owned bool, env Value, hasEnv bool)
 	if res.needPostGrow {
 		s.intern.growBucketsIfNeeded()
 	}
+	s.armGCCheck()
 	return cl, nil
 }
 
@@ -3154,17 +3159,8 @@ func (u Unprotected) ToStringValue(v Value) (string, error) { return u.s.toStrin
 // CallToStringMeta invokes v's `__tostring` metamethod via a single-result unprotected call
 // (matching lauxlib.c:luaL_callmeta(L, obj, "__tostring")); ok reports whether the metafield existed.
 func (u Unprotected) CallToStringMeta(v Value) (Value, bool, error) {
-	tm := u.s.getTMByObj(v, TMToString)
-	if tm.IsNil() {
-		return NilValue(), false, nil
-	}
-	var arg [1]Value
-	arg[0] = v
-	res, err := u.s.call1OnThreadMode(u.s.cur(), tm, arg[:], false)
-	if err != nil {
-		return NilValue(), true, err
-	}
-	return res, true, nil
+	res, _, ok, err := u.s.callToStringMetaSlot(v, -1)
+	return res, ok, err
 }
 
 type hostBoundary struct {
@@ -3214,6 +3210,13 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 	// Materialize and root the error value BEFORE unwinding frames so VM errors retain
 	// their failing file:line prefix (ldebug.c:luaG_addinfo).
 	p := s.prepareCloseError(th, err)
+	if s.closeSelfPending {
+		s.unwindFramesTo(th, entryDepth)
+		s.nCcalls = savedNCcalls
+		th.closeUpvals(s, closeLevel)
+		th.clearCallTop(s, closeLevel, entryDepth)
+		return errCoroCloseSelf
+	}
 
 	// Unwind frames back to entryDepth before closing (ldo.c:1092).
 	s.unwindFramesTo(th, entryDepth)
@@ -3365,6 +3368,9 @@ func (s *State) wrapProtectedErr(err error) error {
 		return s.materializeLuaError(out)
 	}
 	conv := s.convertRuntimeError(s.cur(), err, true)
+	if s.closeSelfPending {
+		return errCoroCloseSelf
+	}
 	cause := err
 	if conv.status == closeErrMem {
 		cause = nil
@@ -3444,6 +3450,9 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 	setupEnd := need
 	th.noteStack(setupEnd)
 	entryDepth := th.nframe
+	if entryDepth == 0 && s.gcCheckArmed {
+		s.gcCheckArmed = false
+	}
 	clearTop := func() {
 		s.unwindFramesTo(th, entryDepth)
 		stack := th.stackSlice(s.arena)
@@ -3510,13 +3519,6 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 				th.shrinkStack(s)
 			}
 			return nil, NilValue(), s.wrapProtectedErr(runErr)
-		}
-	}
-	if s.gcNeedsCheck() {
-		s.gcCheckStep(th.top)
-		if s.closeSelfPending {
-			discardFrame()
-			return nil, NilValue(), errCoroCloseSelf
 		}
 	}
 	nres := th.top - base
@@ -3689,6 +3691,9 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 				th.shrinkStack(s)
 			}
 		}()
+		if entryDepth == 0 && s.gcCheckArmed {
+			s.gcCheckArmed = false
+		}
 		nf := s.asNative(fn)
 		if s.hasFlatIntrinsicKind(nf.Intrinsic) {
 			pushed, perr := s.dispatchFlatIntrinsic(th, nf.Intrinsic, base, nargs, -1, entryDepth, extraDepth)
@@ -3722,28 +3727,6 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 		}
 		if err == nil && len(res) > 0 {
 			res = th.detachIfAliased(s.arena, res, true)
-		}
-		if err == nil && s.gcNeedsCheck() {
-			st := th.stackSlice(s.arena)
-			fillNil(st[base:min(cleanupEnd, len(st))])
-			th.top = base
-			if len(res) > 0 {
-				if serr := s.ensureStackWithRoots(th, base+len(res)+4, NilValue(), res); serr == nil {
-					copy(th.stackSlice(s.arena)[base:base+len(res)], res)
-					if end := base + len(res); end > cleanupEnd {
-						cleanupEnd = end
-					}
-					th.top = base + len(res)
-					s.gcCheckStep(th.top)
-				} else if !s.closeSelfPending {
-					s.gcCheckStepWithRootSlice(th.top, res)
-				}
-			} else {
-				s.gcCheckStep(th.top)
-			}
-			if s.closeSelfPending {
-				return nil, errCoroCloseSelf
-			}
 		}
 		if savedNCcalls == 0 {
 			err = s.materializeLuaError(err)
@@ -3780,6 +3763,9 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 	th.noteStack(argBase + max(nargs, int(bp.maxStack)))
 
 	entryDepth := th.nframe
+	if entryDepth == 0 && s.gcCheckArmed {
+		s.gcCheckArmed = false
+	}
 	if err := th.pushLuaFrame(s, cl, funcIdx, nargs, -1); err != nil {
 		th.clearCallTop(s, funcIdx, entryDepth)
 		if entryDepth == 0 && !th.inErrHandler {
@@ -3805,13 +3791,6 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 	}
 	if err != nil {
 		return nil, s.finishCallError(th, funcIdx, entryDepth, savedNCcalls, err, closeTBC)
-	}
-	if s.gcNeedsCheck() {
-		s.gcCheckStep(th.top)
-		if s.closeSelfPending {
-			th.clearCallTop(s, funcIdx, entryDepth)
-			return nil, errCoroCloseSelf
-		}
 	}
 	nres := th.top - funcIdx
 	if nres <= 0 {
@@ -3916,6 +3895,9 @@ func (s *State) call1OnThreadMode(th *Thread, fn Value, args []Value, closeTBC b
 				nf.oldPC = -1
 				th.nframe = entryDepth + 1
 				th.noteFrame(entryDepth + 1)
+				if entryDepth == 0 && s.gcCheckArmed {
+					s.gcCheckArmed = false
+				}
 
 				err := s.runFast(th, entryDepth)
 				if uerr := th.takeUncaughtErr(s); uerr != nil {
@@ -3930,21 +3912,12 @@ func (s *State) call1OnThreadMode(th *Thread, fn Value, args []Value, closeTBC b
 				if err != nil {
 					retErr = s.finishCallError(th, funcIdx, entryDepth, savedNCcalls, err, closeTBC)
 				} else {
-					if s.gcNeedsCheck() {
-						s.gcCheckStep(th.top)
-						if s.closeSelfPending {
-							th.clearCallTop(s, funcIdx, entryDepth)
-							retErr = errCoroCloseSelf
-						}
+					if th.top > funcIdx {
+						ret = th.stackSlice(s.arena)[funcIdx]
+					} else {
+						ret = NilValue()
 					}
-					if retErr == nil {
-						if th.top > funcIdx {
-							ret = th.stackSlice(s.arena)[funcIdx]
-						} else {
-							ret = NilValue()
-						}
-						th.clearCallTop(s, funcIdx, entryDepth)
-					}
+					th.clearCallTop(s, funcIdx, entryDepth)
 				}
 
 				th.nny--
@@ -4009,9 +3982,6 @@ func (s *State) call1FastNative(th *Thread, fn Value, args []Value, base, savedT
 			err = s.finishHostBoundaryErr(th, savedNCcalls, base, entryDepth, err)
 		}
 	}
-	if err == nil && s.gcNeedsCheck() {
-		rv, cleanupEnd, err = s.call1FastNativeGCStep(th, base, cleanupEnd, rv)
-	}
 	if savedNCcalls == 0 && err != nil {
 		err = s.materializeLuaError(err)
 	}
@@ -4052,28 +4022,6 @@ func (s *State) call1FastNative(th *Thread, fn Value, args []Value, base, savedT
 		return NilValue(), err
 	}
 	return rv, nil
-}
-
-//go:noinline
-func (s *State) call1FastNativeGCStep(th *Thread, base, cleanupEnd int, rv Value) (Value, int, error) {
-	st := th.stackSlice(s.arena)
-	fillNil(st[base:min(cleanupEnd, len(st))])
-	th.top = base
-	if serr := s.ensureStackWithRoots(th, base+5, rv, nil); serr == nil {
-		th.stackSlice(s.arena)[base] = rv
-		if end := base + 1; end > cleanupEnd {
-			cleanupEnd = end
-		}
-		th.top = base + 1
-		s.gcCheckStep(th.top)
-		rv = th.stackSlice(s.arena)[base]
-	} else if !s.closeSelfPending {
-		s.gcCheckStepWithRootVal(th.top, rv)
-	}
-	if s.closeSelfPending {
-		return NilValue(), cleanupEnd, errCoroCloseSelf
-	}
-	return rv, cleanupEnd, nil
 }
 
 // call2Unprotected invokes fn(a, b) as an internal unprotected lua_call and returns its first
@@ -4142,21 +4090,12 @@ func (s *State) call2Unprotected(th *Thread, fn, a, b Value) (Value, error) {
 				if err != nil {
 					retErr = s.finishCallError(th, funcIdx, entryDepth, savedNCcalls, err, false)
 				} else {
-					if s.gcNeedsCheck() {
-						s.gcCheckStep(th.top)
-						if s.closeSelfPending {
-							th.clearCallTop(s, funcIdx, entryDepth)
-							retErr = errCoroCloseSelf
-						}
+					if th.top > funcIdx {
+						ret = th.stackSlice(s.arena)[funcIdx]
+					} else {
+						ret = NilValue()
 					}
-					if retErr == nil {
-						if th.top > funcIdx {
-							ret = th.stackSlice(s.arena)[funcIdx]
-						} else {
-							ret = NilValue()
-						}
-						th.clearCallTop(s, funcIdx, entryDepth)
-					}
+					th.clearCallTop(s, funcIdx, entryDepth)
 				}
 
 				th.nny--
@@ -4279,7 +4218,7 @@ func (s *State) getGlobalMM(name string) (Value, error) {
 	if err := s.PinTemp(env); err != nil {
 		return NilValue(), err
 	}
-	key, err := s.Intern(name)
+	key, err := s.InternKey(name)
 	if err != nil {
 		return NilValue(), err
 	}
@@ -4301,9 +4240,17 @@ func (s *State) GetGlobalMM(name string) (Value, error) {
 	return v, nil
 }
 
-// Intern interns or wraps str as a *LuaString after checking newly allocated string
-// storage (and any short-string bucket growth) against the State's memory limit.
+// InternKey interns or wraps str as a *LuaString for internal key lookups (such as
+// lua_getglobal / lua_setglobal / lua_getfield / lua_setfield, which use luaS_new without
+// triggering luaC_checkGC).
+func (s *State) InternKey(str string) (*LuaString, error) {
+	return s.intern.internInTx(nil, str)
+}
+
+// Intern interns or wraps str as a *LuaString for Lua-visible string creation/pushing
+// (matching lapi.c:lua_pushlstring / lua_pushstring), arming automatic GC pacing.
 func (s *State) Intern(str string) (*LuaString, error) {
+	s.armGCCheck()
 	return s.intern.internInTx(nil, str)
 }
 
@@ -4406,6 +4353,7 @@ func (s *State) newUserdataInTx(tx *arena.ReserveTx, data any, nUValues int) (Va
 		u.uvalsRef = uref
 		u.nUValues = uint32(nUValues)
 	}
+	s.armGCCheck()
 	return UserdataValue(u), nil
 }
 
@@ -4417,7 +4365,7 @@ func (s *State) setGlobalMM(name string, val Value) error {
 	if err := s.PinTemp(env, val); err != nil {
 		return err
 	}
-	key, err := s.Intern(name)
+	key, err := s.InternKey(name)
 	if err != nil {
 		return err
 	}

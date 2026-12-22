@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"strings"
 
 	"github.com/yuchanns/moelua/bytecode"
@@ -20,6 +19,31 @@ var ErrStateClosed = vm.ErrStateClosed
 // event on a yieldable coroutine to suspend execution with zero yielded values
 // (matching PUC-Rio Lua 5.5.1 lua_yield(L, 0) / CIST_HOOKYIELD inside a C hook).
 var ErrHookYield = vm.ErrHookYield
+
+// ErrGCStopped is returned when GC control is invoked while the collector is internally
+// stopped (during GC work, a __gc finalizer, or State.Close teardown), matching PUC-Rio
+// lua_gc returning -1 under GCSTPGC | GCSTPCLS.
+var ErrGCStopped = vm.ErrGCStopped
+
+// GCMode selects the Lua 5.5.1 garbage collection mode (matching LUA_GCINC / LUA_GCGEN).
+type GCMode = vm.GCMode
+
+const (
+	GCIncremental  GCMode = vm.GCIncremental
+	GCGenerational GCMode = vm.GCGenerational
+)
+
+// GCParam identifies a Lua 5.5.1 garbage collector tuning parameter (matching LUA_GCP*).
+type GCParam = vm.GCParam
+
+const (
+	GCParamMinorMul   GCParam = vm.GCParamMinorMul
+	GCParamMajorMinor GCParam = vm.GCParamMajorMinor
+	GCParamMinorMajor GCParam = vm.GCParamMinorMajor
+	GCParamPause      GCParam = vm.GCParamPause
+	GCParamStepMul    GCParam = vm.GCParamStepMul
+	GCParamStepSize   GCParam = vm.GCParamStepSize
+)
 
 // HookMask selects which debug hook events are delivered to a HostHookFunc
 // (matching PUC-Rio Lua 5.5.1 LUA_MASK* bits).
@@ -441,17 +465,31 @@ func (s *State) SetErrorOutput(w io.Writer) {
 	}
 }
 
-// SetMemoryLimit sets or updates the per-State memory cap in bytes (<= 0 disables).
+// SetMemoryLimit sets or updates the per-State hard memory cap in bytes (<= 0 disables).
+// Enforcement checks MemoryStats.Budget() (Live + Metadata + Reserved + Temporary);
+// lowering the cap below current MemoryUsage() takes effect on subsequent allocations
+// without immediately failing or forcing a collection.
 func (s *State) SetMemoryLimit(bytes int64) {
 	if s.ready() {
 		s.vm.SetMemoryLimit(bytes)
 	}
 }
 
+// MemoryLimit returns the configured per-State memory cap in bytes (0 if unlimited or closed).
+func (s *State) MemoryLimit() int64 {
+	if !s.ready() {
+		return 0
+	}
+	return s.vm.MemoryLimit()
+}
+
 // MemoryStats reports a State's O(1) incremental memory accounting breakdown.
 type MemoryStats = vm.MemoryStats
 
-// MemoryUsage returns the current VM-accounted memory usage in bytes.
+// MemoryUsage returns the current VM-accounted occupied memory in bytes
+// (Live + Metadata + Temporary = MemoryStats.Used(), excluding unmaterialized Reserved bytes).
+// Compare with GCCount / collectgarbage("count"), which report LuaBytes (Live + Temporary)
+// without internal Arena/VM metadata, and MemoryLimit, which bounds MemoryStats.Budget().
 func (s *State) MemoryUsage() int64 {
 	if !s.ready() {
 		return 0
@@ -499,7 +537,7 @@ func (s *State) Preload(name string, loader GoFunc) error {
 	var ls *vm.LuaString
 	if loader != nil {
 		var err error
-		ls, err = s.vm.Intern(name)
+		ls, err = s.vm.InternKey(name)
 		if err != nil {
 			return err
 		}
@@ -569,11 +607,100 @@ func (s *State) RequireLib(name string, loader GoFunc, global bool) (Value, erro
 }
 
 // CollectGarbage executes a full deterministic Lua 5.5 GC cycle (including weak-table
-// clearing and synchronous __gc finalizers).
-func (s *State) CollectGarbage() {
-	if s.ready() {
-		s.vm.CollectFull()
+// clearing and synchronous __gc finalizers), matching lua_gc(LUA_GCCOLLECT).
+// Returns ErrStateClosed if s is closed, or ErrGCStopped if called while internally stopped.
+func (s *State) CollectGarbage() error {
+	if !s.ready() {
+		return ErrStateClosed
 	}
+	return s.vm.CollectFull()
+}
+
+// StopGC pauses automatic garbage collection steps (matching lua_gc(LUA_GCSTOP)).
+// Returns ErrStateClosed if s is closed, or ErrGCStopped if called while internally stopped.
+func (s *State) StopGC() error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.StopGC()
+}
+
+// RestartGC resumes automatic garbage collection steps and resets pacing debt to 0
+// (matching lua_gc(LUA_GCRESTART)). Returns ErrStateClosed if s is closed, or ErrGCStopped
+// if called while internally stopped.
+func (s *State) RestartGC() error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.RestartGC()
+}
+
+// GCIsRunning reports whether automatic garbage collection is running (matching lua_gc(LUA_GCISRUNNING)).
+// Returns ErrStateClosed if s is closed, or ErrGCStopped if called while internally stopped.
+func (s *State) GCIsRunning() (bool, error) {
+	if !s.ready() {
+		return false, ErrStateClosed
+	}
+	return s.vm.GCIsRunning()
+}
+
+// StepGC performs an explicit garbage collection step (matching lua_gc(LUA_GCSTEP)):
+// stepBytes <= 0 forces one basic step immediately; stepBytes > 0 advances debt by stepBytes
+// and runs one basic step only when debt reaches the pacing threshold.
+// Returns true iff GC work ran and completed a collection cycle, preserving stopped/running state.
+func (s *State) StepGC(stepBytes int64) (bool, error) {
+	if !s.ready() {
+		return false, ErrStateClosed
+	}
+	return s.vm.StepGC(stepBytes)
+}
+
+// GCMode returns the State's active public GC mode (GCIncremental or GCGenerational).
+// Returns GCIncremental if s is closed.
+func (s *State) GCMode() GCMode {
+	if !s.ready() {
+		return GCIncremental
+	}
+	return s.vm.GCMode()
+}
+
+// SetGCMode switches the State's GC mode (matching lua_gc(LUA_GCINC/LUA_GCGEN)) and returns
+// the previous mode. Returns ErrStateClosed if s is closed, ErrGCStopped if internally stopped,
+// or an error if mode is invalid.
+func (s *State) SetGCMode(mode GCMode) (GCMode, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.SetGCMode(mode)
+}
+
+// GCParam returns the current decoded value of GC parameter param (matching lua_gc(LUA_GCPARAM) query).
+func (s *State) GCParam(param GCParam) (int, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.GCParam(param)
+}
+
+// SetGCParam updates GC parameter param to value (encoded via Lua 5.5 luaO_codeparam) and
+// returns the previous decoded value (matching lua_gc(LUA_GCPARAM) update).
+func (s *State) SetGCParam(param GCParam, value int) (int, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.SetGCParam(param, value)
+}
+
+// GCCount returns Lua-visible GC-tracked allocated bytes (Live + GC-tracked Temporary,
+// excluding internal Arena/VM metadata and external luaL_Buffer scratch boxes allocated
+// directly against the host budget), matching PUC-Rio lua_gc(LUA_GCCOUNT/LUA_GCCOUNTB)
+// and collectgarbage("count") * 1024. Returns ErrStateClosed if s is closed, or
+// ErrGCStopped if called while internally stopped.
+func (s *State) GCCount() (int64, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.GCCount()
 }
 
 // Chunk is an immutable, verified Lua 5.5.1 compiled bytecode prototype.
@@ -677,11 +804,15 @@ func (s *State) NewString(str string) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	ls, err := s.vm.Intern(str)
+	ls, err := s.vm.InternKey(str)
 	if err != nil {
 		return vm.NilValue(), err
 	}
-	return vm.StringValue(ls), nil
+	v := vm.StringValue(ls)
+	if err := s.vm.GCCheckHostVal(v); err != nil {
+		return vm.NilValue(), err
+	}
+	return v, nil
 }
 
 // NewUserdata creates a full Lua userdata carrying arbitrary Go data after checking and
@@ -690,7 +821,14 @@ func (s *State) NewUserdata(data any) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	return s.vm.NewUserdata(data, 0)
+	u, err := s.vm.NewUserdata(data, 0)
+	if err != nil {
+		return vm.NilValue(), err
+	}
+	if err := s.vm.GCCheckHostVal(u); err != nil {
+		return vm.NilValue(), err
+	}
+	return u, nil
 }
 
 // NewUserdataWithMeta creates a full Lua userdata carrying arbitrary Go data and
@@ -778,7 +916,7 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 	if !s.ready() {
 		return nil, false, ErrStateClosed
 	}
-	key, err := s.vm.Intern(name)
+	key, err := s.vm.InternKey(name)
 	if err != nil {
 		return nil, false, err
 	}
@@ -796,10 +934,13 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	if err := s.vm.GCCheckHostVal(vm.TableValue(mt)); err != nil {
+		return nil, false, err
+	}
 	if err := s.vm.PinTemp(vm.TableValue(mt)); err != nil {
 		return nil, false, err
 	}
-	nameKey, err := s.vm.Intern("__name")
+	nameKey, err := s.vm.InternKey("__name")
 	if err != nil {
 		return nil, false, err
 	}
@@ -1041,7 +1182,14 @@ func (s *State) NewFunc(name string, fn GoFunc) (Value, error) {
 	if fn == nil {
 		return vm.NilValue(), nil
 	}
-	return s.vm.NewNative(newNativeGoFunc(name, fn))
+	v, err := s.vm.NewNative(newNativeGoFunc(name, fn))
+	if err != nil {
+		return vm.NilValue(), err
+	}
+	if err := s.vm.GCCheckHostVal(v); err != nil {
+		return vm.NilValue(), err
+	}
+	return v, nil
 }
 
 // NewFunc1 wraps a single-return GoFunc1 as a Lua callable Value with zero per-call
@@ -1053,13 +1201,20 @@ func (s *State) NewFunc1(name string, fn GoFunc1) (Value, error) {
 	if fn == nil {
 		return vm.NilValue(), nil
 	}
-	return s.vm.NewNative(&vm.NativeFunc{
+	v, err := s.vm.NewNative(&vm.NativeFunc{
 		Name:        name,
 		Collectable: true,
 		FastFn: func(raw *vm.State, args []vm.Value) (vm.Value, error) {
 			return fn(wrapVMState(raw), args)
 		},
 	})
+	if err != nil {
+		return vm.NilValue(), err
+	}
+	if err := s.vm.GCCheckHostVal(v); err != nil {
+		return vm.NilValue(), err
+	}
+	return v, nil
 }
 
 // RegisterFunc installs a GoFunc as a global variable in _G.
@@ -1148,7 +1303,11 @@ func (s *State) Load(chunk *Chunk) (Value, error) {
 	if err != nil {
 		return vm.NilValue(), err
 	}
-	return vm.ClosureValue(cl), nil
+	v := vm.ClosureValue(cl)
+	if err := s.vm.GCCheckHostVal(v); err != nil {
+		return vm.NilValue(), err
+	}
+	return v, nil
 }
 
 // LoadReader streams a Lua 5.5.1 text or binary chunk from r (stripping UTF-8 BOM and
@@ -1157,7 +1316,14 @@ func (s *State) LoadReader(chunkName string, r io.Reader) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	return s.vm.LoadChunkReader(r, chunkName)
+	v, err := s.vm.LoadChunkReader(r, chunkName)
+	if err != nil {
+		return vm.NilValue(), err
+	}
+	if err := s.vm.GCCheckHostVal(v); err != nil {
+		return vm.NilValue(), err
+	}
+	return v, nil
 }
 
 // ToString returns a safe Go string copy of a Lua string Value, or ("", false) if v is not a string
@@ -1247,6 +1413,10 @@ func (s *State) DoStringNamed(name, src string) ([]Value, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
+	// Match luaL_loadbufferx -> lapi.c:1125 (lua_load): check GC before compiling/parsing.
+	if err := s.vm.GCCheckHostVal(vm.NilValue()); err != nil {
+		return nil, err
+	}
 	p, err := s.vm.CompileString(name, src)
 	if err != nil {
 		return nil, err
@@ -1255,16 +1425,17 @@ func (s *State) DoStringNamed(name, src string) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.Call(vm.ClosureValue(cl))
+	fn := vm.ClosureValue(cl)
+	if err := s.vm.GCCheckHostVal(fn); err != nil {
+		return nil, err
+	}
+	return s.Call(fn)
 }
 
 // DoReader streams and executes a Lua 5.5.1 text or binary chunk from r (handling UTF-8 BOM
 // and initial '#' comment line) without buffering the entire input in memory first.
 func (s *State) DoReader(chunkName string, r io.Reader) ([]Value, error) {
-	if !s.ready() {
-		return nil, ErrStateClosed
-	}
-	fn, err := s.vm.LoadChunkReader(r, chunkName)
+	fn, err := s.LoadReader(chunkName, r)
 	if err != nil {
 		return nil, err
 	}
@@ -1276,12 +1447,14 @@ func (s *State) DoFile(path string) ([]Value, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	f, err := os.Open(path)
+	fn, err := s.vm.LoadFile(path)
 	if err != nil {
-		return nil, vm.WrapFileError(fmt.Errorf("cannot open %s: %w", path, err))
+		return nil, err
 	}
-	defer f.Close()
-	return s.DoReader("@"+path, f)
+	if err := s.vm.GCCheckHostVal(fn); err != nil {
+		return nil, err
+	}
+	return s.Call(fn)
 }
 
 // DoBytes loads and executes raw Lua text or binary bytes (stripping UTF-8 BOM and leading '#' line).
@@ -1291,6 +1464,9 @@ func (s *State) DoBytes(chunkName string, data []byte) ([]Value, error) {
 	}
 	fn, err := s.vm.LoadChunk(data, chunkName)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.vm.GCCheckHostVal(fn); err != nil {
 		return nil, err
 	}
 	return s.Call(fn)
@@ -1315,6 +1491,9 @@ func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 	}
 	raw, err := s.vm.NewTable(nseq, nrec)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.vm.GCCheckHostVal(vm.TableValue(raw)); err != nil {
 		return nil, err
 	}
 	return &Table{state: s, raw: raw}, nil
@@ -1432,7 +1611,7 @@ func (t *Table) SetString(key string, val Value) error {
 			return err
 		}
 		var err error
-		ls, err = t.state.vm.Intern(key)
+		ls, err = t.state.vm.InternKey(key)
 		if err != nil {
 			return err
 		}

@@ -38,18 +38,26 @@ func (s *State) initCoroLib() *Table {
 	return coro
 }
 
-// NewThread creates a new suspended coroutine ready to run fn (matching coroutine.create).
-func (s *State) NewThread(fn Value) (*Thread, error) {
-	if !fn.IsFunction() {
-		return nil, fmt.Errorf("bad argument #1 to 'NewThread' (function expected)")
-	}
+func (s *State) newThreadWithFn(fn Value) (*Thread, error) {
 	co, err := s.newThreadWithRoot(defaultStackSlots, defaultFrameCap, fn)
 	if err != nil {
 		return nil, err
 	}
 	co.stackSlice(s.arena)[0] = fn
 	co.top = 1
+	co.noteStack(1)
 	return co, nil
+}
+
+// NewThread creates a new suspended coroutine ready to run fn (matching coroutine.create / lstate.c:283).
+func (s *State) NewThread(fn Value) (*Thread, error) {
+	if !fn.IsFunction() {
+		return nil, fmt.Errorf("bad argument #1 to 'NewThread' (function expected)")
+	}
+	if err := s.gcCheckWithVal(fn); err != nil {
+		return nil, err
+	}
+	return s.newThreadWithFn(fn)
 }
 
 // Resume resumes co with args. It returns (results, yielded, err):
@@ -134,18 +142,21 @@ func (s *State) CloseThread(co *Thread) error {
 
 func nativeCoroCreate(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || !args[0].IsFunction() {
-		got := "no value"
+		var arg0 Value
 		if len(args) >= 1 {
-			got = s.objTypeName(args[0])
+			arg0 = args[0]
 		}
-		return nil, fmt.Errorf("bad argument #1 to 'create' (function expected, got %s)", got)
+		return nil, s.typeArgErr(1, "create", "function", arg0, len(args) >= 1)
 	}
-	co, err := s.newThreadWithRoot(defaultStackSlots, defaultFrameCap, args[0])
+	if err := s.gcCheckAtCur(); err != nil {
+		return nil, err
+	}
+	// Match lcorolib.c:99-101: re-read argument slot 1 after lua_newthread's GC check.
+	fn := s.nativeArgSlot(0, args[0])
+	co, err := s.newThreadWithFn(fn)
 	if err != nil {
 		return nil, err
 	}
-	co.stackSlice(s.arena)[0] = args[0]
-	co.top = 1
 	return []Value{ThreadValue(co)}, nil
 }
 
@@ -358,6 +369,7 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 			st[0] = fn
 			copy(st[1:1+len(args)], args)
 			co.top = 1 + len(args)
+			co.noteStack(co.top)
 			s.popResumeCallerArgs(parent, mode)
 			if intr := s.flatIntrinsicKind(fn); intr != intrNone {
 				pushed, err := s.dispatchFlatIntrinsic(co, intr, 0, len(args), -1, 0, 0)
@@ -410,6 +422,7 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 		st := co.stackSlice(s.arena)
 		copy(st[1:1+len(args)], args)
 		co.top = 1 + len(args)
+		co.noteStack(co.top)
 		s.popResumeCallerArgs(parent, mode)
 		if err := co.pushLuaFrame(s, cl, 0, len(args), -1); err != nil {
 			return s.failResume(co, err, mode)
@@ -462,6 +475,7 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 				}
 				s.popResumeCallerArgs(parent, mode)
 				co.top = dst + 1 + len(args)
+				co.noteStack(co.top)
 				herr = s.fireHookTransfer(co, HookReturn, -1, co.top, 1, len(args))
 				st = co.stackSlice(s.arena)
 				if herr == nil && len(args) > 0 {
@@ -503,6 +517,7 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 			if topCF := &co.framesSlice(s.arena)[co.nframe-1]; topCF.kind == frameLua && topCF.clRef != arena.NullRef {
 				if end := topCF.base + int(s.boundProtoOf(s.frameClosure(topCF)).maxStack); co.top < end {
 					co.top = end
+					co.noteStack(co.top)
 				}
 			}
 		}
@@ -575,6 +590,13 @@ func (s *State) closeThreadSync(co *Thread) closeSyncResult {
 
 func (s *State) failResume(co *Thread, err error, mode resumeMode) (bool, []Value, error) {
 	conv := s.convertRuntimeError(co, err, false)
+	if s.closeSelfPending {
+		ok, vals, ferr := s.finishCoroCloseSelf(co, mode)
+		if !ok || ferr != nil {
+			return ok, vals, ferr
+		}
+		return true, packResumeOK(nil, mode), nil
+	}
 	rawVal := conv.val
 	ev := s.normalizeErrVal(rawVal)
 	errStatus := conv.status
@@ -702,18 +724,19 @@ func nativeCoroResume(s *State, args []Value) ([]Value, error) {
 func nativeCoroYield(s *State, args []Value) ([]Value, error) {
 	th := s.cur()
 	if !th.IsYieldable() {
+		msg := "attempt to yield across a C-call boundary"
 		if s.isMainThread(th) {
-			str7, err := s.Intern("attempt to yield from outside a coroutine")
-			if err != nil {
-				return nil, err
-			}
-			return nil, &LuaError{Val: StringValue(str7)}
+			msg = "attempt to yield from outside a coroutine"
 		}
-		str8, err := s.Intern("attempt to yield across a C-call boundary")
+		str, err := s.InternKey(msg)
 		if err != nil {
 			return nil, err
 		}
-		return nil, &LuaError{Val: StringValue(str8)}
+		sv := StringValue(str)
+		if gerr := s.gcCheckWithVal(sv); gerr != nil {
+			return nil, gerr
+		}
+		return nil, &LuaError{Val: sv}
 	}
 	cf := &th.framesSlice(s.arena)[th.nframe-1]
 	th.yieldStart = int32(cf.base)
@@ -781,7 +804,7 @@ func nativeCoroWrapIter(s *State, callArgs []Value) ([]Value, error) {
 		if len(res) > 0 {
 			errVal = res[0]
 		} else {
-			str10, err := s.Intern("error in wrapped coroutine")
+			str10, err := s.InternKey("error in wrapped coroutine")
 			if err != nil {
 				return nil, err
 			}
@@ -830,7 +853,7 @@ func nativeCoroWrapIter(s *State, callArgs []Value) ([]Value, error) {
 		}
 		if errVal.IsString() {
 			if where := s.errorWhere(1); where != "" {
-				if ls, ierr := s.Intern(where + s.asString(errVal).Str()); ierr == nil {
+				if ls, ierr := s.InternKey(where + s.asString(errVal).Str()); ierr == nil {
 					errVal = StringValue(ls)
 					if hasWrapFrame && caller.top > wrapTop {
 						caller.stackSlice(s.arena)[caller.top-1] = errVal
@@ -838,6 +861,9 @@ func nativeCoroWrapIter(s *State, callArgs []Value) ([]Value, error) {
 				} else {
 					return nil, ierr
 				}
+			}
+			if gerr := s.gcCheckWithVal(errVal); gerr != nil {
+				return nil, gerr
 			}
 		}
 		if s.isMemErrString(errVal) {
@@ -850,12 +876,17 @@ func nativeCoroWrapIter(s *State, callArgs []Value) ([]Value, error) {
 
 func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || !args[0].IsFunction() {
-		got := "no value"
+		var arg0 Value
 		if len(args) >= 1 {
-			got = s.objTypeName(args[0])
+			arg0 = args[0]
 		}
-		return nil, fmt.Errorf("bad argument #1 to 'wrap' (function expected, got %s)", got)
+		return nil, s.typeArgErr(1, "wrap", "function", arg0, len(args) >= 1)
 	}
+	if err := s.gcCheckAtCur(); err != nil {
+		return nil, err
+	}
+	// Match lcorolib.c:99-101: re-read argument slot 1 after lua_newthread's GC check.
+	fn := s.nativeArgSlot(0, args[0])
 	var tx arena.ReserveTx
 	if s.memLimit > 0 {
 		sizes := [5]int{
@@ -866,7 +897,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 			int(unsafe.Sizeof(Value{})),
 		}
 		var err error
-		tx, err = s.beginReplaceTx(sizes[:], nil, 0, 0, 1, args[0], NilValue(), NilValue(), nil)
+		tx, err = s.beginReplaceTx(sizes[:], nil, 0, 0, 1, fn, NilValue(), NilValue(), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -876,8 +907,9 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	co.stackSlice(s.arena)[0] = args[0]
+	co.stackSlice(s.arena)[0] = fn
 	co.top = 1
+	co.noteStack(1)
 	upvals := [1]Value{ThreadValue(co)}
 	val, err := s.allocArenaNativeWithUpvalsInTx(&tx, &coroWrapDesc, upvals[:])
 	if err != nil {

@@ -238,10 +238,19 @@ func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 	if int64(nrec) > maxHashSize || int64(nseq) > maxArrSize {
 		return nil, fmt.Errorf("table overflow")
 	}
+	var (
+		t   *Table
+		err error
+	)
 	if s.memLimit > 0 {
-		return s.newTableLimited(nseq, nrec)
+		t, err = s.newTableLimited(nseq, nrec)
+	} else {
+		t, err = s.newTableInTx(nil, nseq, nrec)
 	}
-	return s.newTableInTx(nil, nseq, nrec)
+	if err == nil {
+		s.armGCCheck()
+	}
+	return t, err
 }
 
 //go:noinline

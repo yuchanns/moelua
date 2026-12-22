@@ -409,6 +409,10 @@ func (sc *CloseScope) Close(err error) error {
 	}
 
 	p := s.prepareCloseError(th, err)
+	if s.closeSelfPending {
+		sc.clearScopeTop(s, th)
+		return errCoroCloseSelf
+	}
 	closeRes := th.closeAllSync(s, sc.base, p.status, p.ev)
 	if s.IsClosed() {
 		return ErrStateClosed

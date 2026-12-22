@@ -177,8 +177,14 @@ func BuildTemplate(mask LibMask, memLimit int64, setup func(*State) error) (*Tem
 		// finalizers (matching PUC-Rio lgc.c:GCTM). The limit is only cleared after all checks
 		// that can reject and close b have passed, right before GoRefs.Shrink and FreezeBootstrap.
 		b.closeJIT()
-		b.collector.SetMode(arena.ModeIncremental)
-		b.CollectFull()
+		if _, err := b.SetGCMode(GCIncremental); err != nil {
+			b.Close()
+			return nil, err
+		}
+		if err := b.CollectFull(); err != nil {
+			b.Close()
+			return nil, err
+		}
 		if b.IsClosed() {
 			return nil, ErrStateClosed
 		}
@@ -481,13 +487,14 @@ func (tmpl *Template) Clone(noEnv bool, memLimit int64) (*State, error) {
 
 	s.mem.Init(a.AllocBytes()+tmpl.extraMemBytes, a.MetadataBytes()+goRefs.MetadataBytes()+s.vmMetadataBytes())
 	if memLimit > 0 {
-		s.SetMemoryLimit(memLimit)
+		s.setMemoryLimit(memLimit)
 	}
 	a.BindLedger(&s.mem)
 	goRefs.BindLedger(&s.mem)
 	s.mem.BindEmergencyGC(s)
 	s.initCollector()
 	s.collector.RestoreSnapshot(tmpl.gcSnap)
+	s.gcCheckArmed = false
 	s.seedRNG(makeRandomSeed(s), 0)
 
 	// Rebind fresh *luaFile wrappers into the pre-allocated std stream GoRefs slots
@@ -725,7 +732,7 @@ func (s *State) applyPackageEnvTo(pkg *Table) error {
 		if err = s.PinTemp(StringValue(val)); err != nil {
 			return nil, nil, false, err
 		}
-		key, err = s.Intern(field)
+		key, err = s.InternKey(field)
 		if err != nil {
 			return nil, nil, false, err
 		}
