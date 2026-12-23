@@ -843,13 +843,17 @@ func (s *State) beginReplaceTx(newSizes []int, oldRefs []arena.ObjRef, extraNeed
 }
 
 func (s *State) allocGoRefWithRoot(v any, root Value) (arena.GoHandle, error) {
+	return s.allocGoRefWithRoots(v, root, NilValue(), nil)
+}
+
+func (s *State) allocGoRefWithRoots(v any, r1, r2 Value, roots []Value) (arena.GoHandle, error) {
 	if s.memLimit > 0 && !s.goRefs.CanAllocFast() {
 		metaDelta, ok := s.goRefs.AllocCost()
 		if !ok {
 			return arena.NullGoHandle, s.memError()
 		}
 		if metaDelta > 0 && !s.mem.CanFit(metaDelta) {
-			if !s.tryEmergencyGCWithRoots(root, NilValue(), NilValue(), nil) {
+			if !s.tryEmergencyGCWithRoots(r1, r2, NilValue(), roots) {
 				return arena.NullGoHandle, s.memError()
 			}
 			s.mem.EnterStopEmergency()

@@ -37,6 +37,37 @@ func (th *Thread) clearCloseScope() {
 	th.topScopeFrame = 0
 }
 
+func (th *Thread) hasFrameCloseScope() bool {
+	return th.topScopeID != 0 && int(th.topScopeFrame) == th.nframe
+}
+
+func (th *Thread) frameBase(s *State) int {
+	if th.nframe <= 0 {
+		return 0
+	}
+	return th.framesSlice(s.arena)[th.nframe-1].base
+}
+
+// hasFrameTBC reports whether the current frame has at least one active TBC variable.
+func (th *Thread) hasFrameTBC(s *State) bool {
+	return th.tbclist >= 0 && (th.nframe == 0 || th.hasFrameTBCSlow(s))
+}
+
+//go:noinline
+func (th *Thread) hasFrameTBCSlow(s *State) bool {
+	return int(th.tbclist) >= th.framesSlice(s.arena)[th.nframe-1].base
+}
+
+// hasFrameCloseScopeTBC reports whether the current frame has an active CloseScope
+// and at least one active to-be-closed variable on this frame (in the current scope
+// or an enclosing same-frame scope).
+func (th *Thread) hasFrameCloseScopeTBC(s *State) bool {
+	if th.topScopeID == 0 || th.tbclist < 0 || int(th.topScopeFrame) != th.nframe {
+		return false
+	}
+	return th.nframe == 0 || int(th.tbclist) >= th.framesSlice(s.arena)[th.nframe-1].base
+}
+
 // CloseSlot identifies an active to-be-closed resource slot registered in a CloseScope.
 type CloseSlot struct {
 	s       *State
@@ -261,31 +292,75 @@ func (sc *CloseScope) CloseSlot(slot CloseSlot) error {
 	savedNCcalls := s.nCcalls
 	savedErrFunc := th.errFuncSlot
 	savedTop := th.top
+	floor := max(sc.base, int(th.contProtectTop))
+	var hadScopeStaged bool
+	if s.staged.scopeID != 0 {
+		if s.hasSingleStagedOnFrame(th.self, sc.nframe) {
+			s.staged.syncOneStaged(st, stagedPushFrame)
+			hadScopeStaged = s.staged.scopeID == sc.id
+		} else {
+			hadScopeStaged = s.syncStagedSlow(th, st, sc.nframe, sc.id, stagedPushFrame)
+		}
+	}
 	th.errFuncSlot = 0
 	th.nny++
-	closeRes := th.closeAllSync(s, slot.idx, closeKeepTop, NilValue())
+	closeRes := th.closeAllSyncMode(s, slot.idx, closeKeepTop, NilValue(), true)
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
 	th.nny--
 	th.errFuncSlot = savedErrFunc
 	s.nCcalls = savedNCcalls
-	if savedNCcalls == 0 {
-		s.closeSelfPending = false
+	if s.closeSelfPending {
+		if savedNCcalls == 0 {
+			s.closeSelfPending = false
+		}
+		if hadScopeStaged {
+			s.discardStagedScope(th.self, sc.nframe, sc.id)
+		}
+		// Leave remaining unclosed TBC slots (including slot.idx if an inner TBC
+		// self-closed before popping it) intact for closeThreadSync.
+		return errCoroCloseSelf
 	}
 	st = th.stackSlice(s.arena)
-	if slot.idx < len(st) {
-		st[slot.idx] = NilValue()
-		st[slot.idx-1] = NilValue()
-	}
-	if savedTop == slot.idx+1 && th.top >= slot.idx-1 {
-		if end := min(th.top, len(st)); slot.idx-1 < end {
-			fillNil(st[slot.idx-1 : end])
+	var singleStaged bool
+	if s.staged.scopeID != 0 {
+		singleStaged = s.hasSingleStagedOnFrame(th.self, sc.nframe)
+		if singleStaged {
+			s.staged.syncOneStaged(st, stagedPullFrame)
+		} else {
+			s.syncStagedSlow(th, st, sc.nframe, 0, stagedPullFrame)
 		}
-		th.top = slot.idx - 1
 	}
-	if s.closeSelfPending {
-		return errCoroCloseSelf
+	if hadScopeStaged && s.staged.scopeID != 0 && th.hasFrameTBC(s) {
+		dstBase := max(floor, int(th.tbclist)+1)
+		if singleStaged && s.staged.scopeID == sc.id {
+			src := int(s.staged.base)
+			if dstBase < src && src < len(st) {
+				st[dstBase] = st[src]
+				s.staged.base = int32(dstBase)
+				dstBase++
+			} else {
+				dstBase = max(dstBase, src+1)
+			}
+			if end := min(th.top, len(st)); dstBase < end {
+				fillNil(st[dstBase:end])
+			}
+			th.top = dstBase
+		} else {
+			s.repackStagedScope(th, sc.nframe, sc.id, dstBase, sc.id, false)
+		}
+	} else if hadScopeStaged || (savedTop == slot.idx+1 && th.top >= slot.idx-1) {
+		if hadScopeStaged {
+			s.discardStagedScope(th.self, sc.nframe, sc.id)
+		}
+		rewindTop := max(floor, int(th.tbclist)+1)
+		if end := min(th.top, len(st)); rewindTop < end {
+			fillNil(st[rewindTop:end])
+		}
+		th.top = rewindTop
+	} else if slot.idx < len(st) {
+		st[slot.idx] = NilValue()
 	}
 	if closeRes.hasErr() {
 		return s.closeErrToLuaError(closeRes)
@@ -293,17 +368,58 @@ func (sc *CloseScope) CloseSlot(slot CloseSlot) error {
 	return nil
 }
 
-func (sc *CloseScope) clearScopeTop(s *State, th *Thread) {
-	if th.top > sc.base {
-		st := th.stackSlice(s.arena)
-		if end := min(th.top, len(st)); sc.base < end {
-			fillNil(st[sc.base:end])
+func (sc *CloseScope) clearScopeTopWithStack(th *Thread, st []Value, protectTop int) {
+	if protectTop > sc.base {
+		if end := min(th.top, len(st)); protectTop < end {
+			fillNil(st[protectTop:end])
 		}
+		th.top = protectTop
+		return
+	}
+	if end := min(th.top, len(st)); sc.base < end {
+		fillNil(st[sc.base:end])
 	}
 	th.top = sc.savedTop
 	if sc.nframe == 0 && th.openUpval == arena.NullRef && th.highStack > sc.base {
 		th.highStack = sc.base
 	}
+}
+
+func (sc *CloseScope) clearScopeTop(s *State, th *Thread, protectTop int) {
+	var st []Value
+	if th.top > max(sc.base, protectTop) {
+		st = th.stackSlice(s.arena)
+	}
+	sc.clearScopeTopWithStack(th, st, protectTop)
+}
+
+//go:noinline
+func (sc *CloseScope) closeMismatch(s *State, th *Thread, err error) error {
+	if th == nil || th.self != sc.thRef || th.nframe != sc.nframe {
+		if sc.thRef != arena.NullRef && s.arena.IsLive(sc.thRef) && s.arena.Header(sc.thRef).Kind == gcKindThread {
+			owner := arena.AsSmall[Thread](s.arena, sc.thRef)
+			if owner.nframe < sc.nframe || owner.topScopeID == 0 ||
+				(int(owner.topScopeFrame) == sc.nframe && owner.topScopeID < sc.id) {
+				sc.closed = true
+				return err
+			}
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("close scope closed on wrong thread or frame")
+	}
+	if th.topScopeID == 0 || int(th.topScopeFrame) != sc.nframe || th.topScopeID < sc.id {
+		// Already closed via frame unwind or an earlier Close on a value copy.
+		sc.closed = true
+		return err
+	}
+	// Another scope with a higher ID is currently active on this frame; do not guess
+	// containment or disturb its resources.
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("close scope is not the innermost active scope")
 }
 
 // Close closes all remaining to-be-closed values registered in sc in strict LIFO order.
@@ -328,49 +444,54 @@ func (sc *CloseScope) Close(err error) error {
 	}
 	s := sc.s
 	th := s.cur()
-	if th == nil || th.self != sc.thRef || th.nframe != sc.nframe {
-		if sc.thRef != arena.NullRef && s.arena.IsLive(sc.thRef) && s.arena.Header(sc.thRef).Kind == gcKindThread {
-			owner := arena.AsSmall[Thread](s.arena, sc.thRef)
-			if owner.nframe < sc.nframe || owner.topScopeID == 0 ||
-				(int(owner.topScopeFrame) == sc.nframe && owner.topScopeID < sc.id) {
-				sc.closed = true
-				return err
-			}
-		}
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("close scope closed on wrong thread or frame")
+	if th == nil || th.self != sc.thRef || th.nframe != sc.nframe || th.topScopeID != sc.id {
+		return sc.closeMismatch(s, th, err)
 	}
-	if th.topScopeID != sc.id {
-		if th.topScopeID == 0 || int(th.topScopeFrame) != sc.nframe || th.topScopeID < sc.id {
-			// Already closed via frame unwind or an earlier Close on a value copy.
-			sc.closed = true
-			return err
-		}
-		// Another scope with a higher ID is currently active on this frame; do not guess
-		// containment or disturb its resources.
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("close scope is not the innermost active scope")
-	}
+	protectTop := int(th.contProtectTop)
 	th.restoreCloseScope(sc.prev)
 	sc.closed = true
-	if errors.Is(err, errYieldSentinel) {
-		return err
+	if sc.id < th.minClosedScopeID {
+		th.minClosedScopeID = sc.id
 	}
-	if errors.Is(err, errCoroCloseSelf) || s.closeSelfPending {
+	if th.nframe > 0 {
+		cf := &th.framesSlice(s.arena)[th.nframe-1]
+		if cf.kind == frameNative && uint64(cf.concatStart) == sc.id {
+			cf.saveContCloseScope(th)
+		}
+	}
+	if err != nil {
+		if err == errYieldSentinel || errors.Is(err, errYieldSentinel) {
+			s.discardStagedScope(th.self, sc.nframe, sc.id)
+			return err
+		}
+		if err == errCoroCloseSelf || errors.Is(err, errCoroCloseSelf) {
+			s.discardStagedScope(th.self, sc.nframe, sc.id)
+			return err
+		}
+	}
+	if s.closeSelfPending {
+		s.discardStagedScope(th.self, sc.nframe, sc.id)
 		if err != nil {
 			return err
 		}
 		return errCoroCloseSelf
 	}
+	hasOuterSameFrame := sc.prev.id != 0 && int(sc.prev.frame) == sc.nframe
 	if !th.hasTBCAtOrAbove(sc.base) {
 		if th.openUpval != arena.NullRef {
 			th.closeUpvals(s, sc.base)
 		}
-		sc.clearScopeTop(s, th)
+		if s.staged.scopeID != 0 {
+			if err == nil && hasOuterSameFrame && th.hasFrameTBC(s) {
+				if s.pushStagedScopeToStack(th, sc.nframe, sc.id) {
+					s.promoteStagedScope(th, sc, protectTop)
+					return nil
+				}
+			} else {
+				s.discardStagedScope(th.self, sc.nframe, sc.id)
+			}
+		}
+		sc.clearScopeTop(s, th, protectTop)
 		return err
 	}
 
@@ -378,54 +499,72 @@ func (sc *CloseScope) Close(err error) error {
 	savedErrFunc := th.errFuncSlot
 	th.errFuncSlot = 0
 	th.nny++
-	defer func() {
-		if s.IsClosed() {
-			return
-		}
-		th.nny--
-		th.errFuncSlot = savedErrFunc
-		s.nCcalls = savedNCcalls
-		if savedNCcalls == 0 {
-			s.closeSelfPending = false
-		}
-	}()
 
+	var p preparedCloseErr
+	var hasScopeStaged bool
 	if err == nil {
-		closeRes := th.closeAllSync(s, sc.base, closeOK, NilValue())
-		if s.IsClosed() {
-			return ErrStateClosed
+		if s.staged.scopeID != 0 {
+			hasScopeStaged = s.pushStagedFrameToStack(th, th.stackSlice(s.arena), sc.nframe, sc.id)
 		}
-		sc.clearScopeTop(s, th)
-		if s.closeSelfPending {
-			return errCoroCloseSelf
+		if hasScopeStaged || protectTop > sc.base {
+			p.status = closeKeepTop
 		}
-		if sc.nframe == 0 && !th.inErrHandler {
-			th.shrinkStack(s)
+	} else {
+		if s.staged.scopeID != 0 {
+			s.discardStagedScope(th.self, sc.nframe, sc.id)
+			if s.staged.scopeID != 0 {
+				s.pushStagedFrameToStack(th, th.stackSlice(s.arena), sc.nframe, 0)
+			}
 		}
-		if !closeRes.hasErr() {
-			return nil
-		}
-		return s.closeErrToLuaError(closeRes)
+		p = s.prepareCloseError(th, err)
 	}
-
-	p := s.prepareCloseError(th, err)
-	if s.closeSelfPending {
-		sc.clearScopeTop(s, th)
-		return errCoroCloseSelf
+	var closeRes closeSyncResult
+	if !s.closeSelfPending {
+		closeRes = th.closeAllSyncMode(s, sc.base, p.status, p.ev, true)
 	}
-	closeRes := th.closeAllSync(s, sc.base, p.status, p.ev)
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
-	p.applyCloseResult(closeRes)
-	sc.clearScopeTop(s, th)
+	th.nny--
+	th.errFuncSlot = savedErrFunc
+	s.nCcalls = savedNCcalls
 	if s.closeSelfPending {
+		if savedNCcalls == 0 {
+			s.closeSelfPending = false
+		}
+		if hasScopeStaged {
+			s.discardStagedScope(th.self, sc.nframe, sc.id)
+		}
+		// Leave the remaining stack chain intact for closeThreadSync.
 		return errCoroCloseSelf
 	}
+	st := th.stackSlice(s.arena)
+	if s.staged.scopeID != 0 {
+		s.pullStagedFrameFromStack(th, st, sc.nframe)
+		if hasScopeStaged {
+			if !closeRes.hasErr() && hasOuterSameFrame && th.hasFrameTBC(s) {
+				s.promoteStagedScope(th, sc, protectTop)
+				return nil
+			}
+			if s.prot == nil && s.staged.scopeID == sc.id {
+				s.staged = stagedScopeReturn{}
+			} else {
+				s.discardStagedScope(th.self, sc.nframe, sc.id)
+			}
+		}
+	}
+	sc.clearScopeTopWithStack(th, st, protectTop)
 	if sc.nframe == 0 && !th.inErrHandler {
 		th.shrinkStack(s)
 	}
-	return s.finalizeCloseError(&p, err, true)
+	if err != nil {
+		p.applyCloseResult(closeRes)
+		return s.finalizeCloseError(&p, err, true)
+	}
+	if closeRes.hasErr() {
+		return s.closeErrToLuaError(closeRes)
+	}
+	return nil
 }
 
 // startNativeReturnTBC initiates TBC closing for a native frame returning normally,
@@ -444,20 +583,39 @@ func (s *State) startNativeReturnTBC(th *Thread, funcIdx, nargs int, res []Value
 	if single {
 		nRet = 1
 	}
-	retSrc := max(th.top, funcIdx+1+nargs)
-	if !single && nRet > 0 && retSrc+nRet+4 > th.stackLen-stackSlack && slicesOverlapValues(res, th.stackSlice(s.arena)) {
-		cp := make([]Value, nRet)
-		copy(cp, res)
-		res = cp
-	}
-	if err := s.ensureStackWithRoots(th, retSrc+nRet+4, rv, res); err != nil {
-		return false, err
-	}
 	st := th.stackSlice(s.arena)
+	retSrc := max(th.top, funcIdx+1+nargs)
+	inPlace := false
+
+	retBase := max(funcIdx+1+nargs, int(th.tbclist)+1)
+	minStagedBase, hasStaged := s.takeFrameStagedReturns(th.self, th.nframe)
+	if !single && nRet > 0 {
+		if idx, ok := stackSliceIndex(st, res); ok && idx >= retBase {
+			retSrc = retBase
+			inPlace = true
+		}
+	}
+	if !inPlace && hasStaged {
+		retSrc = max(minStagedBase, retBase)
+		inPlace = retSrc+nRet <= th.stackLen-stackSlack
+	}
+
+	if !inPlace {
+		if !single && nRet > 0 && retSrc+nRet+4 > th.stackLen-stackSlack && slicesOverlapValues(res, st) {
+			res = cloneValues(res)
+		}
+		if err := s.ensureStackWithRoots(th, retSrc+nRet+4, rv, res); err != nil {
+			return false, err
+		}
+		st = th.stackSlice(s.arena)
+	}
 	if single {
 		st[retSrc] = rv
-	} else if nRet > 0 {
+	} else if nRet > 0 && &st[retSrc] != &res[0] {
 		copy(st[retSrc:retSrc+nRet], res)
+	}
+	if end := min(th.top, len(st)); retSrc+nRet < end {
+		fillNil(st[retSrc+nRet : end])
 	}
 	th.top = retSrc + nRet
 	th.noteStack(th.top)
@@ -468,8 +626,8 @@ func (s *State) startNativeReturnTBC(th *Thread, funcIdx, nargs int, res []Value
 	cf.closeLevel = funcIdx + 1
 	cf.closeHasErr = false
 	cf.closeResume = 1
-	cf.closeRetSrc = retSrc
-	cf.closeRetN = nRet
+	cf.closeRetSrc = int32(retSrc)
+	cf.closeRetN = int32(nRet)
 
 	_, cerr := s.resumeCloseTBC(th, cf, entryDepth)
 	if cerr != nil {

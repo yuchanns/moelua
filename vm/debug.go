@@ -3,7 +3,6 @@ package vm
 import (
 	"bufio"
 	"fmt"
-	"math"
 	"os"
 	"strings"
 
@@ -1070,23 +1069,51 @@ func (s *State) funcNameFromCall(th *Thread, cfIdx int) (string, string) {
 	return s.funcNameFromCallerFrame(&frames[callerIdx])
 }
 
-// frameLocalLimit returns the active stack slot count for frames[cfIdx]
-// (matching PUC-Rio ldebug.c:208: (ci == L->ci) ? L->top - base : ci->next->func - base).
-func frameLocalLimit(s *State, th *Thread, cfIdx int) int {
+// frameLocal resolves an active frame slot and name for getlocal/setlocal
+// (ldebug.c:findvararg, luaG_findlocal). -1 means no such local.
+func (s *State) frameLocal(th *Thread, cfIdx int, idx int64) (int, string) {
 	frames := th.framesSlice(s.arena)
 	cf := &frames[cfIdx]
-	var limit int
+	if idx < 0 && cf.kind == frameLua {
+		p := s.boundProtoOf(s.frameClosure(cf)).proto
+		if p.Flag&bytecode.PFVarargHidden != 0 && idx >= -int64(cf.nextraargs) && cf.base-1 >= cf.nextraargs {
+			return cf.base - 1 - cf.nextraargs - int(idx+1), "(vararg)"
+		}
+		return -1, ""
+	}
+	limit := th.top - cf.base
 	if cfIdx+1 < th.nframe {
-		limit = max(0, (frames[cfIdx+1].base-1)-cf.base)
-	} else {
-		limit = max(0, th.top-cf.base)
+		limit = frames[cfIdx+1].base - 1 - cf.base
 	}
 	if cf.kind == frameLua && cf.isHooked && th.ntransfer > 0 {
-		if tLim := th.ftransfer + th.ntransfer - 1; tLim > limit {
-			limit = tLim
+		limit = max(limit, int(th.ftransfer)+int(th.ntransfer)-1)
+	}
+	if idx < 1 || idx > int64(limit) || cf.base+int(idx)-1 >= th.stackLen {
+		return -1, ""
+	}
+	slot := cf.base + int(idx) - 1
+	if cf.kind != frameLua {
+		return slot, "(C temporary)"
+	}
+	pc := cf.pc
+	if !cf.atCurrentPC && pc > 0 {
+		pc--
+	}
+	if name, ok := findLocalName(s.boundProtoOf(s.frameClosure(cf)).proto, int(idx), pc); ok {
+		return slot, name
+	}
+	return slot, "(temporary)"
+}
+
+// Host hooks can stage results on Lua frames as well as native frames.
+func (s *State) stagedLocal(th *Thread, cfIdx, slot int) *Value {
+	for e := range s.stagedEntries {
+		i := slot - int(e.base)
+		if e.thRef == th.self && int(e.nframe) == cfIdx+1 && i >= 0 && i < int(e.n) {
+			return &e.values()[i]
 		}
 	}
-	return limit
+	return nil
 }
 
 // visibleFrameAt walks active frames from top to bottom, skipping internal
@@ -1144,57 +1171,18 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 	if cfIdx < 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'getlocal' (level out of range)")
 	}
-	cf := &th.framesSlice(s.arena)[cfIdx]
-	stack := th.stackSlice(s.arena)
-	if cf.kind != frameLua {
-		limit := frameLocalLimit(s, th, cfIdx)
-		if idx < 1 || idx > int64(limit) || cf.base+int(idx)-1 >= len(stack) {
-			return []Value{NilValue()}, nil
-		}
-		str63, err := s.Intern("(C temporary)")
-		if err != nil {
-			return nil, err
-		}
-		return []Value{StringValue(str63), stack[cf.base+int(idx)-1]}, nil
-	}
-	p := s.boundProtoOf(s.frameClosure(cf)).proto
-	if idx < 0 {
-		if p.Flag&bytecode.PFVarargHidden == 0 || idx == math.MinInt64 {
-			return []Value{NilValue()}, nil
-		}
-		vi := -idx
-		if vi >= 1 && vi <= int64(cf.nextraargs) && cf.base-1 >= cf.nextraargs {
-			str64, err := s.Intern("(vararg)")
-			if err != nil {
-				return nil, err
-			}
-			return []Value{StringValue(str64), stack[cf.base-1-cf.nextraargs+int(vi)-1]}, nil
-		}
+	slot, name := s.frameLocal(th, cfIdx, idx)
+	if slot < 0 {
 		return []Value{NilValue()}, nil
 	}
-	if idx == 0 {
-		return []Value{NilValue()}, nil
+	if v := s.stagedLocal(th, cfIdx, slot); v != nil {
+		th.stackSlice(s.arena)[slot] = *v
 	}
-	pc := cf.pc
-	if !cf.atCurrentPC && pc > 0 {
-		pc--
-	}
-	limit := frameLocalLimit(s, th, cfIdx)
-	if idx > int64(limit) || cf.base+int(idx)-1 >= len(stack) {
-		return []Value{NilValue()}, nil
-	}
-	if name, ok := findLocalName(p, int(idx), pc); ok {
-		str65, err := s.Intern(name)
-		if err != nil {
-			return nil, err
-		}
-		return []Value{StringValue(str65), th.localSlotValue(s, cf.base+int(idx)-1)}, nil
-	}
-	str66, err := s.Intern("(temporary)")
+	nameStr, err := s.Intern(name)
 	if err != nil {
 		return nil, err
 	}
-	return []Value{StringValue(str66), th.localSlotValue(s, cf.base+int(idx)-1)}, nil
+	return []Value{StringValue(nameStr), th.stackSlice(s.arena)[slot]}, nil
 }
 
 func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
@@ -1211,57 +1199,19 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 	if cfIdx < 0 {
 		return nil, fmt.Errorf("bad argument #1 to 'setlocal' (level out of range)")
 	}
-	cf := &th.framesSlice(s.arena)[cfIdx]
-	stack := th.stackSlice(s.arena)
-	if cf.kind != frameLua {
-		limit := frameLocalLimit(s, th, cfIdx)
-		if idx < 1 || idx > int64(limit) || cf.base+int(idx)-1 >= len(stack) {
-			return []Value{NilValue()}, nil
-		}
-		stack[cf.base+int(idx)-1] = rest[2]
-		str67, err := s.Intern("(C temporary)")
-		if err != nil {
-			return nil, err
-		}
-		return []Value{StringValue(str67)}, nil
-	}
-	p := s.boundProtoOf(s.frameClosure(cf)).proto
-	if idx < 0 {
-		if p.Flag&bytecode.PFVarargHidden == 0 || idx == math.MinInt64 {
-			return []Value{NilValue()}, nil
-		}
-		vi := -idx
-		if vi >= 1 && vi <= int64(cf.nextraargs) && cf.base-1 >= cf.nextraargs {
-			stack[cf.base-1-cf.nextraargs+int(vi)-1] = rest[2]
-			str68, err := s.Intern("(vararg)")
-			if err != nil {
-				return nil, err
-			}
-			return []Value{StringValue(str68)}, nil
-		}
+	slot, name := s.frameLocal(th, cfIdx, idx)
+	if slot < 0 {
 		return []Value{NilValue()}, nil
 	}
-	limit := frameLocalLimit(s, th, cfIdx)
-	if idx < 1 || idx > int64(limit) || cf.base+int(idx)-1 >= len(stack) {
-		return []Value{NilValue()}, nil
+	th.stackSlice(s.arena)[slot] = rest[2]
+	if v := s.stagedLocal(th, cfIdx, slot); v != nil {
+		*v = rest[2]
 	}
-	th.setLocalSlotValue(s, cf.base+int(idx)-1, rest[2])
-	pc := cf.pc
-	if !cf.atCurrentPC && pc > 0 {
-		pc--
-	}
-	if name, ok := findLocalName(p, int(idx), pc); ok {
-		str69, err := s.Intern(name)
-		if err != nil {
-			return nil, err
-		}
-		return []Value{StringValue(str69)}, nil
-	}
-	str70, err := s.Intern("(temporary)")
+	nameStr, err := s.Intern(name)
 	if err != nil {
 		return nil, err
 	}
-	return []Value{StringValue(str70)}, nil
+	return []Value{StringValue(nameStr)}, nil
 }
 
 func nativeDebugGetUpvalue(s *State, args []Value) ([]Value, error) {
@@ -1531,7 +1481,7 @@ func (s *State) SetHostHook(th *Thread, fn HostHookFunc, mask HookMask, count in
 		count = 0
 	}
 	if fn == nil || mask == 0 {
-		th.hook = NilValue()
+		th.luaHook = false
 		s.clearHostHook(th)
 		th.hookMask = 0
 		th.baseHookCount = 0
@@ -1545,7 +1495,7 @@ func (s *State) SetHostHook(th *Thread, fn HostHookFunc, mask HookMask, count in
 		}
 		th.hostHookRef = h
 	}
-	th.hook = NilValue()
+	th.luaHook = false
 	th.hookMask = mask
 	th.baseHookCount = count
 	th.hookCount = count
@@ -1577,7 +1527,7 @@ func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 		if err := s.syncHookKey(th, NilValue()); err != nil {
 			return nil, err
 		}
-		th.hook = NilValue()
+		th.luaHook = false
 		s.clearHostHook(th)
 		th.hookMask = 0
 		th.baseHookCount = 0
@@ -1629,14 +1579,14 @@ func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 	}
 	s.clearHostHook(th)
 	if mask == 0 {
-		th.hook = NilValue()
+		th.luaHook = false
 		th.hookMask = 0
 		th.baseHookCount = 0
 		th.hookCount = 0
 		return nil, nil
 	}
 	// Mark Lua hookf active; registry._HOOKKEY[th] is the sole source of truth for the callback.
-	th.hook = TrueValue()
+	th.luaHook = true
 	th.hookMask = mask
 	th.baseHookCount = count
 	th.hookCount = count

@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -303,8 +304,12 @@ func (s *State) gcMarkRoots(c *arena.Collector) {
 	if s.stdinRef != arena.NullRef {
 		c.MarkObject(s.stdinRef)
 	}
-	s.markValue(c, s.defaultInput)
-	s.markValue(c, s.defaultOutput)
+	if s.defaultInputRef != arena.NullRef {
+		c.MarkObject(s.defaultInputRef)
+	}
+	if s.defaultOutputRef != arena.NullRef {
+		c.MarkObject(s.defaultOutputRef)
+	}
 	if s.mainThreadRef != arena.NullRef {
 		c.MarkObject(s.mainThreadRef)
 	}
@@ -692,6 +697,20 @@ func (s *State) gcClearByKeys(c *arena.Collector, ref arena.ObjRef) {
 	}
 }
 
+//go:noinline
+func (s *State) markBorrowedThreadStack(c *arena.Collector, th *Thread, stack []Value, lim int) {
+	borrowStart := int(th.contBorrowStart)
+	borrowEnd := borrowStart + int(th.contBorrowLen)
+	for _, v := range arena.SliceFast[Value](s.arena, th.contBorrowStack, 0, borrowEnd)[borrowStart:] {
+		s.markValue(c, v)
+	}
+	for i := range lim {
+		if i < borrowStart || i >= borrowEnd {
+			s.markValue(c, stack[i])
+		}
+	}
+}
+
 func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	a := s.arena
 	if th.hdr.IsOld() || c.State() == arena.GCSPropagate {
@@ -727,9 +746,10 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 		}
 	}
 	s.markValue(c, th.errObj)
-	s.markValue(c, th.hook)
-
 	stack := th.stackSlice(a)
+	if s.staged.scopeID != 0 {
+		s.syncStagedSlow(th, stack, 0, 0, stagedPushThread)
+	}
 	lim := th.top
 	inAtomic := c.State() == arena.GCSAtomic
 	if s.preserveFramesInGC && maxFrameEnd > lim {
@@ -738,8 +758,13 @@ func (s *State) gcTraverseThread(c *arena.Collector, th *Thread) int64 {
 	if lim > len(stack) {
 		lim = len(stack)
 	}
-	for i := range lim {
-		s.markValue(c, stack[i])
+	if s.hasContBorrow && th.contBorrowStack != arena.NullRef && th.contBorrowStack != th.stackRef &&
+		th.contBorrowLen > 0 && th.self == s.curRef && th.nframe == int(th.contBorrowFrame) {
+		s.markBorrowedThreadStack(c, th, stack, lim)
+	} else {
+		for i := range lim {
+			s.markValue(c, stack[i])
+		}
 	}
 	maxOpenUpvalIdx := -1
 	if th.openUpval != arena.NullRef {
@@ -1109,7 +1134,12 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		a.Free(ref)
 	case gcKindThread:
 		th := arena.AsSmall[Thread](a, ref)
-		th.closeUpvals(s, 0)
+		if th.nframe > 0 {
+			th.freeFrameContRefsFrom(s, 0)
+		}
+		if th.openUpval != arena.NullRef {
+			th.closeUpvals(s, 0)
+		}
 		if th.stackRef != arena.NullRef {
 			a.Free(th.stackRef)
 		}
@@ -1260,6 +1290,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 	savedTop := th.top
 	closeLevel := s.luaFrameTop(th)
 	savedSuppress := th.suppressHook
+	savedInHook := th.inHook
 	savedErrFunc := th.errFuncSlot
 	th.suppressHook = true
 	th.errFuncSlot = 0 // lgc.c:984 GCTM isolates finalizers from any outer xpcall handler
@@ -1273,7 +1304,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 		cf.isFinalizer = true
 		cf.dirty = true
 		defer func() {
-			if th.nframe > callerIdx {
+			if !s.IsClosed() && th.nframe > callerIdx {
 				th.framesSlice(s.arena)[callerIdx].isFinalizer = prevFin
 			}
 		}()
@@ -1281,38 +1312,36 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 		prevBaseFin := th.baseFinalizer
 		th.baseFinalizer = true
 		defer func() {
-			th.baseFinalizer = prevBaseFin
+			if !s.IsClosed() {
+				th.baseFinalizer = prevBaseFin
+			}
 		}()
 	}
-	_, err := s.callOnThreadMode(th, tm, []Value{obj}, false)
+	_, err := s.callOnThreadMode(th, tm, []Value{obj}, threadCallInternal)
+	if s.IsClosed() {
+		return true
+	}
 	if err != nil {
 		if errors.Is(err, errCoroCloseSelf) {
-			th.nny--
-			th.errFuncSlot = savedErrFunc
-			th.suppressHook = savedSuppress
 			s.closeSelfPending = true
-			return true
+			goto selfClose
 		}
 		// Materialize and root error BEFORE unwinding frames so VM errors in __gc
 		// retain their failing file:line prefix (ldebug.c:luaG_addinfo).
 		conv := s.convertRuntimeError(th, err, true)
+		if s.closeSelfPending {
+			goto selfClose
+		}
 		ev := conv.val
 		errStatus := conv.status
 		s.unwindFramesTo(th, savedNFrame)
 		if th.hasTBCAtOrAbove(closeLevel) {
 			closeRes := th.closeAllSync(s, closeLevel, errStatus, ev)
-			if s.closeSelfPending {
-				if th.top > savedTop {
-					st := th.stackSlice(s.arena)
-					if end := min(th.top, len(st)); savedTop < end {
-						fillNil(st[savedTop:end])
-					}
-				}
-				th.top = savedTop
-				th.nny--
-				th.errFuncSlot = savedErrFunc
-				th.suppressHook = savedSuppress
+			if s.IsClosed() {
 				return true
+			}
+			if s.closeSelfPending {
+				goto selfClose
 			}
 			if closeRes.raised || closeRes.status != errStatus {
 				ev = closeRes.errVal
@@ -1330,6 +1359,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 		th.nny--
 		th.errFuncSlot = savedErrFunc
 		th.suppressHook = savedSuppress
+		th.inHook = savedInHook
 		th.shrinkStack(s)
 		if ev.IsString() {
 			s.emitWarning("error in __gc (", s.strVal(ev), ")")
@@ -1341,7 +1371,15 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 	th.nny--
 	th.errFuncSlot = savedErrFunc
 	th.suppressHook = savedSuppress
+	th.inHook = savedInHook
 	return false
+
+selfClose:
+	// lua_closethread(L, L) runs pending close methods before leaving
+	// GCTM. Keep hooks disabled through reset, as in lgc.c:980-987.
+	th.nny--
+	th.errFuncSlot = savedErrFunc
+	return true
 }
 
 // armGCCheck records that an official Lua C-API luaC_checkGC object-creation/push entry
@@ -1358,7 +1396,7 @@ func (s *State) gcNeedsCheck() bool {
 // gcCheckOp clears any armed call-return flag and reports whether an automatic GC step
 // is due at an official Lua allocating opcode safepoint (lvm.c:luaC_condGC).
 func (s *State) gcCheckOp() bool {
-	s.gcCheckArmed = false
+	s.gcCheckArmed = s.closeSelfPending
 	return s.gcNeedsCheck()
 }
 
@@ -1372,8 +1410,11 @@ func (s *State) curLiveTop() int {
 // gcStepNow executes one automatic GC step assuming gcNeedsCheck() is already true.
 // liveTop matches PUC-Rio lvm.c checkGC(L, c): only stack[0..liveTop) is live in s.cur.
 func (s *State) gcStepNow(liveTop int) {
-	s.gcCheckArmed = false
+	s.gcCheckArmed = s.closeSelfPending
 	th := s.cur()
+	if th != nil {
+		s.pushContBorrowToStack(th)
+	}
 	if th != nil && liveTop > 0 {
 		savedTop := th.top
 		prevSavedTop := s.gcSavedTop
@@ -1382,12 +1423,21 @@ func (s *State) gcStepNow(liveTop int) {
 		}
 		th.top = liveTop
 		s.collector.Step()
+		if s.IsClosed() {
+			return
+		}
 		s.gcSavedTop = prevSavedTop
 		if savedTop > th.top {
 			th.top = savedTop
 		}
 	} else {
 		s.collector.Step()
+		if s.IsClosed() {
+			return
+		}
+	}
+	if th = s.cur(); th != nil {
+		s.pullContBorrowFromStack(th)
 	}
 }
 
@@ -1427,7 +1477,7 @@ func (s *State) gcCheckWithRoots(r1, r2, r3 Value) error {
 // GCCheckHostVal mirrors PUC-Rio C API luaC_checkGC(L) immediately after a host constructor
 // creates a Lua object, clearing any armed call-return check and keeping rv rooted across GC.
 func (s *State) GCCheckHostVal(rv Value) error {
-	s.gcCheckArmed = false
+	s.gcCheckArmed = s.closeSelfPending
 	if !s.gcNeedsCheck() {
 		return nil
 	}
@@ -1479,6 +1529,9 @@ func (s *State) gcStepWithRootNodeSlice(liveTop int, vals []Value) {
 
 //go:noinline
 func (s *State) gcStepNativeVal(rv Value) (Value, error) {
+	if s.closeSelfPending {
+		return NilValue(), errCoroCloseSelf
+	}
 	s.gcCheckArmed = false
 	if !s.gcNeedsCheck() {
 		return rv, nil
@@ -1486,15 +1539,30 @@ func (s *State) gcStepNativeVal(rv Value) (Value, error) {
 	return s.gcStepOnNativeSlot(rv, NilValue(), false)
 }
 
+// syncReturnedSlice reconciles a native-returned slice against post-GC/post-hook stack
+// values without ever mutating res in place (which may be a host-shared read-only slice).
+func syncReturnedSlice(res, cur []Value) []Value {
+	if slices.Equal(res, cur) {
+		return res
+	}
+	return cloneValues(cur)
+}
+
 //go:noinline
 func (s *State) gcStepNativeSlice(th *Thread, res []Value) ([]Value, error) {
+	if s.closeSelfPending {
+		return nil, errCoroCloseSelf
+	}
 	s.gcCheckArmed = false
 	if !s.gcNeedsCheck() {
 		return res, nil
 	}
-	res = th.detachIfAliased(s.arena, res, true)
+	res = th.detachIfAliased(s.arena, res)
 	if len(res) == 0 {
 		s.gcStepNow(th.top)
+		if s.IsClosed() {
+			return nil, ErrStateClosed
+		}
 		if s.closeSelfPending {
 			return nil, errCoroCloseSelf
 		}
@@ -1517,7 +1585,7 @@ func (s *State) gcStepNativeSlice(th *Thread, res []Value) ([]Value, error) {
 		}
 		st = th.stackSlice(s.arena)
 		if slot+len(res) <= len(st) {
-			copy(res, st[slot:slot+len(res)])
+			res = syncReturnedSlice(res, st[slot:slot+len(res)])
 			end := min(th.top, slot+len(res))
 			if slot < end {
 				fillNil(st[slot:end])
@@ -1533,9 +1601,15 @@ func (s *State) gcStepNativeSlice(th *Thread, res []Value) ([]Value, error) {
 	}
 	if mark, ok := s.tryPinTempNoAllocSlice(res); ok {
 		s.gcStepNow(th.top)
+		if s.IsClosed() {
+			return nil, ErrStateClosed
+		}
 		s.UnpinTemp(mark)
 	} else {
 		s.gcStepWithRootNodeSlice(th.top, res)
+		if s.IsClosed() {
+			return nil, ErrStateClosed
+		}
 	}
 	if s.closeSelfPending {
 		return nil, errCoroCloseSelf
@@ -1820,6 +1894,9 @@ func (b *luaBufBox) fail(s *State, err error) error {
 			err = s.handleNativeCallError(th, err)
 		}
 	}
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
 	b.release(s)
 	return err
 }
@@ -2004,7 +2081,7 @@ func (b *luaBufBox) pushResultSlow(s *State, resVal Value) (Value, error) {
 			}
 		}
 		resVal, err = s.gcStepOnNativeSlot(resVal, NilValue(), b.onBox)
-		s.gcCheckArmed = false
+		s.gcCheckArmed = s.closeSelfPending
 	}
 	b.release(s)
 	return resVal, err
@@ -2056,8 +2133,13 @@ func (s *State) gcStepOnNativeSlot(val, r1 Value, forceStep bool) (Value, error)
 			th.noteStack(th.top)
 			var err error
 			if forceStep {
+				s.pushContBorrowToStack(th)
 				s.collector.StepIfDue()
-				s.gcCheckArmed = false
+				if s.IsClosed() {
+					return NilValue(), ErrStateClosed
+				}
+				s.pullContBorrowFromStack(th)
+				s.gcCheckArmed = s.closeSelfPending
 				if s.closeSelfPending {
 					err = errCoroCloseSelf
 				}
@@ -2065,6 +2147,9 @@ func (s *State) gcStepOnNativeSlot(val, r1 Value, forceStep bool) (Value, error)
 				err = s.gcStepAtCurSlow()
 			} else {
 				err = s.gcStepCurValSlow(r1)
+			}
+			if s.IsClosed() {
+				return NilValue(), ErrStateClosed
 			}
 			st := th.stackSlice(s.arena)
 			nv := val
@@ -2082,10 +2167,15 @@ func (s *State) gcStepOnNativeSlot(val, r1 Value, forceStep bool) (Value, error)
 		}
 	}
 	if forceStep {
+		s.pushContBorrowCur()
 		pin := s.pinTempValues(val, NilValue(), NilValue())
 		s.collector.StepIfDue()
+		if s.IsClosed() {
+			return NilValue(), ErrStateClosed
+		}
 		pin.unpin(s)
-		s.gcCheckArmed = false
+		s.pullContBorrowCur()
+		s.gcCheckArmed = s.closeSelfPending
 		if s.closeSelfPending {
 			return NilValue(), errCoroCloseSelf
 		}
@@ -2162,10 +2252,15 @@ func (s *State) CollectFull() error {
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
+	s.pushContBorrowCur()
 	if !s.collector.Full(false) {
 		return ErrGCStopped
 	}
-	s.gcCheckArmed = false
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	s.pullContBorrowCur()
+	s.gcCheckArmed = s.closeSelfPending
 	if s.closeSelfPending {
 		return errCoroCloseSelf
 	}
@@ -2195,7 +2290,7 @@ func (s *State) RestartGC() error {
 	if err := s.collector.Restart(); err != nil {
 		return err
 	}
-	s.gcCheckArmed = false
+	s.gcCheckArmed = s.closeSelfPending
 	return nil
 }
 
@@ -2223,11 +2318,16 @@ func (s *State) StepGC(stepBytes int64) (bool, error) {
 	if s.IsClosed() {
 		return false, ErrStateClosed
 	}
+	s.pushContBorrowCur()
 	finished, err := s.collector.StepBytes(stepBytes)
 	if err != nil {
 		return false, err
 	}
-	s.gcCheckArmed = false
+	if s.IsClosed() {
+		return false, ErrStateClosed
+	}
+	s.pullContBorrowCur()
+	s.gcCheckArmed = s.closeSelfPending
 	if s.closeSelfPending {
 		return false, errCoroCloseSelf
 	}
@@ -2259,11 +2359,16 @@ func (s *State) SetGCMode(mode GCMode) (GCMode, error) {
 	default:
 		return 0, fmt.Errorf("moelua: invalid GC mode %d", mode)
 	}
+	s.pushContBorrowCur()
 	prevArena, err := s.collector.SetMode(target)
 	if err != nil {
 		return 0, err
 	}
-	s.gcCheckArmed = false
+	if s.IsClosed() {
+		return 0, ErrStateClosed
+	}
+	s.pullContBorrowCur()
+	s.gcCheckArmed = s.closeSelfPending
 	prev := GCIncremental
 	if prevArena != arena.ModeIncremental {
 		prev = GCGenerational
@@ -2343,7 +2448,8 @@ func (s *State) runEmergencyGC(markExtra func(*arena.Collector)) {
 	if s.collector == nil {
 		return
 	}
-	s.gcCheckArmed = false
+	s.pushContBorrowCur()
+	s.gcCheckArmed = s.closeSelfPending
 	prev := s.preserveFramesInGC
 	s.preserveFramesInGC = true
 	s.collector.FullWithRoots(true, markExtra)
@@ -2411,10 +2517,18 @@ func (s *State) Close() {
 	wasInFin := s.collector.InFinalizer()
 	if !s.collector.IsClosing() {
 		if mt := s.mainThread(); mt != nil {
-			mt.nframe = 0
-			mt.nny++
-			mt.closeAllSync(s, 0, closeOK, NilValue())
-			mt.nny--
+			if mt.nframe > 0 {
+				mt.freeFrameContRefsFrom(s, 0)
+				mt.nframe = 0
+			}
+			if mt.tbclist >= 0 || mt.openUpval != arena.NullRef || mt.top > 0 {
+				mt.nny++
+				mt.closeAllSync(s, 0, closeOK, NilValue())
+				if s.IsClosed() {
+					return
+				}
+				mt.nny--
+			}
 		}
 	}
 	s.collector.FreeAll()
@@ -2440,6 +2554,10 @@ func (s *State) releaseResources() {
 	s.uncaughtErr = nil
 	s.uncaughtErrThread = arena.NullRef
 	s.prot = nil
+	if s.staged.scopeID != 0 {
+		s.staged = stagedScopeReturn{}
+	}
+	s.hasContBorrow = false
 	s.protErrCause = nil
 	s.protErrKind = 0
 	s.protErrCallDepth = false
@@ -2466,8 +2584,8 @@ func (s *State) releaseResources() {
 	s.stdoutRef = arena.NullRef
 	s.stderrRef = arena.NullRef
 	s.typeMetaRefs = [9]arena.ObjRef{}
-	s.defaultInput = NilValue()
-	s.defaultOutput = NilValue()
+	s.defaultInputRef = arena.NullRef
+	s.defaultOutputRef = arena.NullRef
 	s.mem.Reset()
 	s.mem.SetLimit(0)
 	s.memLimit = 0

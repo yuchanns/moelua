@@ -2957,5 +2957,6 @@ func nativeOSClock(s *State, _ []Value) ([]Value, error) {
 	if cpu, ok := processCPUTime(); ok {
 		return []Value{FloatValue(cpu)}, nil
 	}
-	return []Value{FloatValue(time.Since(s.startTime).Seconds())}, nil
+	elapsed := max(time.Since(processStartTime).Nanoseconds()-s.startMonoNs, 0)
+	return []Value{FloatValue(float64(elapsed) / float64(time.Second))}, nil
 }

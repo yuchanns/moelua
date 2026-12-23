@@ -14,11 +14,20 @@ import (
 func (s *State) checkInstructionHook(th *Thread, ev *frameEnv, pc int, entryDepth int) (bool, error) {
 	err := s.checkInstructionHookImpl(th, ev, pc)
 	if err != nil {
+		if s.IsClosed() {
+			return false, ErrStateClosed
+		}
 		if errors.Is(err, errYieldSentinel) {
 			return false, errYieldSentinel
 		}
 		if s.handleError(th, entryDepth, err) {
 			return true, nil
+		}
+		if s.IsClosed() {
+			return false, ErrStateClosed
+		}
+		if uerr := th.takeUncaughtErr(s); uerr != nil {
+			err = uerr
 		}
 		return false, err
 	}
@@ -83,12 +92,18 @@ func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error
 	var err error
 	if countHook {
 		err = s.fireHookAt(th, HookCount, -1, max(th.top, frameEnd))
+		if s.IsClosed() {
+			return ErrStateClosed
+		}
 		if err == nil && th.hookMask&HookMaskLine != 0 {
 			line, fireLine = checkLineHook(&th.framesSlice(s.arena)[ev.ci], ev.bp.proto, pc)
 		}
 	}
 	if err == nil && fireLine {
 		err = s.fireHookAt(th, HookLine, line, max(th.top, frameEnd))
+		if s.IsClosed() {
+			return ErrStateClosed
+		}
 	}
 	// Keep atCurrentPC set while suspended via hook yield so debug.getinfo/getlocal/traceback
 	// inspect the exact suspended instruction; resumeThread clears it upon resume.
@@ -115,8 +130,17 @@ func (s *State) fireCallHook(th *Thread, nparams, entryDepth int) (bool, error) 
 	}
 	frames := th.framesSlice(s.arena)
 	if err := s.fireHookTransfer(th, HookCall, -1, s.luaFrameTopIn(th, frames), 1, nparams); err != nil {
+		if s.IsClosed() {
+			return false, ErrStateClosed
+		}
 		if s.handleError(th, entryDepth, err) {
 			return true, nil
+		}
+		if s.IsClosed() {
+			return false, ErrStateClosed
+		}
+		if uerr := th.takeUncaughtErr(s); uerr != nil {
+			err = uerr
 		}
 		return false, err
 	}
@@ -153,9 +177,12 @@ func (s *State) fireHookTransfer(th *Thread, event HookEvent, line, top int, ftr
 		cf.dirty = true
 		cf.isHooked = true
 		savedFT, savedNT := th.ftransfer, th.ntransfer
-		th.ftransfer = ftransfer
-		th.ntransfer = ntransfer
+		th.ftransfer = int32(ftransfer)
+		th.ntransfer = int32(ntransfer)
 		defer func() {
+			if s.IsClosed() {
+				return
+			}
 			// Match PUC-Rio ldo.c:452-469: only clear CIST_HOOKED / L->transferinfo on
 			// normal hook return; on hook error or hook yield, leave them intact so dead
 			// coroutines and xpcall handlers observe the hooked frame's exact transfer range.
@@ -179,6 +206,8 @@ func (s *State) fireHookTransfer(th *Thread, event HookEvent, line, top int, ftr
 		// incrementing nCcalls (unlike ldblib.c:337 hookf which invokes a Lua hook
 		// via lua_call), while protecting the active Lua frame's register window.
 		savedScope := th.saveCloseScope()
+		savedScopeMaxID := s.nextCloseScopeID
+		th.clearCloseScope()
 		th.inHook = true
 		th.top = top
 		hookBase := max(s.luaFrameTop(th), int(th.tbclist)+1)
@@ -187,34 +216,56 @@ func (s *State) fireHookTransfer(th *Thread, event HookEvent, line, top int, ftr
 			return ErrStateClosed
 		}
 		th.restoreCloseScope(savedScope)
-		if th.hasTBCAtOrAbove(hookBase) && (err == nil || errors.Is(err, ErrHookYield) || th.nframe <= savedNFrame) {
-			err = s.closeHostHookTBC(th, hookBase, err)
+		s.discardStagedReturnsSince(th.self, savedNFrame, savedScopeMaxID)
+		yield := false
+		if err != nil && !s.closeSelfPending {
+			yield, err = s.resolveHostHookYield(th, event, err)
 			if s.IsClosed() {
 				return ErrStateClosed
 			}
-		} else if th.top > hookBase && (err == nil || errors.Is(err, ErrHookYield) || th.nframe <= savedNFrame) {
-			st := th.stackSlice(s.arena)
-			if end := min(th.top, len(st)); hookBase < end {
-				fillNil(st[hookBase:end])
+		}
+		if err == nil && !s.closeSelfPending {
+			if th.hasTBCAtOrAbove(hookBase) {
+				err = s.closeHostHookTBC(th, hookBase)
+				if s.IsClosed() {
+					return ErrStateClosed
+				}
+			} else if th.top > hookBase {
+				st := th.stackSlice(s.arena)
+				if end := min(th.top, len(st)); hookBase < end {
+					fillNil(st[hookBase:end])
+				}
 			}
 		}
 		if err == nil && !s.closeSelfPending {
 			th.top = savedTop
 			th.inHook = false
+			if yield {
+				th.hookYielded = true
+				th.yieldStart = 0
+				th.yieldCount = 0
+				return errYieldSentinel
+			}
 			return nil
 		}
-		return s.finishHostHookErr(th, event, savedTop, savedNFrame, err)
+		return s.finishHostHookErr(th, err)
 	}
 	return s.fireLuaHookAt(th, event, line, top)
 }
 
 //go:noinline
 func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err error) {
-	// lua_closethread resets the stack before luaD_hook can enable hooks again.
-	// Keep hooks disabled until that reset has run the pending __close methods.
+	// Per PUC-Rio ldo.c:459-465 (luaD_hook): disable hooks on entry and only
+	// re-enable on normal return; on error or self-close, the enclosing protected
+	// boundary (finishpcallk / luaD_pcall / luaD_closeprotected) or thread reset
+	// restores L->allowhook.
 	th.inHook = true
-	defer func() { th.inHook = errors.Is(err, errCoroCloseSelf) }()
-	if th.hook.IsNil() {
+	defer func() {
+		if !s.IsClosed() && err == nil && !s.closeSelfPending {
+			th.inHook = false
+		}
+	}()
+	if !th.luaHook {
 		return nil
 	}
 	// Match PUC-Rio ldblib.c:326-339 (hookf): fetch registry._HOOKKEY onto the stack at
@@ -229,7 +280,11 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err e
 		lineVal = IntValue(int64(line))
 	}
 	th.nny++
-	defer func() { th.nny-- }()
+	defer func() {
+		if !s.IsClosed() {
+			th.nny--
+		}
+	}()
 	savedTop := th.top
 	tableIdx := top
 	funcIdx := top + 1
@@ -276,6 +331,9 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err e
 		} else {
 			err = s.runFast(th, entryDepth)
 		}
+		if s.IsClosed() {
+			return ErrStateClosed
+		}
 		if uerr := th.takeUncaughtErr(s); uerr != nil {
 			err = uerr
 		}
@@ -311,7 +369,13 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err e
 		th.top = savedTop
 		return ierr
 	}
-	_, err = s.callOnThreadMode(th, hookFn, []Value{StringValue(str5), lineVal}, false)
+	_, err = s.callOnThreadMode(th, hookFn, []Value{StringValue(str5), lineVal}, threadCallInternal)
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	if err == nil && s.closeSelfPending {
+		err = errCoroCloseSelf
+	}
 	if err == nil {
 		if st := th.stackSlice(s.arena); tableIdx < len(st) {
 			st[tableIdx] = NilValue()
@@ -321,15 +385,24 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err e
 	return err
 }
 
+//go:noinline
+func (s *State) resolveHostHookYield(th *Thread, event HookEvent, err error) (bool, error) {
+	if !errors.Is(err, ErrHookYield) {
+		return false, err
+	}
+	lineOrCount := event == HookLine || event == HookCount
+	if lineOrCount && th.IsYieldable() {
+		return true, nil
+	}
+	return false, s.yieldError(lineOrCount && s.isMainThread(th))
+}
+
 // closeHostHookTBC closes any to-be-closed slots registered by a Go HostHookFunc
 // above hookBase before the hook restores th.top to savedTop (matching ldo.c:441-470
 // where C hooks share the hooked frame without a separate return frame).
 //
 //go:noinline
-func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
-	if s.closeSelfPending || errors.Is(err, errCoroCloseSelf) {
-		return err
-	}
+func (s *State) closeHostHookTBC(th *Thread, hookBase int) error {
 	savedNCcalls := s.nCcalls
 	savedErrFunc := th.errFuncSlot
 	th.errFuncSlot = 0
@@ -346,72 +419,30 @@ func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
 		}
 	}()
 
-	if err == nil || errors.Is(err, ErrHookYield) {
-		closeRes := th.closeAllSync(s, hookBase, closeOK, NilValue())
-		if s.IsClosed() {
-			return ErrStateClosed
-		}
-		if s.closeSelfPending {
-			return errCoroCloseSelf
-		}
-		if closeRes.hasErr() {
-			return s.closeErrToLuaError(closeRes)
-		}
-		return err
-	}
-
-	p := s.prepareCloseError(th, err)
-	if s.closeSelfPending {
-		return errCoroCloseSelf
-	}
-	closeRes := th.closeAllSync(s, hookBase, p.status, p.ev)
+	closeRes := th.closeAllSync(s, hookBase, closeOK, NilValue())
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
-	p.applyCloseResult(closeRes)
 	if s.closeSelfPending {
 		return errCoroCloseSelf
 	}
-	return s.finalizeCloseError(&p, err, true)
+	if closeRes.hasErr() {
+		return s.closeErrToLuaError(closeRes)
+	}
+	return nil
 }
 
 //go:noinline
-func (s *State) finishHostHookErr(th *Thread, event HookEvent, savedTop, savedNFrame int, err error) error {
+func (s *State) finishHostHookErr(th *Thread, err error) error {
 	if s.closeSelfPending || errors.Is(err, errCoroCloseSelf) {
-		th.top = savedTop
 		th.inHook = true
 		return errCoroCloseSelf
 	}
-	if errors.Is(err, ErrHookYield) {
-		th.top = savedTop
-		th.inHook = false
-		if (event != HookLine && event != HookCount) || !th.IsYieldable() {
-			msg := "attempt to yield across a C-call boundary"
-			if (event == HookLine || event == HookCount) && s.isMainThread(th) {
-				msg = "attempt to yield from outside a coroutine"
-			}
-			str, ierr := s.InternKey(msg)
-			if ierr != nil {
-				return ierr
-			}
-			sv := StringValue(str)
-			if gerr := s.gcCheckWithVal(sv); gerr != nil {
-				return gerr
-			}
-			return &LuaError{Val: sv}
-		}
-		th.hookYielded = true
-		th.yieldStart = 0
-		th.yieldCount = 0
-		return errYieldSentinel
-	}
-	// Preserve th.top and live failing frames above savedNFrame when a host hook
-	// returns an error from an Unprotected operation (matching fireLuaHookAt).
-	if th.nframe <= savedNFrame {
-		th.top = savedTop
-	}
-	th.inHook = false
-	return err
+	// Per PUC-Rio ldo.c:459-465 & ldebug.c:840: a failing hook keeps hooks
+	// disabled and preserves its stack & pending TBC slots through any active
+	// message handler; the enclosing protected boundary or thread reset restores
+	// th.inHook before closing TBC slots.
+	return s.handleNativeCallError(th, err)
 }
 
 // luaFrameTopIn returns max(th.top, ci.top) when the topmost frame in frames is a

@@ -502,3 +502,166 @@ func TestCheckStackGrowAndOverflow(t *testing.T) {
 		t.Fatalf("unexpected overflow err: %v", err)
 	}
 }
+
+func TestCallFrameContRefCleanup(t *testing.T) {
+	s := NewState()
+	defer s.Close()
+
+	pass := func(_ *State, r []Value, _ error) ([]Value, error) { return r, nil }
+	s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "yk", Fn: func(st *State, _ []Value) ([]Value, error) {
+		return st.YieldCont([]Value{IntValue(1)}, pass)
+	}})
+	s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "ck", Fn: func(st *State, args []Value) ([]Value, error) {
+		return st.CallCont(args[0], nil, pass)
+	}})
+
+	s.CollectFull()
+	baseLive := s.goRefs.LiveCount()
+
+	// 1. Normal completion, pcall unwind, explicit close, dead error, and GC sweep must all free contRef.
+	cl, err := s.LoadChunk([]byte(`
+		-- Normal YieldCont completion.
+		local c1 = coroutine.create(yk)
+		assert(coroutine.resume(c1))
+		assert(coroutine.resume(c1, 7))
+
+		-- Error inside CallCont caught by pcall (th.nny == 0 fast unwind path).
+		local c2 = coroutine.create(function()
+			return pcall(ck, function()
+				coroutine.yield(2)
+				error("caught")
+			end)
+		end)
+		assert(coroutine.resume(c2))
+		local ok2, pok2 = coroutine.resume(c2)
+		assert(ok2 and not pok2)
+
+		-- Explicit close of suspended YieldCont coroutine.
+		local c3 = coroutine.create(yk)
+		assert(coroutine.resume(c3))
+		assert(coroutine.close(c3))
+
+		-- Uncaught error inside CallCont frees contRef immediately on failResume even before close.
+		DEAD_ERR_CO = coroutine.create(function()
+			return ck(function()
+				coroutine.yield(3)
+				error("uncaught")
+			end)
+		end)
+		assert(coroutine.resume(DEAD_ERR_CO))
+		assert(not coroutine.resume(DEAD_ERR_CO))
+
+		-- Abandoned suspended coroutine freed on GC sweep.
+		do
+			local c4 = coroutine.create(yk)
+			assert(coroutine.resume(c4))
+		end
+	`), "=contref_cleanup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Call(cl); err != nil {
+		t.Fatalf("cleanup script failed: %v", err)
+	}
+	s.CollectFull()
+	s.CollectFull()
+	if got := s.goRefs.LiveCount(); got != baseLive {
+		t.Fatalf("GoRefs LiveCount = %d after cleanup paths, want %d", got, baseLive)
+	}
+
+	// 2. OOM on GoRefs slot growth inside YieldCont / CallCont / PCallCont leaks zero GoRefs or Reserved bytes.
+	var pins []arena.GoHandle
+	for {
+		if delta, ok := s.goRefs.AllocCost(); ok && delta > 0 {
+			break
+		}
+		h, err := s.goRefs.Alloc(struct{}{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pins = append(pins, h)
+	}
+	defer func() {
+		for _, h := range pins {
+			s.goRefs.Free(h)
+		}
+	}()
+	beforeOOMLive := s.goRefs.LiveCount()
+	var (
+		probeRan       bool
+		pcallOOMCaught error
+	)
+	s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "oom_probe", Fn: func(st *State, args []Value) ([]Value, error) {
+		probeRan = true
+		noopK := func(_ *State, r []Value, err error) ([]Value, error) {
+			if err != nil {
+				pcallOOMCaught = err
+				return nil, err
+			}
+			return r, nil
+		}
+		switch args[0].Int() {
+		case 1:
+			return st.YieldCont([]Value{IntValue(1)}, noopK)
+		case 2:
+			return st.CallCont(args[1], nil, noopK)
+		default:
+			return st.PCallCont(args[1], NilValue(), nil, noopK)
+		}
+	}})
+	probeCL, err := s.LoadChunk([]byte(`
+		local noop = function() end
+		return function(mode)
+			coroutine.yield()
+			return oom_probe(mode, noop)
+		end
+	`), "=oom_probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeFn, err := s.Call1(probeCL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeRef, err := s.Ref(probeFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Unref(probeRef)
+	for mode := int64(1); mode <= 3; mode++ {
+		probeRan = false
+		pcallOOMCaught = nil
+		co, err := s.NewThread(probeFn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coRef, err := s.Ref(ThreadValue(co))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Warm up co's stack past initial growth so Resume #2 enters oom_probe directly.
+		if _, yielded, err := s.Resume(co, IntValue(mode)); err != nil || !yielded {
+			t.Fatalf("mode %d warmup resume = (%v, %v)", mode, yielded, err)
+		}
+		s.CollectFull()
+		s.SetMemoryLimit(s.MemoryUsage() + 64) // strictly below GoRefs growSlots metadata delta
+		_, _, rerr := s.Resume(co)
+		s.SetMemoryLimit(0)
+		s.Unref(coRef)
+		if !probeRan {
+			t.Fatalf("mode %d failed before reaching oom_probe: %v", mode, rerr)
+		}
+		if rerr == nil || !isMemError(rerr) {
+			t.Fatalf("mode %d expected ErrorMemory on GoRefs growth denial, got %v", mode, rerr)
+		}
+		if mode == 3 && (pcallOOMCaught == nil || !isMemError(pcallOOMCaught)) {
+			t.Fatalf("mode 3 PCallCont did not deliver ErrorMemory to continuation: %v", pcallOOMCaught)
+		}
+		if st := s.MemoryStats(); st.Reserved != 0 || st.Temporary != 0 {
+			t.Fatalf("mode %d leaked MemoryStats: %+v", mode, st)
+		}
+		if got := s.goRefs.LiveCount(); got != beforeOOMLive {
+			t.Fatalf("mode %d leaked GoRefs: got %d, want %d", mode, got, beforeOOMLive)
+		}
+	}
+}

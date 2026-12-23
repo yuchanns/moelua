@@ -115,6 +115,33 @@ func TestHostHookYieldCountInterleavedCoroutines(t *testing.T) {
 				t.Fatalf("extra/hook.lua returned %v, want [42]", res)
 			}
 
+			// Drive count-hook Yield() through Go CallCont/PCallCont across full GC on every suspension.
+			registerContWrappers(t, s)
+			mustOK(t, s.RegisterFunc("set_yield_api_hook", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+				return nil, st.SetHostHook(func(hs *moelua.State, _ moelua.HookEvent, _ int) error {
+					_, yerr := hs.Yield()
+					return yerr
+				}, moelua.HookMaskCount, int(args[0].Int()))
+			}))
+			res, err = s.DoString(`
+				local function rec(n)
+					if n == 0 then return 42 end
+					return 1 + pcall_cont(call_cont, nil, rec, n - 1)
+				end
+				local x = coroutine.create(function() set_yield_api_hook(2); return call_cont(rec, 6) - 6 end)
+				local yields = 0
+				while true do
+					local ok, v = coroutine.resume(x)
+					assert(ok, v)
+					if coroutine.status(x) == "dead" then return v, yields end
+					yields = yields + 1
+					collectgarbage("collect")
+				end
+			`)
+			if err != nil || len(res) != 2 || res[0].Int() != 42 || res[1].Int() != 31 {
+				t.Fatalf("CallCont/PCallCont hook yield = (%v, %v), want [42, 31]", res, err)
+			}
+
 			// Dynamic-top chain (OP_SETLIST vB=0, OP_CALL B=0, OP_TAILCALL B=0, OP_RETURN B=0)
 			// under count=1 hook yields with full GC on every suspension.
 			_, err = s.DoString(`

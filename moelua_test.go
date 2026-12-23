@@ -1878,6 +1878,660 @@ func TestChunkBorrowedVsDoStringOwned(t *testing.T) {
 	}
 }
 
+func registerContWrappers(t *testing.T, s *moelua.State) {
+	t.Helper()
+	passK := func(_ *moelua.State, r []moelua.Value, err error) ([]moelua.Value, error) { return r, err }
+	mustOK(t, s.RegisterFunc("call_cont", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		return st.CallCont(args[0], args[1:], passK)
+	}))
+	mustOK(t, s.RegisterFunc("pcall_cont", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		return st.PCallCont(args[0], args[1], args[2:], passK)
+	}))
+}
+
+func TestCoroutineContinuation(t *testing.T) {
+	t.Run("CurrentThreadAndYieldable", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		mainTh, isMain := s.CurrentThread()
+		if mainTh == nil || !isMain || !mainTh.IsMain() || s.IsYieldable() || mainTh.IsYieldable() {
+			t.Fatalf("main thread mismatch: th=%v isMain=%v yieldable=%v", mainTh, isMain, s.IsYieldable())
+		}
+		if err := mainTh.Close(); err == nil || !strings.Contains(err.Error(), "cannot close main thread") {
+			t.Fatalf("mainTh.Close() = %v", err)
+		}
+		mustOK(t, s.RegisterFunc("probe_thread", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			cur, curMain := st.CurrentThread()
+			return []moelua.Value{
+				cur.Value(), moelua.Bool(curMain), moelua.Bool(cur.IsMain()),
+				moelua.Bool(st.IsYieldable()), moelua.Bool(cur.IsYieldable()),
+			}, nil
+		}))
+		mustOK(t, s.RegisterFunc("call_noyield", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			return st.Call(args[0])
+		}))
+		registerContWrappers(t, s)
+
+		_, err := s.DoString(`
+			local mt, isM = coroutine.running()
+			local t0, m0, tm0, y0, ty0 = probe_thread()
+			assert(t0 == mt and isM and m0 and tm0 and not y0 and not ty0)
+			local co
+			co = coroutine.create(function()
+				local t1, m1, tm1, y1, ty1 = probe_thread()
+				assert(t1 == co and not m1 and not tm1 and y1 and ty1)
+				local t2, m2, _, y2, ty2 = call_noyield(probe_thread)
+				assert(t2 == co and not m2 and not y2 and not ty2)
+				local _, _, _, y3 = call_cont(probe_thread)
+				local _, _, _, y4 = pcall_cont(probe_thread, nil)
+				local gsubY
+				string.gsub("a", "a", function() local _, _, _, y = probe_thread(); gsubY = y; return "b" end)
+				assert(y3 and y4 and gsubY == false)
+				return "ok"
+			end)
+			local ok, r = coroutine.resume(co)
+			assert(ok and r == "ok", r)
+		`)
+		mustOK(t, err)
+
+		s.Close()
+		if cur, m := s.CurrentThread(); cur != nil || m || s.IsYieldable() || mainTh.IsMain() || mainTh.IsYieldable() {
+			t.Fatal("closed state/thread should report nil/false")
+		}
+
+		// Closing the live State inside callbacks must return ErrStateClosed without dereferencing the freed Arena.
+		for _, tc := range []struct{ name, src string }{
+			{"xpcall_CallCont", `local co = coroutine.create(function() return xpcall(call_cont, tostring, stop) end); return coroutine.resume(co)`},
+			{"count_hook", `local co = coroutine.create(function() debug.sethook(function() call_cont(stop) end, "", 1); local x = 1; return x + 1 end); return coroutine.resume(co)`},
+			{"wrap_close", `local w = coroutine.wrap(function() local _ <close> = setmetatable({}, {__close = stop}); error("x") end); return w()`},
+			{"close_msgh", `local co = coroutine.create(function() return pcall_cont(function() local _ <close> = setmetatable({}, {__close = error}); return 7 end, stop) end); return coroutine.resume(co)`},
+			{"concat_mm", `local co = coroutine.create(function() local a = setmetatable({}, {__concat = stop}); return a .. "x" end); return coroutine.resume(co)`},
+		} {
+			cs := mustNewState(t)
+			mustOK(t, cs.RegisterFunc("stop", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+				st.Close()
+				return nil, nil
+			}))
+			registerContWrappers(t, cs)
+			if _, cerr := cs.DoString(tc.src); !errors.Is(cerr, moelua.ErrStateClosed) {
+				t.Fatalf("%s: got %v, want ErrStateClosed", tc.name, cerr)
+			}
+		}
+
+		// Returning another closed State's ErrStateClosed on a live State behaves as a normal Go error.
+		_, otherClosedErr := s.GetGlobal("x")
+		live := mustNewState(t)
+		defer live.Close()
+		var caughtOtherErr error
+		mustOK(t, live.RegisterFunc("fail_other_closed", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			return nil, fmt.Errorf("other: %w", otherClosedErr)
+		}))
+		mustOK(t, live.RegisterFunc("pcallk_capture", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			return st.PCallCont(args[0], moelua.Nil(), nil, func(_ *moelua.State, _ []moelua.Value, perr error) ([]moelua.Value, error) {
+				caughtOtherErr = perr
+				return []moelua.Value{moelua.Bool(perr == nil)}, nil
+			})
+		}))
+		_, err = live.DoString(`
+			local co1 = coroutine.create(function() fail_other_closed() end)
+			local ok1, msg1 = coroutine.resume(co1)
+			assert(not ok1 and tostring(msg1):find("other:", 1, true), tostring(msg1))
+			local _, isMain = coroutine.running()
+			assert(isMain)
+			local co2 = coroutine.create(function()
+				return pcallk_capture(function() coroutine.yield("mid"); fail_other_closed() end)
+			end)
+			assert(coroutine.resume(co2))
+			local ok2, pOk = coroutine.resume(co2)
+			assert(ok2 and not pOk)
+		`)
+		mustOK(t, err)
+		if !errors.Is(caughtOtherErr, moelua.ErrStateClosed) {
+			t.Fatalf("PCallCont lost cross-state ErrStateClosed cause: %v", caughtOtherErr)
+		}
+	})
+
+	t.Run("YieldAndYieldCont", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		registerContWrappers(t, s)
+		mustOK(t, s.RegisterFunc("yield_direct", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			return st.Yield(args...)
+		}))
+		mustOK(t, s.RegisterFunc("yield_tight", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			st.CollectGarbage()
+			before := st.MemoryUsage()
+			st.SetMemoryLimit(before)
+			res, yerr := st.Yield(args...)
+			st.SetMemoryLimit(0)
+			if after := st.MemoryUsage(); after > before {
+				return nil, fmt.Errorf("Yield grew memory: %d -> %d", before, after)
+			}
+			return res, yerr
+		}))
+		mustOK(t, s.RegisterFunc1("yield_fast", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
+			_, yerr := st.Yield(args...)
+			return moelua.Nil(), yerr
+		}))
+
+		// C coroutine body using YieldCont + Lua upvalues surviving full GC with ONLY coBody pinned.
+		tagA, err := s.NewString("huu")
+		mustOK(t, err)
+		tagAPin, err := s.Pin(tagA)
+		mustOK(t, err)
+		cBody, err := s.NewFunc("c_body", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			return st.YieldCont([]moelua.Value{moelua.Int(102)}, func(st *moelua.State, resumed []moelua.Value, _ error) ([]moelua.Value, error) {
+				u1, ok1 := st.Upvalue(1)
+				u2, ok2 := st.Upvalue(2)
+				if !ok1 || !ok2 {
+					return nil, fmt.Errorf("missing upvalues in continuation")
+				}
+				return append([]moelua.Value{u1, u2}, resumed...), nil
+			})
+		}, moelua.Int(23), tagAPin.Value())
+		mustOK(t, err)
+		cBodyPin, err := s.Pin(cBody)
+		mustOK(t, err)
+		coBody, err := s.NewThread(cBodyPin.Value())
+		mustOK(t, err)
+		coBodyPin, err := s.Pin(coBody.Value())
+		mustOK(t, err)
+		defer coBodyPin.Release()
+		tagAPin.Release()
+		cBodyPin.Release()
+		yRes, yielded, err := coBody.Resume()
+		if err != nil || !yielded || len(yRes) != 1 || yRes[0].Int() != 102 {
+			t.Fatalf("cBody resume 1 = (%v, %v, %v)", yRes, yielded, err)
+		}
+		s.CollectGarbage()
+		fRes, yielded, err := coBody.Resume(moelua.Int(99))
+		if err != nil || yielded || len(fRes) != 3 || fRes[0].Int() != 23 || s.FormatValue(fRes[1]) != "huu" || fRes[2].Int() != 99 {
+			t.Fatalf("cBody resume 2 = (%v, %v, %v)", fRes, yielded, err)
+		}
+
+		// Chained YieldCont (50 steps -> O(1) stack), upvalues, hooks, continuation error, and Go OpenCloseScope TBC.
+		var stepYield moelua.ContFunc
+		stepYield = func(st *moelua.State, resumed []moelua.Value, _ error) ([]moelua.Value, error) {
+			acc, ok := st.Upvalue(1)
+			if !ok {
+				return nil, fmt.Errorf("upvalue 1 missing")
+			}
+			next := moelua.Int(acc.Int() + resumed[0].Int())
+			st.SetUpvalue(1, next)
+			if resumed[0].Int() == 50 {
+				return []moelua.Value{next}, nil
+			}
+			return st.YieldCont(resumed, stepYield)
+		}
+		mustOK(t, s.RegisterFunc("chain_yield", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			return st.YieldCont([]moelua.Value{moelua.Int(0)}, stepYield)
+		}, moelua.Int(0)))
+		mustOK(t, s.RegisterFunc("yield_then_err", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			return st.YieldCont([]moelua.Value{moelua.Int(7)}, func(st *moelua.State, _ []moelua.Value, _ error) ([]moelua.Value, error) {
+				msg, _ := st.NewString("cont_boom")
+				return nil, st.Error(msg)
+			})
+		}))
+		mustOK(t, s.RegisterFunc("tbc_yield", func(st *moelua.State, args []moelua.Value) (out []moelua.Value, err error) {
+			sc := st.OpenCloseScope()
+			defer func() { err = sc.Close(err) }()
+			if _, err = sc.ToClose(args[0]); err != nil {
+				return nil, err
+			}
+			if args[1].IsFalsy() {
+				return st.Yield(moelua.Int(11))
+			}
+			return st.YieldCont([]moelua.Value{moelua.Int(22)}, func(st *moelua.State, resumed []moelua.Value, _ error) ([]moelua.Value, error) {
+				closed, err := st.GetGlobal("CLOSED")
+				if err != nil {
+					return nil, err
+				}
+				if !closed.IsFalsy() {
+					return nil, fmt.Errorf("TBC closed prematurely")
+				}
+				return append(resumed, moelua.Int(33)), nil
+			})
+		}))
+
+		_, err = s.DoString(`
+			local ok, msg = pcall(yield_direct, 1)
+			assert(not ok and msg:find("outside a coroutine", 1, true))
+			ok, msg = coroutine.resume(coroutine.create(function() return string.gsub("x", "x", function() yield_direct(1) end) end))
+			assert(not ok and msg:find("C-call boundary", 1, true))
+
+			local co1 = coroutine.create(function()
+				local a, b = (function(...) return yield_direct(...) end)(10, 20)
+				return a + b + yield_fast(30)
+			end)
+			local r1, y1, y2 = coroutine.resume(co1)
+			assert(r1 and y1 == 10 and y2 == 20 and debug.getinfo(co1, 0).what == "C")
+			r1, y1 = coroutine.resume(co1, 3, 4); assert(r1 and y1 == 30)
+			r1, y1 = coroutine.resume(co1, 5); assert(r1 and y1 == 12 and coroutine.status(co1) == "dead")
+
+			local events = {}
+			local co2 = coroutine.create(function() return chain_yield() end)
+			debug.sethook(co2, function(ev)
+				local info = debug.getinfo(2, "n")
+				if info and info.name == "chain_yield" then events[#events + 1] = ev end
+			end, "cr")
+			assert(coroutine.resume(co2))
+			for i = 1, 50 do
+				collectgarbage("collect")
+				local ok2, v2 = coroutine.resume(co2, i)
+				assert(ok2 and ((i < 50 and v2 == i) or (i == 50 and v2 == 1275)))
+			end
+			assert(#events == 2 and events[1] == "call" and events[2] == "return")
+
+			-- Continuation error caught by xpcall and by pcall with native __close = coroutine.yield.
+			local seenTB
+			local co3 = coroutine.create(function()
+				return xpcall(yield_then_err, function(e) seenTB = debug.traceback(tostring(e), 1); return "handled:" .. tostring(e) end)
+			end)
+			assert(coroutine.resume(co3))
+			local ok4, pOk, pMsg = coroutine.resume(co3)
+			assert(ok4 and not pOk and pMsg == "handled:cont_boom" and seenTB:find("yield_then_err", 1, true))
+
+			local closeObj = setmetatable({}, { __close = coroutine.yield })
+			local coClose = coroutine.create(pcall)
+			assert(coroutine.resume(coClose, function() local _ <close> = closeObj; yield_then_err() end))
+			local kc2, ko2, ke2 = coroutine.resume(coClose)
+			assert(kc2 and ko2 == closeObj and ke2 == "cont_boom" and coroutine.status(coClose) == "suspended")
+			local kc3, kp3, km3 = coroutine.resume(coClose)
+			assert(kc3 and not kp3 and km3 == "cont_boom" and coroutine.status(coClose) == "dead")
+
+			-- Consumed arguments are released before suspension (GC-collectible & zero extra stack growth).
+			for _, spec in ipairs({ { yield_direct }, { call_cont, coroutine.yield }, { pcall_cont, coroutine.yield, tostring } }) do
+				local weak, coW = setmetatable({}, { __mode = "v" })
+				local function start()
+					local obj = {}; weak[1] = obj
+					coW = coroutine.create(spec[1])
+					local a = {}; for i = 2, #spec do a[#a + 1] = spec[i] end; a[#a + 1] = obj
+					local okW, gotW = coroutine.resume(coW, table.unpack(a))
+					assert(okW and gotW == obj)
+				end
+				start(); collectgarbage("collect"); collectgarbage("collect")
+				assert(weak[1] == nil and debug.getlocal(coW, 0, 1) == nil)
+				local okW2, rW2 = coroutine.resume(coW, 42); assert(okW2 and rW2 == 42)
+			end
+			local vals64 = {}; for i = 1, 64 do vals64[i] = i end
+			local co64 = coroutine.create(yield_tight)
+			local out64 = {coroutine.resume(co64, table.unpack(vals64))}
+			assert(out64[1] and #out64 == 65 and out64[65] == 64)
+			local ok64, r64 = coroutine.resume(co64, 42); assert(ok64 and r64 == 42)
+
+			for _, withCont in ipairs({false, true}) do
+				CLOSED = false
+				local res = setmetatable({}, { __close = function() coroutine.yield("closing"); CLOSED = true end })
+				local coT = coroutine.create(function() return tbc_yield(res, withCont) end)
+				local a, b = coroutine.resume(coT)
+				assert(a and b == (withCont and 22 or 11) and not CLOSED)
+				collectgarbage("collect")
+				a, b = coroutine.resume(coT, 100); assert(a and b == "closing" and not CLOSED)
+				local r = {coroutine.resume(coT)}
+				assert(r[1] and CLOSED and r[2] == 100 and (not withCont or r[3] == 33))
+			end
+		`)
+		mustOK(t, err)
+	})
+
+	t.Run("CallCont", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		depth := 3
+		var recFn moelua.Value
+		recFn, err := s.NewFunc("rec_callk", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			callee, callArgs := args[0], args[1:]
+			if depth > 1 {
+				depth--
+				callee, callArgs = recFn, args
+			}
+			return st.CallCont(callee, callArgs, func(_ *moelua.State, r []moelua.Value, _ error) ([]moelua.Value, error) {
+				return append(r, moelua.Int(34)), nil
+			})
+		})
+		mustOK(t, err)
+		mustOK(t, s.SetGlobal("rec_callk", recFn))
+
+		contCalls := 0
+		mustOK(t, s.RegisterFunc("callk_wrap", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			return st.CallCont(args[0], args[1:], func(_ *moelua.State, r []moelua.Value, _ error) ([]moelua.Value, error) {
+				contCalls++
+				return append(r, moelua.Int(99)), nil
+			})
+		}))
+		mustOK(t, s.RegisterFunc("callk_nil", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			return st.CallCont(args[0], args[1:], nil)
+		}))
+		registerContWrappers(t, s)
+		mustOK(t, s.RegisterFunc("yield_in_hook", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			return st.Yield()
+		}))
+
+		_, err = s.DoString(`
+			local a, b = callk_wrap(function(x) return x + 1 end, 10)
+			assert(a == 11 and b == 99)
+
+			local callable = setmetatable({}, { __call = function(_, x) return coroutine.yield(x * 2) + 1 end })
+			local coC = coroutine.create(function() return callk_wrap(callable, 5) end)
+			local ok, v = coroutine.resume(coC); assert(ok and v == 10)
+			local ok2, r1, r2 = coroutine.resume(coC, 40); assert(ok2 and r1 == 41 and r2 == 99)
+
+			local coChain = coroutine.create(function() return rec_callk(coroutine.yield, "hello") end)
+			assert(coroutine.resume(coChain))
+			local res = {coroutine.resume(coChain)}
+			assert(res[1] and #res == 4 and res[2] == 34 and res[3] == 34 and res[4] == 34)
+
+			local okn, msgn = coroutine.resume(coroutine.create(function() return callk_nil(coroutine.yield, 1) end))
+			assert(not okn and msgn:find("C-call boundary", 1, true))
+
+			local msghTB
+			local coErr = coroutine.create(function()
+				return xpcall(function() return callk_wrap(function() coroutine.yield("mid"); error("after_yield") end) end,
+					function(e) msghTB = debug.traceback(tostring(e), 1); return "xp:" .. tostring(e) end)
+			end)
+			assert(coroutine.resume(coErr))
+			local oke2, pe, emsg = coroutine.resume(coErr)
+			assert(oke2 and not pe and emsg:find("xp:.*after_yield") and msghTB:find("callk_wrap", 1, true))
+
+			-- Regular Go callbacks using CallCont/PCallCont from a Lua debug.sethook run synchronously.
+			local hC1, hC2, hP1, yOk, yMsg
+			local coLuaHook = coroutine.create(function()
+				debug.sethook(function()
+					debug.sethook()
+					hC1, hC2 = callk_wrap(function() return 12 end)
+					hP1 = pcall_cont(function() return 34 end, nil)
+					yOk, yMsg = pcall(yield_in_hook)
+				end, "l")
+				local x = 1
+				return x + 1
+			end)
+			local okH, rH = coroutine.resume(coLuaHook)
+			assert(okH and rH == 2 and hC1 == 12 and hC2 == 99 and hP1 == 34)
+			assert(not yOk and tostring(yMsg):find("C-call boundary", 1, true))
+		`)
+		mustOK(t, err)
+		if contCalls != 3 {
+			t.Fatalf("expected contCalls == 3, got %d", contCalls)
+		}
+
+		// Indirect hs.Call(callk_wrap, ...) from a direct HostHookFunc takes the normal sync path.
+		coHookFn, err := s.DoString(`return function() local x = 1; return x + 1 end`)
+		mustOK(t, err)
+		coHook, err := s.NewThread(coHookFn[0])
+		mustOK(t, err)
+		coHookPin, err := s.Pin(coHook.Value())
+		mustOK(t, err)
+		defer coHookPin.Release()
+		callkFn, err := s.GetGlobal("callk_wrap")
+		mustOK(t, err)
+		hookChecked := false
+		mustOK(t, coHook.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, _ int) error {
+			if ev == moelua.HookLine && !hookChecked {
+				hookChecked = true
+				idFn, cerr := hs.DoString(`return function() return 5 end`)
+				if cerr != nil {
+					return cerr
+				}
+				got, cerr := hs.Call(callkFn, idFn[0])
+				if cerr != nil || len(got) != 2 || got[0].Int() != 5 || got[1].Int() != 99 {
+					return fmt.Errorf("indirect hs.Call(callk_wrap) = (%v, %v)", got, cerr)
+				}
+			}
+			return nil
+		}, moelua.HookMaskLine, 0))
+		if res, yielded, err := coHook.Resume(); err != nil || yielded || len(res) != 1 || res[0].Int() != 2 || !hookChecked {
+			t.Fatalf("coHook resume = (%v, %v, %v, checked=%v)", res, yielded, err, hookChecked)
+		}
+	})
+
+	t.Run("PCallCont", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		// Aggressive incremental GC verifies GC rooting across PCallCont yields & errors.
+		_, err := s.SetGCMode(moelua.GCIncremental)
+		mustOK(t, err)
+		_, err = s.SetGCParam(moelua.GCParamPause, 0)
+		mustOK(t, err)
+		_, err = s.SetGCParam(moelua.GCParamStepSize, 0)
+		mustOK(t, err)
+
+		sentinelA, sentinelB := errors.New("host sentinel A"), errors.New("host sentinel B")
+		var lastPCallErr error
+
+		mustOK(t, s.RegisterFunc("pcallk_run", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			return st.PCallCont(args[0], args[1], args[2:], func(_ *moelua.State, _ []moelua.Value, perr error) ([]moelua.Value, error) {
+				lastPCallErr = perr
+				var le *moelua.LuaError
+				if !errors.As(perr, &le) {
+					return nil, fmt.Errorf("expected *LuaError, got %T: %v", perr, perr)
+				}
+				return []moelua.Value{moelua.Bool(false), le.Value(), moelua.Int(int64(le.Kind()))}, nil
+			})
+		}))
+		// Trigger a genuine Lua allocation failure under SetMemoryLimit (never forging ErrorMemory).
+		mustOK(t, s.RegisterFunc("trigger_real_oom", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			st.SetMemoryLimit(st.MemoryUsage() + 256)
+			_, oomErr := st.NewTable(262144, 0)
+			st.SetMemoryLimit(0)
+			if oomErr == nil {
+				return nil, fmt.Errorf("expected real allocation failure under memory limit")
+			}
+			return nil, oomErr
+		}))
+		mustOK(t, s.RegisterFunc("raise_sentinel_a", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			if len(args) > 0 && !args[0].IsFalsy() {
+				st.CollectGarbage()
+				st.SetMemoryLimit(st.MemoryUsage() + 256)
+			}
+			return nil, fmt.Errorf("wrapA: %w", sentinelA)
+		}))
+		mustOK(t, s.RegisterFunc("raise_sentinel_b", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			return nil, fmt.Errorf("wrapB: %w", sentinelB)
+		}))
+		mustOK(t, s.RegisterFunc("tbc_before_pcallk", func(st *moelua.State, args []moelua.Value) (out []moelua.Value, err error) {
+			sc := st.OpenCloseScope()
+			defer func() { err = sc.Close(err) }()
+			if _, err = sc.ToClose(args[1]); err != nil {
+				return nil, err
+			}
+			return st.PCallCont(args[0], moelua.Nil(), args[2:], func(st *moelua.State, r []moelua.Value, perr error) ([]moelua.Value, error) {
+				closed, err := st.GetGlobal("OUTER_CLOSED")
+				if err != nil {
+					return nil, err
+				}
+				if !closed.IsFalsy() {
+					return nil, fmt.Errorf("outer TBC closed before PCallCont continuation returned")
+				}
+				if perr != nil {
+					return nil, perr
+				}
+				return append(r, moelua.Int(43)), nil
+			})
+		}))
+		mustOK(t, s.RegisterFunc("run_other_pcall", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			st.SetMemoryLimit(0)
+			_, _ = st.CallProtected(args[0], moelua.Nil())
+			return nil, nil
+		}))
+		mustOK(t, s.RegisterFunc("assert_cause", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			st.SetMemoryLimit(0)
+			wantA, wantB := !args[0].IsFalsy(), !args[1].IsFalsy()
+			if errors.Is(lastPCallErr, sentinelA) != wantA || errors.Is(lastPCallErr, sentinelB) != wantB {
+				return nil, fmt.Errorf("cause mismatch: err=%v wantA=%v wantB=%v", lastPCallErr, wantA, wantB)
+			}
+			return nil, nil
+		}))
+		// Pad GoRefs to 14 live handles so entering PCallCont reaches the 15-slot growth edge.
+		for i := 0; s.Raw().ArenaStats().GoRefsLive < 14; i++ {
+			mustOK(t, s.RegisterFunc(fmt.Sprintf("pad_ref_%d", i), func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) { return nil, nil }))
+		}
+
+		_, err = s.DoString(fmt.Sprintf(`
+			local co1 = coroutine.create(function()
+				return pcallk_run(function(a, b) local x = coroutine.yield(a + b); error({val = x * 2}) end,
+					function(e) return e.val + 1 end, 10, 20)
+			end)
+			local r1, y1 = coroutine.resume(co1); assert(r1 and y1 == 30)
+			local r2, pOk, pVal, pKind = coroutine.resume(co1, 50)
+			assert(r2 and not pOk and pVal == 101 and pKind == %d)
+
+			-- Real OOM across yieldable __close, plus OOM <-> runtime replacement in last __close.
+			local closeRan = false
+			local co2 = coroutine.create(function()
+				return pcallk_run(function()
+					local _ <close> = setmetatable({}, { __close = function(_, e) coroutine.yield("in_close:" .. tostring(e)); closeRan = true end })
+					trigger_real_oom()
+				end, function() return "SHOULD_NOT_RUN" end)
+			end)
+			local c1, cy = coroutine.resume(co2); assert(c1 and cy == "in_close:not enough memory" and not closeRan)
+			run_other_pcall(function() error("runtime_noise") end)
+			local c2, cpOk, cpVal, cpKind = coroutine.resume(co2)
+			assert(c2 and closeRan and not cpOk and cpVal == "not enough memory" and cpKind == %d)
+
+			for _, withMsgh in ipairs({false, true}) do
+				local msgh = withMsgh and function(e) return "M:" .. tostring(e) end or nil
+				local okR, pOkR, valR, kindR = coroutine.resume(coroutine.create(function()
+					return pcallk_run(function()
+						local _ <close> = setmetatable({}, { __close = function() error("new", 0) end })
+						trigger_real_oom()
+					end, msgh)
+				end))
+				assert(okR and not pOkR and valR == (withMsgh and "M:new" or "new") and kindR == %d)
+			end
+			local okO, pOkO, valO, kindO = coroutine.resume(coroutine.create(function()
+				return pcallk_run(function()
+					local _ <close> = setmetatable({}, { __close = function() trigger_real_oom() end })
+					error("old", 0)
+				end, function(e) return "M:" .. tostring(e) end)
+			end))
+			assert(okO and not pOkO and valO == "not enough memory" and kindO == %d)
+
+			-- Go error cause chain survives yieldable __close at GoRefs growth edge (+256 B) and updates on replacement.
+			for _, doYield in ipairs({false, true}) do
+				local coCause = coroutine.create(function()
+					return pcallk_run(function()
+						local _ <close> = setmetatable({}, { __close = function() if doYield then coroutine.yield("cy") end end })
+						raise_sentinel_a(true)
+					end, nil)
+				end)
+				if doYield then
+					assert(coroutine.resume(coCause))
+					run_other_pcall(function() error("noise") end)
+				end
+				local okC, pOkC, _, kindC = coroutine.resume(coCause)
+				assert(okC and not pOkC and kindC == %d); assert_cause(true, false)
+			end
+			for _, outerYield in ipairs({false, true}) do
+				local coSwap = coroutine.create(function()
+					return pcallk_run(function()
+						local _ <close> = outerYield and setmetatable({}, { __close = function() coroutine.yield("oy") end }) or nil
+						local _ <close> = setmetatable({}, { __close = function() raise_sentinel_b() end })
+						raise_sentinel_a()
+					end, nil)
+				end)
+				if outerYield then
+					assert(coroutine.resume(coSwap))
+					run_other_pcall(function() error("noise") end)
+				end
+				local okS, pOkS, _, kindS = coroutine.resume(coSwap)
+				assert(okS and not pOkS and kindS == %d); assert_cause(false, true)
+			end
+
+			local co3 = coroutine.create(function()
+				return pcallk_run(function() coroutine.yield("go"); error("trigger") end, function() error("bad_msgh") end)
+			end)
+			assert(coroutine.resume(co3))
+			local h2, hpOk, hpVal, hpKind = coroutine.resume(co3)
+			assert(h2 and not hpOk and hpVal == "error in error handling" and hpKind == %d)
+
+			-- Outer CloseScope ToClose survives PCallCont yield and closes on continuation return.
+			OUTER_CLOSED = false
+			local res = setmetatable({}, { __close = function() OUTER_CLOSED = true end })
+			local co4 = coroutine.create(function() return tbc_before_pcallk(coroutine.yield, res, 22, 33) end)
+			local t1, tv1, tv2 = coroutine.resume(co4); assert(t1 and tv1 == 22 and tv2 == 33 and not OUTER_CLOSED)
+			local t2, tr1, tr2, tr3 = coroutine.resume(co4, 34, "hi")
+			assert(t2 and tr1 == 34 and tr2 == "hi" and tr3 == 43 and OUTER_CLOSED)
+		`, moelua.ErrorRuntime, moelua.ErrorMemory, moelua.ErrorRuntime, moelua.ErrorMemory, moelua.ErrorRuntime, moelua.ErrorRuntime, moelua.ErrorHandler))
+		mustOK(t, err)
+	})
+
+	t.Run("SelfClose", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		mustOK(t, s.RegisterFunc("close_self", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			cur, isMain := st.CurrentThread()
+			if cur == nil || isMain {
+				return nil, fmt.Errorf("expected non-main coroutine thread, got (%v, %v)", cur, isMain)
+			}
+			err := cur.Close()
+			if !errors.Is(err, moelua.ErrCloseSelf) {
+				return nil, fmt.Errorf("expected ErrCloseSelf, got %v", err)
+			}
+			if len(args) > 0 && !args[0].IsFalsy() {
+				return []moelua.Value{moelua.Int(999)}, nil
+			}
+			return nil, err
+		}))
+		mustOK(t, s.RegisterFunc("pcallk_close", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			return st.PCallCont(args[0], moelua.Nil(), nil, func(_ *moelua.State, _ []moelua.Value, _ error) ([]moelua.Value, error) {
+				return nil, fmt.Errorf("PCallCont continuation must not run on self-close")
+			})
+		}))
+		mustOK(t, s.RegisterFunc1("go_resume", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
+			_, yielded, err := st.ThreadOf(args[0]).Resume()
+			return moelua.Bool(yielded), err
+		}))
+
+		_, err := s.DoString(`
+			local log = {}
+			local function mk(tag) return setmetatable({}, { __close = function() log[#log + 1] = tag end }) end
+
+			for _, ignoreErr in ipairs({false, true}) do
+				log = {}
+				local co = coroutine.create(function()
+					local _ <close> = mk("outer")
+					pcallk_close(function()
+						local _ <close> = mk("inner")
+						string.gsub("a", "a", function()
+							pcall(function() close_self(ignoreErr); error("unreachable") end)
+						end)
+					end)
+				end)
+				local ok, v = coroutine.resume(co)
+				assert(ok and v == nil and coroutine.status(co) == "dead" and #log == 2 and log[1] == "inner" and log[2] == "outer")
+			end
+
+			local co1 = coroutine.create(function()
+				local co2 = coroutine.create(function() local _ <close> = mk("co2"); close_self() end)
+				assert(not go_resume(co2) and coroutine.status(co2) == "dead")
+				return "co1_survived"
+			end)
+			local ok1, r1 = coroutine.resume(co1)
+			assert(ok1 and r1 == "co1_survived")
+		`)
+		mustOK(t, err)
+	})
+
+	t.Run("TemplateConstraints", func(t *testing.T) {
+		if _, err := moelua.NewTemplate(func(ts *moelua.State) error {
+			if err := ts.RegisterFunc("hold_cont", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+				return st.YieldCont([]moelua.Value{moelua.Int(1)}, func(_ *moelua.State, r []moelua.Value, _ error) ([]moelua.Value, error) { return r, nil })
+			}); err != nil {
+				return err
+			}
+			_, err := ts.DoString(`CO = coroutine.create(hold_cont); assert(coroutine.resume(CO))`)
+			return err
+		}); err == nil || !strings.Contains(err.Error(), "active Go continuation") {
+			t.Fatalf("expected NewTemplate to reject active Go continuation, got %v", err)
+		}
+	})
+}
+
 func BenchmarkTableSet(b *testing.B) {
 	s := mustNewState(b)
 	defer s.Close()

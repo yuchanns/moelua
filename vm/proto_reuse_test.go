@@ -83,8 +83,8 @@ func TestTemplateProtoReuse(t *testing.T) {
 }
 
 func TestProtoOwnershipSharedStringsAndShrink(t *testing.T) {
-	if sz := unsafe.Sizeof(State{}); sz > 880 {
-		t.Fatalf("sizeof(vm.State) = %d, want <= 880", sz)
+	if sz := unsafe.Sizeof(State{}); sz > 872 {
+		t.Fatalf("sizeof(vm.State) = %d, want <= 872", sz)
 	}
 	payload := strings.Repeat("P", 64*1024)
 	p, err := compiler.Compile("=borrowed", `local s = "`+payload+`"; return function() return #s end`)

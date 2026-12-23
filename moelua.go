@@ -20,6 +20,16 @@ var ErrStateClosed = vm.ErrStateClosed
 // (matching PUC-Rio Lua 5.5.1 lua_yield(L, 0) / CIST_HOOKYIELD inside a C hook).
 var ErrHookYield = vm.ErrHookYield
 
+// ErrYield is returned by State.Yield, State.YieldCont, State.CallCont, and
+// State.PCallCont when suspending a yieldable coroutine from a Go callback.
+// Callers must return ErrYield directly from the active Go callback.
+var ErrYield = vm.ErrYield
+
+// ErrCloseSelf is returned by Thread.Close (and Lua coroutine.close) when the
+// currently running non-main coroutine closes itself. Callers must return ErrCloseSelf
+// directly from the active Go callback so pending <close> variables unwind and close.
+var ErrCloseSelf = vm.ErrCloseSelf
+
 // ErrGCStopped is returned when GC control is invoked while the collector is internally
 // stopped (during GC work, a __gc finalizer, or State.Close teardown), matching PUC-Rio
 // lua_gc returning -1 under GCSTPGC | GCSTPCLS.
@@ -107,6 +117,21 @@ func ErrorKindOf(err error) (ErrorKind, bool) { return vm.ErrorKindOf(err) }
 // (Nil normalizes to "<no error object>"), or return a non-nil error to raise inside error
 // handling (re-entering up to the C-call handler limit -> ErrorHandler).
 type MessageHandler func(s *State, err Value) (Value, error)
+
+// ContFunc is a Go continuation invoked after a coroutine resumes from YieldCont,
+// CallCont, or PCallCont (analogous to PUC-Rio lua_KFunction).
+//
+// For YieldCont, results holds the values passed to Resume and err is nil.
+// For CallCont, results holds the callee's return values and err is nil (errors unwind
+// without invoking the continuation).
+// For PCallCont, either err is nil with the callee's return values in results, or err is
+// the caught *LuaError (after any message handler and <close> cleanup) with results == nil.
+//
+// The results slice is borrowed from the VM stack for the duration of the continuation
+// call: return it directly to Lua or copy it if retained beyond return. Keep Lua GC
+// values rooted across suspension in Lua closure upvalues (NewFunc/NewFunc1 +
+// Upvalue/SetUpvalue) or Lua tables rather than in Go closures.
+type ContFunc func(s *State, results []Value, err error) ([]Value, error)
 
 // State is a single-goroutine Lua 5.5.1 execution environment.
 // Call Close when finished to flush open files and run remaining __gc finalizers in LIFO order.
@@ -1604,6 +1629,64 @@ func (s *State) CallProtected1WithHandler(fn Value, msgh MessageHandler, args ..
 	return s.vm.CallProtected1WithOwnerHandler(fn, msgh, args...)
 }
 
+// Yield suspends the currently running yieldable coroutine from a Go callback,
+// yielding results to the resumer (analogous to PUC-Rio lua_yield). When resumed,
+// the Go callback's frame returns the resume arguments directly to its Lua caller.
+// Yield consumes and may overwrite the current native frame's argument slots; callers
+// must return its result directly without reading borrowed args afterwards.
+func (s *State) Yield(results ...Value) ([]Value, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	return s.vm.Yield(results...)
+}
+
+// YieldCont suspends the currently running yieldable coroutine from a Go callback,
+// yielding results to the resumer and scheduling continuation k to run on the same
+// live native frame upon resume (analogous to PUC-Rio lua_yieldk). Use Lua closure
+// upvalues (NewFunc/NewFunc1 + Upvalue/SetUpvalue) or Lua tables to keep Lua GC
+// values rooted across suspension, and Go closures for pure Go state. YieldCont
+// consumes and may overwrite the current native frame's argument slots; callers must
+// return its result directly without reading borrowed args afterwards.
+func (s *State) YieldCont(results []Value, k ContFunc) ([]Value, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	return s.vm.YieldContOwner(results, k)
+}
+
+// CallCont invokes fn(args...) with continuation k (analogous to PUC-Rio lua_callk).
+// When called on a yieldable coroutine with k != nil, fn may yield any number of times:
+// CallCont returns (nil, ErrYield) and k runs on the same live native frame once fn
+// returns. When fn completes without yielding (or on a non-yieldable thread), k runs
+// synchronously and CallCont returns k's result. Like lua_callk, CallCont is unprotected:
+// errors unwind without invoking k. On yieldable coroutines with k != nil, CallCont
+// consumes and may overwrite the current native frame's argument slots even when fn
+// completes synchronously without yielding; callers must return CallCont's result
+// directly without reading previously borrowed args afterwards.
+func (s *State) CallCont(fn Value, args []Value, k ContFunc) ([]Value, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	return s.vm.CallContOwner(fn, args, k)
+}
+
+// PCallCont invokes fn(args...) in protected mode with optional Lua message handler msgh
+// (pass Nil() for no handler) and continuation k (analogous to PUC-Rio lua_pcallk).
+// When called on a yieldable coroutine with k != nil, fn (and any <close> metamethods
+// triggered on error) may yield across the protected boundary; PCallCont returns
+// (nil, ErrYield) and k runs once fn returns or errors. Self-closing via ErrCloseSelf
+// bypasses the protected boundary without invoking k. On yieldable coroutines with
+// k != nil, PCallCont consumes and may overwrite the current native frame's argument
+// slots even when fn completes synchronously without yielding; callers must return
+// PCallCont's result directly without reading previously borrowed args afterwards.
+func (s *State) PCallCont(fn Value, msgh Value, args []Value, k ContFunc) ([]Value, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	return s.vm.PCallContOwner(fn, msgh, args, k)
+}
+
 // DoString compiles and executes a Lua 5.5.1 source snippet.
 func (s *State) DoString(src string) ([]Value, error) {
 	return s.DoStringNamed("=(dostring)", src)
@@ -1952,6 +2035,45 @@ func (s *State) ThreadOf(v Value) *Thread {
 	return &Thread{state: s, raw: s.vm.AsThread(v)}
 }
 
+// CurrentThread returns the currently executing Thread and whether it is the main thread
+// (analogous to PUC-Rio lua_pushthread / coroutine.running). Returns (nil, false) if s is closed.
+func (s *State) CurrentThread() (*Thread, bool) {
+	if !s.ready() {
+		return nil, false
+	}
+	raw, isMain := s.vm.CurrentThread()
+	if raw == nil {
+		return nil, false
+	}
+	return &Thread{state: s, raw: raw}, isMain
+}
+
+// IsYieldable reports whether the currently executing thread can yield
+// (analogous to PUC-Rio lua_isyieldable(L)). Returns false if s is closed.
+func (s *State) IsYieldable() bool {
+	if !s.ready() {
+		return false
+	}
+	return s.vm.IsYieldable()
+}
+
+// IsMain reports whether th is its State's main thread (false if nil or closed).
+func (th *Thread) IsMain() bool {
+	if !th.ready() {
+		return false
+	}
+	return th.raw.IsMain(th.state.vm)
+}
+
+// IsYieldable reports whether th can currently yield (analogous to PUC-Rio lua_isyieldable(co);
+// false if nil or closed).
+func (th *Thread) IsYieldable() bool {
+	if !th.ready() {
+		return false
+	}
+	return th.raw.IsYieldable()
+}
+
 // Value returns the underlying Lua thread Value (Nil if th is nil or its State is closed).
 func (th *Thread) Value() Value {
 	if !th.ready() {
@@ -1995,8 +2117,11 @@ func (th *Thread) Resume(args ...Value) (results []Value, yielded bool, err erro
 	return th.state.vm.Resume(th.raw, args...)
 }
 
-// Close closes a suspended or dead coroutine and executes any pending <close>
-// to-be-closed variable metamethods (analogous to coroutine.close).
+// Close closes a suspended, dead, or currently running non-main coroutine and executes
+// any pending <close> to-be-closed variable metamethods (analogous to PUC-Rio
+// lua_closethread / coroutine.close). When closing the currently running non-main
+// coroutine, Close returns ErrCloseSelf and callers must return ErrCloseSelf directly
+// from the active Go callback.
 func (th *Thread) Close() error {
 	if !th.ready() {
 		return ErrStateClosed

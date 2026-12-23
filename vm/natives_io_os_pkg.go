@@ -482,7 +482,8 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 		r.eof = true
 		return 0, io.EOF
 	}
-	if !res[0].IsString() && !res[0].IsNumber() {
+	root := res[0]
+	if !root.IsString() && !root.IsNumber() {
 		r.eof = true
 		ev, uerr := r.s.applyActiveErrHandler(fmt.Errorf("reader function must return a string"))
 		if uerr != nil {
@@ -494,19 +495,15 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 	// via coerceValStringRooted so Lua string interning, luaC_checkGC, and any debug.setlocal
 	// override occur before the next read.
 	var piece string
-	if res[0].IsString() {
-		piece = r.s.strVal(res[0])
+	if root.IsString() {
+		piece = r.s.strVal(root)
 	} else {
-		var (
-			pieceVal Value
-			cerr     error
-		)
-		piece, pieceVal, _, cerr = r.s.coerceValStringRooted(res[0], NilValue())
+		var cerr error
+		piece, root, _, cerr = r.s.coerceValStringRooted(root, NilValue())
 		if cerr != nil {
 			r.eof = true
 			return 0, cerr
 		}
-		res[0] = pieceVal
 	}
 	if piece == "" {
 		r.eof = true
@@ -516,13 +513,13 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 	if n < len(piece) {
 		rem := len(piece) - n
 		if r.temp != nil {
-			if err := r.temp.addWithRoots(r.s, int64(rem), res[:1]); err != nil {
+			if err := r.temp.addWithRoots(r.s, int64(rem), []Value{root}); err != nil {
 				r.eof = true
 				return 0, err
 			}
-			// Re-fetch zero-copy view in case emergency GC ran while res[0] was rooted.
-			if res[0].IsString() {
-				piece = r.s.strVal(res[0])
+			// Re-fetch zero-copy view in case emergency GC ran while root was rooted.
+			if root.IsString() {
+				piece = r.s.strVal(root)
 			}
 		}
 		// Clone only the uncopied remainder so Arena GC cannot invalidate r.cur across Read calls.
@@ -575,6 +572,9 @@ func (s *State) beginCompileScope() compileScope {
 }
 
 func (s *State) endCompileScope(cs compileScope, err error, materialize bool) error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
 	s.nCcalls = cs.savedNCcalls
 	th := cs.th
 	if th != nil {
@@ -608,6 +608,9 @@ func (s *State) endCompileScope(cs compileScope, err error, materialize bool) er
 					err = errCoroCloseSelf
 				} else {
 					closeRes := th.closeAllSync(s, cs.closeLevel, errStatus, errVal)
+					if s.IsClosed() {
+						return ErrStateClosed
+					}
 					if s.closeSelfPending {
 						err = errCoroCloseSelf
 					} else if closeRes.raised || closeRes.errVal != errVal || closeRes.status != errStatus {
@@ -1120,14 +1123,15 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 	// never truncate strSrc itself.
 	chunkName := cStringPrefix(name.str)
 	hasEnv := len(args) >= 4
-	var fn Value
+	var (
+		fn  Value
+		pin tempPin
+	)
 	if isStr {
-		var pin tempPin
 		if s.gcNeedsCheck() || s.allocCanFail() || s.customCompiler {
 			pin = s.pinTempValues(srcVal, mode.val, name.val)
 		}
 		fn, err = s.loadChunkString(strSrc, chunkName, mode.str, NilValue(), false, false, true)
-		pin.unpin(s)
 	} else {
 		if len(args) == 0 {
 			return nil, s.typeArgErr(1, "load", "function", NilValue(), false)
@@ -1140,10 +1144,13 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 			return nil, s.typeArgErr(1, "load", "function", fnArg, true)
 		}
 		lr := &luaFuncReader{s: s, fn: fnArg}
-		pin := s.pinTempValues(mode.val, name.val, NilValue())
+		pin = s.pinTempValues(mode.val, name.val, NilValue())
 		fn, err = s.loadChunkReader(lr, chunkName, mode.str, NilValue(), false, false, true)
-		pin.unpin(s)
 	}
+	if s.IsClosed() {
+		return nil, ErrStateClosed
+	}
+	pin.unpin(s)
 	if err != nil {
 		if errors.Is(err, errCoroCloseSelf) {
 			return nil, err
@@ -1560,8 +1567,8 @@ func (s *State) initIOLib() *Table {
 	s.stdinRef = stdinUD.Ref()
 	s.stdoutRef = stdoutUD.Ref()
 	s.stderrRef = stderrUD.Ref()
-	s.defaultInput = stdinUD
-	s.defaultOutput = stdoutUD
+	s.defaultInputRef = stdinUD.Ref()
+	s.defaultOutputRef = stdoutUD.Ref()
 	return ioTbl
 }
 
@@ -1754,9 +1761,7 @@ func (s *State) flushOpenFiles() {
 			_ = lf.flushWriter()
 		}
 	}
-	if s.defaultOutput.IsUserdata() {
-		flushUDRef(s.defaultOutput.Ref())
-	}
+	flushUDRef(s.defaultOutputRef)
 	flushUDRef(s.stdoutRef)
 	flushUDRef(s.stderrRef)
 }
@@ -1907,14 +1912,14 @@ func nativeIOOpen(s *State, args []Value) ([]Value, error) {
 
 func nativeIOClose(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
-		return nativeFileClose(s, []Value{s.defaultOutput})
+		return nativeFileClose(s, []Value{s.defaultOutputVal()})
 	}
 	return nativeFileClose(s, []Value{args[0]})
 }
 
 func nativeIOInput(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || args[0].IsNil() {
-		return []Value{s.defaultInput}, nil
+		return []Value{s.defaultInputVal()}, nil
 	}
 	if fname, ok := s.stringArgView(args[0]); ok {
 		tx, err := s.beginFileUDTx(false, false, int64(len(fname)), args[:1])
@@ -1932,8 +1937,8 @@ func nativeIOInput(s *State, args []Value) ([]Value, error) {
 			closeUnregisteredFile(lf)
 			return nil, err
 		}
-		s.defaultInput = ud
-		return []Value{s.defaultInput}, nil
+		s.defaultInputRef = ud.Ref()
+		return []Value{ud}, nil
 	}
 	lf, ok := s.asLuaFile(args[0])
 	if !ok {
@@ -1942,13 +1947,13 @@ func nativeIOInput(s *State, args []Value) ([]Value, error) {
 	if lf.closed {
 		return nil, fmt.Errorf("attempt to use a closed file")
 	}
-	s.defaultInput = args[0]
-	return []Value{s.defaultInput}, nil
+	s.defaultInputRef = args[0].Ref()
+	return []Value{args[0]}, nil
 }
 
 func nativeIOOutput(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || args[0].IsNil() {
-		return []Value{s.defaultOutput}, nil
+		return []Value{s.defaultOutputVal()}, nil
 	}
 	if fname, ok := s.stringArgView(args[0]); ok {
 		tx, err := s.beginFileUDTx(false, true, int64(len(fname)), args[:1])
@@ -1966,8 +1971,8 @@ func nativeIOOutput(s *State, args []Value) ([]Value, error) {
 			closeUnregisteredFile(lf)
 			return nil, err
 		}
-		s.defaultOutput = ud
-		return []Value{s.defaultOutput}, nil
+		s.defaultOutputRef = ud.Ref()
+		return []Value{ud}, nil
 	}
 	lf, ok := s.asLuaFile(args[0])
 	if !ok {
@@ -1976,32 +1981,34 @@ func nativeIOOutput(s *State, args []Value) ([]Value, error) {
 	if lf.closed {
 		return nil, fmt.Errorf("attempt to use a closed file")
 	}
-	s.defaultOutput = args[0]
-	return []Value{s.defaultOutput}, nil
+	s.defaultOutputRef = args[0].Ref()
+	return []Value{args[0]}, nil
 }
 
 func nativeIORead(s *State, args []Value) ([]Value, error) {
-	if lf, ok := s.asLuaFile(s.defaultInput); !ok || lf.closed {
+	inVal := s.defaultInputVal()
+	if lf, ok := s.asLuaFile(inVal); !ok || lf.closed {
 		return nil, fmt.Errorf("default input file is closed")
 	}
 	all := make([]Value, 1+len(args))
-	all[0] = s.defaultInput
+	all[0] = inVal
 	copy(all[1:], args)
 	return nativeFileRead(s, all)
 }
 
 func nativeIOWrite(s *State, args []Value) ([]Value, error) {
-	if lf, ok := s.asLuaFile(s.defaultOutput); !ok || lf.closed {
+	outVal := s.defaultOutputVal()
+	if lf, ok := s.asLuaFile(outVal); !ok || lf.closed {
 		return nil, fmt.Errorf("default output file is closed")
 	}
 	all := make([]Value, 1+len(args))
-	all[0] = s.defaultOutput
+	all[0] = outVal
 	copy(all[1:], args)
 	return nativeFileWrite(s, all)
 }
 
 func nativeIOFlush(s *State, _ []Value) ([]Value, error) {
-	return nativeFileFlush(s, []Value{s.defaultOutput})
+	return nativeFileFlush(s, []Value{s.defaultOutputVal()})
 }
 
 func nativeIOTmpfile(s *State, _ []Value) ([]Value, error) {
@@ -3100,7 +3107,8 @@ func nativeFileLines(s *State, args []Value) ([]Value, error) {
 
 func nativeIOLines(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || args[0].IsNil() {
-		if lf, ok := s.asLuaFile(s.defaultInput); !ok || lf.closed {
+		inVal := s.defaultInputVal()
+		if lf, ok := s.asLuaFile(inVal); !ok || lf.closed {
 			return nil, fmt.Errorf("default input file is closed")
 		}
 		var fmts []Value
@@ -3110,7 +3118,7 @@ func nativeIOLines(s *State, args []Value) ([]Value, error) {
 		if len(fmts) > 250 {
 			return nil, fmt.Errorf("too many arguments")
 		}
-		return makeLinesIter(s, s.defaultInput, fmts, false)
+		return makeLinesIter(s, inVal, fmts, false)
 	}
 	fname, ok := s.stringArgView(args[0])
 	if !ok {

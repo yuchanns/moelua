@@ -55,25 +55,25 @@ type Template struct {
 	gcSnap           arena.CollectorSnapshot
 
 	// Snapshot metadata copied into each cloned State (all ObjRefs remain identical!).
-	mainThreadRef arena.ObjRef
-	registryRef   arena.ObjRef
-	stringMetaRef arena.ObjRef
-	fileMetaRef   arena.ObjRef
-	pkgRef        arena.ObjRef
-	stdinRef      arena.ObjRef
-	stdoutRef     arena.ObjRef
-	stderrRef     arena.ObjRef
-	defaultInput  Value
-	defaultOutput Value
-	typeMetaRefs  [9]arena.ObjRef
-	openedLibs    LibMask
-	pkgAllowOS    bool
-	fsSearchers   int
-	protoEpoch    uint64
-	nextDictGen   uint64
-	extraMemBytes int64
-	cloneInitLive int64 // exact per-State initial Live bytes on Clone (excludes shared frozen data)
-	cloneInitMeta int64 // exact per-State initial Metadata bytes on Clone (excludes shared frozen data)
+	mainThreadRef    arena.ObjRef
+	registryRef      arena.ObjRef
+	stringMetaRef    arena.ObjRef
+	fileMetaRef      arena.ObjRef
+	pkgRef           arena.ObjRef
+	stdinRef         arena.ObjRef
+	stdoutRef        arena.ObjRef
+	stderrRef        arena.ObjRef
+	defaultInputRef  arena.ObjRef
+	defaultOutputRef arena.ObjRef
+	typeMetaRefs     [9]arena.ObjRef
+	openedLibs       LibMask
+	pkgAllowOS       bool
+	fsSearchers      int
+	protoEpoch       uint64
+	nextDictGen      uint64
+	extraMemBytes    int64
+	cloneInitLive    int64 // exact per-State initial Live bytes on Clone (excludes shared frozen data)
+	cloneInitMeta    int64 // exact per-State initial Metadata bytes on Clone (excludes shared frozen data)
 
 	protos       []*tmplProtoDesc
 	freeProtoIDs []uint32
@@ -203,10 +203,10 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		}
 	}
 	gcSnap := b.collector.Snapshot()
-	liveLongs, extRefs, hasHook := scanTemplateObjects(b, gcSnap)
-	if hasHook {
+	liveLongs, extRefs, rejectReason := scanTemplateObjects(b, gcSnap)
+	if rejectReason != "" {
 		b.Close()
-		return nil, fmt.Errorf("moelua: template setup left active debug hook on a coroutine")
+		return nil, fmt.Errorf("moelua: %s", rejectReason)
 	}
 
 	// All validation checks that can reject and Close(b) have passed. Lift the memory limit
@@ -362,8 +362,8 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		stdinRef:          stdinRef,
 		stdoutRef:         stdoutRef,
 		stderrRef:         stderrRef,
-		defaultInput:      b.defaultInput,
-		defaultOutput:     b.defaultOutput,
+		defaultInputRef:   b.defaultInputRef,
+		defaultOutputRef:  b.defaultOutputRef,
 		typeMetaRefs:      b.typeMetaRefs,
 		openedLibs:        b.openedLibs,
 		pkgAllowOS:        b.pkgAllowOS,
@@ -489,7 +489,7 @@ func (tmpl *Template) Clone(noEnv bool, memLimit int64, memRes MemoryResource) (
 		warnOn:            tmpl.warnOn,
 		out:               os.Stdout,
 		errOut:            os.Stderr,
-		startTime:         time.Now(),
+		startMonoNs:       time.Since(processStartTime).Nanoseconds(),
 		builtinNext:       tmpl.builtinNext,
 		builtinIPairsIter: tmpl.builtinIPairsIter,
 	}
@@ -545,8 +545,8 @@ func (tmpl *Template) Clone(noEnv bool, memLimit int64, memRes MemoryResource) (
 			goRefs.Set(arena.AsSmall[Userdata](a, std.ref).dataRef, &luaFile{f: std.f, isStd: true})
 		}
 	}
-	s.defaultInput = tmpl.defaultInput
-	s.defaultOutput = tmpl.defaultOutput
+	s.defaultInputRef = tmpl.defaultInputRef
+	s.defaultOutputRef = tmpl.defaultOutputRef
 	s.mem.SetReady(true)
 
 	if !noEnv {
@@ -619,8 +619,6 @@ func forEachTemplateValue(b *State, snap arena.CollectorSnapshot, onObj func(ref
 			visit(&vs[i])
 		}
 	}
-	visit(&b.defaultInput)
-	visit(&b.defaultOutput)
 	if le, ok := b.uncaughtErr.(*LuaError); ok {
 		visit(&le.Val)
 	}
@@ -681,7 +679,6 @@ func forEachTemplateValue(b *State, snap arena.CollectorSnapshot, onObj func(ref
 					visit(&cf.nativeFn)
 				}
 				visit(&th.errObj)
-				visit(&th.hook)
 				stack := th.stackSlice(a)
 				if lim > len(stack) {
 					lim = len(stack)
@@ -763,14 +760,15 @@ func detachTemplateExternalStrings(b *State, snap arena.CollectorSnapshot, extRe
 }
 
 // scanTemplateObjects walks live bootstrap GC objects to detect any thread with an active
-// Lua or host debug hook, collect live long strings reachable from the template, and
-// identify surviving external strings to detach before freezing.
-func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef, []arena.ObjRef, bool) {
+// Lua/host debug hook or Go continuation, collect live long strings reachable from the
+// template, and identify surviving external strings to detach before freezing.
+func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef, []arena.ObjRef, string) {
 	bootArena := b.intern.bootArena
 	a := b.arena
 	var seen map[arena.ObjRef]struct{}
 	var liveLongs []arena.ObjRef
 	var extRefs []arena.ObjRef
+	var rejectReason string
 	ok := forEachTemplateValue(b, snap, func(ref arena.ObjRef, kind uint8) bool {
 		switch kind {
 		case gcKindLongStr:
@@ -778,7 +776,13 @@ func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef
 				extRefs = append(extRefs, ref)
 			}
 		case gcKindThread:
-			if arena.AsSmall[Thread](a, ref).hasHook() {
+			th := arena.AsSmall[Thread](a, ref)
+			if th.hasHook() {
+				rejectReason = "template setup left active debug hook on a coroutine"
+				return false
+			}
+			if th.hasActiveCont(a) {
+				rejectReason = "template setup left active Go continuation on a coroutine"
 				return false
 			}
 		}
@@ -801,9 +805,9 @@ func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef
 		liveLongs = append(liveLongs, ref)
 	})
 	if !ok {
-		return nil, nil, true
+		return nil, nil, rejectReason
 	}
-	return liveLongs, extRefs, false
+	return liveLongs, extRefs, ""
 }
 
 func cloneFromStdTemplate(mask LibMask, noEnv bool, memLimit int64, memRes MemoryResource) (*State, error) {
