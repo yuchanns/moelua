@@ -2430,7 +2430,6 @@ func (s *State) releaseResources() {
 	s.natives = nativeRegistry{}
 	s.builtinNext = nil
 	s.builtinIPairsIter = nil
-	s.immUpvalTokens = nil
 	s.pins.clear(s.arena)
 	s.tempRoots.clear(s.arena)
 	s.gcRoot = nil

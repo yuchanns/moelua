@@ -78,10 +78,9 @@ type Template struct {
 	protos       []*tmplProtoDesc
 	freeProtoIDs []uint32
 
-	shapes         shapeRegistry
-	twups          arena.ObjRef
-	warnOn         bool
-	immUpvalTokens map[uint32][]uint64
+	shapes shapeRegistry
+	twups  arena.ObjRef
+	warnOn bool
 
 	natives           nativeRegistry
 	lastUpvalTokenID  uint64
@@ -338,13 +337,12 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 	b.detachHost()
 
 	natives := b.natives.freeze()
-	tmplImmUpvalTokens := cloneUpvalTokens(b.immUpvalTokens)
 	cloneInitLive := b.arena.AllocBytes() + tmplExtraMemBytes
 	var cloneProtoMeta int64
 	if len(protos) > 1 {
 		cloneProtoMeta = int64(len(protos))*boundProtoPtrBytes + int64(len(protos)-1)*protoFreeIDBytes
 	}
-	cloneInitMeta := b.arena.CloneSnapshotMetaBytes() + tmplGoRefs.CloneMetadataBytes() + cloneProtoMeta + immUpvalTokensMetaBytes(tmplImmUpvalTokens)
+	cloneInitMeta := b.arena.CloneSnapshotMetaBytes() + tmplGoRefs.CloneMetadataBytes() + cloneProtoMeta
 	tmpl := &Template{
 		natives:           natives,
 		lastUpvalTokenID:  b.lastUpvalTokenID,
@@ -380,7 +378,6 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		shapes:            b.shapes,
 		twups:             b.twups,
 		warnOn:            b.warnOn,
-		immUpvalTokens:    tmplImmUpvalTokens,
 		builtinNext:       b.builtinNext,
 		builtinIPairsIter: b.builtinIPairsIter,
 	}
@@ -490,7 +487,6 @@ func (tmpl *Template) Clone(noEnv bool, memLimit int64, memRes MemoryResource) (
 		shapes:            tmpl.shapes,
 		twups:             tmpl.twups,
 		warnOn:            tmpl.warnOn,
-		immUpvalTokens:    cloneUpvalTokens(tmpl.immUpvalTokens),
 		out:               os.Stdout,
 		errOut:            os.Stderr,
 		startTime:         time.Now(),
@@ -808,23 +804,6 @@ func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef
 		return nil, nil, true
 	}
 	return liveLongs, extRefs, false
-}
-
-func cloneUpvalTokens(src map[uint32][]uint64) map[uint32][]uint64 {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make(map[uint32][]uint64, len(src))
-	for k, v := range src {
-		if len(v) > 0 {
-			cp := make([]uint64, len(v))
-			copy(cp, v)
-			dst[k] = cp
-		} else {
-			dst[k] = nil
-		}
-	}
-	return dst
 }
 
 func cloneFromStdTemplate(mask LibMask, noEnv bool, memLimit int64, memRes MemoryResource) (*State, error) {

@@ -545,18 +545,13 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 	}
 
 	// 1. Precomputed cloneInitLive/cloneInitMeta match exact initial MemoryStats across
-	// empty, full-stdlib, and rich custom templates (protos, gmatch, GoRefs, immUpvalTokens).
-	staticWithUpval := &NativeFunc{Name: "upv_probe", NumUpvals: 2, Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}
+	// empty, full-stdlib, and rich custom templates (protos, gmatch, GoRefs, upvalIDs).
 	richTmpl, err := BuildTemplate(LibAll, 0, nil, func(s *State) error {
-		s.registerStaticFunc(s.GlobalEnv(), staticWithUpval)
-		if err := s.ConsumeMemErr(); err != nil {
-			return err
-		}
 		p, err := compiler.Compile("=rich", `
 			local captured = 1
 			fn = function(x) return x + captured end
 			iter = string.gmatch("hello world", "%w+")
-			tok = debug.upvalueid(upv_probe, 1)
+			tok = debug.upvalueid(iter, 1)
 			frozen_big = string.rep("A", 128 * 1024)
 		`)
 		if err != nil {
@@ -579,8 +574,8 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTemplate(rich): %v", err)
 	}
-	if len(richTmpl.immUpvalTokens) == 0 {
-		t.Fatalf("expected non-empty richTmpl.immUpvalTokens")
+	if richTmpl.lastUpvalTokenID == 0 {
+		t.Fatalf("expected non-zero richTmpl.lastUpvalTokenID")
 	}
 	if richTmpl.cloneInitLive >= 128*1024 {
 		t.Fatalf("RichCustom cloneInitLive=%d should exclude 128 KiB frozen long string", richTmpl.cloneInitLive)

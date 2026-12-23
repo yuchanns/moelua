@@ -3011,6 +3011,7 @@ func nativeFileWrite(s *State, args []Value) ([]Value, error) {
 var linesIterDesc = NativeFunc{
 	Name:        "io.lines_iter",
 	Collectable: true,
+	internal:    true,
 	Fn:          nativeLinesIter,
 }
 

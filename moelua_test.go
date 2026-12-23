@@ -1203,6 +1203,317 @@ func TestDynamicGoFuncsCollectableInWeakTables(t *testing.T) {
 	}
 }
 
+func TestGoClosureUpvalues(t *testing.T) {
+	// 1. Upvalue binding, 255/256 bounds, Lua debug bidirectional interop, rooted nested callbacks,
+	// host hook isolation, and Go message-handler isolation.
+	t.Run("api_interop_and_isolation", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		var nilState *moelua.State
+		if v, ok := s.Upvalue(1); ok || !v.IsNil() || s.SetUpvalue(1, moelua.Int(1)) || nilState.SetUpvalue(1, moelua.Int(1)) {
+			t.Fatal("Upvalue/SetUpvalue outside callback or on nil State must return false")
+		}
+
+		// Bounds: 256 upvalues rejected, 255 accepted (lfunc.h:29 / lapi.c:619 MAXUPVAL = 255).
+		var tooMany [256]moelua.Value
+		if _, err := s.NewFunc("too_many", func(*moelua.State, []moelua.Value) ([]moelua.Value, error) { return nil, nil }, tooMany[:]...); err == nil {
+			t.Fatal("NewFunc with 256 upvalues must fail")
+		}
+		var maxUV [255]moelua.Value
+		maxUV[254] = moelua.Int(255)
+		maxFn, err := s.NewFunc1("max_uv", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			v, ok := cur.Upvalue(255)
+			if !ok || cur.SetUpvalue(256, moelua.Int(1)) {
+				return moelua.Nil(), errors.New("slot 255 missing or 256 accepted")
+			}
+			if _, ok := cur.Upvalue(0); ok {
+				return moelua.Nil(), errors.New("slot 0 accepted")
+			}
+			return v, nil
+		}, maxUV[:]...)
+		mustOK(t, err)
+		if got, err := s.Call1(maxFn); err != nil || got.Int() != 255 {
+			t.Fatalf("Call1(maxFn) = (%v, %v), want (255, nil)", got, err)
+		}
+
+		// Multi-upvalue NewFunc & NewFunc1, valid nil slot, rooted nested callback & Lua debug interop.
+		mustOK(t, s.RegisterFunc1("probe", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			v, _ := cur.Upvalue(1)
+			return v, nil
+		}, moelua.Int(700)))
+		mustOK(t, s.RegisterFunc("outer", func(cur *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			u1, ok1 := cur.Upvalue(1)
+			u2, ok2 := cur.Upvalue(2)
+			if !ok1 || !ok2 {
+				return nil, errors.New("outer upvalues missing")
+			}
+			probe, err := cur.GetGlobal("probe")
+			if err != nil {
+				return nil, err
+			}
+			inVal, err := cur.Call1(probe)
+			if err != nil {
+				return nil, err
+			}
+			if len(args) > 0 && !cur.SetUpvalue(2, args[0]) {
+				return nil, errors.New("SetUpvalue(2) failed")
+			}
+			return []moelua.Value{u1, u2, inVal}, nil
+		}, moelua.Int(10), moelua.Nil()))
+		mustOK(t, s.RegisterFunc1("bump", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			v, _ := cur.Upvalue(1)
+			next := moelua.Int(v.Int() + 1)
+			cur.SetUpvalue(1, next)
+			return next, nil
+		}, moelua.Int(0)))
+
+		mustOK(t, s.CollectGarbage())
+		_, err = s.DoString(`
+			assert(debug.getinfo(outer, "u").nups == 2 and debug.getinfo(bump, "u").nups == 1)
+			local _, v1 = debug.getupvalue(outer, 1)
+			local _, v2 = debug.getupvalue(outer, 2)
+			assert(v1 == 10 and v2 == nil)
+			local a, b, c = outer("set")
+			assert(a == 10 and b == nil and c == 700)
+			assert(debug.setupvalue(outer, 1, 20) == "")
+			local a2, b2 = outer()
+			assert(a2 == 20 and b2 == "set" and bump() == 1 and bump() == 2)
+		`)
+		mustOK(t, err)
+
+		// Host hook cannot access hooked frame's upvalues, while nested Call1 of rooted probe accesses its own.
+		var hookSawUV bool
+		var hookNested int64
+		mustOK(t, s.SetHostHook(func(hs *moelua.State, _ moelua.HookEvent, _ int) error {
+			if _, ok := hs.Upvalue(1); ok {
+				hookSawUV = true
+			}
+			if hookNested == 0 {
+				if probe, err := hs.GetGlobal("probe"); err == nil {
+					if v, err := hs.Call1(probe); err == nil {
+						hookNested = v.Int()
+					}
+				}
+			}
+			return nil
+		}, moelua.HookMaskCall, 0))
+		mustOK(t, s.CollectGarbage())
+		_, err = s.DoString(`bump()`)
+		mustOK(t, err)
+		mustOK(t, s.SetHostHook(nil, 0, 0))
+		if hookSawUV || hookNested != 700 {
+			t.Fatalf("hook isolation: sawUV=%v nested=%d", hookSawUV, hookNested)
+		}
+
+		// Go message handler cannot read errored callback's upvalues.
+		failFn, err := s.NewFunc1("fail_uv", func(*moelua.State, []moelua.Value) (moelua.Value, error) {
+			return moelua.Nil(), errors.New("boom")
+		}, moelua.Int(123))
+		mustOK(t, err)
+		msgSawUV := false
+		_, err = s.CallProtected1WithHandler(failFn, func(ms *moelua.State, errVal moelua.Value) (moelua.Value, error) {
+			if _, ok := ms.Upvalue(1); ok {
+				msgSawUV = true
+			}
+			return errVal, nil
+		})
+		if err == nil || msgSawUV {
+			t.Fatalf("msg handler isolation: err=%v msgSawUV=%v", err, msgSawUV)
+		}
+	})
+
+	// 2. GC liveness/reclamation (incremental & generational, __gc finalizer with upvalue),
+	// MemoryResource header-page & upval-slice denial rollback (0 B Live/Metadata/Reserved leak),
+	// emergency-GC root preservation on retry, and 0-alloc fast paths.
+	t.Run("gc_rollback_and_fastpath", func(t *testing.T) {
+		for _, mode := range []moelua.GCMode{moelua.GCIncremental, moelua.GCGenerational} {
+			res := newTestMemResource("upval-gc", 0)
+			s := mustNewState(t, moelua.WithLibs(moelua.LibBase), moelua.WithMemoryResource(res))
+			_, err := s.SetGCMode(mode)
+			mustOK(t, err)
+
+			released := 0
+			ext, err := s.NewExternalString([]byte("upval-ext-payload"), func([]byte) { released++ })
+			mustOK(t, err)
+			mustOK(t, s.RegisterFunc1("read_box", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+				uv, _ := cur.Upvalue(1)
+				return uv, nil
+			}, ext))
+
+			var finSaw int64
+			mt, _, err := s.NewMetatable("uv_fin_mt")
+			mustOK(t, err)
+			finFn, err := s.NewFunc1("uv_fin", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+				if v, ok := cur.Upvalue(1); ok {
+					finSaw = v.Int()
+				}
+				return moelua.Nil(), nil
+			}, moelua.Int(55))
+			mustOK(t, err)
+			mustOK(t, mt.SetString("__gc", finFn))
+			ud, err := s.NewUserdataWithMeta(nil, mt)
+			mustOK(t, err)
+			mustOK(t, s.SetGlobal("FIN_UD", ud))
+
+			mustOK(t, s.CollectGarbage())
+			mustOK(t, s.CollectGarbage())
+			if released != 0 {
+				t.Fatalf("mode %v: external string upvalue prematurely released", mode)
+			}
+			got, err := s.DoString(`return read_box()`)
+			mustOK(t, err)
+			if s.FormatValue(got[0]) != "upval-ext-payload" {
+				t.Fatalf("mode %v: read_box() = %q", mode, s.FormatValue(got[0]))
+			}
+			mustOK(t, s.SetGlobal("read_box", moelua.Nil()))
+			mustOK(t, s.SetGlobal("FIN_UD", moelua.Nil()))
+			mustOK(t, s.CollectGarbage())
+			mustOK(t, s.CollectGarbage())
+			if released != 1 || finSaw != 55 {
+				t.Fatalf("mode %v: released=%d finSaw=%d, want 1 and 55", mode, released, finSaw)
+			}
+
+			// 1x deny on 4096 B upval slice triggers emergency GC keeping unpinned uvs[0] alive on retry.
+			if mode == moelua.GCIncremental {
+				var uvs [255]moelua.Value
+				anchor, err := s.NewTable(0, 1)
+				mustOK(t, err)
+				mustOK(t, anchor.SetString("k", moelua.Int(77)))
+				uvs[0] = anchor.Value()
+				res.failSizeOnce = 4096
+				res.failSizeHits = 0
+				okFn, err := s.NewFunc1("retry1", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+					v, _ := cur.Upvalue(1)
+					return cur.TableOf(v).GetString("k"), nil
+				}, uvs[:]...)
+				res.failSizeOnce = 0
+				mustOK(t, err)
+				if res.failSizeHits != 2 {
+					t.Fatalf("1x deny expected 2 hits (1 deny + 1 retry), got %d", res.failSizeHits)
+				}
+				if v, err := s.Call1(okFn); err != nil || v.Int() != 77 {
+					t.Fatalf("1x deny retry Call1 = (%v, %v), want (77, nil)", v, err)
+				}
+			}
+			s.Close()
+			res.assertClean(t)
+
+			// Mid-allocation denial on 2048 B header page (allowing 4096 B upval slice) must roll
+			// back with zero Live/Metadata/Reserved leak (including zero GoRefs growth).
+			hRes := newTestMemResource("upval-hdr-deny", 0)
+			hs := mustNewState(t, moelua.WithLibs(moelua.LibNone), moelua.WithMemoryResource(hRes))
+			_, err = hs.SetGCMode(mode)
+			mustOK(t, err)
+			pre, err := hs.NewTable(0, 0)
+			mustOK(t, err)
+			mustOK(t, hs.SetGlobal("PRE", pre.Value()))
+			mustOK(t, hs.CollectGarbage())
+			mustOK(t, hs.CollectGarbage())
+			before := hs.MemoryStats()
+			var uvs [255]moelua.Value
+			hRes.failAfter = hRes.attempts + 2 // allow first 4096 B slice, deny 2048 B header page and retry
+			startAttempts := hRes.attempts
+			if v, err := hs.NewFunc1("deny_hdr", func(*moelua.State, []moelua.Value) (moelua.Value, error) { return moelua.Nil(), nil }, uvs[:]...); err == nil || !v.IsNil() {
+				t.Fatalf("mode %v: header-page deny NewFunc1 succeeded: v=%v err=%v", mode, v, err)
+			}
+			hRes.failAfter = 0
+			mustOK(t, hs.CollectGarbage())
+			mustOK(t, hs.CollectGarbage())
+			after := hs.MemoryStats()
+			if hRes.attempts-startAttempts < 3 || after.Live != before.Live || after.Metadata != before.Metadata || after.Reserved != 0 {
+				t.Fatalf("mode %v: header deny leaked: attempts=%d live %d->%d meta %d->%d reserved=%d",
+					mode, hRes.attempts-startAttempts, before.Live, after.Live, before.Metadata, after.Metadata, after.Reserved)
+			}
+			hs.SetMemoryLimit(before.Used() + 256)
+			if _, err := hs.NewTable(0, 0); err != nil {
+				t.Fatalf("mode %v: NewTable under before+256B failed after rollback: %v", mode, err)
+			}
+			hs.SetMemoryLimit(0)
+			hs.Close()
+			hRes.assertClean(t)
+		}
+
+		// Zero-alloc single-return fast path for NewFunc1 with upvalues: Call1, OP_CALL, and OP_TAILCALL.
+		s := mustNewState(t, moelua.WithLibs(moelua.LibNone))
+		defer s.Close()
+		mustOK(t, s.RegisterFunc1("fast_uv", func(cur *moelua.State, args []moelua.Value) (moelua.Value, error) {
+			v, _ := cur.Upvalue(1)
+			next := moelua.Int(v.Int() + args[0].Int())
+			cur.SetUpvalue(1, next)
+			return next, nil
+		}, moelua.Int(0)))
+		_, err := s.DoString(`
+			tail_fn = function(x) return fast_uv(x) end
+			call_fn = function(x) local r = fast_uv(x); return r end
+		`)
+		mustOK(t, err)
+		for _, name := range []string{"fast_uv", "tail_fn", "call_fn"} {
+			fn, err := s.GetGlobal(name)
+			mustOK(t, err)
+			if allocs := testing.AllocsPerRun(100, func() {
+				if _, err := s.Call1(fn, moelua.Int(1)); err != nil {
+					t.Fatal(err)
+				}
+			}); allocs != 0 {
+				t.Fatalf("%s(NewFunc1+upvalue) allocs/op = %v, want 0", name, allocs)
+			}
+		}
+	})
+
+	// 3. Template cloning isolates Go closure Lua upvalues (table, string, int) across concurrent clones.
+	t.Run("template_concurrent_clones", func(t *testing.T) {
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
+			vals, err := s.DoString(`return {base = 10}, 0, "clone-tag"`)
+			if err != nil {
+				return err
+			}
+			return s.RegisterFunc1("step", func(cur *moelua.State, args []moelua.Value) (moelua.Value, error) {
+				cVal, _ := cur.Upvalue(1)
+				nVal, _ := cur.Upvalue(2)
+				sVal, _ := cur.Upvalue(3)
+				if cur.FormatValue(sVal) != "clone-tag" {
+					return moelua.Nil(), errors.New("corrupted string upvalue")
+				}
+				next := moelua.Int(nVal.Int() + args[0].Int())
+				cur.SetUpvalue(2, next)
+				return moelua.Int(cur.TableOf(cVal).GetString("base").Int() + next.Int()), nil
+			}, vals...)
+		}, moelua.WithLibs(moelua.LibNone))
+		mustOK(t, err)
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+		for id := range 4 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				cs, err := tmpl.NewState()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer cs.Close()
+				fn, err := cs.GetGlobal("step")
+				if err != nil {
+					errCh <- err
+					return
+				}
+				v1, err1 := cs.Call1(fn, moelua.Int(int64(id+1)))
+				v2, err2 := cs.Call1(fn, moelua.Int(int64(id+1)))
+				if err1 != nil || err2 != nil || v1.Int() != int64(10+id+1) || v2.Int() != int64(10+2*(id+1)) {
+					errCh <- fmt.Errorf("clone %d got (%v,%v) (%v,%v)", id, v1, err1, v2, err2)
+				}
+			}(id)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestStreamingPublicAPI(t *testing.T) {
 	// 1. CompileReader + Chunk.DumpTo + LoadChunkReader round-trip.
 	src := "\xef\xbb\xbf#!/usr/bin/env lua\nreturn 6 * 7\n"

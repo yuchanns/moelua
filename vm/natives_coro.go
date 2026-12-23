@@ -778,8 +778,8 @@ func nativeCoroIsYieldable(s *State, args []Value) ([]Value, error) {
 
 var coroWrapDesc = NativeFunc{
 	Name:        "coroutine.wrap",
-	NumUpvals:   1,
 	Collectable: true,
+	internal:    true,
 	Fn:          nativeCoroWrapIter,
 }
 
