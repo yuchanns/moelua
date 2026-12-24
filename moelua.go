@@ -102,6 +102,35 @@ type LuaError = vm.LuaError
 // ErrorKindOf classifies err into its Lua 5.5.1 ErrorKind when applicable.
 func ErrorKindOf(err error) (ErrorKind, bool) { return vm.ErrorKindOf(err) }
 
+// ArithOp identifies a Lua 5.5.1 arithmetic or bitwise operation (matching lua.h LUA_OP*).
+type ArithOp = vm.ArithOp
+
+const (
+	ArithAdd  ArithOp = vm.ArithAdd  // LUA_OPADD (+)
+	ArithSub  ArithOp = vm.ArithSub  // LUA_OPSUB (-)
+	ArithMul  ArithOp = vm.ArithMul  // LUA_OPMUL (*)
+	ArithMod  ArithOp = vm.ArithMod  // LUA_OPMOD (%)
+	ArithPow  ArithOp = vm.ArithPow  // LUA_OPPOW (^)
+	ArithDiv  ArithOp = vm.ArithDiv  // LUA_OPDIV (/)
+	ArithIDiv ArithOp = vm.ArithIDiv // LUA_OPIDIV (//)
+	ArithBAnd ArithOp = vm.ArithBAnd // LUA_OPBAND (&)
+	ArithBOr  ArithOp = vm.ArithBOr  // LUA_OPBOR (|)
+	ArithBXor ArithOp = vm.ArithBXor // LUA_OPBXOR (~)
+	ArithShl  ArithOp = vm.ArithShl  // LUA_OPSHL (<<)
+	ArithShr  ArithOp = vm.ArithShr  // LUA_OPSHR (>>)
+	ArithUnm  ArithOp = vm.ArithUnm  // LUA_OPUNM (unary -)
+	ArithBNot ArithOp = vm.ArithBNot // LUA_OPBNOT (unary ~)
+)
+
+// CompareOp identifies a Lua 5.5.1 comparison operation (matching lua.h LUA_OP*).
+type CompareOp = vm.CompareOp
+
+const (
+	CompareEQ CompareOp = vm.CompareEQ // LUA_OPEQ (==)
+	CompareLT CompareOp = vm.CompareLT // LUA_OPLT (<)
+	CompareLE CompareOp = vm.CompareLE // LUA_OPLE (<=)
+)
+
 // MessageHandler transforms a Lua error value while the failing call stack is still live
 // (analogous to PUC-Rio lua_pcall's C message handler). Return the replacement Lua Value
 // (Nil normalizes to "<no error object>"), or return a non-nil error to raise inside error
@@ -2048,6 +2077,100 @@ func (s *State) RawEqual(a, b Value) bool {
 		return false
 	}
 	return s.vm.RawEqual(a, b)
+}
+
+// GetTable evaluates obj[key] honoring __index metamethods (analogous to lua_gettable).
+func (s *State) GetTable(obj, key Value) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.GetTable(obj, key)
+}
+
+// GetField evaluates obj[key] honoring __index metamethods (analogous to lua_getfield).
+func (s *State) GetField(obj Value, key string) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.GetField(obj, key)
+}
+
+// GetIndex evaluates obj[idx] honoring __index metamethods (analogous to lua_geti).
+func (s *State) GetIndex(obj Value, idx int64) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.GetIndex(obj, idx)
+}
+
+// SetTable assigns obj[key] = val honoring __newindex metamethods (analogous to lua_settable).
+func (s *State) SetTable(obj, key, val Value) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.SetTable(obj, key, val)
+}
+
+// SetField assigns obj[key] = val honoring __newindex metamethods (analogous to lua_setfield).
+func (s *State) SetField(obj Value, key string, val Value) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.SetField(obj, key, val)
+}
+
+// SetIndex assigns obj[idx] = val honoring __newindex metamethods (analogous to lua_seti).
+func (s *State) SetIndex(obj Value, idx int64, val Value) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.SetIndex(obj, idx, val)
+}
+
+// Arith performs the Lua 5.5.1 arithmetic or bitwise operation op on a and b honoring metamethods
+// (analogous to lua_arith). For unary operators (ArithUnm, ArithBNot), b is ignored and a is
+// passed as both operands to any metamethod.
+func (s *State) Arith(op ArithOp, a, b Value) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.Arith(op, a, b)
+}
+
+// Compare compares a and b according to op honoring __eq, __lt, or __le metamethods
+// (analogous to lua_compare).
+func (s *State) Compare(op CompareOp, a, b Value) (bool, error) {
+	if !s.ready() {
+		return false, ErrStateClosed
+	}
+	return s.vm.Compare(op, a, b)
+}
+
+// Concat concatenates vals right-to-left honoring __concat metamethods (analogous to lua_concat).
+// With zero values it returns ""; with one value it returns vals[0] unchanged.
+func (s *State) Concat(vals ...Value) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.Concat(vals...)
+}
+
+// Len evaluates the Lua length operation `#v` honoring __len metamethods and returns the
+// resulting Value without integer coercion (analogous to lua_len).
+func (s *State) Len(v Value) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.Len(v)
+}
+
+// LenInt evaluates `#v` honoring __len metamethods and coerces the result to an exact int64
+// (analogous to luaL_len).
+func (s *State) LenInt(v Value) (int64, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.TableLen(v)
 }
 
 // FormatValue formats any Lua Value as a Go string (matching tostring without metamethods).

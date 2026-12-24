@@ -3172,17 +3172,8 @@ func nativeOSTime(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #1 to 'os.time' (table expected)")
 	}
 	tblVal := args[0]
-	t := s.asTable(tblVal)
 	readField := func(name string) (Value, error) {
-		k, err := s.Intern(name)
-		if err != nil {
-			return NilValue(), err
-		}
-		v := t.RawGetStr(s, k)
-		if v.IsNil() && t.hasMeta() {
-			return s.finishGet(tblVal, StringValue(k))
-		}
-		return v, nil
+		return s.tableGetField(tblVal, name)
 	}
 	getField := func(name string, def int, req bool, delta int64) (int, error) {
 		v, err := readField(name)
@@ -3249,11 +3240,7 @@ func nativeOSTime(s *State, args []Value) ([]Value, error) {
 		{"isdst", BoolValue(tm.IsDST())},
 	}
 	for _, nf := range normFields {
-		str15, err := s.Intern(nf.name)
-		if err != nil {
-			return nil, err
-		}
-		if err := s.tableSetStr(tblVal, str15, nf.val); err != nil {
+		if err := s.tableSetField(tblVal, nf.name, nf.val); err != nil {
 			return nil, err
 		}
 	}
@@ -3781,40 +3768,11 @@ func nativeOSExit(s *State, args []Value) ([]Value, error) {
 // --- package library & require ---
 
 func (s *State) pkgField(name string) (Value, error) {
-	pkg := s.pkgTbl()
-	key, err := s.Intern(name)
-	if err != nil {
-		return NilValue(), err
-	}
-	v := pkg.RawGetStr(s, key)
-	if v.IsNil() && pkg.hasMeta() {
-		return s.finishGet(TableValue(pkg), StringValue(key))
-	}
-	return v, nil
+	return s.tableGetField(TableValue(s.pkgTbl()), name)
 }
 
 func (s *State) registryField(name string) (Value, error) {
-	reg := s.registry()
-	key, err := s.Intern(name)
-	if err != nil {
-		return NilValue(), err
-	}
-	v := reg.RawGetStr(s, key)
-	if v.IsNil() && reg.hasMeta() {
-		return s.finishGet(TableValue(reg), StringValue(key))
-	}
-	return v, nil
-}
-
-func (s *State) tableGetStrAny(obj Value, key *LuaString) (Value, error) {
-	if obj.IsTable() {
-		t := s.asTable(obj)
-		v := t.RawGetStr(s, key)
-		if !v.IsNil() || !t.hasMeta() {
-			return v, nil
-		}
-	}
-	return s.finishGet(obj, StringValue(key))
+	return s.tableGetField(TableValue(s.registry()), name)
 }
 
 func nativeSearcherPreload(s *State, args []Value) ([]Value, error) {
@@ -3845,7 +3803,7 @@ func nativeSearcherPreload(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	v, err := s.tableGetStrAny(preloadVal, key)
+	v, err := s.tableGetStr(preloadVal, key)
 	if err != nil {
 		return nil, err
 	}
@@ -4032,7 +3990,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 			th.top = savedTop
 		}
 	}()
-	existing, err := s.tableGetStrAny(loadedVal, key)
+	existing, err := s.tableGetStr(loadedVal, key)
 	if err != nil {
 		return nil, err
 	}
@@ -4116,7 +4074,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 			return nil, err
 		}
 	}
-	finalVal, err := s.tableGetStrAny(loadedVal, key)
+	finalVal, err := s.tableGetStr(loadedVal, key)
 	if err != nil {
 		return nil, err
 	}

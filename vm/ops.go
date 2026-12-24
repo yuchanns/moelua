@@ -1,0 +1,1001 @@
+package vm
+
+import (
+	"fmt"
+	"math"
+	"unsafe"
+)
+
+// ArithOp identifies a Lua 5.5.1 arithmetic or bitwise operation (matching lua.h LUA_OP*).
+type ArithOp uint8
+
+const (
+	ArithAdd  ArithOp = iota // LUA_OPADD (+)
+	ArithSub                 // LUA_OPSUB (-)
+	ArithMul                 // LUA_OPMUL (*)
+	ArithMod                 // LUA_OPMOD (%)
+	ArithPow                 // LUA_OPPOW (^)
+	ArithDiv                 // LUA_OPDIV (/)
+	ArithIDiv                // LUA_OPIDIV (//)
+	ArithBAnd                // LUA_OPBAND (&)
+	ArithBOr                 // LUA_OPBOR (|)
+	ArithBXor                // LUA_OPBXOR (~)
+	ArithShl                 // LUA_OPSHL (<<)
+	ArithShr                 // LUA_OPSHR (>>)
+	ArithUnm                 // LUA_OPUNM (unary -)
+	ArithBNot                // LUA_OPBNOT (unary ~)
+)
+
+var arithOpNames = [...]string{
+	ArithAdd:  "add",
+	ArithSub:  "sub",
+	ArithMul:  "mul",
+	ArithMod:  "mod",
+	ArithPow:  "pow",
+	ArithDiv:  "div",
+	ArithIDiv: "idiv",
+	ArithBAnd: "band",
+	ArithBOr:  "bor",
+	ArithBXor: "bxor",
+	ArithShl:  "shl",
+	ArithShr:  "shr",
+	ArithUnm:  "unm",
+	ArithBNot: "bnot",
+}
+
+// String returns a concise name for op.
+func (op ArithOp) String() string {
+	if int(op) < len(arithOpNames) {
+		return arithOpNames[op]
+	}
+	return fmt.Sprintf("ArithOp(%d)", op)
+}
+
+// CompareOp identifies a Lua 5.5.1 comparison operation (matching lua.h LUA_OP*).
+type CompareOp uint8
+
+const (
+	CompareEQ CompareOp = iota // LUA_OPEQ (==)
+	CompareLT                  // LUA_OPLT (<)
+	CompareLE                  // LUA_OPLE (<=)
+)
+
+var compareOpNames = [...]string{
+	CompareEQ: "eq",
+	CompareLT: "lt",
+	CompareLE: "le",
+}
+
+// String returns a concise name for op.
+func (op CompareOp) String() string {
+	if int(op) < len(compareOpNames) {
+		return compareOpNames[op]
+	}
+	return fmt.Sprintf("CompareOp(%d)", op)
+}
+
+func (s *State) call1Unprotected2(fn, a, b Value) (Value, error) {
+	var args [2]Value
+	args[0], args[1] = a, b
+	return s.call1OnThreadMode(s.cur(), fn, args[:], false)
+}
+
+func (s *State) callUnprotected3(fn, a, b, c Value) error {
+	var args [3]Value
+	args[0], args[1], args[2] = a, b, c
+	_, err := s.call1OnThreadMode(s.cur(), fn, args[:], false)
+	return err
+}
+
+func (s *State) call1Meta2(fn, a, b Value) (Value, error) {
+	mark := s.PinTempMark()
+	if err := s.PinTemp(fn, a, b); err != nil {
+		s.UnpinTemp(mark)
+		return NilValue(), err
+	}
+	res, err := s.call1Unprotected2(fn, a, b)
+	s.UnpinTemp(mark)
+	return res, err
+}
+
+func (s *State) rawSetPinned(obj Value, t *Table, key, val Value) error {
+	mark := s.PinTempMark()
+	if err := s.PinTemp(obj, key, val); err != nil {
+		s.UnpinTemp(mark)
+		return err
+	}
+	err := t.RawSet(s, key, val)
+	s.UnpinTemp(mark)
+	if err != nil {
+		_ = s.ConsumeMemErr()
+		return err
+	}
+	return s.ConsumeMemErr()
+}
+
+func (s *State) rawSetStrPinned(obj Value, t *Table, key *LuaString, val Value) error {
+	mark := s.PinTempMark()
+	if err := s.PinTemp(obj, StringValue(key), val); err != nil {
+		s.UnpinTemp(mark)
+		return err
+	}
+	t.RawSetStr(s, key, val)
+	s.UnpinTemp(mark)
+	return s.ConsumeMemErr()
+}
+
+func (s *State) rawSetIntPinned(obj Value, t *Table, idx int64, val Value) error {
+	mark := s.PinTempMark()
+	if err := s.PinTemp(obj, val); err != nil {
+		s.UnpinTemp(mark)
+		return err
+	}
+	t.RawSetInt(s, idx, val)
+	s.UnpinTemp(mark)
+	return s.ConsumeMemErr()
+}
+
+// --- Shared metamethod chain walkers (used by host/stdlib and yieldable VM opcodes) ---
+
+type indexKind uint8
+
+const (
+	indexResolved indexKind = iota // val holds the resolved result (including nil on missing __index)
+	indexCallTM                    // invoke fnTM(fnObj, key)
+	indexTypeErr                   // errObj is a non-table lacking __index (errAt0 iff loop == 0)
+	indexTooLong                   // exceeded MAXTAGLOOP (2000)
+)
+
+type indexStep struct {
+	val    Value
+	fnTM   Value
+	fnObj  Value
+	errObj Value
+	kind   indexKind
+	errAt0 bool
+}
+
+// walkIndexChain walks up to 2000 __index hops (lvm.c:luaV_finishget) after the caller's
+// initial raw lookup on obj missed. It never allocates or invokes Lua code.
+func (s *State) walkIndexChain(obj, key Value) indexStep {
+	cur := obj
+	for loop := range 2000 {
+		var tm Value
+		if cur.IsTable() {
+			tm = s.getTM(s.asTable(cur).Metatable(s), TMIndex)
+			if tm.IsNil() {
+				return indexStep{val: NilValue(), kind: indexResolved}
+			}
+		} else {
+			tm = s.getTMByObj(cur, TMIndex)
+			if tm.IsNil() {
+				return indexStep{errObj: cur, kind: indexTypeErr, errAt0: loop == 0}
+			}
+		}
+		if tm.IsFunction() {
+			return indexStep{fnTM: tm, fnObj: cur, kind: indexCallTM}
+		}
+		cur = tm
+		if cur.IsTable() {
+			if v := s.asTable(cur).RawGet(s, key); !v.IsNil() {
+				return indexStep{val: v, kind: indexResolved}
+			}
+		}
+	}
+	return indexStep{kind: indexTooLong}
+}
+
+type newIndexKind uint8
+
+const (
+	newIndexDone    newIndexKind = iota // existing slot updated in place (caller checks ConsumeMemErr)
+	newIndexRawSet                      // insert absent key into target table (no __newindex)
+	newIndexCallTM                      // invoke fnTM(fnObj, key, val)
+	newIndexTypeErr                     // errObj is a non-table lacking __newindex (errAt0 iff loop == 0)
+	newIndexTooLong                     // exceeded MAXTAGLOOP (2000)
+)
+
+type newIndexStep struct {
+	target *Table
+	fnTM   Value
+	fnObj  Value
+	errObj Value
+	kind   newIndexKind
+	errAt0 bool
+}
+
+// walkNewIndexChain walks up to 2000 __newindex hops (lvm.c:luaV_finishset) after the
+// caller's initial existing-key check on obj missed. It never allocates or triggers GC:
+// existing typed-array slots return newIndexRawSet so callers root receiver and target
+// before any array promotion.
+func (s *State) walkNewIndexChain(obj, key, val, firstTM Value) newIndexStep {
+	cur := obj
+	for loop := range 2000 {
+		var tm Value
+		if loop == 0 && !firstTM.IsNil() {
+			tm = firstTM
+		} else if cur.IsTable() {
+			t := s.asTable(cur)
+			tm = s.getTM(t.Metatable(s), TMNewIndex)
+			if tm.IsNil() {
+				return newIndexStep{target: t, kind: newIndexRawSet}
+			}
+		} else {
+			tm = s.getTMByObj(cur, TMNewIndex)
+			if tm.IsNil() {
+				return newIndexStep{errObj: cur, kind: newIndexTypeErr, errAt0: loop == 0}
+			}
+		}
+		if tm.IsFunction() {
+			return newIndexStep{fnTM: tm, fnObj: cur, kind: newIndexCallTM}
+		}
+		cur = tm
+		if cur.IsTable() {
+			t := s.asTable(cur)
+			if OptimizeEnabled && t.arrKind != arrGeneric && t.arrKind != arrEmpty && key.IsNumber() {
+				var (
+					idx int64
+					ok  bool
+				)
+				if key.IsInt() {
+					idx, ok = key.Int(), true
+				} else {
+					idx, ok = FloatToIntExact(key.Float())
+				}
+				if ok && idx >= 1 && uint64(idx-1) < uint64(t.arrLen) {
+					return newIndexStep{target: t, kind: newIndexRawSet}
+				}
+			}
+			if t.trySetExisting(s, key, val) {
+				return newIndexStep{kind: newIndexDone}
+			}
+		}
+	}
+	return newIndexStep{kind: newIndexTooLong}
+}
+
+// --- Normal (metamethod-aware) indexing: lua_gettable / lua_getfield / lua_geti ---
+
+func (s *State) tableGet(obj, key Value) (Value, error) {
+	if obj.IsTable() {
+		t := s.asTable(obj)
+		v := t.RawGet(s, key)
+		if !v.IsNil() || !t.hasMeta() {
+			return v, nil
+		}
+	}
+	return s.finishGet(obj, key)
+}
+
+func (s *State) tableGetStr(obj Value, key *LuaString) (Value, error) {
+	if obj.IsTable() {
+		t := s.asTable(obj)
+		v := t.RawGetStr(s, key)
+		if !v.IsNil() || !t.hasMeta() {
+			return v, nil
+		}
+	}
+	return s.finishGet(obj, StringValue(key))
+}
+
+func (s *State) tableGetField(obj Value, key string) (Value, error) {
+	if obj.IsTable() && len(key) <= maxShortStringLen {
+		if ls, _ := s.intern.findShort(key, true); ls != nil {
+			t := s.asTable(obj)
+			v := t.RawGetStr(s, ls)
+			if !v.IsNil() || !t.hasMeta() {
+				return v, nil
+			}
+			return s.finishGet(obj, StringValue(ls))
+		}
+	}
+	mark := s.PinTempMark()
+	if err := s.PinTemp(obj); err != nil {
+		s.UnpinTemp(mark)
+		return NilValue(), err
+	}
+	ls, err := s.InternKey(key)
+	s.UnpinTemp(mark)
+	if err != nil {
+		return NilValue(), err
+	}
+	return s.tableGetStr(obj, ls)
+}
+
+func (s *State) tableGetInt(obj Value, idx int64) (Value, error) {
+	if obj.IsTable() {
+		t := s.asTable(obj)
+		v := t.RawGetInt(s, idx)
+		if !v.IsNil() || !t.hasMeta() {
+			return v, nil
+		}
+	}
+	return s.finishGet(obj, IntValue(idx))
+}
+
+// finishGet implements PUC-Rio lvm.c:luaV_finishget for non-yieldable host and stdlib reads.
+// Callers must already have checked the raw fast path when obj.IsTable().
+func (s *State) finishGet(obj, key Value) (Value, error) {
+	step := s.walkIndexChain(obj, key)
+	switch step.kind {
+	case indexResolved:
+		return step.val, nil
+	case indexCallTM:
+		// Keep original receiver, forwarding target, and key rooted across the metamethod call
+		// (matching PUC-Rio lapi.c:707-742 where the caller's stack slot remains live).
+		mark := s.PinTempMark()
+		var err error
+		if step.fnObj != obj {
+			err = s.PinTemp(step.fnTM, obj, step.fnObj, key)
+		} else {
+			err = s.PinTemp(step.fnTM, obj, key)
+		}
+		if err != nil {
+			s.UnpinTemp(mark)
+			return NilValue(), err
+		}
+		res, cerr := s.call1Unprotected2(step.fnTM, step.fnObj, key)
+		s.UnpinTemp(mark)
+		return res, cerr
+	case indexTypeErr:
+		return NilValue(), fmt.Errorf("attempt to index a %s value", s.vmObjTypeName(step.errObj))
+	default:
+		return NilValue(), fmt.Errorf("'__index' chain too long; possible loop")
+	}
+}
+
+// --- Normal (metamethod-aware) assignment: lua_settable / lua_setfield / lua_seti ---
+
+func (s *State) tableSet(obj, key, val Value) error {
+	if obj.IsTable() {
+		t := s.asTable(obj)
+		if t.trySetExisting(s, key, val) {
+			return s.ConsumeMemErr()
+		}
+		if !t.hasMeta() {
+			return s.rawSetPinned(obj, t, key, val)
+		}
+	}
+	return s.finishSet(obj, key, val)
+}
+
+func (s *State) tableSetStr(obj Value, key *LuaString, val Value) error {
+	if obj.IsTable() {
+		t := s.asTable(obj)
+		if _, ok := t.trySetExistingStr(s, key, val); ok {
+			return nil
+		}
+		if !t.hasMeta() {
+			return s.rawSetStrPinned(obj, t, key, val)
+		}
+	}
+	return s.finishSet(obj, StringValue(key), val)
+}
+
+func (s *State) tableSetField(obj Value, key string, val Value) error {
+	if obj.IsTable() && len(key) <= maxShortStringLen {
+		if ls, _ := s.intern.findShort(key, true); ls != nil {
+			t := s.asTable(obj)
+			if _, hit := t.trySetExistingStr(s, ls, val); hit {
+				return nil
+			}
+			if !t.hasMeta() {
+				return s.rawSetStrPinned(obj, t, ls, val)
+			}
+			return s.finishSet(obj, StringValue(ls), val)
+		}
+	}
+	mark := s.PinTempMark()
+	if err := s.PinTemp(obj, val); err != nil {
+		s.UnpinTemp(mark)
+		return err
+	}
+	ls, err := s.InternKey(key)
+	s.UnpinTemp(mark)
+	if err != nil {
+		return err
+	}
+	return s.tableSetStr(obj, ls, val)
+}
+
+func (s *State) tableSetInt(obj Value, idx int64, val Value) error {
+	if obj.IsTable() {
+		t := s.asTable(obj)
+		if t.trySetExistingInt(s, idx, val) {
+			return s.ConsumeMemErr()
+		}
+		if !t.hasMeta() {
+			return s.rawSetIntPinned(obj, t, idx, val)
+		}
+	}
+	return s.finishSet(obj, IntValue(idx), val)
+}
+
+// finishSet implements PUC-Rio lvm.c:luaV_finishset for non-yieldable host and stdlib writes.
+// Callers must already have attempted an existing-key update when obj.IsTable().
+func (s *State) finishSet(obj, key, val Value) error {
+	step := s.walkNewIndexChain(obj, key, val, NilValue())
+	switch step.kind {
+	case newIndexDone:
+		return s.ConsumeMemErr()
+	case newIndexRawSet:
+		// Anchor target table (possibly fetched from a weak metatable, lvm.c:328-346) plus
+		// original receiver, key, and val across RawSet / emergency GC.
+		targetVal := TableValue(step.target)
+		if targetVal == obj {
+			return s.rawSetPinned(obj, step.target, key, val)
+		}
+		mark := s.PinTempMark()
+		if err := s.PinTemp(obj, targetVal, key, val); err != nil {
+			s.UnpinTemp(mark)
+			return err
+		}
+		err := step.target.RawSet(s, key, val)
+		s.UnpinTemp(mark)
+		if err != nil {
+			_ = s.ConsumeMemErr()
+			return err
+		}
+		return s.ConsumeMemErr()
+	case newIndexCallTM:
+		mark := s.PinTempMark()
+		var err error
+		if step.fnObj != obj {
+			err = s.PinTemp(step.fnTM, obj, step.fnObj, key, val)
+		} else {
+			err = s.PinTemp(step.fnTM, obj, key, val)
+		}
+		if err != nil {
+			s.UnpinTemp(mark)
+			return err
+		}
+		cerr := s.callUnprotected3(step.fnTM, step.fnObj, key, val)
+		s.UnpinTemp(mark)
+		return cerr
+	case newIndexTypeErr:
+		return fmt.Errorf("attempt to index a %s value", s.vmObjTypeName(step.errObj))
+	default:
+		return fmt.Errorf("'__newindex' chain too long; possible loop")
+	}
+}
+
+// --- Arithmetic: lua_arith / luaO_rawarith / luaO_arith ---
+
+// rawArith implements PUC-Rio lobject.c:luaO_rawarith.
+// It returns (res, true, err) when raw numeric operands apply (including integer division/modulo
+// by zero errors, which never fall back to metamethods), or (nil, false, nil) to try metamethods.
+func rawArith(op ArithOp, a, b Value) (Value, bool, error) {
+	switch op {
+	case ArithBAnd, ArithBOr, ArithBXor, ArithShl, ArithShr, ArithBNot:
+		i1, ok1 := a.ToInt()
+		i2, ok2 := b.ToInt()
+		if !ok1 || !ok2 {
+			return NilValue(), false, nil
+		}
+		switch op {
+		case ArithBAnd:
+			return IntValue(i1 & i2), true, nil
+		case ArithBOr:
+			return IntValue(i1 | i2), true, nil
+		case ArithBXor:
+			return IntValue(i1 ^ i2), true, nil
+		case ArithShl:
+			return IntValue(ShiftLeft(i1, i2)), true, nil
+		case ArithShr:
+			return IntValue(ShiftRight(i1, i2)), true, nil
+		default: // ArithBNot
+			return IntValue(^i1), true, nil
+		}
+	case ArithDiv, ArithPow:
+		f1, ok1 := a.ToFloat()
+		f2, ok2 := b.ToFloat()
+		if !ok1 || !ok2 {
+			return NilValue(), false, nil
+		}
+		if op == ArithDiv {
+			return FloatValue(f1 / f2), true, nil
+		}
+		return FloatValue(math.Pow(f1, f2)), true, nil
+	default:
+		if BothInt(a, b) {
+			i1, i2 := a.Int(), b.Int()
+			switch op {
+			case ArithAdd:
+				return IntValue(i1 + i2), true, nil
+			case ArithSub:
+				return IntValue(i1 - i2), true, nil
+			case ArithMul:
+				return IntValue(i1 * i2), true, nil
+			case ArithMod:
+				r, err := IntMod(i1, i2)
+				return IntValue(r), true, err
+			case ArithIDiv:
+				r, err := IntDiv(i1, i2)
+				return IntValue(r), true, err
+			default: // ArithUnm
+				return IntValue(-i1), true, nil
+			}
+		}
+		if a.IsNumber() && b.IsNumber() {
+			f1, f2 := a.NumFloat(), b.NumFloat()
+			switch op {
+			case ArithAdd:
+				return FloatValue(f1 + f2), true, nil
+			case ArithSub:
+				return FloatValue(f1 - f2), true, nil
+			case ArithMul:
+				return FloatValue(f1 * f2), true, nil
+			case ArithMod:
+				return FloatValue(FloatMod(f1, f2)), true, nil
+			case ArithIDiv:
+				return FloatValue(math.Floor(f1 / f2)), true, nil
+			default: // ArithUnm
+				return FloatValue(-f1), true, nil
+			}
+		}
+		return NilValue(), false, nil
+	}
+}
+
+func (s *State) arith(op ArithOp, a, b Value) (Value, error) {
+	if op > ArithBNot {
+		return NilValue(), fmt.Errorf("invalid arithmetic op: %d", op)
+	}
+	if op == ArithUnm || op == ArithBNot {
+		b = a
+	}
+	if res, ok, err := rawArith(op, a, b); ok {
+		return res, err
+	}
+	tm := TMAdd + TM(op)
+	f := s.getTMByObj(a, tm)
+	if f.IsNil() {
+		f = s.getTMByObj(b, tm)
+	}
+	if f.IsNil() {
+		return NilValue(), s.mmBinError(nil, nil, -1, tm, a, b, -1, -1)
+	}
+	return s.call1Meta2(f, a, b)
+}
+
+// --- Comparison: lua_compare / luaV_equalobj / luaV_lessthan / luaV_lessequal ---
+
+func (s *State) equalValues(a, b Value) (bool, error) {
+	if s.RawEqual(a, b) {
+		return true, nil
+	}
+	if (a.IsTable() && b.IsTable()) || (a.IsUserdata() && b.IsUserdata()) {
+		tm := s.getTMByObj(a, TMEq)
+		if tm.IsNil() {
+			tm = s.getTMByObj(b, TMEq)
+		}
+		if !tm.IsNil() {
+			res, err := s.call1Meta2(tm, a, b)
+			if err != nil {
+				return false, err
+			}
+			return !res.IsFalsy(), nil
+		}
+	}
+	return false, nil
+}
+
+// callOrderTM mirrors PUC-Rio ltm.c:luaT_callorderTM (no __le -> __lt fallback in Lua 5.5).
+func (s *State) callOrderTM(a, b Value, event TM) (bool, error) {
+	tm := s.getTMByObj(a, event)
+	if tm.IsNil() {
+		tm = s.getTMByObj(b, event)
+	}
+	if tm.IsNil() {
+		return false, s.compareError(a, b)
+	}
+	res, err := s.call1Meta2(tm, a, b)
+	if err != nil {
+		return false, err
+	}
+	return !res.IsFalsy(), nil
+}
+
+func (s *State) lessThan(a, b Value) (bool, error) {
+	if a.IsString() && b.IsString() {
+		return s.strVal(a) < s.strVal(b), nil
+	}
+	if BothInt(a, b) {
+		return a.Int() < b.Int(), nil
+	}
+	if BothFloat(a, b) {
+		return a.Float() < b.Float(), nil
+	}
+	if a.IsInt() && b.IsFloat() {
+		return LTIntFloat(a.Int(), b.Float()), nil
+	}
+	if a.IsFloat() && b.IsInt() {
+		return LTFloatInt(a.Float(), b.Int()), nil
+	}
+	return s.callOrderTM(a, b, TMLt)
+}
+
+func (s *State) lessEqual(a, b Value) (bool, error) {
+	if a.IsString() && b.IsString() {
+		return s.strVal(a) <= s.strVal(b), nil
+	}
+	if BothInt(a, b) {
+		return a.Int() <= b.Int(), nil
+	}
+	if BothFloat(a, b) {
+		return a.Float() <= b.Float(), nil
+	}
+	if a.IsInt() && b.IsFloat() {
+		return LEIntFloat(a.Int(), b.Float()), nil
+	}
+	if a.IsFloat() && b.IsInt() {
+		return LEFloatInt(a.Float(), b.Int()), nil
+	}
+	return s.callOrderTM(a, b, TMLe)
+}
+
+func (s *State) compare(op CompareOp, a, b Value) (bool, error) {
+	switch op {
+	case CompareEQ:
+		return s.equalValues(a, b)
+	case CompareLT:
+		return s.lessThan(a, b)
+	case CompareLE:
+		return s.lessEqual(a, b)
+	default:
+		return false, fmt.Errorf("invalid compare op: %d", op)
+	}
+}
+
+// --- Concatenation: lua_concat / luaV_concat ---
+
+// concatStringRun reduces a contiguous right-to-left run of string/number operands at
+// th.stack[start..cur] in place, matching PUC-Rio lvm.c:696-728. Callers must ensure
+// th.stack[cur-1] and th.stack[cur] are both string or number and th.top >= cur+1.
+func (s *State) concatStringRun(th *Thread, start, cur int) (int, error) {
+	st := th.stackSlice(s.arena)
+	lhs := st[cur-1]
+	rhs := st[cur]
+	// Match lvm.c:696-697: convert rhs number to a short Lua string on the stack
+	// only after confirming lhs is string/number (preserving raw numbers for __concat).
+	if rhs.IsNumber() {
+		ls, err := s.internNumberKey(rhs)
+		if err != nil {
+			return 0, err
+		}
+		rhs = StringValue(ls)
+		st = th.stackSlice(s.arena)
+		st[cur] = rhs
+		lhs = st[cur-1]
+	}
+	// Match lvm.c:699-703: short empty string "" preserves the other operand as-is
+	// (retaining external strings with zero allocation and zero budget charge).
+	if s.isEmptyShortStr(rhs) {
+		if lhs.IsNumber() {
+			ls, err := s.internNumberKey(lhs)
+			if err != nil {
+				return 0, err
+			}
+			th.stackSlice(s.arena)[cur-1] = StringValue(ls)
+		}
+		return cur - 1, nil
+	}
+	if s.isEmptyShortStr(lhs) {
+		st[cur-1] = rhs
+		return cur - 1, nil
+	}
+	// Match lvm.c:705-716: walk right-to-left converting numeric operands to short
+	// Lua strings in-place on the stack and accumulating totalLen.
+	totalLen := int(s.asString(rhs).Len)
+	runStart := cur
+	for runStart > start {
+		prev := st[runStart-1]
+		if prev.IsNumber() {
+			ls, err := s.internNumberKey(prev)
+			if err != nil {
+				return 0, err
+			}
+			prev = StringValue(ls)
+			st = th.stackSlice(s.arena)
+			st[runStart-1] = prev
+		} else if !prev.IsString() {
+			break
+		}
+		ln := int(s.asString(prev).Len)
+		if ln > maxLuaStringLen-totalLen {
+			th.top = start
+			return 0, fmt.Errorf("string length overflow")
+		}
+		totalLen += ln
+		runStart--
+	}
+	// Match lvm.c:717-726: short results assemble in a stack buffer and look up
+	// the short string table first via InternKey (zero allocation on hit, without
+	// arming gcCheckArmed); long results allocate the final Arena slot directly
+	// via allocLongHeader and copy operands straight into it without a temp buffer.
+	var (
+		interned *LuaString
+		err      error
+	)
+	if totalLen <= maxShortStringLen {
+		var shortBuf [maxShortStringLen]byte
+		pos := 0
+		for i := runStart; i <= cur; i++ {
+			pos += copy(shortBuf[pos:], s.strVal(st[i]))
+		}
+		interned, err = s.InternKey(unsafe.String(&shortBuf[0], pos))
+	} else {
+		var dst []byte
+		interned, dst, err = s.intern.allocLongHeader(nil, totalLen)
+		if err != nil {
+			return 0, s.intern.memError()
+		}
+		st = th.stackSlice(s.arena)
+		pos := 0
+		for i := runStart; i <= cur; i++ {
+			pos += copy(dst[pos:], s.strVal(st[i]))
+		}
+	}
+	if err != nil {
+		return 0, err
+	}
+	th.stackSlice(s.arena)[runStart] = StringValue(interned)
+	return runStart, nil
+}
+
+func (s *State) concat(vals []Value) (Value, error) {
+	if len(vals) == 0 {
+		ls, err := s.InternKey("")
+		if err != nil {
+			return NilValue(), err
+		}
+		return StringValue(ls), nil
+	}
+	if len(vals) == 1 {
+		if err := s.GCCheckHostVal(vals[0]); err != nil {
+			return NilValue(), err
+		}
+		return vals[0], nil
+	}
+	th := s.cur()
+	savedTop := th.top
+	start := s.luaFrameTop(th)
+	need := start + len(vals) + 8
+	if need > th.stackLen {
+		if err := s.ensureStackWithRoots(th, need, NilValue(), vals); err != nil {
+			return NilValue(), err
+		}
+	}
+	st := th.stackSlice(s.arena)
+	copy(st[start:start+len(vals)], vals)
+	cur := start + len(vals) - 1
+	th.top = cur + 1
+	th.noteStack(th.top)
+
+	for cur > start {
+		th.top = cur + 1
+		st = th.stackSlice(s.arena)
+		lhs := st[cur-1]
+		rhs := st[cur]
+		if (lhs.IsString() || lhs.IsNumber()) && (rhs.IsString() || rhs.IsNumber()) {
+			nextCur, err := s.concatStringRun(th, start, cur)
+			if err != nil {
+				return NilValue(), err
+			}
+			cur = nextCur
+			th.top = cur + 1
+			continue
+		}
+		tm := s.getTMByObj(lhs, TMConcat)
+		if tm.IsNil() {
+			tm = s.getTMByObj(rhs, TMConcat)
+		}
+		if tm.IsNil() {
+			bad := lhs
+			if lhs.IsString() || lhs.IsNumber() {
+				bad = rhs
+			}
+			return NilValue(), fmt.Errorf("attempt to concatenate a %s value", s.vmObjTypeName(bad))
+		}
+		res, err := s.call1Unprotected2(tm, lhs, rhs)
+		if err != nil {
+			return NilValue(), err
+		}
+		st = th.stackSlice(s.arena)
+		st[cur-1] = res
+		st[cur] = NilValue()
+		cur--
+		th.top = cur + 1
+	}
+
+	th.top = start + 1
+	if s.gcCheckOp() {
+		s.gcStepNow(start + 1)
+		if s.closeSelfPending {
+			return NilValue(), errCoroCloseSelf
+		}
+	}
+	st = th.stackSlice(s.arena)
+	res := st[start]
+	th.clearCallTop(s, start, th.nframe)
+	th.top = savedTop
+	return res, nil
+}
+
+// --- Length: lua_len / luaV_objlen and luaL_len ---
+
+func (s *State) objLen(v Value) (Value, error) {
+	if v.IsString() {
+		return IntValue(int64(s.asString(v).Len)), nil
+	}
+	if v.IsTable() {
+		t := s.asTable(v)
+		if !t.hasMeta() {
+			return IntValue(t.Len(s)), nil
+		}
+		if tm := s.getTM(t.Metatable(s), TMLen); !tm.IsNil() {
+			return s.call1Meta2(tm, v, v)
+		}
+		return IntValue(t.Len(s)), nil
+	}
+	if tm := s.getTMByObj(v, TMLen); !tm.IsNil() {
+		return s.call1Meta2(tm, v, v)
+	}
+	return NilValue(), fmt.Errorf("attempt to get length of a %s value", s.vmObjTypeName(v))
+}
+
+func (s *State) tableLen(v Value) (int64, error) {
+	res, err := s.objLen(v)
+	if err != nil {
+		return 0, err
+	}
+	n, ok := s.CoerceInt(res)
+	if !ok {
+		return 0, fmt.Errorf("object length is not an integer")
+	}
+	return n, nil
+}
+
+// --- Public host-boundary value operations on *State ---
+
+// GetTable evaluates obj[key] honoring `__index` metamethods (matching PUC-Rio lua_gettable).
+func (s *State) GetTable(obj, key Value) (Value, error) {
+	if s.IsClosed() {
+		return NilValue(), ErrStateClosed
+	}
+	b := s.enterHostBoundary()
+	v, err := s.tableGet(obj, key)
+	if err != nil {
+		return NilValue(), b.fail(s, err)
+	}
+	b.restore()
+	return v, nil
+}
+
+// GetField evaluates obj[key] honoring `__index` metamethods (matching PUC-Rio lua_getfield).
+func (s *State) GetField(obj Value, key string) (Value, error) {
+	if s.IsClosed() {
+		return NilValue(), ErrStateClosed
+	}
+	b := s.enterHostBoundary()
+	v, err := s.tableGetField(obj, key)
+	if err != nil {
+		return NilValue(), b.fail(s, err)
+	}
+	b.restore()
+	return v, nil
+}
+
+// GetIndex evaluates obj[idx] honoring `__index` metamethods (matching PUC-Rio lua_geti).
+func (s *State) GetIndex(obj Value, idx int64) (Value, error) {
+	if s.IsClosed() {
+		return NilValue(), ErrStateClosed
+	}
+	b := s.enterHostBoundary()
+	v, err := s.tableGetInt(obj, idx)
+	if err != nil {
+		return NilValue(), b.fail(s, err)
+	}
+	b.restore()
+	return v, nil
+}
+
+// SetTable assigns obj[key] = val honoring `__newindex` metamethods (matching PUC-Rio lua_settable).
+func (s *State) SetTable(obj, key, val Value) error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	b := s.enterHostBoundary()
+	if err := s.tableSet(obj, key, val); err != nil {
+		return b.fail(s, err)
+	}
+	b.restore()
+	return nil
+}
+
+// SetField assigns obj[key] = val honoring `__newindex` metamethods (matching PUC-Rio lua_setfield).
+func (s *State) SetField(obj Value, key string, val Value) error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	b := s.enterHostBoundary()
+	if err := s.tableSetField(obj, key, val); err != nil {
+		return b.fail(s, err)
+	}
+	b.restore()
+	return nil
+}
+
+// SetIndex assigns obj[idx] = val honoring `__newindex` metamethods (matching PUC-Rio lua_seti).
+func (s *State) SetIndex(obj Value, idx int64, val Value) error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	b := s.enterHostBoundary()
+	if err := s.tableSetInt(obj, idx, val); err != nil {
+		return b.fail(s, err)
+	}
+	b.restore()
+	return nil
+}
+
+// Arith performs the Lua 5.5.1 arithmetic or bitwise operation op on a and b honoring metamethods
+// (matching PUC-Rio lua_arith). For unary operators (ArithUnm, ArithBNot), b is ignored and a is
+// passed as both operands to any metamethod.
+func (s *State) Arith(op ArithOp, a, b Value) (Value, error) {
+	if s.IsClosed() {
+		return NilValue(), ErrStateClosed
+	}
+	bdy := s.enterHostBoundary()
+	res, err := s.arith(op, a, b)
+	if err != nil {
+		return NilValue(), bdy.fail(s, err)
+	}
+	bdy.restore()
+	return res, nil
+}
+
+// Compare compares a and b according to op honoring `__eq`, `__lt`, or `__le` metamethods
+// (matching PUC-Rio lua_compare).
+func (s *State) Compare(op CompareOp, a, b Value) (bool, error) {
+	if s.IsClosed() {
+		return false, ErrStateClosed
+	}
+	bdy := s.enterHostBoundary()
+	res, err := s.compare(op, a, b)
+	if err != nil {
+		return false, bdy.fail(s, err)
+	}
+	bdy.restore()
+	return res, nil
+}
+
+// Concat concatenates vals right-to-left honoring `__concat` metamethods (matching PUC-Rio
+// lua_concat). With zero values it returns ""; with one value it returns vals[0] unchanged.
+func (s *State) Concat(vals ...Value) (Value, error) {
+	if s.IsClosed() {
+		return NilValue(), ErrStateClosed
+	}
+	b := s.enterHostBoundary()
+	res, err := s.concat(vals)
+	if err != nil {
+		return NilValue(), b.fail(s, err)
+	}
+	b.restore()
+	return res, nil
+}
+
+// Len evaluates the Lua length operation `#v` honoring `__len` metamethods and returns the
+// resulting Value without integer coercion (matching PUC-Rio lua_len).
+func (s *State) Len(v Value) (Value, error) {
+	if s.IsClosed() {
+		return NilValue(), ErrStateClosed
+	}
+	b := s.enterHostBoundary()
+	res, err := s.objLen(v)
+	if err != nil {
+		return NilValue(), b.fail(s, err)
+	}
+	b.restore()
+	return res, nil
+}

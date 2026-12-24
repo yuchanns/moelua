@@ -4338,8 +4338,12 @@ func (s *State) GetMetatableOf(v Value) *Table { return s.getMetatableOf(v) }
 // and updates finalizer/prototype tracking. Passing nil clears the metatable.
 func (s *State) SetMetatableOf(v Value, mt *Table) { s.setMetatableOf(v, mt) }
 
-// TableLen evaluates the Lua length operation `#v` (honoring `__len` metamethods).
+// TableLen evaluates the Lua length operation `#v` (honoring `__len` metamethods)
+// and converts the result to an integer (matching PUC-Rio `luaL_len`).
 func (s *State) TableLen(v Value) (int64, error) {
+	if s.IsClosed() {
+		return 0, ErrStateClosed
+	}
 	b := s.enterHostBoundary()
 	n, err := s.tableLen(v)
 	if err != nil {
@@ -4350,25 +4354,15 @@ func (s *State) TableLen(v Value) (int64, error) {
 }
 
 func (s *State) getGlobalMM(name string) (Value, error) {
-	env := s.globalEnvValue()
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
-	if err := s.PinTemp(env); err != nil {
-		return NilValue(), err
-	}
-	key, err := s.InternKey(name)
-	if err != nil {
-		return NilValue(), err
-	}
-	if err := s.PinTemp(StringValue(key)); err != nil {
-		return NilValue(), err
-	}
-	return s.tableGetStrAny(env, key)
+	return s.tableGetField(s.globalEnvValue(), name)
 }
 
 // GetGlobalMM retrieves a global from registry[LUA_RIDX_GLOBALS], honoring `__index`
 // metamethods (matching PUC-Rio `lua_getglobal`).
 func (s *State) GetGlobalMM(name string) (Value, error) {
+	if s.IsClosed() {
+		return NilValue(), ErrStateClosed
+	}
 	b := s.enterHostBoundary()
 	v, err := s.getGlobalMM(name)
 	if err != nil {
@@ -4536,78 +4530,21 @@ func (s *State) newUserdataInTx(tx *arena.ReserveTx, data any, nUValues int) (Va
 }
 
 func (s *State) setGlobalMM(name string, val Value) error {
-	env := s.globalEnvValue()
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
-	// The environment and caller-owned value must survive key allocation and callbacks.
-	if err := s.PinTemp(env, val); err != nil {
-		return err
-	}
-	key, err := s.InternKey(name)
-	if err != nil {
-		return err
-	}
-	if err := s.PinTemp(StringValue(key)); err != nil {
-		return err
-	}
-	return s.tableSetStr(env, key, val)
+	return s.tableSetField(s.globalEnvValue(), name, val)
 }
 
 // SetGlobalMM assigns a global in registry[LUA_RIDX_GLOBALS], honoring `__newindex`
 // metamethods (matching PUC-Rio `lua_setglobal`).
 func (s *State) SetGlobalMM(name string, val Value) error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
 	b := s.enterHostBoundary()
 	if err := s.setGlobalMM(name, val); err != nil {
 		return b.fail(s, err)
 	}
 	b.restore()
 	return nil
-}
-
-// tableSetStr assigns keyStr = val on a Lua table honoring `__newindex` metamethods
-// (matching PUC-Rio `lua_setfield`).
-func (s *State) tableSetStr(tblVal Value, keyStr *LuaString, val Value) error {
-	if tblVal.IsTable() {
-		t := s.asTable(tblVal)
-		if !t.RawGetStr(s, keyStr).IsNil() || t.metaRef == arena.NullRef || s.getTM(t.Metatable(s), TMNewIndex).IsNil() {
-			t.RawSetStr(s, keyStr, val)
-			return s.ConsumeMemErr()
-		}
-	}
-	cur := tblVal
-	key := StringValue(keyStr)
-	for loop := range 2000 {
-		var tm Value
-		if cur.IsTable() {
-			t := s.asTable(cur)
-			if loop > 0 {
-				if !t.RawGet(s, key).IsNil() {
-					if err := t.RawSet(s, key, val); err != nil {
-						return err
-					}
-					return s.ConsumeMemErr()
-				}
-			}
-			tm = s.getTM(t.Metatable(s), TMNewIndex)
-			if tm.IsNil() {
-				if err := t.RawSet(s, key, val); err != nil {
-					return err
-				}
-				return s.ConsumeMemErr()
-			}
-		} else {
-			tm = s.getTMByObj(cur, TMNewIndex)
-			if tm.IsNil() {
-				return fmt.Errorf("attempt to index a %s value", cur.TypeName())
-			}
-		}
-		if tm.IsFunction() {
-			_, err := s.callUnprotected(tm, cur, key, val)
-			return err
-		}
-		cur = tm
-	}
-	return fmt.Errorf("'__newindex' chain too long; possible loop")
 }
 
 func (s *State) getTMByObj(v Value, tm TM) Value {

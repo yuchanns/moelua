@@ -40,63 +40,65 @@ func (s *State) registerStaticFuncs(tbl *Table, funcs []NativeFunc) {
 	}
 }
 
-func makeStringBinArith(tm TM, op string, iop func(int64, int64) (int64, error), fop func(float64, float64) float64, floatOnly bool) func(*State, []Value) ([]Value, error) {
+// makeStringArith mirrors PUC-Rio lstrlib.c:arith / trymt for string arithmetic metamethods,
+// preserving stack-top semantics when called directly with 1 or 2 arguments (lstrlib.c:259-296).
+func makeStringArith(op ArithOp, name string) func(*State, []Value) ([]Value, error) {
+	tm := TMAdd + TM(op)
 	return func(st *State, args []Value) ([]Value, error) {
-		if len(args) < 2 {
-			return nil, fmt.Errorf("attempt to %s", op)
+		a, b := NilValue(), NilValue()
+		if len(args) > 0 {
+			a = args[0]
 		}
-		n1, n2 := st.coerceNumber(args[0]), st.coerceNumber(args[1])
-		if !n1.IsNumber() || !n2.IsNumber() {
-			// Per Lua 5.5 lstrlib.c:trymt — if the 2nd operand is NOT a string and has the metamethod, call it!
-			if !args[1].IsString() {
-				if mt := st.getMetatableOf(args[1]); mt != nil {
-					other, gerr := st.getMetafieldTMIn(args[1], mt, tm)
-					if gerr != nil {
-						return nil, gerr
+		if len(args) > 1 {
+			b = args[1]
+		}
+		// Match lstrlib.c:291: tonum(L, 1) pushes n1 at slot 2 when only 1 argument was passed,
+		// so tonum(L, 2) reads that newly pushed n1; lua_arith(L, LUA_OPUNM) then negates top (n2).
+		n1 := st.coerceNumber(a)
+		if n1.IsNumber() {
+			n2 := n1
+			if len(args) != 1 {
+				n2 = st.coerceNumber(b)
+			}
+			if n2.IsNumber() {
+				if op == ArithUnm {
+					n1 = n2
+				}
+				res, err := st.arith(op, n1, n2)
+				if err != nil {
+					return nil, err
+				}
+				return []Value{res}, nil
+			}
+		}
+		if !b.IsString() {
+			if mt := st.getMetatableOf(b); mt != nil {
+				other, gerr := st.getMetafieldTMIn(b, mt, tm)
+				if gerr != nil {
+					return nil, gerr
+				}
+				if !other.IsNil() {
+					res, err := st.call1Meta2(other, a, b)
+					if err != nil {
+						return nil, err
 					}
-					if !other.IsNil() {
-						return st.callUnprotected(other, args[0], args[1])
-					}
+					return []Value{res}, nil
 				}
 			}
-			return nil, fmt.Errorf("attempt to %s a '%s' with a '%s'", op, args[0].TypeName(), args[1].TypeName())
 		}
-		if !floatOnly && BothInt(n1, n2) {
-			r, err := iop(n1.Int(), n2.Int())
-			if err != nil {
-				return nil, err
-			}
-			return []Value{IntValue(r)}, nil
-		}
-		f1, _ := n1.ToFloat()
-		f2, _ := n2.ToFloat()
-		return []Value{FloatValue(fop(f1, f2))}, nil
+		return nil, fmt.Errorf("attempt to %s a '%s' with a '%s'", name, a.TypeName(), b.TypeName())
 	}
-}
-
-func nativeStringUnm(st *State, args []Value) ([]Value, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("attempt to negate a 'nil' value")
-	}
-	n := st.coerceNumber(args[0])
-	if !n.IsNumber() {
-		return nil, fmt.Errorf("attempt to negate a '%s' value", args[0].TypeName())
-	}
-	if n.IsInt() {
-		return []Value{IntValue(-n.Int())}, nil
-	}
-	return []Value{FloatValue(-n.Float())}, nil
 }
 
 var stdStringMetaFuncs = [...]NativeFunc{
-	{Name: "__add", Fn: makeStringBinArith(TMAdd, "add", func(a, b int64) (int64, error) { return a + b, nil }, func(a, b float64) float64 { return a + b }, false)},
-	{Name: "__sub", Fn: makeStringBinArith(TMSub, "sub", func(a, b int64) (int64, error) { return a - b, nil }, func(a, b float64) float64 { return a - b }, false)},
-	{Name: "__mul", Fn: makeStringBinArith(TMMul, "mul", func(a, b int64) (int64, error) { return a * b, nil }, func(a, b float64) float64 { return a * b }, false)},
-	{Name: "__mod", Fn: makeStringBinArith(TMMod, "mod", IntMod, FloatMod, false)},
-	{Name: "__pow", Fn: makeStringBinArith(TMPow, "pow", nil, math.Pow, true)},
-	{Name: "__div", Fn: makeStringBinArith(TMDiv, "div", nil, func(a, b float64) float64 { return a / b }, true)},
-	{Name: "__idiv", Fn: makeStringBinArith(TMIDiv, "idiv", IntDiv, func(a, b float64) float64 { return math.Floor(a / b) }, false)},
-	{Name: "__unm", Fn: nativeStringUnm},
+	{Name: "__add", Fn: makeStringArith(ArithAdd, "add")},
+	{Name: "__sub", Fn: makeStringArith(ArithSub, "sub")},
+	{Name: "__mul", Fn: makeStringArith(ArithMul, "mul")},
+	{Name: "__mod", Fn: makeStringArith(ArithMod, "mod")},
+	{Name: "__pow", Fn: makeStringArith(ArithPow, "pow")},
+	{Name: "__div", Fn: makeStringArith(ArithDiv, "div")},
+	{Name: "__idiv", Fn: makeStringArith(ArithIDiv, "idiv")},
+	{Name: "__unm", Fn: makeStringArith(ArithUnm, "unm")},
 }
 
 // initStringArithMetamethods installs Lua 5.4/5.5 string-to-number arithmetic metamethods
@@ -658,23 +660,9 @@ func nativeIPairsIter(s *State, args []Value) ([]Value, error) {
 		return nil, fmt.Errorf("bad argument #2 to ipairs iterator (integer expected)")
 	}
 	ni := i + 1
-	var v Value
-	if args[0].IsTable() {
-		t := s.asTable(args[0])
-		v = t.RawGetInt(s, ni)
-		if v.IsNil() && t.hasMeta() {
-			var err error
-			v, err = s.finishGet(args[0], IntValue(ni))
-			if err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		var err error
-		v, err = s.finishGet(args[0], IntValue(ni))
-		if err != nil {
-			return nil, err
-		}
+	v, err := s.tableGetInt(args[0], ni)
+	if err != nil {
+		return nil, err
 	}
 	if v.IsNil() {
 		return []Value{NilValue()}, nil
@@ -1192,93 +1180,6 @@ func (s *State) checkTab(v Value, what int, argNum int, globalName string) error
 		}
 	}
 	return s.typeArgErr(argNum, globalName, "table", v, true)
-}
-
-func (s *State) tableLen(v Value) (int64, error) {
-	if v.IsString() {
-		return int64(s.asString(v).Len), nil
-	}
-	if v.IsTable() {
-		t := s.asTable(v)
-		if !t.hasMeta() {
-			return t.Len(s), nil
-		}
-		if tm := s.getTM(t.Metatable(s), TMLen); !tm.IsNil() {
-			res, err := s.callUnprotected(tm, v, v)
-			if err != nil {
-				return 0, err
-			}
-			if len(res) > 0 {
-				n, ok := s.CoerceInt(res[0])
-				if ok {
-					return n, nil
-				}
-			}
-			return 0, fmt.Errorf("object length is not an integer")
-		}
-		return t.Len(s), nil
-	}
-	if tm := s.getTMByObj(v, TMLen); !tm.IsNil() {
-		res, err := s.callUnprotected(tm, v, v)
-		if err != nil {
-			return 0, err
-		}
-		if len(res) > 0 {
-			n, ok := s.CoerceInt(res[0])
-			if ok {
-				return n, nil
-			}
-		}
-		return 0, fmt.Errorf("object length is not an integer")
-	}
-	return 0, fmt.Errorf("attempt to get length of a %s value", v.TypeName())
-}
-
-func (s *State) tableGetInt(v Value, idx int64) (Value, error) {
-	if v.IsTable() {
-		t := s.asTable(v)
-		r := t.RawGetInt(s, idx)
-		if !r.IsNil() || !t.hasMeta() {
-			return r, nil
-		}
-	}
-	return s.finishGet(v, IntValue(idx))
-}
-
-func (s *State) tableSetInt(v Value, idx int64, val Value) error {
-	if v.IsTable() {
-		t := s.asTable(v)
-		if !t.RawGetInt(s, idx).IsNil() || !t.hasMeta() || s.getTM(t.Metatable(s), TMNewIndex).IsNil() {
-			t.RawSetInt(s, idx, val)
-			return s.ConsumeMemErr()
-		}
-	}
-	cur := v
-	key := IntValue(idx)
-	for loop := 0; loop < 2000; loop++ {
-		var tm Value
-		if cur.IsTable() {
-			t := s.asTable(cur)
-			if loop > 0 && !t.RawGet(s, key).IsNil() {
-				return t.RawSet(s, key, val)
-			}
-			tm = s.getTM(t.Metatable(s), TMNewIndex)
-			if tm.IsNil() {
-				return t.RawSet(s, key, val)
-			}
-		} else {
-			tm = s.getTMByObj(cur, TMNewIndex)
-			if tm.IsNil() {
-				return fmt.Errorf("attempt to index a %s value", cur.TypeName())
-			}
-		}
-		if tm.IsFunction() {
-			_, err := s.callUnprotected(tm, cur, key, val)
-			return err
-		}
-		cur = tm
-	}
-	return fmt.Errorf("'__newindex' chain too long; possible loop")
 }
 
 func nativeTableInsert(s *State, args []Value) ([]Value, error) {
