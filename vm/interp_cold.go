@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"unsafe"
 
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/compiler"
@@ -1172,17 +1171,10 @@ func (s *State) selfSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instructi
 
 func (s *State) walkIndexChainOrFn(orig *Table, key *LuaString) (val Value, fnTM Value, fnObj Value, cacheable bool, err error) {
 	cur := TableValue(orig)
-	for loop := 0; loop < 2000; loop++ {
+	for range 2000 {
 		var tm Value
 		if cur.IsTable() {
 			t := s.asTable(cur)
-			if loop > 0 {
-				t.markProto(s)
-				v := t.RawGetStr(s, key)
-				if !v.IsNil() {
-					return v, NilValue(), NilValue(), true, nil
-				}
-			}
 			if !t.hasMeta() {
 				return NilValue(), NilValue(), NilValue(), true, nil
 			}
@@ -1205,6 +1197,13 @@ func (s *State) walkIndexChainOrFn(orig *Table, key *LuaString) (val Value, fnTM
 			return NilValue(), tm, cur, false, nil
 		}
 		cur = tm
+		if cur.IsTable() {
+			t := s.asTable(cur)
+			t.markProto(s)
+			if v := t.RawGetStr(s, key); !v.IsNil() {
+				return v, NilValue(), NilValue(), true, nil
+			}
+		}
 	}
 	return NilValue(), NilValue(), NilValue(), false, fmt.Errorf("'__index' chain too long; possible loop")
 }
@@ -1477,113 +1476,43 @@ func (s *State) indexVarInfo(th *Thread, ev *frameEnv) string {
 
 func (s *State) finishGetYieldable(th *Thread, ev *frameEnv, obj, key Value, dstReg uint8) (bool, error) {
 	th.top = ev.base + int(ev.bp.maxStack)
-	cur := obj
-	for loop := 0; loop < 2000; loop++ {
-		var tm Value
-		if cur.IsTable() {
-			t := s.asTable(cur)
-			if loop > 0 {
-				v := t.RawGet(s, key)
-				if !v.IsNil() {
-					th.stackSlice(s.arena)[ev.base+int(dstReg)] = v
-					return false, nil
-				}
-			}
-			tm = s.getTM(t.Metatable(s), TMIndex)
-			if tm.IsNil() {
-				th.stackSlice(s.arena)[ev.base+int(dstReg)] = NilValue()
-				return false, nil
-			}
-		} else {
-			tm = s.getTMByObj(cur, TMIndex)
-			if tm.IsNil() {
-				info := ""
-				if loop == 0 {
-					info = s.indexVarInfo(th, ev)
-				}
-				return false, fmt.Errorf("attempt to index a %s value%s", s.vmObjTypeName(cur), info)
-			}
+	step := s.walkIndexChain(obj, key)
+	switch step.kind {
+	case indexResolved:
+		th.stackSlice(s.arena)[ev.base+int(dstReg)] = step.val
+		return false, nil
+	case indexCallTM:
+		return s.pushMetamethodFrame(th, ev, step.fnTM, []Value{step.fnObj, key}, finishSetReg, dstReg, false)
+	case indexTypeErr:
+		info := ""
+		if step.errAt0 {
+			info = s.indexVarInfo(th, ev)
 		}
-		if tm.IsFunction() {
-			return s.pushMetamethodFrame(th, ev, tm, []Value{cur, key}, finishSetReg, dstReg, false)
-		}
-		cur = tm
+		return false, fmt.Errorf("attempt to index a %s value%s", s.vmObjTypeName(step.errObj), info)
+	default:
+		return false, fmt.Errorf("'__index' chain too long; possible loop")
 	}
-	return false, fmt.Errorf("'__index' chain too long; possible loop")
 }
 
 func (s *State) finishSetYieldable(th *Thread, ev *frameEnv, obj, key, val, firstTM Value) (bool, error) {
 	th.top = ev.base + int(ev.bp.maxStack)
-	cur := obj
-	for loop := 0; loop < 2000; loop++ {
-		var tm Value
-		if loop == 0 && !firstTM.IsNil() {
-			tm = firstTM
-		} else if cur.IsTable() {
-			t := s.asTable(cur)
-			if loop > 0 {
-				if t.trySetExisting(s, key, val) {
-					return false, s.ConsumeMemErr()
-				}
-			}
-			tm = s.getTM(t.Metatable(s), TMNewIndex)
-			if tm.IsNil() {
-				return false, s.finishTableRawSet(th, ev, t, key, val)
-			}
-		} else {
-			tm = s.getTMByObj(cur, TMNewIndex)
-			if tm.IsNil() {
-				info := ""
-				if loop == 0 {
-					info = s.indexVarInfo(th, ev)
-				}
-				return false, fmt.Errorf("attempt to index a %s value%s", s.vmObjTypeName(cur), info)
-			}
+	step := s.walkNewIndexChain(obj, key, val, firstTM)
+	switch step.kind {
+	case newIndexDone:
+		return false, s.ConsumeMemErr()
+	case newIndexRawSet:
+		return false, s.finishTableRawSet(th, ev, step.target, key, val)
+	case newIndexCallTM:
+		return s.pushMetamethodFrame(th, ev, step.fnTM, []Value{step.fnObj, key, val}, finishSetDrop, 0, false)
+	case newIndexTypeErr:
+		info := ""
+		if step.errAt0 {
+			info = s.indexVarInfo(th, ev)
 		}
-		if tm.IsFunction() {
-			return s.pushMetamethodFrame(th, ev, tm, []Value{cur, key, val}, finishSetDrop, 0, false)
-		}
-		cur = tm
+		return false, fmt.Errorf("attempt to index a %s value%s", s.vmObjTypeName(step.errObj), info)
+	default:
+		return false, fmt.Errorf("'__newindex' chain too long; possible loop")
 	}
-	return false, fmt.Errorf("'__newindex' chain too long; possible loop")
-}
-
-func (s *State) finishGet(obj, key Value) (Value, error) {
-	cur := obj
-	for loop := 0; loop < 2000; loop++ {
-		var tm Value
-		if cur.IsTable() {
-			t := s.asTable(cur)
-			if loop > 0 {
-				v := t.RawGet(s, key)
-				if !v.IsNil() {
-					return v, nil
-				}
-			}
-			tm = s.getTM(t.Metatable(s), TMIndex)
-			if tm.IsNil() {
-				return NilValue(), nil
-			}
-		} else {
-			tm = s.getTMByObj(cur, TMIndex)
-			if tm.IsNil() {
-				return NilValue(), fmt.Errorf("attempt to index a %s value", s.vmObjTypeName(cur))
-			}
-		}
-		if !tm.IsFunction() {
-			cur = tm
-			continue
-		}
-		res, err := s.callUnprotected(tm, cur, key)
-		if err != nil {
-			return NilValue(), err
-		}
-		if len(res) == 0 {
-			return NilValue(), nil
-		}
-		return res[0], nil
-	}
-	return NilValue(), fmt.Errorf("'__index' chain too long; possible loop")
 }
 
 //go:noinline
@@ -4454,57 +4383,6 @@ func (s *State) compareError(a, b Value) error {
 	return fmt.Errorf("attempt to compare %s with %s", t1, t2)
 }
 
-func (s *State) lessThan(a, b Value) (bool, error) {
-	if a.IsString() && b.IsString() {
-		return s.strVal(a) < s.strVal(b), nil
-	}
-	if BothInt(a, b) {
-		return a.Int() < b.Int(), nil
-	}
-	if BothFloat(a, b) {
-		return a.Float() < b.Float(), nil
-	}
-	if a.IsInt() && b.IsFloat() {
-		return LTIntFloat(a.Int(), b.Float()), nil
-	}
-	if a.IsFloat() && b.IsInt() {
-		return LTFloatInt(a.Float(), b.Int()), nil
-	}
-	tm := s.getTMByObj(a, TMLt)
-	if tm.IsNil() {
-		tm = s.getTMByObj(b, TMLt)
-	}
-	if tm.IsNil() {
-		return false, s.compareError(a, b)
-	}
-	res, err := s.callUnprotected(tm, a, b)
-	if err != nil {
-		return false, err
-	}
-	return len(res) > 0 && !res[0].IsFalsy(), nil
-}
-
-func (s *State) equalValues(a, b Value) (bool, error) {
-	eq := s.RawEqual(a, b)
-	if eq {
-		return true, nil
-	}
-	if (a.IsTable() && b.IsTable()) || (a.IsUserdata() && b.IsUserdata()) {
-		tm := s.getTMByObj(a, TMEq)
-		if tm.IsNil() {
-			tm = s.getTMByObj(b, TMEq)
-		}
-		if !tm.IsNil() {
-			res, err := s.callUnprotected(tm, a, b)
-			if err != nil {
-				return false, err
-			}
-			return len(res) > 0 && !res[0].IsFalsy(), nil
-		}
-	}
-	return false, nil
-}
-
 // isEmptyShortStr mirrors PUC-Rio lvm.c:671 (isemptystr): only interned short empty strings
 // ("") act as a zero-allocation identity in concatenation; empty external strings use
 // gcKindLongStr and concatenate like non-empty strings.
@@ -4531,95 +4409,11 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 		lhs := st[cur-1]
 		rhs := st[cur]
 		if (lhs.IsString() || lhs.IsNumber()) && (rhs.IsString() || rhs.IsNumber()) {
-			// Match lvm.c:696-697: convert rhs number to a short Lua string on the stack
-			// only after confirming lhs is string/number (preserving raw numbers for __concat).
-			if rhs.IsNumber() {
-				ls, err := s.internNumberKey(rhs)
-				if err != nil {
-					return false, err
-				}
-				rhs = StringValue(ls)
-				st = th.stackSlice(s.arena)
-				st[cur] = rhs
-				lhs = st[cur-1]
-			}
-			// Match lvm.c:699-703: short empty string "" preserves the other operand as-is
-			// (retaining external strings with zero allocation and zero budget charge).
-			if s.isEmptyShortStr(rhs) {
-				if lhs.IsNumber() {
-					ls, err := s.internNumberKey(lhs)
-					if err != nil {
-						return false, err
-					}
-					th.stackSlice(s.arena)[cur-1] = StringValue(ls)
-				}
-				cur--
-				th.top = cur + 1
-				continue
-			}
-			if s.isEmptyShortStr(lhs) {
-				st[cur-1] = rhs
-				cur--
-				th.top = cur + 1
-				continue
-			}
-			// Match lvm.c:705-716: walk right-to-left converting numeric operands to short
-			// Lua strings in-place on the stack and accumulating totalLen.
-			totalLen := int(s.asString(rhs).Len)
-			runStart := cur
-			for runStart > start {
-				prev := st[runStart-1]
-				if prev.IsNumber() {
-					ls, err := s.internNumberKey(prev)
-					if err != nil {
-						return false, err
-					}
-					prev = StringValue(ls)
-					st = th.stackSlice(s.arena)
-					st[runStart-1] = prev
-				} else if !prev.IsString() {
-					break
-				}
-				ln := int(s.asString(prev).Len)
-				if ln > maxLuaStringLen-totalLen {
-					th.top = start
-					return false, fmt.Errorf("string length overflow")
-				}
-				totalLen += ln
-				runStart--
-			}
-			// Match lvm.c:717-726: short results assemble in a stack buffer and look up
-			// the short string table first via InternKey (zero allocation on hit, without
-			// arming gcCheckArmed); long results allocate the final Arena slot directly
-			// via allocLongHeader and copy operands straight into it without a temp buffer.
-			var (
-				interned *LuaString
-				err      error
-			)
-			if totalLen <= maxShortStringLen {
-				var shortBuf [maxShortStringLen]byte
-				pos := 0
-				for i := runStart; i <= cur; i++ {
-					pos += copy(shortBuf[pos:], s.strVal(st[i]))
-				}
-				interned, err = s.InternKey(unsafe.String(&shortBuf[0], pos))
-			} else {
-				var dst []byte
-				interned, dst, err = s.intern.allocLongHeader(nil, totalLen)
-				if err != nil {
-					return false, s.intern.memError()
-				}
-				st = th.stackSlice(s.arena)
-				pos := 0
-				for i := runStart; i <= cur; i++ {
-					pos += copy(dst[pos:], s.strVal(st[i]))
-				}
-			}
+			nextCur, err := s.concatStringRun(th, start, cur)
 			if err != nil {
 				return false, err
 			}
-			th.stackSlice(s.arena)[runStart] = StringValue(interned)
-			cur = runStart
+			cur = nextCur
 			th.top = cur + 1
 			continue
 		}

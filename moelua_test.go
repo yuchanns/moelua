@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -466,6 +467,24 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	}
 	if err := tbl.ForEach(func(_, _ moelua.Value) error { return nil }); !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("expected ErrStateClosed on closed Table.ForEach, got %v", err)
+	}
+	if _, err := s.GetTable(moelua.Nil(), moelua.Nil()); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.GetTable, got %v", err)
+	}
+	if _, err := s.Arith(moelua.ArithAdd, moelua.Int(1), moelua.Int(2)); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.Arith, got %v", err)
+	}
+	if _, err := s.Compare(moelua.CompareEQ, moelua.Int(1), moelua.Int(1)); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.Compare, got %v", err)
+	}
+	if _, err := s.Concat(moelua.Int(1), moelua.Int(2)); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.Concat, got %v", err)
+	}
+	if _, err := s.Len(moelua.Nil()); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.Len, got %v", err)
+	}
+	if _, err := s.LenInt(moelua.Nil()); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.LenInt, got %v", err)
 	}
 	closedSc := s.OpenCloseScope()
 	if _, err := closedSc.ToClose(moelua.Nil()); !errors.Is(err, moelua.ErrStateClosed) {
@@ -1876,6 +1895,347 @@ func TestChunkBorrowedVsDoStringOwned(t *testing.T) {
 	if st := s.MemoryStats(); st.Temporary != 0 || st.Reserved != 0 {
 		t.Fatalf("residual stats: %+v", st)
 	}
+}
+
+func TestMetamethodValueOps(t *testing.T) {
+	t.Run("IndexingAndReceiverSurvival", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		if _, err := s.DoString(`
+			writes = {}
+			backing = { x = 10, [1] = "one" }
+			proxy = setmetatable({ own = 7 }, {
+				__index = setmetatable({}, { __index = backing }),
+				__newindex = function(t, k, v)
+					writes[#writes + 1] = tostring(k) .. "=" .. tostring(v)
+				end,
+			})
+			c2000 = { v = 77 }
+			for i = 1, 2000 do c2000 = setmetatable({}, { __index = c2000 }) end
+			c2000m = {}
+			for i = 1, 2000 do c2000m = setmetatable({}, { __index = c2000m }) end
+		`); err != nil {
+			t.Fatal(err)
+		}
+
+		proxy, _ := s.GetGlobal("proxy")
+		if v, err := s.GetField(proxy, "x"); err != nil || v.Int() != 10 {
+			t.Fatalf("GetField chain: (%v, %v)", v, err)
+		}
+		if v, err := s.GetIndex(proxy, 1); err != nil || s.FormatValue(v) != "one" {
+			t.Fatalf("GetIndex chain: (%v, %v)", v, err)
+		}
+		if err := s.SetField(proxy, "own", moelua.Int(8)); err != nil {
+			t.Fatalf("SetField existing: %v", err)
+		}
+		if err := s.SetField(proxy, "missing", moelua.Int(9)); err != nil {
+			t.Fatalf("SetField __newindex: %v", err)
+		}
+		if err := s.SetIndex(proxy, 2, moelua.Int(20)); err != nil {
+			t.Fatalf("SetIndex __newindex: %v", err)
+		}
+		if err := s.SetTable(proxy, moelua.Nil(), moelua.Int(30)); err != nil {
+			t.Fatalf("SetTable nil key with __newindex: %v", err)
+		}
+		if err := s.SetTable(proxy, moelua.Float(math.NaN()), moelua.Int(40)); err != nil {
+			t.Fatalf("SetTable NaN key with __newindex: %v", err)
+		}
+		res, err := s.DoString(`return proxy.own, table.concat(writes, ",")`)
+		if err != nil || res[0].Int() != 8 || s.FormatValue(res[1]) != "missing=9,2=20,nil=30,nan=40" {
+			t.Fatalf("proxy state mismatch: %v, %v", res, err)
+		}
+
+		// Non-table indexing (string metatable __index and named userdata __name error) + depth-2000 parity.
+		strVal, _ := s.NewString("abc")
+		upperFn, err := s.GetField(strVal, "upper")
+		if err != nil || !upperFn.IsFunction() {
+			t.Fatalf("string GetField upper: (%v, %v)", upperFn, err)
+		}
+		udMT, _ := s.NewTable(0, 1)
+		udName, _ := s.NewString("Widget")
+		_ = udMT.SetString("__name", udName)
+		ud, _ := s.NewUserdataWithMeta(struct{}{}, udMT)
+		if _, err := s.GetField(ud, "x"); err == nil || err.Error() != "attempt to index a Widget value" {
+			t.Fatalf("named ud GetField err = %v", err)
+		}
+		c2000, _ := s.GetGlobal("c2000")
+		if v, err := s.GetField(c2000, "v"); err != nil || v.Int() != 77 {
+			t.Fatalf("depth-2000 Go hit: (%v, %v)", v, err)
+		}
+		if res, err := s.DoString(`return c2000.v`); err != nil || res[0].Int() != 77 {
+			t.Fatalf("depth-2000 VM hit: (%v, %v)", res, err)
+		}
+		c2000m, _ := s.GetGlobal("c2000m")
+		if _, err := s.GetField(c2000m, "v"); err == nil || !strings.Contains(err.Error(), "'__index' chain too long") {
+			t.Fatalf("depth-2000 miss err = %v", err)
+		}
+
+		// Receiver stays alive across table-forwarded __index callbacks that clear globals and run GC.
+		for _, mode := range []string{"field", "index", "table"} {
+			res, err := s.DoString(`
+				local kept = setmetatable({}, { __mode = "v" })
+				local mid = setmetatable({}, { __index = function()
+					owner = nil
+					collectgarbage("collect")
+					collectgarbage("collect")
+					return kept[1] ~= nil
+				end })
+				local r = setmetatable({}, { __index = mid })
+				kept[1] = r
+				owner = r
+				return r
+			`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got moelua.Value
+			switch mode {
+			case "field":
+				got, err = s.GetField(res[0], "k")
+			case "index":
+				got, err = s.GetIndex(res[0], 1)
+			case "table":
+				k, _ := s.NewString("k")
+				got, err = s.GetTable(res[0], k)
+			}
+			if err != nil || !got.IsTrue() {
+				t.Fatalf("receiver survival (%s): got (%v, %v), want true", mode, got, err)
+			}
+		}
+	})
+
+	t.Run("ArithCompareConcatLen", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		// Arith: unary (a,a) metamethod args, direct string metamethod calls, and bitwise/div0 errors.
+		if _, err := s.DoString(`
+			local mt = getmetatable("")
+			assert(mt.__unm("3") == -3 and mt.__unm("3", "7") == -7 and mt.__add("4") == 8 and mt.__sub("10") == 0 and mt.__mod("7") == 0)
+			va = setmetatable({ v = 2 }, {
+				__name = "Vec",
+				__unm = function(a, b) return a == b and -a.v or 0 end,
+				__bnot = function(a, b) return a == b and ~a.v or 0 end,
+			})
+			b1 = setmetatable({ v = 1 }, { __name = "Box", __eq = function(a, b) return a.v == b.v end, __lt = function(a, b) return a.v < b.v end })
+			b2 = setmetatable({ v = 1 }, getmetatable(b1))
+			b3 = setmetatable({ v = 2 }, getmetatable(b1))
+			getmetatable("").__len = function() return 999 end
+			t_str = setmetatable({}, { __len = function(a, b) return a == b and "42" or "bad" end })
+			t_flt = setmetatable({}, { __len = function() return 7.5 end })
+		`); err != nil {
+			t.Fatal(err)
+		}
+		va, _ := s.GetGlobal("va")
+		if got, err := s.Arith(moelua.ArithUnm, va, moelua.Int(99)); err != nil || got.Int() != -2 {
+			t.Fatalf("ArithUnm (a,a): (%v, %v)", got, err)
+		}
+		if got, err := s.Arith(moelua.ArithBNot, va, moelua.Int(99)); err != nil || got.Int() != ^int64(2) {
+			t.Fatalf("ArithBNot (a,a): (%v, %v)", got, err)
+		}
+		if _, err := s.Arith(moelua.ArithIDiv, moelua.Int(1), moelua.Int(0)); err == nil || err.Error() != "attempt to divide by zero" {
+			t.Fatalf("ArithIDiv 0 err = %v", err)
+		}
+		if _, err := s.Arith(moelua.ArithBAnd, moelua.Float(3.5), moelua.Int(1)); err == nil || err.Error() != "number has no integer representation" {
+			t.Fatalf("ArithBAnd float err = %v", err)
+		}
+
+		// Compare: int/float bounds, __eq, __lt, and no __le -> __lt fallback.
+		if lt, err := s.Compare(moelua.CompareLT, moelua.Int(math.MaxInt64), moelua.Float(float64(math.MaxInt64))); err != nil || !lt {
+			t.Fatalf("MaxInt64 < float(MaxInt64): (%v, %v)", lt, err)
+		}
+		b1, _ := s.GetGlobal("b1")
+		b2, _ := s.GetGlobal("b2")
+		b3, _ := s.GetGlobal("b3")
+		if eq, err := s.Compare(moelua.CompareEQ, b1, b2); err != nil || !eq {
+			t.Fatalf("CompareEQ: (%v, %v)", eq, err)
+		}
+		if lt, err := s.Compare(moelua.CompareLT, b1, b3); err != nil || !lt {
+			t.Fatalf("CompareLT: (%v, %v)", lt, err)
+		}
+		if _, err := s.Compare(moelua.CompareLE, b1, b3); err == nil || err.Error() != "attempt to compare two Box values" {
+			t.Fatalf("CompareLE no fallback err = %v", err)
+		}
+
+		// Concat: 0/1 operands, and stack shrink during __concat after collapsing 999 strings.
+		if v, err := s.Concat(); err != nil || s.FormatValue(v) != "" {
+			t.Fatalf("Concat(): (%v, %v)", v, err)
+		}
+		if v, err := s.Concat(b1); err != nil || !s.RawEqual(v, b1) {
+			t.Fatalf("Concat(1): (%v, %v)", v, err)
+		}
+		res, err := s.DoString(`return setmetatable({}, { __concat = function(_, b) collectgarbage("collect"); collectgarbage("collect"); return #b end }), "x"`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pins, err := s.PinAll(res[0], res[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		vals := make([]moelua.Value, 1000)
+		vals[0] = pins[0].Value()
+		for i := 1; i < len(vals); i++ {
+			vals[i] = pins[1].Value()
+		}
+		if got, err := s.Concat(vals...); err != nil || !got.IsInt() || got.Int() != 999 {
+			t.Fatalf("Concat stack-shrink GC: (%v, %v)", got, err)
+		}
+		pins[0].Release()
+		pins[1].Release()
+
+		// Len vs LenInt: string ignores __len, raw non-int vs coerced int vs error.
+		sv, _ := s.NewString("a\x00bc")
+		if lv, err := s.Len(sv); err != nil || lv.Int() != 4 {
+			t.Fatalf("string Len: (%v, %v)", lv, err)
+		}
+		tStr, _ := s.GetGlobal("t_str")
+		if lv, err := s.Len(tStr); err != nil || !lv.IsString() || s.FormatValue(lv) != "42" {
+			t.Fatalf("Len raw: (%v, %v)", lv, err)
+		}
+		if n, err := s.LenInt(tStr); err != nil || n != 42 {
+			t.Fatalf("LenInt coerced: (%d, %v)", n, err)
+		}
+		tFlt, _ := s.GetGlobal("t_flt")
+		if _, err := s.LenInt(tFlt); err == nil || err.Error() != "object length is not an integer" {
+			t.Fatalf("LenInt non-int err = %v", err)
+		}
+	})
+
+	t.Run("HostBoundaryAndMemLimit", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		// <close> unwinds cleanly inside metamethod; outer xpcall handler stays isolated on Go recovery.
+		_ = s.RegisterFunc("try_add", func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			_, err := s.Arith(moelua.ArithAdd, args[0], moelua.Int(1))
+			if err != nil {
+				if args[1].IsTrue() {
+					return nil, err
+				}
+				v, _ := s.NewString("recovered:" + err.Error())
+				return []moelua.Value{v}, nil
+			}
+			return nil, nil
+		})
+		res, err := s.DoString(`
+			closed = 0
+			bad = setmetatable({}, {
+				__add = function()
+					local _ <close> = setmetatable({}, { __close = function() closed = closed + 1 end })
+					error("boom")
+				end,
+			})
+			local hcalls = 0
+			local ok1, r1 = xpcall(function() return try_add(bad, false) end, function(e) hcalls = hcalls + 1; return e end)
+			local ok2, r2 = xpcall(function() return try_add(bad, true) end, function(e) hcalls = hcalls + 1; return "H:" .. tostring(e) end)
+			return ok1, r1, ok2, r2, closed, hcalls
+		`)
+		if err != nil || !res[0].IsTrue() || !strings.Contains(s.FormatValue(res[1]), "recovered:") ||
+			res[2].IsTrue() || !strings.Contains(s.FormatValue(res[3]), "H:") ||
+			res[4].Int() != 2 || res[5].Int() != 1 {
+			t.Fatalf("host boundary mismatch: %v, %v", res, err)
+		}
+
+		// Pin receiver before GC + tight MemoryLimit; OOM fails cleanly and the same table stays usable after unlock.
+		tbl, err := s.NewTable(0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin, err := s.Pin(tbl.Value())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pin.Release()
+		s.CollectGarbage()
+		s.SetMemoryLimit(s.MemoryUsage() + 1024)
+		longKey := strings.Repeat("k", 16384)
+		if _, err := s.GetField(pin.Value(), longKey); err == nil || !strings.Contains(err.Error(), "not enough memory") {
+			t.Fatalf("GetField OOM err = %v", err)
+		}
+		if err := s.SetField(pin.Value(), longKey, moelua.Int(1)); err == nil || !strings.Contains(err.Error(), "not enough memory") {
+			t.Fatalf("SetField OOM err = %v", err)
+		}
+		s.SetMemoryLimit(0)
+		if err := s.SetField(pin.Value(), longKey, moelua.Int(77)); err != nil {
+			t.Fatalf("SetField after unlock: %v", err)
+		}
+		if got, err := s.GetField(pin.Value(), longKey); err != nil || got.Int() != 77 {
+			t.Fatalf("GetField after unlock: (%v, %v)", got, err)
+		}
+
+		// Receiver survives table-forwarded __newindex typed-array promotion emergency GC.
+		for _, useFloat := range []bool{false, true} {
+			ps := mustNewState(t)
+			res, err := ps.DoString(`collectgarbage("stop"); b = {}; for i = 1, 512 do b[i] = i end; k = setmetatable({}, { __mode = "v" }); local r = setmetatable({}, { __newindex = b }); k[1] = r; return r`)
+			val, _ := ps.NewString("x")
+			for range 32 {
+				_, _ = ps.NewString(strings.Repeat("g", 1024))
+			}
+			ps.SetMemoryLimit(ps.MemoryUsage() + 1)
+			if err == nil {
+				if useFloat {
+					err = ps.SetTable(res[0], moelua.Float(1.0), val)
+				} else {
+					err = ps.SetIndex(res[0], 1, val)
+				}
+			}
+			ps.SetMemoryLimit(0)
+			if err == nil {
+				_, err = ps.DoString(`assert(k[1] ~= nil and b[1] == "x")`)
+			}
+			ps.Close()
+			if err != nil {
+				t.Fatalf("forwarded __newindex array promotion (float=%v): %v", useFloat, err)
+			}
+		}
+
+		// Weak-value metatable closures must survive emergency GC when PinTemp spills past inline slots.
+		for _, mm := range []string{"__len", "__index", "__newindex"} {
+			ws := mustNewState(t)
+			_ = ws.RegisterFunc("nest_call", func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+				if depth := args[0].Int(); depth > 0 {
+					v, err := s.GetIndex(args[1], depth-1)
+					return []moelua.Value{v}, err
+				}
+				for range 32 {
+					if _, err := s.NewString(strings.Repeat("g", 1024)); err != nil {
+						return nil, err
+					}
+				}
+				usage := s.MemoryUsage()
+				s.SetMemoryLimit(usage + 1)
+				defer s.SetMemoryLimit(0)
+				var err error
+				switch mm {
+				case "__len":
+					_, err = s.Len(args[2])
+				case "__index":
+					_, err = s.GetIndex(args[2], 1)
+				default:
+					err = s.SetIndex(args[2], 1, moelua.Int(2))
+				}
+				if err == nil && s.MemoryUsage() >= usage {
+					err = fmt.Errorf("expected emergency GC on weak %s spill", mm)
+				}
+				return nil, err
+			})
+			_, err := ws.DoString(fmt.Sprintf(`
+				collectgarbage("stop")
+				called = 0
+				mt = setmetatable({}, { __mode = "v" })
+				owner = setmetatable({}, mt)
+				mt[%q] = function() called = 77; return 77 end
+				outer = setmetatable({}, { __index = function(t, k) return nest_call(k, t, owner) end })
+				return outer[8]
+			`, mm))
+			called, gerr := ws.GetGlobal("called")
+			ws.Close()
+			if err != nil || gerr != nil || called.Int() != 77 {
+				t.Fatalf("weak %s spill GC: err=%v gerr=%v called=%v", mm, err, gerr, called)
+			}
+		}
+	})
 }
 
 func BenchmarkTableSet(b *testing.B) {

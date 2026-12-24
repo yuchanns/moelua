@@ -468,23 +468,9 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 				return "", false, kerr
 			}
 			curRepl := s.nativeArgSlot(2, repl)
-			var val Value
-			if curRepl.IsTable() {
-				t := s.asTable(curRepl)
-				val = t.RawGet(s, kv)
-				if val.IsNil() && t.hasMeta() {
-					var gerr error
-					val, gerr = s.finishGet(curRepl, kv)
-					if gerr != nil {
-						return "", false, gerr
-					}
-				}
-			} else {
-				var gerr error
-				val, gerr = s.finishGet(curRepl, kv)
-				if gerr != nil {
-					return "", false, gerr
-				}
+			val, gerr := s.tableGet(curRepl, kv)
+			if gerr != nil {
+				return "", false, gerr
 			}
 			rep, repVal, ok, verr := s.gsubReplacementVal(val)
 			lastRep = repVal
