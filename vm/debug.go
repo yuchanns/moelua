@@ -592,12 +592,20 @@ func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 			}
 		}
 		if cf.kind != frameLua {
-			if flags&infoFlagF != 0 && cf.nativeFn == hostMsgHandlerVal {
-				if err := s.bindDebugHostMsgHandler(th, cfIdx); err != nil {
-					return nil, err
+			if flags&infoFlagF != 0 {
+				if cf.nativeFn == hostMsgHandlerVal {
+					if err := s.bindDebugHostMsgHandler(th, cfIdx); err != nil {
+						return nil, err
+					}
+					frames = th.framesSlice(s.arena)
+					cf = &frames[cfIdx]
+				} else if cf.nativeFn == hostRequireLoaderVal {
+					if err := s.bindDebugHostRequireLoader(th, cfIdx); err != nil {
+						return nil, err
+					}
+					frames = th.framesSlice(s.arena)
+					cf = &frames[cfIdx]
 				}
-				frames = th.framesSlice(s.arena)
-				cf = &frames[cfIdx]
 			}
 			cname, namewhat := s.funcNameFromCall(th, cfIdx)
 			ft, nt := int64(0), int64(0)

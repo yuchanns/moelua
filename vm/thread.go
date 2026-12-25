@@ -1154,6 +1154,9 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 	s.curRef = th.self
 	savedTop := th.top
 	defer func() {
+		if s.collector == nil {
+			return
+		}
 		if th.top > savedTop {
 			th.top = savedTop
 		}
@@ -1204,7 +1207,12 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 		}
 		savedNFrame := th.nframe
 		savedCallTop := th.top
-		if _, err := s.callOnThreadAt(th, th.top, tm, args, false); err != nil {
+		_, err := s.callOnThreadAt(th, th.top, tm, args, false)
+		if s.collector == nil || s.closeDeferred {
+			res.cause = ErrStateClosed
+			return res
+		}
+		if err != nil {
 			if errors.Is(err, errYieldSentinel) {
 				return res
 			}
@@ -1252,6 +1260,10 @@ func (th *Thread) closeAllSync(s *State, level int, status closeStatus, errVal V
 				closeIsCallDepth = errors.Is(err, compiler.ErrCStackOverflow)
 			}
 			conv := s.convertRuntimeError(th, err, true)
+			if s.collector == nil || s.closeDeferred {
+				res.cause = ErrStateClosed
+				return res
+			}
 			if s.closeSelfPending {
 				unwindCloseCall()
 				return res

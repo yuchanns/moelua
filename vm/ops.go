@@ -114,6 +114,10 @@ func (s *State) rawSetPinned(obj Value, t *Table, key, val Value) error {
 }
 
 func (s *State) rawSetStrPinned(obj Value, t *Table, key *LuaString, val Value) error {
+	if !s.allocCanFail() {
+		t.RawSetStr(s, key, val)
+		return s.ConsumeMemErr()
+	}
 	mark := s.PinTempMark()
 	if err := s.PinTemp(obj, StringValue(key), val); err != nil {
 		s.UnpinTemp(mark)
@@ -125,6 +129,10 @@ func (s *State) rawSetStrPinned(obj Value, t *Table, key *LuaString, val Value) 
 }
 
 func (s *State) rawSetIntPinned(obj Value, t *Table, idx int64, val Value) error {
+	if !s.allocCanFail() {
+		t.RawSetInt(s, idx, val)
+		return s.ConsumeMemErr()
+	}
 	mark := s.PinTempMark()
 	if err := s.PinTemp(obj, val); err != nil {
 		s.UnpinTemp(mark)
@@ -300,6 +308,22 @@ func (s *State) tableGetField(obj Value, key string) (Value, error) {
 		return NilValue(), err
 	}
 	return s.tableGetStr(obj, ls)
+}
+
+// tableGetFieldNoAllocMiss reads obj[key] via normal metamethod-aware table access,
+// returning nil without interning key when obj is a plain table without a metatable
+// and key is not yet interned.
+func (s *State) tableGetFieldNoAllocMiss(obj Value, key string) (Value, error) {
+	if obj.IsTable() {
+		t := s.asTable(obj)
+		if !t.hasMeta() {
+			if ls, ok := s.LookupString(key); ok {
+				return t.RawGetStr(s, ls), nil
+			}
+			return NilValue(), nil
+		}
+	}
+	return s.tableGetField(obj, key)
 }
 
 func (s *State) tableGetInt(obj Value, idx int64) (Value, error) {
@@ -810,9 +834,8 @@ func (s *State) concat(vals []Value) (Value, error) {
 
 	th.top = start + 1
 	if s.gcCheckOp() {
-		s.gcStepNow(start + 1)
-		if s.closeSelfPending {
-			return NilValue(), errCoroCloseSelf
+		if err := s.gcStepNow(start + 1); err != nil {
+			return NilValue(), err
 		}
 	}
 	st = th.stackSlice(s.arena)
