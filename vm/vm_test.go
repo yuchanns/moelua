@@ -1127,28 +1127,30 @@ return w.oldLoaded == nil, w.oldPreload == nil, w.mod == nil, w.pre == nil, #fin
 		t.Fatalf("replaced original package.loaded still pinned Go-heap userdata payload after collectgarbage")
 	}
 
-	// State.PreloadTable must follow the live registry._PRELOAD replacement and recreate if cleared.
+	// Preload registration must follow the live registry._PRELOAD replacement and recreate if cleared.
 	reg := s.Registry()
 	str45, err := s.Intern("_PRELOAD")
 	if err != nil {
 		t.Fatal(err)
 	}
 	livePreload := s.AsTable(reg.RawGetStr(s, str45))
-	if s.PreloadTable() != livePreload {
-		t.Fatalf("PreloadTable() did not return live registry._PRELOAD replacement")
+	if err := s.PreloadLibs(vm.LibMath); err != nil {
+		t.Fatalf("PreloadLibs on replaced _PRELOAD failed: %v", err)
 	}
-	str46, err := s.Intern("_PRELOAD")
+	mathKey, err := s.Intern("math")
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg.RawSetStr(s, str46, vm.NilValue())
-	recreated := s.PreloadTable()
-	str47, err := s.Intern("_PRELOAD")
-	if err != nil {
-		t.Fatal(err)
+	if !livePreload.RawGetStr(s, mathKey).IsFunction() {
+		t.Fatalf("PreloadLibs did not write into live registry._PRELOAD replacement")
 	}
-	if recreated == nil || s.AsTable(reg.RawGetStr(s, str47)) != recreated {
-		t.Fatalf("PreloadTable() did not recreate cleared registry._PRELOAD")
+	reg.RawSetStr(s, str45, vm.NilValue())
+	if err := s.PreloadLibs(vm.LibMath); err != nil {
+		t.Fatalf("PreloadLibs after clearing _PRELOAD failed: %v", err)
+	}
+	recreated := reg.RawGetStr(s, str45)
+	if !recreated.IsTable() || !s.AsTable(recreated).RawGetStr(s, mathKey).IsFunction() {
+		t.Fatalf("PreloadLibs did not recreate cleared registry._PRELOAD")
 	}
 }
 

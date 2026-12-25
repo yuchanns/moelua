@@ -58,17 +58,9 @@ type Template struct {
 	mainThreadRef arena.ObjRef
 	registryRef   arena.ObjRef
 	stringMetaRef arena.ObjRef
-	fileMetaRef   arena.ObjRef
-	pkgRef        arena.ObjRef
-	stdinRef      arena.ObjRef
-	stdoutRef     arena.ObjRef
-	stderrRef     arena.ObjRef
-	defaultInput  Value
-	defaultOutput Value
+	stdRefs       [3]arena.ObjRef
 	typeMetaRefs  [9]arena.ObjRef
 	openedLibs    LibMask
-	pkgAllowOS    bool
-	fsSearchers   int
 	protoEpoch    uint64
 	nextDictGen   uint64
 	extraMemBytes int64
@@ -78,14 +70,13 @@ type Template struct {
 	protos       []*tmplProtoDesc
 	freeProtoIDs []uint32
 
-	shapes shapeRegistry
-	twups  arena.ObjRef
-	warnOn bool
+	shapes     shapeRegistry
+	twups      arena.ObjRef
+	warnOn     bool
+	hasFullPkg bool
 
-	natives           nativeRegistry
-	lastUpvalTokenID  uint64
-	builtinNext       *NativeFunc
-	builtinIPairsIter *NativeFunc
+	natives          nativeRegistry
+	lastUpvalTokenID uint64
 }
 
 var (
@@ -233,27 +224,46 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		b.goRefs.Shrink()
 	}
 
-	liveStdFile := func(ref arena.ObjRef) (arena.ObjRef, *luaFile) {
+	// Flush and drop any transient std stream buffers accumulated during setup before
+	// snapshotting GoRefs; cloned States get fresh per-State stdFiles wrappers.
+	for i, lf := range b.stdFiles {
+		if lf == nil {
+			continue
+		}
+		if i >= 1 {
+			_ = lf.flushWriter()
+		}
+		if freed := lf.memBytes(); freed > 0 {
+			b.subExtraMem(freed)
+		}
+		lf.r = nil
+		lf.w = nil
+	}
+
+	liveStdRef := func(idx int, ref arena.ObjRef) arena.ObjRef {
 		if ref == arena.NullRef || !b.arena.IsLive(ref) || b.arena.Header(ref).Kind != gcKindUserdata {
-			return arena.NullRef, nil
+			return arena.NullRef
 		}
 		u := arena.AsSmall[Userdata](b.arena, ref)
 		if !u.isInternal() || u.isBufBox() || u.dataRef.IsNull() {
-			return arena.NullRef, nil
+			return arena.NullRef
 		}
 		lf, ok := b.goRefs.GetAs[*luaFile](u.dataRef)
-		if !ok || lf == nil || !lf.isStd {
-			return arena.NullRef, nil
+		if !ok || lf == nil || !lf.isStd || b.stdFileIndex(lf) != idx {
+			return arena.NullRef
 		}
-		return ref, lf
+		return ref
 	}
-	stdinRef, stdinLF := liveStdFile(b.stdinRef)
-	stdoutRef, stdoutLF := liveStdFile(b.stdoutRef)
-	stderrRef, stderrLF := liveStdFile(b.stderrRef)
+	var stdRefs [3]arena.ObjRef
+	for i := range b.stdRefs {
+		stdRefs[i] = liveStdRef(i, b.stdRefs[i])
+	}
 
-	// Snapshot GoRefs, flushing buffered std stream writers, clearing the three std stream
-	// slots in tmplGoRefs (so Clone rebinds fresh os.Stdin/os.Stdout/os.Stderr wrappers),
-	// and detaching mutable built-in payloads.
+	// Single-pass GoRefs snapshot: tag every live std stream slot with tmplStdFile(idx)
+	// while counting aliases, then clear each uniquely-owned live stdRefs[idx] slot in place
+	// so Clone takes the fast slice-copy + batched [3]luaFile path without a second GoRefs
+	// clone (or duplicate gmatch cloning) when setup retained multiple std stream aliases.
+	var stdCounts [3]int
 	hasMutableGoRefs := false
 	var clonedGMatchCount int64
 	tmplGoRefs := b.goRefs.CloneWith(func(v any) any {
@@ -270,14 +280,10 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 			}
 		case *luaFile:
 			if x != nil && x.isStd {
-				if x.w != nil {
-					_ = x.flushWriter()
+				if idx := b.stdFileIndex(x); idx >= 0 {
+					stdCounts[idx]++
+					return tmplStdFile(idx)
 				}
-				if x == stdinLF || x == stdoutLF || x == stderrLF {
-					return nil
-				}
-				hasMutableGoRefs = true
-				return &luaFile{f: x.f, isStd: true}
 			}
 			hasMutableGoRefs = true
 			return closedLuaFile
@@ -285,6 +291,15 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 			return v
 		}
 	})
+	for i, cnt := range stdCounts {
+		if cnt == 1 && stdRefs[i] != arena.NullRef {
+			u := arena.AsSmall[Userdata](b.arena, stdRefs[i])
+			tmplGoRefs.Set(u.dataRef, nil)
+		} else if cnt > 0 {
+			stdRefs[i] = arena.NullRef
+			hasMutableGoRefs = true
+		}
+	}
 
 	// Capture surviving boundProto descriptors (non-empty when setup defined Lua closures).
 	// Shared *bytecode.Proto values are owned immutably by the Template, so each cloned State
@@ -344,42 +359,33 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 	}
 	cloneInitMeta := b.arena.CloneSnapshotMetaBytes() + tmplGoRefs.CloneMetadataBytes() + cloneProtoMeta
 	tmpl := &Template{
-		natives:           natives,
-		lastUpvalTokenID:  b.lastUpvalTokenID,
-		strArena:          strArena,
-		frozenStrings:     frozenStrings,
-		tms:               tms,
-		nextStrID:         b.intern.nextID,
-		arena:             b.arena,
-		goRefs:            tmplGoRefs,
-		hasMutableGoRefs:  hasMutableGoRefs,
-		gcSnap:            gcSnap,
-		mainThreadRef:     b.mainThreadRef,
-		registryRef:       b.registryRef,
-		stringMetaRef:     b.stringMetaRef,
-		fileMetaRef:       b.fileMetaRef,
-		pkgRef:            b.pkgRef,
-		stdinRef:          stdinRef,
-		stdoutRef:         stdoutRef,
-		stderrRef:         stderrRef,
-		defaultInput:      b.defaultInput,
-		defaultOutput:     b.defaultOutput,
-		typeMetaRefs:      b.typeMetaRefs,
-		openedLibs:        b.openedLibs,
-		pkgAllowOS:        b.pkgAllowOS,
-		fsSearchers:       b.fsSearchers,
-		protoEpoch:        b.protoEpoch,
-		nextDictGen:       b.nextDictGen,
-		extraMemBytes:     tmplExtraMemBytes,
-		cloneInitLive:     cloneInitLive,
-		cloneInitMeta:     cloneInitMeta,
-		protos:            protos,
-		freeProtoIDs:      slices.Clone(b.freeProtoIDs),
-		shapes:            b.shapes,
-		twups:             b.twups,
-		warnOn:            b.warnOn,
-		builtinNext:       b.builtinNext,
-		builtinIPairsIter: b.builtinIPairsIter,
+		natives:          natives,
+		lastUpvalTokenID: b.lastUpvalTokenID,
+		strArena:         strArena,
+		frozenStrings:    frozenStrings,
+		tms:              tms,
+		nextStrID:        b.intern.nextID,
+		arena:            b.arena,
+		goRefs:           tmplGoRefs,
+		hasMutableGoRefs: hasMutableGoRefs,
+		gcSnap:           gcSnap,
+		mainThreadRef:    b.mainThreadRef,
+		registryRef:      b.registryRef,
+		stringMetaRef:    b.stringMetaRef,
+		stdRefs:          stdRefs,
+		typeMetaRefs:     b.typeMetaRefs,
+		openedLibs:       b.openedLibs,
+		protoEpoch:       b.protoEpoch,
+		nextDictGen:      b.nextDictGen,
+		extraMemBytes:    tmplExtraMemBytes,
+		cloneInitLive:    cloneInitLive,
+		cloneInitMeta:    cloneInitMeta,
+		protos:           protos,
+		freeProtoIDs:     slices.Clone(b.freeProtoIDs),
+		shapes:           b.shapes,
+		twups:            b.twups,
+		warnOn:           b.warnOn,
+		hasFullPkg:       b.hasFullPkg,
 	}
 	// Mark bootstrap State closed and detach transferred snapshot buffers so any
 	// escaped setup reference cannot mutate the immutable Template, then invoke
@@ -387,6 +393,7 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 	b.collector = nil
 	b.arena = nil
 	b.goRefs = nil
+	b.stdFiles = [3]*luaFile{}
 	runExtReleases(pendingExtReleases)
 	return tmpl, nil
 }
@@ -396,6 +403,20 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 // frozen Template data) and routing per-State Arena backing blocks through memRes
 // (nil uses Go's default heap). Safe to call concurrently.
 func (tmpl *Template) Clone(noEnv bool, memLimit int64, memRes MemoryResource) (*State, error) {
+	s, err := tmpl.CloneDetached(memLimit, memRes)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.InitCloneEnv(noEnv); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// CloneDetached clones tmpl without running the package environment step, so a host can
+// bind its owner before InitCloneEnv may call registry metamethods back into Go.
+func (tmpl *Template) CloneDetached(memLimit int64, memRes MemoryResource) (*State, error) {
 	if tmpl == nil {
 		return nil, fmt.Errorf("moelua: nil template")
 	}
@@ -463,15 +484,9 @@ func (tmpl *Template) Clone(noEnv bool, memLimit int64, memRes MemoryResource) (
 		curRef:           tmpl.mainThreadRef,
 		registryRef:      tmpl.registryRef,
 		stringMetaRef:    tmpl.stringMetaRef,
-		fileMetaRef:      tmpl.fileMetaRef,
-		pkgRef:           tmpl.pkgRef,
-		stdinRef:         tmpl.stdinRef,
-		stdoutRef:        tmpl.stdoutRef,
-		stderrRef:        tmpl.stderrRef,
+		stdRefs:          tmpl.stdRefs,
 		typeMetaRefs:     tmpl.typeMetaRefs,
 		openedLibs:       tmpl.openedLibs,
-		pkgAllowOS:       tmpl.pkgAllowOS,
-		fsSearchers:      tmpl.fsSearchers,
 		protoEpoch:       tmpl.protoEpoch,
 		nextDictGen:      tmpl.nextDictGen,
 		protos:           protos,
@@ -484,14 +499,13 @@ func (tmpl *Template) Clone(noEnv bool, memLimit int64, memRes MemoryResource) (
 			nextID:      tmpl.nextStrID,
 			seed:        newStrSeed(),
 		},
-		shapes:            tmpl.shapes,
-		twups:             tmpl.twups,
-		warnOn:            tmpl.warnOn,
-		out:               os.Stdout,
-		errOut:            os.Stderr,
-		startTime:         time.Now(),
-		builtinNext:       tmpl.builtinNext,
-		builtinIPairsIter: tmpl.builtinIPairsIter,
+		shapes:     tmpl.shapes,
+		twups:      tmpl.twups,
+		warnOn:     tmpl.warnOn,
+		hasFullPkg: tmpl.hasFullPkg,
+		out:        os.Stdout,
+		errOut:     os.Stderr,
+		startTime:  time.Now(),
 	}
 	var goRefs *arena.GoRefs
 	if tmpl.hasMutableGoRefs {
@@ -505,11 +519,8 @@ func (tmpl *Template) Clone(noEnv bool, memLimit int64, memRes MemoryResource) (
 					it:     x.it.Clone(),
 					srcLen: x.srcLen,
 				}
-			case *luaFile:
-				if x != nil && x.isStd {
-					return &luaFile{f: x.f, isStd: true}
-				}
-				return closedLuaFile
+			case tmplStdFile:
+				return s.stdFile(int(x))
 			default:
 				return v
 			}
@@ -531,44 +542,45 @@ func (tmpl *Template) Clone(noEnv bool, memLimit int64, memRes MemoryResource) (
 	s.gcCheckArmed = false
 	s.seedRNG(makeRandomSeed(s), 0)
 
-	// Rebind fresh *luaFile wrappers into the pre-allocated std stream GoRefs slots
-	// when LibIO is present in tmpl, preserving setup's default input/output streams.
-	for _, std := range [3]struct {
-		ref arena.ObjRef
-		f   *os.File
-	}{
-		{tmpl.stdinRef, os.Stdin},
-		{tmpl.stdoutRef, os.Stdout},
-		{tmpl.stderrRef, os.Stderr},
-	} {
-		if std.ref != arena.NullRef {
-			goRefs.Set(arena.AsSmall[Userdata](a, std.ref).dataRef, &luaFile{f: std.f, isStd: true})
+	// Rebind fresh per-State *luaFile wrappers into the pre-allocated std stream GoRefs slots
+	// on setup-free templates (setup templates already rebound all aliases via tmplStdFile above).
+	if tmpl.stdRefs[0] != arena.NullRef && tmpl.stdRefs[1] != arena.NullRef && tmpl.stdRefs[2] != arena.NullRef {
+		batch := &[3]luaFile{
+			{f: os.Stdin, isStd: true},
+			{f: os.Stdout, isStd: true},
+			{f: os.Stderr, isStd: true},
 		}
-	}
-	s.defaultInput = tmpl.defaultInput
-	s.defaultOutput = tmpl.defaultOutput
-	s.mem.SetReady(true)
-
-	if !noEnv {
-		if !s.isNoEnv() {
-			if err := s.applyPackageEnv(); err != nil {
-				s.Close()
-				if isMemError(err) {
-					return nil, newOutOfMemoryError()
-				}
-				return nil, err
-			}
+		for i, ref := range tmpl.stdRefs {
+			lf := &batch[i]
+			s.stdFiles[i] = lf
+			goRefs.Set(arena.AsSmall[Userdata](a, ref).dataRef, lf)
 		}
 	} else {
-		if err := s.SetNoEnv(); err != nil {
-			s.Close()
-			if isMemError(err) {
-				return nil, newOutOfMemoryError()
+		for i, ref := range tmpl.stdRefs {
+			if ref != arena.NullRef {
+				goRefs.Set(arena.AsSmall[Userdata](a, ref).dataRef, s.stdFile(i))
 			}
-			return nil, err
 		}
 	}
+	s.mem.SetReady(true)
+
 	return s, nil
+}
+
+// InitCloneEnv finishes a cloned State: it applies LUA_PATH/LUA_CPATH to an OS-enabled
+// package library, or marks the registry LUA_NOENV when noEnv is set. The caller closes
+// s on error.
+func (s *State) InitCloneEnv(noEnv bool) error {
+	var err error
+	if noEnv {
+		err = s.SetNoEnv()
+	} else {
+		err = s.applyPackageEnvHost()
+	}
+	if err != nil && isMemError(err) {
+		return newOutOfMemoryError()
+	}
+	return err
 }
 
 // SetNoEnv marks this State to ignore LUA_PATH/LUA_CPATH environment variables (LUA_NOENV).
@@ -576,14 +588,22 @@ func (s *State) SetNoEnv() error {
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
-	if s.isNoEnv() {
-		return nil
-	}
 	reg := s.registry()
 	if reg == nil {
 		return fmt.Errorf("moelua: registry unavailable")
 	}
-	return s.rawSetStrVal(reg, "LUA_NOENV", TrueValue())
+	if !reg.hasMeta() {
+		if key, ok := s.LookupString("LUA_NOENV"); ok && !reg.RawGetStr(s, key).IsFalsy() {
+			return nil
+		}
+		return s.rawSetStrVal(reg, "LUA_NOENV", TrueValue())
+	}
+	b := s.enterHostBoundary()
+	if err := s.tableSetField(TableValue(reg), "LUA_NOENV", TrueValue()); err != nil {
+		return b.fail(s, err)
+	}
+	b.restore()
+	return nil
 }
 
 // ApplyPackageEnv applies LUA_PATH_5_5/LUA_PATH and LUA_CPATH_5_5/LUA_CPATH to package
@@ -594,10 +614,7 @@ func (s *State) ApplyPackageEnv() error {
 		return ErrStateClosed
 	}
 	s.applyEnvInSetup = true
-	if !s.isNoEnv() {
-		return s.applyPackageEnv()
-	}
-	return nil
+	return s.applyPackageEnvHost()
 }
 
 func runExtReleases(items []externalString) {
@@ -619,8 +636,6 @@ func forEachTemplateValue(b *State, snap arena.CollectorSnapshot, onObj func(ref
 			visit(&vs[i])
 		}
 	}
-	visit(&b.defaultInput)
-	visit(&b.defaultOutput)
 	if le, ok := b.uncaughtErr.(*LuaError); ok {
 		visit(&le.Val)
 	}
@@ -815,26 +830,73 @@ const (
 	defaultLuaCPath = "./?.so;/usr/local/lib/lua/5.5/?.so"
 )
 
-// applyPackageEnv applies LUA_PATH_5_5 / LUA_PATH and LUA_CPATH_5_5 / LUA_CPATH
-// with Lua 5.5 ';;' default-path substitution. Fast no-op when OS package is disabled
-// or env vars are unset.
-func (s *State) applyPackageEnv() error {
-	if !s.pkgAllowOS {
-		return nil
+func lookupPackageEnv(verEnv, baseEnv string) (string, bool) {
+	if raw, found := os.LookupEnv(verEnv); found {
+		return raw, true
 	}
-	return s.applyPackageEnvTo(s.pkgTbl())
+	return os.LookupEnv(baseEnv)
 }
 
-func (s *State) applyPackageEnvTo(pkg *Table) error {
-	if pkg == nil {
+// applyPackageEnvHost applies LUA_PATH_5_5 / LUA_PATH and LUA_CPATH_5_5 / LUA_CPATH
+// with Lua 5.5 ';;' default-path substitution inside a host boundary when needed.
+func (s *State) applyPackageEnvHost() error {
+	if !s.hasFullPkg {
 		return nil
 	}
+	rawPath, hasPathEnv := lookupPackageEnv("LUA_PATH_5_5", "LUA_PATH")
+	rawCPath, hasCPathEnv := lookupPackageEnv("LUA_CPATH_5_5", "LUA_CPATH")
+	if !hasPathEnv && !hasCPathEnv {
+		return nil
+	}
+	pkg := s.activePackageTable()
+	if pkg == nil || !pkg.isFullPkg() {
+		return nil
+	}
+	reg := s.registry()
+	if reg != nil && reg.hasMeta() {
+		b := s.enterHostBoundary()
+		if err := s.applyPackageEnvValues(pkg, true, rawPath, hasPathEnv, rawCPath, hasCPathEnv); err != nil {
+			return b.fail(s, err)
+		}
+		b.restore()
+		return nil
+	}
+	return s.applyPackageEnvValues(pkg, true, rawPath, hasPathEnv, rawCPath, hasCPathEnv)
+}
+
+// applyPackageEnvPinned applies LUA_PATH/LUA_CPATH to a caller-rooted package table,
+// returning immediately with zero PinTemp work when neither env var is set.
+func (s *State) applyPackageEnvPinned(pkg *Table) error {
+	rawPath, hasPathEnv := lookupPackageEnv("LUA_PATH_5_5", "LUA_PATH")
+	rawCPath, hasCPathEnv := lookupPackageEnv("LUA_CPATH_5_5", "LUA_CPATH")
+	if !hasPathEnv && !hasCPathEnv {
+		return nil
+	}
+	return s.applyPackageEnvValues(pkg, false, rawPath, hasPathEnv, rawCPath, hasCPathEnv)
+}
+
+func (s *State) applyPackageEnvValues(pkg *Table, pinPkg bool, rawPath string, hasPathEnv bool, rawCPath string, hasCPathEnv bool) error {
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
+	if pinPkg {
+		if err := s.PinTemp(TableValue(pkg)); err != nil {
+			return err
+		}
+	}
 
-	prepareField := func(field, verEnv, baseEnv, dflt string) (key, val *LuaString, ok bool, err error) {
-		val, ok, err = s.internPackageEnvPath(verEnv, baseEnv, dflt)
-		if err != nil || !ok {
+	prepareField := func(field, raw string, found bool, dflt string) (key, val *LuaString, ok bool, err error) {
+		if !found {
+			return nil, nil, false, nil
+		}
+		noEnv, nerr := s.checkNoEnv()
+		if nerr != nil {
+			return nil, nil, false, nerr
+		}
+		if noEnv {
+			return nil, nil, false, nil
+		}
+		val, err = s.internExpandedPath(raw, dflt)
+		if err != nil {
 			return nil, nil, false, err
 		}
 		if err = s.PinTemp(StringValue(val)); err != nil {
@@ -850,11 +912,11 @@ func (s *State) applyPackageEnvTo(pkg *Table) error {
 		return key, val, true, nil
 	}
 
-	pathKey, pathVal, hasPath, err := prepareField("path", "LUA_PATH_5_5", "LUA_PATH", defaultLuaPath)
+	pathKey, pathVal, hasPath, err := prepareField("path", rawPath, hasPathEnv, defaultLuaPath)
 	if err != nil {
 		return err
 	}
-	cpathKey, cpathVal, hasCPath, err := prepareField("cpath", "LUA_CPATH_5_5", "LUA_CPATH", defaultLuaCPath)
+	cpathKey, cpathVal, hasCPath, err := prepareField("cpath", rawCPath, hasCPathEnv, defaultLuaCPath)
 	if err != nil {
 		return err
 	}
@@ -883,20 +945,6 @@ func (s *State) applyPackageEnvTo(pkg *Table) error {
 		}
 	}
 	return nil
-}
-
-// internPackageEnvPath resolves versioned/unversioned package env variables and interns
-// the expanded path under the VM temporary memory budget (matching loadlib.c:setpath).
-func (s *State) internPackageEnvPath(verEnv, baseEnv, dflt string) (*LuaString, bool, error) {
-	val, ok := os.LookupEnv(verEnv)
-	if !ok {
-		val, ok = os.LookupEnv(baseEnv)
-		if !ok {
-			return nil, false, nil
-		}
-	}
-	ls, err := s.internExpandedPath(val, dflt)
-	return ls, err == nil, err
 }
 
 func (s *State) internExpandedPath(val, dflt string) (*LuaString, error) {

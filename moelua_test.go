@@ -518,11 +518,65 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	if created2 || mt2.Raw() != mt.Raw() {
 		t.Fatalf("expected second NewMetatable to return existing table")
 	}
-	if got := s.GetMetatableByName("moelua.Counter"); got == nil || got.Raw() != mt.Raw() {
-		t.Fatalf("GetMetatableByName mismatch")
+	if got, err := s.GetMetatableByName("moelua.Counter"); err != nil || got == nil || got.Raw() != mt.Raw() {
+		t.Fatalf("GetMetatableByName mismatch: got=%v err=%v", got, err)
 	}
 	if name := mt.GetString("__name"); !name.IsString() || s.FormatValue(name) != "moelua.Counter" {
 		t.Fatalf("expected __name='moelua.Counter', got %v", name)
+	}
+
+	// A real non-table registry entry (truthy 123) is a conflict and stays untouched;
+	// the falsy false path is covered through the virtual registry below.
+	if _, err := s.DoString(`debug.getregistry()["conflict.num"] = 123`); err != nil {
+		t.Fatal(err)
+	}
+	if cmt, ccreated, cerr := s.NewMetatable("conflict.num"); cerr == nil || cmt != nil || ccreated {
+		t.Fatalf("NewMetatable(conflict.num) = (%v, %v, %v), want conflict error", cmt, ccreated, cerr)
+	}
+	if _, err := s.DoString(`assert(debug.getregistry()["conflict.num"] == 123)`); err != nil {
+		t.Fatalf("NewMetatable conflict mutated registry: %v", err)
+	}
+
+	// Registry __index / __newindex metamethods are honored across NewMetatable, GetMetatableByName,
+	// TestUserdata, and CheckUserdata, and callback errors propagate directly.
+	if _, err := s.DoString(`
+		local shadow = { ["mm.false"] = false }
+		setmetatable(debug.getregistry(), {
+			__index = function(_, k) if k == "mm.geterr" then error("reg_get_err") end; return shadow[k] end,
+			__newindex = function(_, k, v) if k == "mm.seterr" then error("reg_set_err") end; shadow[k] = v end,
+		})
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if vmt, created, err := s.NewMetatable("mm.false"); err == nil || created || vmt != nil {
+		t.Fatalf("NewMetatable(mm.false) = (%v, %v, %v), want conflict error", vmt, created, err)
+	}
+	smt, created, err := s.NewMetatable("mm.shadow")
+	if err != nil || !created || smt == nil {
+		t.Fatalf("NewMetatable(mm.shadow) = (%v, %v, %v)", smt, created, err)
+	}
+	if got, err := s.GetMetatableByName("mm.shadow"); err != nil || got == nil || got.Raw() != smt.Raw() {
+		t.Fatalf("GetMetatableByName(mm.shadow) = (%v, %v)", got, err)
+	}
+	sud, err := s.NewUserdataWithMeta(42, smt)
+	mustOK(t, err)
+	if v, ok, err := s.TestUserdata[int](sud, "mm.shadow"); err != nil || !ok || v != 42 {
+		t.Fatalf("TestUserdata(mm.shadow) = (%v, %v, %v)", v, ok, err)
+	}
+	if v, err := s.CheckUserdata[int]([]moelua.Value{sud}, 1, "mm.shadow"); err != nil || v != 42 {
+		t.Fatalf("CheckUserdata(mm.shadow) = (%v, %v)", v, err)
+	}
+	if _, _, err := s.NewMetatable("mm.seterr"); err == nil || !strings.Contains(err.Error(), "reg_set_err") {
+		t.Fatalf("NewMetatable(mm.seterr) err = %v", err)
+	}
+	if _, err := s.GetMetatableByName("mm.geterr"); err == nil || !strings.Contains(err.Error(), "reg_get_err") {
+		t.Fatalf("GetMetatableByName(mm.geterr) err = %v", err)
+	}
+	if _, err := s.CheckUserdata[int]([]moelua.Value{sud}, 1, "mm.geterr"); err == nil || !strings.Contains(err.Error(), "reg_get_err") {
+		t.Fatalf("CheckUserdata(mm.geterr) err = %v", err)
+	}
+	if _, err := s.DoString(`setmetatable(debug.getregistry(), nil)`); err != nil {
+		t.Fatal(err)
 	}
 
 	methods, err := s.NewTable(0, 2)
@@ -530,7 +584,10 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 		t.Fatal(err)
 	}
 	incrementFunc, err := s.NewFunc1("inc", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		c, ok := st.TestUserdata[*counter](args[0], "moelua.Counter")
+		c, ok, err := st.TestUserdata[*counter](args[0], "moelua.Counter")
+		if err != nil {
+			return moelua.Nil(), err
+		}
 		if !ok {
 			return moelua.Nil(), errors.New("expected Counter")
 		}
@@ -551,7 +608,7 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 
 	finalized := int64(0)
 	finalizer, err := s.NewFunc1("gc", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		if c, ok := st.TestUserdata[*counter](args[0], "moelua.Counter"); ok && c != nil {
+		if c, ok, err := st.TestUserdata[*counter](args[0], "moelua.Counter"); err == nil && ok && c != nil {
 			finalized = c.n
 		}
 		return moelua.Nil(), nil
@@ -568,11 +625,11 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	if gotMT := s.GetMetatable(ud); gotMT == nil || gotMT.Raw() != mt.Raw() {
 		t.Fatalf("GetMetatable(ud) mismatch")
 	}
-	if _, ok := s.TestUserdata[*counter](ud, "other.Type"); ok {
-		t.Fatalf("TestUserdata should reject mismatched metatable name")
+	if _, ok, err := s.TestUserdata[*counter](ud, "other.Type"); err != nil || ok {
+		t.Fatalf("TestUserdata should reject mismatched metatable name: ok=%v err=%v", ok, err)
 	}
-	if _, ok := s.TestUserdata[string](ud, "moelua.Counter"); ok {
-		t.Fatalf("TestUserdata should reject mismatched Go payload type")
+	if _, ok, err := s.TestUserdata[string](ud, "moelua.Counter"); err != nil || ok {
+		t.Fatalf("TestUserdata should reject mismatched Go payload type: ok=%v err=%v", ok, err)
 	}
 	nilUD, err := s.NewUserdataWithMeta(nil, mt)
 	mustOK(t, err)
@@ -580,23 +637,23 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	mustOK(t, err)
 	typedNilUD, err := s.NewUserdataWithMeta((*counter)(nil), mt)
 	mustOK(t, err)
-	if _, ok := s.TestUserdata[*counter](nilUD, "moelua.Counter"); ok {
+	if _, ok, err := s.TestUserdata[*counter](nilUD, "moelua.Counter"); err != nil || ok {
 		t.Fatal("TestUserdata[*counter] should reject untyped nil payload")
 	}
-	if got, ok := s.TestUserdata[any](nilUD, "moelua.Counter"); !ok || got != nil {
-		t.Fatalf("TestUserdata[any](nilUD) = (%v, %v), want (nil, true)", got, ok)
+	if got, ok, err := s.TestUserdata[any](nilUD, "moelua.Counter"); err != nil || !ok || got != nil {
+		t.Fatalf("TestUserdata[any](nilUD) = (%v, %v, %v), want (nil, true, nil)", got, ok, err)
 	}
-	if _, ok := s.TestUserdata[any](nilUD, "other.Type"); ok {
+	if _, ok, err := s.TestUserdata[any](nilUD, "other.Type"); err != nil || ok {
 		t.Fatal("TestUserdata[any] should reject mismatched metatable")
 	}
-	if _, ok := s.TestUserdata[any](noMetaNilUD, "moelua.Counter"); ok {
+	if _, ok, err := s.TestUserdata[any](noMetaNilUD, "moelua.Counter"); err != nil || ok {
 		t.Fatal("TestUserdata[any] should reject userdata without metatable")
 	}
-	if got, ok := s.TestUserdata[*counter](typedNilUD, "moelua.Counter"); !ok || got != nil {
-		t.Fatalf("TestUserdata[*counter](typedNilUD) = (%v, %v), want (nil, true)", got, ok)
+	if got, ok, err := s.TestUserdata[*counter](typedNilUD, "moelua.Counter"); err != nil || !ok || got != nil {
+		t.Fatalf("TestUserdata[*counter](typedNilUD) = (%v, %v, %v), want (nil, true, nil)", got, ok, err)
 	}
-	if got, ok := s.TestUserdata[any](ud, "moelua.Counter"); !ok || got.(*counter).n != 10 {
-		t.Fatalf("TestUserdata[any] = (%v, %v), want (*counter{10}, true)", got, ok)
+	if got, ok, err := s.TestUserdata[any](ud, "moelua.Counter"); err != nil || !ok || got.(*counter).n != 10 {
+		t.Fatalf("TestUserdata[any] = (%v, %v, %v), want (*counter{10}, true, nil)", got, ok, err)
 	}
 
 	// Ordinary host userdata payload read/write without requiring a named metatable.
@@ -630,7 +687,7 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	intRes, err := s.DoString(`F = assert(io.tmpfile()); G = string.gmatch("ab", "."); local _, gu = debug.getupvalue(G, 3); return F, gu`)
 	mustOK(t, err)
 	fileUD, gmatchUD := intRes[0], intRes[1]
-	if _, ok := s.TestUserdata[any](fileUD, "FILE*"); ok {
+	if _, ok, err := s.TestUserdata[any](fileUD, "FILE*"); err != nil || ok {
 		t.Fatal("TestUserdata[any] must not expose internal FILE* payload")
 	}
 	for _, iv := range []moelua.Value{fileUD, gmatchUD} {
@@ -645,8 +702,8 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	mustOK(t, err)
 
 	var nilState *moelua.State
-	if _, ok := nilState.TestUserdata[*counter](ud, "moelua.Counter"); ok {
-		t.Fatal("nil State.TestUserdata should return false")
+	if _, ok, err := nilState.TestUserdata[*counter](ud, "moelua.Counter"); ok || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("nil State.TestUserdata = (ok=%v, err=%v), want (false, ErrStateClosed)", ok, err)
 	}
 	if _, ok := nilState.UserdataData[any](ud); ok {
 		t.Fatal("nil State.UserdataData should return false")
@@ -802,7 +859,7 @@ func TestUserdataUVLightTokenAndGC(t *testing.T) {
 		mt, _, err := s.NewMetatable("TokMT")
 		mustOK(t, err)
 		mustOK(t, s.SetMetatable(l1, mt))
-		if _, ok := s.TestUserdata[any](l1, "TokMT"); ok {
+		if _, ok, err := s.TestUserdata[any](l1, "TokMT"); err != nil || ok {
 			t.Fatal("TestUserdata must return false for light userdata")
 		}
 	})

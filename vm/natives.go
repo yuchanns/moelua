@@ -19,21 +19,20 @@ import (
 	"github.com/yuchanns/moelua/internal/luastdlib"
 )
 
-func (s *State) registerStaticFunc(tbl *Table, nf *NativeFunc) *NativeFunc {
+func (s *State) registerStaticFunc(tbl *Table, nf *NativeFunc) {
 	if s.memExceeded {
-		return nil
+		return
 	}
 	val := s.allocStaticNative(nf)
 	if val.IsNil() {
-		return nil
+		return
 	}
 	str1, err := s.InternKey(nf.Name)
 	if err != nil {
 		s.memExceeded = true
-		return nil
+		return
 	}
 	tbl.RawSetStr(s, str1, val)
-	return s.asNative(val)
 }
 
 func (s *State) registerStaticFuncs(tbl *Table, funcs []NativeFunc) {
@@ -43,6 +42,23 @@ func (s *State) registerStaticFuncs(tbl *Table, funcs []NativeFunc) {
 		}
 		s.registerStaticFunc(tbl, &funcs[i])
 	}
+}
+
+func (s *State) setStaticFunc(obj Value, nf *NativeFunc) error {
+	val, err := s.staticNative(nf)
+	if err != nil {
+		return err
+	}
+	return s.tableSetField(obj, nf.Name, val)
+}
+
+func (s *State) setStaticFuncs(obj Value, funcs []NativeFunc) error {
+	for i := range funcs {
+		if err := s.setStaticFunc(obj, &funcs[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // makeStringArith mirrors PUC-Rio lstrlib.c:arith / trymt for string arithmetic metamethods,
@@ -601,7 +617,7 @@ func nativeIPairs(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	native2, err := s.NewNative(s.builtinIPairsIter)
+	native2, err := s.staticNative(stdIPairsIter)
 	if err != nil {
 		return nil, err
 	}

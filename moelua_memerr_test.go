@@ -247,7 +247,7 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			s.CollectGarbage()
 			for i := range 300 {
 				n := fmt.Sprintf("m%039d", i)
-				_ = s.GetMetatableByName(n)
+				_, _ = s.GetMetatableByName(n)
 				if _, _, err := s.NewMetatable(n); err != nil {
 					return lim, nil
 				}
