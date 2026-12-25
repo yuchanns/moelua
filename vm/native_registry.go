@@ -16,12 +16,13 @@ const (
 // Frozen template registries are shared read-only across cloned States and detach
 // copy-on-write if a State registers additional static builtins after cloning.
 type nativeRegistry struct {
-	entries    []*NativeFunc
-	byFunc     map[*NativeFunc]uint32
-	sqrtIdx    uint32
-	absIdx     uint32
-	ownedBytes uint32 // exact State-owned metadata bytes (0 when shared with a Template)
-	shared     bool
+	entries        []*NativeFunc
+	byFunc         map[*NativeFunc]uint32
+	sqrtIdx        uint32
+	absIdx         uint32
+	ownedBytes     uint32 // exact State-owned metadata bytes (0 when shared with a Template)
+	bufBoxCloseIdx uint16
+	shared         bool
 }
 
 func (r *nativeRegistry) metaBytes() int64 {
@@ -106,6 +107,9 @@ func (r *nativeRegistry) commitRegister(nf *NativeFunc, plan nativeRegPlan) uint
 			r.absIdx = idx
 		}
 	}
+	if nf == &bufBoxCloseDesc && r.bufBoxCloseIdx == 0 && idx <= 0xffff {
+		r.bufBoxCloseIdx = uint16(idx)
+	}
 	r.ownedBytes = uint32(plan.newBytes)
 	return idx
 }
@@ -152,6 +156,7 @@ func (r *nativeRegistry) rollback(cp nativeRegistryCheckpoint) int64 {
 	}
 	r.sqrtIdx = cp.saved.sqrtIdx
 	r.absIdx = cp.saved.absIdx
+	r.bufBoxCloseIdx = cp.saved.bufBoxCloseIdx
 	r.ownedBytes = cp.saved.ownedBytes
 	return int64(r.ownedBytes) - oldBytes
 }

@@ -2238,6 +2238,216 @@ func TestMetamethodValueOps(t *testing.T) {
 	})
 }
 
+type gcOnTabWriter struct {
+	s   *moelua.State
+	buf bytes.Buffer
+}
+
+func (w *gcOnTabWriter) Write(p []byte) (int, error) {
+	if w.s != nil && len(p) == 1 && p[0] == '\t' {
+		if err := w.s.CollectGarbage(); err != nil {
+			return 0, err
+		}
+	}
+	return w.buf.Write(p)
+}
+
+func TestConvCheckFormatAndPrintBilling(t *testing.T) {
+	t.Run("HostConversionsStringifyAndNUL", func(t *testing.T) {
+		s := mustNewState(t)
+
+		// lua_stringtonumber stops at first NUL; Lua-string ToNumber/ToInteger reject embedded NUL.
+		if v, ok := s.StringToNumber("123\x00bad"); !ok || !v.IsInt() || v.Int() != 123 {
+			t.Fatalf("StringToNumber(NUL) = (%v, %v)", v, ok)
+		}
+		nulStr, err := s.NewString("123\x00bad")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := s.ToNumber(nulStr); ok {
+			t.Fatal("ToNumber should reject Lua string with embedded NUL")
+		}
+		if _, ok := s.ToInteger(nulStr); ok {
+			t.Fatal("ToInteger should reject Lua string with embedded NUL")
+		}
+		if err := s.Errorf("progress: 100%%"); err == nil || err.Error() != "progress: 100%" {
+			t.Fatalf("Errorf(100%%%%) = %v", err)
+		}
+		optVal, err := s.NewString("set")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if idx, err := s.CheckOption([]moelua.Value{optVal}, 1, []string{"set\x00suffix", "end"}); err != nil || idx != 0 {
+			t.Fatalf("CheckOption(NUL option) = (%d, %v)", idx, err)
+		}
+
+		res, err := s.DoString(`return setmetatable({}, {__name = "Foo\0Bar"}), setmetatable({}, {__tostring = function() return 99 end})`)
+		if err != nil || len(res) != 2 {
+			t.Fatalf("setup failed: %v", err)
+		}
+		pins, err := s.PinAll(res...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotNul, err := s.ToStringValue(res[0])
+		if err != nil || !strings.HasPrefix(gotNul, "Foo: 0x") {
+			t.Fatalf("ToStringValue(nulName) = (%q, %v)", gotNul, err)
+		}
+		gotNum, err := s.ToStringValue(res[1])
+		if err != nil || gotNum != "99" {
+			t.Fatalf("ToStringValue(numTS) = (%q, %v)", gotNum, err)
+		}
+		gotType := s.ObjTypeName(res[0])
+		if gotType != "Foo" {
+			t.Fatalf("ObjTypeName(nulName) = %q", gotType)
+		}
+		for _, h := range pins {
+			h.Release()
+		}
+		if err := s.CollectGarbage(); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		if !strings.HasPrefix(gotNul, "Foo: 0x") || gotType != "Foo" || s.FormatValue(moelua.Int(1)) != "" {
+			t.Fatalf("post-Close stability/empty check failed: %q / %q", gotNul, gotType)
+		}
+	})
+
+	t.Run("FrameIsolationAndCaughtHostErrors", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		if err := s.RegisterFunc("probe", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			if err := st.CheckStack(20000, "grow"); err != nil {
+				return nil, err
+			}
+			// Synthetic slice at index 1 must NOT overwrite live frame slot #1 ("op").
+			if syn, err := st.CheckString([]moelua.Value{moelua.Int(777)}, 1); err != nil || syn != "777" {
+				return nil, fmt.Errorf("synthetic CheckString = (%q, %v)", syn, err)
+			}
+			a1, err := st.CheckAny(args, 1)
+			if err != nil || st.FormatValue(a1) != "op" {
+				return nil, fmt.Errorf("slot #1 clobbered: %q %v", st.FormatValue(a1), err)
+			}
+			str2, err := st.CheckString(args, 2)
+			if err != nil || str2 != "123" {
+				return nil, fmt.Errorf("slot #2 CheckString = (%q, %v)", str2, err)
+			}
+			a2, err := st.CheckAny(args, 2)
+			if err != nil || !a2.IsString() {
+				return nil, fmt.Errorf("slot #2 not coerced in-place: %v %v", a2.Type(), err)
+			}
+			// Catching a host Check* error must NOT leave leftover error slots on the active frame.
+			if _, err := st.CheckInteger(args, 1); err == nil {
+				return nil, fmt.Errorf("expected integer error")
+			}
+			return st.Call(args[2])
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := s.DoStringNamed("@check.lua", `
+			return probe("op", 123, function()
+				local k = debug.getlocal(2, 4)
+				return k == nil
+			end)
+		`)
+		if err != nil || len(res) != 1 || !res[0].IsTrue() {
+			t.Fatalf("leftover frame slot = (%v, %v), want true (no slot #4)", res, err)
+		}
+
+		var hookWhere string
+		if err := s.SetHostHook(func(h *moelua.State, _ moelua.HookEvent, _ int) error {
+			if hookWhere == "" {
+				hookWhere = h.Where(0)
+			}
+			return nil
+		}, moelua.HookMaskLine, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DoStringNamed("@where0.lua", "local x = 1\nreturn x"); err != nil {
+			t.Fatal(err)
+		}
+		if hookWhere != "where0.lua:1: " {
+			t.Fatalf("Where(0) in line hook = %q, want %q", hookWhere, "where0.lua:1: ")
+		}
+	})
+
+	t.Run("PrintBudgetPartialOrderAndExternalRoot", func(t *testing.T) {
+		out := &gcOnTabWriter{}
+		s, err := moelua.New(moelua.WithOutput(out))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		out.s = s
+
+		// 1. Custom writer running CollectGarbage() on '\t' must not reclaim __tostring external string before write.
+		released := false
+		if err := s.RegisterFunc("show_ext", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			v, err := st.NewExternalString([]byte("visible"), func(b []byte) {
+				released = true
+				clear(b)
+			})
+			return []moelua.Value{v}, err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DoString(`print("a", setmetatable({}, {__tostring = show_ext}))`); err != nil {
+			t.Fatal(err)
+		}
+		if out.buf.String() != "a\tvisible\n" || released {
+			t.Fatalf("print external root: out=%q released=%v", out.buf.String(), released)
+		}
+
+		// 2. Failure on arg 2 must NOT emit trailing '\t' (lbaselib.c:28-35).
+		out.s = nil
+		out.buf.Reset()
+		_, err = s.DoString(`print("ok", setmetatable({}, {__tostring = function() return {} end}))`)
+		if err == nil || !strings.Contains(err.Error(), "'__tostring' must return a string") {
+			t.Fatalf("expected __tostring error, got %v", err)
+		}
+		if out.buf.String() != "ok" {
+			t.Fatalf("print output before arg 2 error = %q, want %q", out.buf.String(), "ok")
+		}
+
+		// 3. Under tight cap at current usage, print(existing) succeeds while print(table/new number) fail OOM.
+		out.buf.Reset()
+		res, err := s.DoString(`return print, "already_interned_print_str", {}`)
+		if err != nil || len(res) != 3 {
+			t.Fatalf("setup failed: %v", err)
+		}
+		pins, err := s.PinAll(res...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			for _, h := range pins {
+				h.Release()
+			}
+		}()
+		if err := s.CollectGarbage(); err != nil {
+			t.Fatal(err)
+		}
+		s.SetMemoryLimit(s.MemoryUsage())
+		defer s.SetMemoryLimit(0)
+
+		if _, err := s.Call(res[0], res[1]); err != nil {
+			t.Fatalf("print(existing) failed under tight cap: %v", err)
+		}
+		if out.buf.String() != "already_interned_print_str\n" {
+			t.Fatalf("print(existing) = %q", out.buf.String())
+		}
+		for _, val := range []moelua.Value{res[2], moelua.Int(987654321012345)} {
+			if _, err := s.Call(res[0], val); err == nil {
+				t.Fatalf("expected OOM for print(%v)", val.Type())
+			} else if kind, ok := moelua.ErrorKindOf(err); !ok || kind != moelua.ErrorMemory {
+				t.Fatalf("print(%v) err = %v (kind=%v ok=%v), want ErrorMemory", val.Type(), err, kind, ok)
+			}
+		}
+	})
+}
+
 func BenchmarkTableSet(b *testing.B) {
 	s := mustNewState(b)
 	defer s.Close()

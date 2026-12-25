@@ -872,6 +872,21 @@ func (c *Chunk) Proto() *bytecode.Proto {
 // values together under SetMemoryLimit) and call (*Handle).Release() when done.
 type Value = vm.Value
 
+// Type identifies a Lua 5.5.1 basic value type (matching lua.h LUA_T*).
+type Type = vm.Type
+
+const (
+	TypeNil           Type = vm.TypeNil           // LUA_TNIL
+	TypeBoolean       Type = vm.TypeBoolean       // LUA_TBOOLEAN
+	TypeLightUserdata Type = vm.TypeLightUserdata // LUA_TLIGHTUSERDATA
+	TypeNumber        Type = vm.TypeNumber        // LUA_TNUMBER
+	TypeString        Type = vm.TypeString        // LUA_TSTRING
+	TypeTable         Type = vm.TypeTable         // LUA_TTABLE
+	TypeFunction      Type = vm.TypeFunction      // LUA_TFUNCTION
+	TypeUserdata      Type = vm.TypeUserdata      // LUA_TUSERDATA
+	TypeThread        Type = vm.TypeThread        // LUA_TTHREAD
+)
+
 // Nil returns the Lua nil value.
 func Nil() Value { return vm.NilValue() }
 
@@ -1564,6 +1579,207 @@ func (s *State) ToString(v Value) (string, bool) {
 	return strings.Clone(s.vm.StringData(s.vm.AsString(v))), true
 }
 
+// ToNumber converts a number or numeric Lua string to float64 (analogous to PUC-Rio lua_tonumberx).
+func (s *State) ToNumber(v Value) (float64, bool) {
+	if !s.ready() {
+		return 0, false
+	}
+	return s.vm.ToNumber(v)
+}
+
+// ToInteger converts a number or numeric Lua string to an exact int64 (analogous to PUC-Rio lua_tointegerx).
+func (s *State) ToInteger(v Value) (int64, bool) {
+	if !s.ready() {
+		return 0, false
+	}
+	return s.vm.ToInteger(v)
+}
+
+// StringToNumber parses str as a Lua 5.5.1 numeral into an integer or float Value
+// (analogous to PUC-Rio lua_stringtonumber).
+func (s *State) StringToNumber(str string) (Value, bool) {
+	if !s.ready() {
+		return vm.NilValue(), false
+	}
+	return s.vm.StringToNumber(str)
+}
+
+// ToStringValue converts v to an owned Go string honoring __tostring / __name metamethods
+// (analogous to PUC-Rio luaL_tolstring). Returned strings are cloned copies independent of
+// Lua GC, external string release, or State.Close.
+func (s *State) ToStringValue(v Value) (string, error) {
+	if !s.ready() {
+		return "", ErrStateClosed
+	}
+	return s.vm.ToStringValue(v)
+}
+
+// ObjTypeName returns Lua 5.5.1's human-readable type name for v, honoring mt.__name
+// and reporting "light userdata" for light userdata (analogous to lauxlib.c luaL_typeerror).
+// Returns "" if s is closed.
+func (s *State) ObjTypeName(v Value) string {
+	if !s.ready() {
+		return ""
+	}
+	return strings.Clone(s.vm.ObjTypeName(v))
+}
+
+// Where returns the Lua source location prefix ("short_src:line: ") for call frame level,
+// or "" if unavailable or s is closed (analogous to PUC-Rio luaL_where).
+func (s *State) Where(level int) string {
+	if !s.ready() {
+		return ""
+	}
+	return s.vm.Where(level)
+}
+
+// Errorf formats a Lua runtime error prefixed with Where(1) using Go fmt.Sprintf
+// (preserving embedded NUL bytes in Go string arguments, unlike C luaL_error's
+// NUL-terminated %s) and interns it as a *LuaError.
+func (s *State) Errorf(format string, args ...any) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.Errorf(format, args...)
+}
+
+// ArgError raises a standard Lua 5.5.1 argument error for 1-based argument arg
+// (analogous to PUC-Rio luaL_argerror).
+func (s *State) ArgError(arg int, msg string) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.ArgError(arg, msg)
+}
+
+// TypeError raises a standard Lua 5.5.1 type error for 1-based argument arg in args
+// expecting expected (analogous to PUC-Rio luaL_typeerror).
+func (s *State) TypeError(args []Value, arg int, expected string) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.TypeError(args, arg, expected)
+}
+
+// CheckAny verifies that 1-based argument arg is present in args (even if nil) and returns
+// its live Value, or raises "value expected" (analogous to PUC-Rio luaL_checkany).
+func (s *State) CheckAny(args []Value, arg int) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.CheckAny(args, arg)
+}
+
+// CheckType verifies that 1-based argument arg in args has basic Lua type typ and returns
+// its live Value (analogous to PUC-Rio luaL_checktype).
+func (s *State) CheckType(args []Value, arg int, typ Type) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.CheckType(args, arg, typ)
+}
+
+// CheckNumber verifies that 1-based argument arg in args is a number or numeric string and
+// returns it as float64 (analogous to PUC-Rio luaL_checknumber).
+func (s *State) CheckNumber(args []Value, arg int) (float64, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.CheckNumber(args, arg)
+}
+
+// OptNumber returns def if 1-based argument arg in args is absent or nil; otherwise behaves
+// like CheckNumber (analogous to PUC-Rio luaL_optnumber).
+func (s *State) OptNumber(args []Value, arg int, def float64) (float64, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.OptNumber(args, arg, def)
+}
+
+// CheckInteger verifies that 1-based argument arg in args is an integer or converts to an
+// exact int64 (analogous to PUC-Rio luaL_checkinteger).
+func (s *State) CheckInteger(args []Value, arg int) (int64, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.CheckInteger(args, arg)
+}
+
+// OptInteger returns def if 1-based argument arg in args is absent or nil; otherwise behaves
+// like CheckInteger (analogous to PUC-Rio luaL_optinteger).
+func (s *State) OptInteger(args []Value, arg int, def int64) (int64, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.OptInteger(args, arg, def)
+}
+
+// CheckString verifies that 1-based argument arg in args is a string or number (coercing
+// numbers into Lua strings on the active frame slot per lua_tolstring) and returns an owned
+// Go string copy (analogous to PUC-Rio luaL_checklstring).
+func (s *State) CheckString(args []Value, arg int) (string, error) {
+	if !s.ready() {
+		return "", ErrStateClosed
+	}
+	return s.vm.CheckString(args, arg)
+}
+
+// OptString returns def if 1-based argument arg in args is absent or nil; otherwise behaves
+// like CheckString (analogous to PUC-Rio luaL_optlstring).
+func (s *State) OptString(args []Value, arg int, def string) (string, error) {
+	if !s.ready() {
+		return "", ErrStateClosed
+	}
+	return s.vm.OptString(args, arg, def)
+}
+
+// CheckOption checks that 1-based argument arg in args is a string (or number) matching an
+// element of options (up to first NUL byte per C strcmp) and returns its 0-based index
+// (analogous to PUC-Rio luaL_checkoption with def == NULL).
+func (s *State) CheckOption(args []Value, arg int, options []string) (int, error) {
+	if !s.ready() {
+		return -1, ErrStateClosed
+	}
+	return s.vm.CheckOption(args, arg, options)
+}
+
+// OptOption behaves like CheckOption, using def when 1-based argument arg is absent or nil
+// (analogous to PUC-Rio luaL_checkoption with def != NULL).
+func (s *State) OptOption(args []Value, arg int, def string, options []string) (int, error) {
+	if !s.ready() {
+		return -1, ErrStateClosed
+	}
+	return s.vm.OptOption(args, arg, def, options)
+}
+
+// CheckUserdata verifies that 1-based argument arg in args is a full host userdata whose
+// metatable matches the registry metatable named name and whose Go payload is assignable
+// to T (analogous to PUC-Rio luaL_checkudata).
+func (s *State) CheckUserdata[T any](args []Value, arg int, name string) (T, error) {
+	var zero T
+	if !s.ready() {
+		return zero, ErrStateClosed
+	}
+	if arg < 1 || arg > len(args) {
+		return zero, s.vm.TypeError(args, arg, name)
+	}
+	v := s.vm.LiveArg(args, arg-1)
+	if val, ok := s.TestUserdata[T](v, name); ok {
+		return val, nil
+	}
+	return zero, s.vm.TypeError(args, arg, name)
+}
+
+// CheckStack ensures the active Lua thread stack has at least extra free slots above top,
+// raising a stack overflow error including msg if growth fails (analogous to PUC-Rio luaL_checkstack).
+func (s *State) CheckStack(extra int, msg string) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.CheckStack(int64(extra), msg)
+}
+
 // Error wraps an arbitrary Lua Value v as a *LuaError to return from GoFunc / GoFunc1
 // callbacks (analogous to PUC-Rio lua_error). Only the State's canonical interned short
 // "not enough memory" string object (not an external string with the same bytes) is
@@ -2064,11 +2280,12 @@ func (th *Thread) SetHostHook(fn HostHookFunc, mask HookMask, count int) error {
 
 // FormatValue formats any Lua Value owned by s as a Go string (matching tostring without metamethods).
 // Returned strings are safely cloned copies independent of Lua GC or State.Close.
+// Returns "" if s is closed.
 func (s *State) FormatValue(v Value) string {
 	if !s.ready() {
-		return vm.FormatValue(v)
+		return ""
 	}
-	return strings.Clone(s.vm.FormatValue(v))
+	return s.vm.FormatValue(v)
 }
 
 // RawEqual implements Lua 5.5 rawequal(a, b) for Values owned by s.
@@ -2172,6 +2389,3 @@ func (s *State) LenInt(v Value) (int64, error) {
 	}
 	return s.vm.TableLen(v)
 }
-
-// FormatValue formats any Lua Value as a Go string (matching tostring without metamethods).
-func FormatValue(v Value) string { return vm.FormatValue(v) }

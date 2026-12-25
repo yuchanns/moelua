@@ -20,34 +20,6 @@ const (
 	maxFormatLen = 32
 )
 
-// FormatArgKind identifies the Lua type of an argument passed to Format.
-type FormatArgKind uint8
-
-const (
-	ArgNil FormatArgKind = iota
-	ArgBool
-	ArgInt
-	ArgFloat
-	ArgString
-	ArgPointer
-)
-
-// FormatArg represents a typed Lua value for Format.
-type FormatArg struct {
-	Kind FormatArgKind
-	Bool bool
-	Int  int64
-	Flt  float64
-	Str  string
-	Ptr  uintptr // 0 represents NULL ("(null)")
-}
-
-// Convenience constructors for FormatArg.
-func NilArg() FormatArg            { return FormatArg{Kind: ArgNil} }
-func BoolArg(b bool) FormatArg     { return FormatArg{Kind: ArgBool, Bool: b} }
-func IntArg(v int64) FormatArg     { return FormatArg{Kind: ArgInt, Int: v} }
-func FloatArg(v float64) FormatArg { return FormatArg{Kind: ArgFloat, Flt: v} }
-
 type parsedFormat struct {
 	flagMinus bool
 	flagPlus  bool
@@ -127,50 +99,6 @@ func scanFormatSpec(fmtStr string, start int) (form string, nextPos int, err err
 		return "", p, errors.New("invalid format (too long)")
 	}
 	return fmtStr[start-1 : p], p, nil
-}
-
-func formatArgToInt(arg FormatArg, argIdx int) (int64, error) {
-	switch arg.Kind {
-	case ArgInt:
-		return arg.Int, nil
-	case ArgFloat:
-		if i, ok := floatToInt(arg.Flt); ok {
-			return i, nil
-		}
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number has no integer representation)", argIdx)
-	case ArgString:
-		if i, ok := StrToInt(arg.Str); ok {
-			return i, nil
-		}
-		if f, ok := StrToFloat(arg.Str); ok {
-			if i, ok := floatToInt(f); ok {
-				return i, nil
-			}
-			return 0, fmt.Errorf("bad argument #%d to 'format' (number has no integer representation)", argIdx)
-		}
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
-	default:
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
-	}
-}
-
-func formatArgToFloat(arg FormatArg, argIdx int) (float64, error) {
-	switch arg.Kind {
-	case ArgFloat:
-		return arg.Flt, nil
-	case ArgInt:
-		return float64(arg.Int), nil
-	case ArgString:
-		if i, f, isInt, ok := StrToNum(arg.Str); ok {
-			if isInt {
-				return float64(i), nil
-			}
-			return f, nil
-		}
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
-	default:
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
-	}
 }
 
 func writePadded(b *strings.Builder, prefix, body string, width int, flagMinus, flagZero bool) {
@@ -468,36 +396,27 @@ func AppendQuotedEscape(dst []byte, s string, pos int) []byte {
 	return append(dst, '0'+c)
 }
 
-func appendLiteralNonString(dst []byte, arg FormatArg, argIdx int) ([]byte, error) {
-	switch arg.Kind {
-	case ArgInt:
-		if arg.Int == math.MinInt64 {
-			return append(dst, "0x8000000000000000"...), nil
-		}
-		return strconv.AppendInt(dst, arg.Int, 10), nil
-	case ArgFloat:
-		f := arg.Flt
-		switch {
-		case math.IsInf(f, 1):
-			return append(dst, "1e9999"...), nil
-		case math.IsInf(f, -1):
-			return append(dst, "-1e9999"...), nil
-		case math.IsNaN(f):
-			return append(dst, "(0/0)"...), nil
-		default:
-			var b strings.Builder
-			formatHexFloat(&b, parsedFormat{spec: 'a'}, f)
-			return append(dst, b.String()...), nil
-		}
-	case ArgBool:
-		if arg.Bool {
-			return append(dst, "true"...), nil
-		}
-		return append(dst, "false"...), nil
-	case ArgNil:
-		return append(dst, "nil"...), nil
+// AppendLiteralInt appends the Lua %q literal form for an integer into dst.
+func AppendLiteralInt(dst []byte, n int64) []byte {
+	if n == math.MinInt64 {
+		return append(dst, "0x8000000000000000"...)
+	}
+	return strconv.AppendInt(dst, n, 10)
+}
+
+// AppendLiteralFloat appends the Lua %q literal form for a float into dst.
+func AppendLiteralFloat(dst []byte, f float64) []byte {
+	switch {
+	case math.IsInf(f, 1):
+		return append(dst, "1e9999"...)
+	case math.IsInf(f, -1):
+		return append(dst, "-1e9999"...)
+	case math.IsNaN(f):
+		return append(dst, "(0/0)"...)
 	default:
-		return dst, fmt.Errorf("bad argument #%d to 'format' (value has no literal form)", argIdx)
+		var b strings.Builder
+		formatHexFloat(&b, parsedFormat{spec: 'a'}, f)
+		return append(dst, b.String()...)
 	}
 }
 
@@ -728,18 +647,13 @@ func (sc *FormatScanner) ScanConv() (ParsedConv, error) {
 	}
 	spec := form[len(form)-1]
 	conv := ParsedConv{Form: form, Spec: spec, ArgIdx: curArg}
+	// Match PUC-Rio lstrlib.c:1305-1371 modifier-validation order:
+	// 'c', 'a'/'A', 'p', 'q' validate modifiers BEFORE reading/checking the argument;
+	// 'd'/'i'/'u'/'o'/'x'/'X', 'f'/'e'/'E'/'g'/'G', and 's' validate modifiers AFTER.
 	switch spec {
 	case 'c':
 		conv.pf, err = checkAndParseFormat(form, fmtFlagsC, false)
-	case 'd', 'i':
-		conv.pf, err = checkAndParseFormat(form, fmtFlagsI, true)
-	case 'u':
-		conv.pf, err = checkAndParseFormat(form, fmtFlagsU, true)
-	case 'o', 'x', 'X':
-		conv.pf, err = checkAndParseFormat(form, fmtFlagsX, true)
 	case 'a', 'A':
-		conv.pf, err = checkAndParseFormat(form, fmtFlagsF, true)
-	case 'f', 'e', 'E', 'g', 'G':
 		conv.pf, err = checkAndParseFormat(form, fmtFlagsF, true)
 	case 'p':
 		conv.pf, err = checkAndParseFormat(form, fmtFlagsC, false)
@@ -747,8 +661,8 @@ func (sc *FormatScanner) ScanConv() (ParsedConv, error) {
 		if len(form) != 2 {
 			return ParsedConv{}, errors.New("specifier '%q' cannot have modifiers")
 		}
-	case 's':
-		// Validated after ArgToString when modifiers are present (matching lstrlib.c:1357-1371).
+	case 'd', 'i', 'u', 'o', 'x', 'X', 'f', 'e', 'E', 'g', 'G', 's':
+		// Validated after argument conversion in AppendInt / AppendFloat / PrepareString.
 	default:
 		return ParsedConv{}, fmt.Errorf("invalid conversion '%s' to 'format'", form)
 	}
@@ -765,7 +679,7 @@ func (c ParsedConv) PrepareString(s string) (out string, pf parsedFormat, extra 
 		return s, pf, len(s), nil
 	}
 	if strings.IndexByte(s, 0) >= 0 {
-		return "", pf, 0, fmt.Errorf("bad argument #%d to 'format' (string contains zeros)", c.ArgIdx+2)
+		return "", pf, 0, &ArgError{Arg: c.ArgIdx + 2, Msg: "string contains zeros"}
 	}
 	pf, err = checkAndParseFormat(c.Form, fmtFlagsC, true)
 	if err != nil {
@@ -785,53 +699,67 @@ func AppendFormattedString(dst []byte, s string, pf parsedFormat, hasMods bool) 
 	return appendPaddedStr(dst, "", s, pf.width, pf.flagMinus, false)
 }
 
-// AppendConv formats a non-'s' (and non-string '%q') conversion for arg directly into dst.
-func (c ParsedConv) AppendConv(dst []byte, arg FormatArg) ([]byte, error) {
-	argNum := c.ArgIdx + 2
+// AppendInt validates deferred integer modifiers (for d/i/u/o/x/X) and appends
+// the formatted integer or character ('c') directly into dst.
+func (c ParsedConv) AppendInt(dst []byte, n int64) ([]byte, error) {
 	switch c.Spec {
 	case 'c':
-		n, err := formatArgToInt(arg, argNum)
-		if err != nil {
-			return dst, err
-		}
 		var ch [1]byte
 		ch[0] = byte(n)
 		return appendPadded(dst, "", ch[:], c.pf.width, c.pf.flagMinus, false), nil
-	case 'd', 'i', 'u', 'o', 'x', 'X':
-		n, err := formatArgToInt(arg, argNum)
+	case 'd', 'i':
+		pf, err := checkAndParseFormat(c.Form, fmtFlagsI, true)
 		if err != nil {
 			return dst, err
 		}
-		return appendInteger(dst, c.pf, n), nil
+		return appendInteger(dst, pf, n), nil
+	case 'u':
+		pf, err := checkAndParseFormat(c.Form, fmtFlagsU, true)
+		if err != nil {
+			return dst, err
+		}
+		return appendInteger(dst, pf, n), nil
+	case 'o', 'x', 'X':
+		pf, err := checkAndParseFormat(c.Form, fmtFlagsX, true)
+		if err != nil {
+			return dst, err
+		}
+		return appendInteger(dst, pf, n), nil
+	default:
+		return dst, fmt.Errorf("invalid conversion '%s' to 'format'", c.Form)
+	}
+}
+
+// AppendFloat validates deferred decimal float modifiers (for f/e/E/g/G) and appends
+// the formatted floating-point conversion (a/A/f/e/E/g/G) directly into dst.
+func (c ParsedConv) AppendFloat(dst []byte, f float64) ([]byte, error) {
+	switch c.Spec {
 	case 'a', 'A':
-		f, err := formatArgToFloat(arg, argNum)
-		if err != nil {
-			return dst, err
-		}
 		var b strings.Builder
 		formatHexFloat(&b, c.pf, f)
 		return append(dst, b.String()...), nil
 	case 'f', 'e', 'E', 'g', 'G':
-		f, err := formatArgToFloat(arg, argNum)
+		pf, err := checkAndParseFormat(c.Form, fmtFlagsF, true)
 		if err != nil {
 			return dst, err
 		}
 		var b strings.Builder
-		formatDecFloat(&b, c.pf, f)
+		formatDecFloat(&b, pf, f)
 		return append(dst, b.String()...), nil
-	case 'p':
-		var buf [20]byte
-		var ps []byte
-		if (arg.Kind == ArgPointer || arg.Kind == ArgString) && arg.Ptr != 0 {
-			buf[0], buf[1] = '0', 'x'
-			ps = strconv.AppendUint(buf[:2], uint64(arg.Ptr), 16)
-		} else {
-			ps = append(buf[:0], "(null)"...)
-		}
-		return appendPadded(dst, "", ps, c.pf.width, c.pf.flagMinus, false), nil
-	case 'q':
-		return appendLiteralNonString(dst, arg, argNum)
 	default:
 		return dst, fmt.Errorf("invalid conversion '%s' to 'format'", c.Form)
 	}
+}
+
+// AppendPointer appends a '%p' pointer conversion (0 formatted as "(null)") directly into dst.
+func (c ParsedConv) AppendPointer(dst []byte, ptr uintptr) []byte {
+	var buf [20]byte
+	var ps []byte
+	if ptr != 0 {
+		buf[0], buf[1] = '0', 'x'
+		ps = strconv.AppendUint(buf[:2], uint64(ptr), 16)
+	} else {
+		ps = append(buf[:0], "(null)"...)
+	}
+	return appendPadded(dst, "", ps, c.pf.width, c.pf.flagMinus, false)
 }

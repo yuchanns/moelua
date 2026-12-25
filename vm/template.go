@@ -238,7 +238,7 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 			return arena.NullRef, nil
 		}
 		u := arena.AsSmall[Userdata](b.arena, ref)
-		if !u.isInternal() || u.dataRef.IsNull() {
+		if !u.isInternal() || u.isBufBox() || u.dataRef.IsNull() {
 			return arena.NullRef, nil
 		}
 		lf, ok := b.goRefs.GetAs[*luaFile](u.dataRef)

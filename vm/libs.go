@@ -684,7 +684,7 @@ var (
 		{Name: "dump", Fn: nativeStringDump},
 	}
 	stdUTF8Funcs = [...]NativeFunc{
-		{Name: "char", Fn: nativeUTF8Char},
+		{Name: "char", FastFn: nativeUTF8Char},
 		{Name: "codepoint", Fn: nativeUTF8Codepoint},
 		{Name: "len", Fn: nativeUTF8Len},
 		{Name: "codes", Fn: nativeUTF8Codes},
@@ -803,6 +803,7 @@ func (s *State) initTableLib() *Table {
 		return nil
 	}
 	s.registerStaticFuncs(tableTbl, stdTableFuncs[:])
+	s.allocStaticNative(&bufBoxCloseDesc)
 	if s.memExceeded {
 		return nil
 	}
@@ -823,6 +824,7 @@ func (s *State) initStringLib() *Table {
 	}
 
 	s.registerStaticFuncs(strTbl, stdStringFuncs[:])
+	s.allocStaticNative(&bufBoxCloseDesc)
 	if s.memExceeded {
 		return nil
 	}
@@ -868,6 +870,7 @@ func (s *State) initUTF8Lib() *Table {
 	s.registerStaticFuncs(utf8Tbl, stdUTF8Funcs[:])
 	s.allocStaticNative(utf8CodesStrictIter)
 	s.allocStaticNative(utf8CodesLaxIter)
+	s.allocStaticNative(&bufBoxCloseDesc)
 	if s.memExceeded {
 		return nil
 	}

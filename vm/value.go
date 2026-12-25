@@ -101,12 +101,18 @@ type Userdata struct {
 }
 
 const (
-	// udFlagInternal marks a full Userdata whose GoRefs payload is owned by the VM
-	// itself (e.g. *luaFile or *gmatchState), isolating it from Go host payload APIs.
+	// udFlagInternal marks a full Userdata whose payload is owned by the VM
+	// itself (e.g. *luaFile, *gmatchState, or luaL_Buffer UBox), isolating it
+	// from Go host payload APIs.
 	udFlagInternal uint8 = 1 << 0
+	// udFlagBufBox marks a default-heap luaL_Buffer UBox userdata whose accounted
+	// temporary byte count is stored inline in Userdata.dataRef (zero Go heap
+	// allocation or GoRefs handle). Always combined with udFlagInternal.
+	udFlagBufBox uint8 = 1 << 1
 )
 
 func (u *Userdata) isInternal() bool { return u.hdr.Flags&udFlagInternal != 0 }
+func (u *Userdata) isBufBox() bool   { return u.hdr.Flags&udFlagBufBox != 0 }
 
 const (
 	_ = uint(48 - unsafe.Sizeof(Userdata{}))
@@ -200,7 +206,7 @@ func (e *LuaError) Error() string {
 	if e.hasMsg {
 		return e.msg
 	}
-	return FormatValue(e.Val)
+	return formatValueNoState(e.Val)
 }
 
 // Kind returns the Lua 5.5.1 error classification of e (defaulting to ErrorRuntime).
@@ -384,6 +390,12 @@ func (v Value) IsFalsy() bool {
 	return v.tag-tagNil <= 1
 }
 
+// ToBool reports whether v is truthy (neither nil nor false, matching lua_toboolean).
+func (v Value) ToBool() bool { return !v.IsFalsy() }
+
+// Type returns v's Lua 5.5.1 basic type tag (matching lua_type).
+func (v Value) Type() Type { return Type(v.TypeTag()) }
+
 // IsNumber reports whether v is an int64 or float64 in 1 CMP.
 func (v Value) IsNumber() bool {
 	return v.tag <= 1
@@ -488,29 +500,26 @@ func (v Value) ToInt() (int64, bool) {
 	return 0, false
 }
 
+func parseLuaNumVal(str string) (Value, bool) {
+	iv, fv, isInt, ok := luastdlib.StrToNum(str)
+	if !ok {
+		return NilValue(), false
+	}
+	if isInt {
+		return IntValue(iv), true
+	}
+	return FloatValue(fv), true
+}
+
 // coerceNumber keeps failed conversions intact for Lua's type-specific errors.
 func (s *State) coerceNumber(v Value) Value {
 	if !v.IsString() {
 		return v
 	}
-	iv, fv, isInt, ok := luastdlib.StrToNum(s.strVal(v))
-	if !ok {
-		return v
+	if nv, ok := parseLuaNumVal(s.strVal(v)); ok {
+		return nv
 	}
-	if isInt {
-		return IntValue(iv)
-	}
-	return FloatValue(fv)
-}
-
-// CoerceFloat converts a number or numeric string to a float.
-func (s *State) CoerceFloat(v Value) (float64, bool) {
-	return s.coerceNumber(v).ToFloat()
-}
-
-// CoerceInt converts a number or numeric string to an exact integer.
-func (s *State) CoerceInt(v Value) (int64, bool) {
-	return s.coerceNumber(v).ToInt()
+	return v
 }
 
 var valTypeTags = [16]int{
@@ -808,9 +817,8 @@ func FormatFloat(f float64) string {
 	return luastdlib.FormatFloat(f)
 }
 
-// FormatValue formats a scalar or non-string Lua Value without a State context.
-// For string Values (stored in per-State Arena storage), use (*State).FormatValue(v).
-func FormatValue(v Value) string {
+// formatValueNoState formats a Lua Value as a last-resort fallback when no State is available.
+func formatValueNoState(v Value) string {
 	switch {
 	case v.IsNil():
 		return "nil"
@@ -859,9 +867,13 @@ func (s *State) valueAddr(v Value) uintptr {
 	}
 }
 
-// FormatValue formats a Lua Value owned by this State for tostring() / print() / host diagnostics.
+// FormatValue formats a Lua Value owned by this State without invoking metamethods.
 // Returned strings are safely cloned copies independent of Arena lifetime.
+// Returns "" if s is nil or closed.
 func (s *State) FormatValue(v Value) string {
+	if s == nil || s.IsClosed() {
+		return ""
+	}
 	switch {
 	case v.IsNil():
 		return "nil"

@@ -365,23 +365,6 @@ func StrToNum(s string) (i int64, f float64, isInt bool, ok bool) {
 	return 0, 0, false, false
 }
 
-// floatToInt implements lua_numbertointeger from Lua 5.5.1 llimits.h for exact
-// integral floats (no truncation).
-func floatToInt(f float64) (int64, bool) {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, false
-	}
-	if math.Floor(f) != f {
-		return 0, false
-	}
-	const minIntF = float64(math.MinInt64)
-	const maxBoundF = -minIntF
-	if f >= minIntF && f < maxBoundF {
-		return int64(f), true
-	}
-	return 0, false
-}
-
 // FormatFloat implements Lua 5.5.1 tostringbuffFloat from lobject.c:
 // format with %.15g, verify exact float64 roundtrip, fall back to %.17g if
 // precision was lost, and append ".0" if the result looks like an integer.

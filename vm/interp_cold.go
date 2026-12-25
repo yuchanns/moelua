@@ -2060,10 +2060,10 @@ func (s *State) dispatchFlatSlow(th *Thread, intr uint8, slot, nargs, nresults, 
 		st = th.stackSlice(s.arena)
 		if nargs >= 1 && !st[slot+1].IsNil() {
 			if !st[slot+1].IsString() && !st[slot+1].IsNumber() {
-				return false, s.typeArgErr(1, "dofile", "string", st[slot+1], true)
+				return false, s.typeArgErr(1, "string", st[slot+1], true)
 			}
 			if st[slot+1].IsNumber() {
-				if _, ierr := s.coerceArgString(0, st[slot+1], NilValue(), NilValue()); ierr != nil {
+				if _, ierr := s.coerceArgString(0, st[slot+1], true, NilValue(), NilValue()); ierr != nil {
 					return false, ierr
 				}
 			}
@@ -2144,7 +2144,7 @@ func (s *State) dispatchFlatSlow(th *Thread, intr uint8, slot, nargs, nresults, 
 			}
 		}
 		if nargs < 1 {
-			return false, s.badArgErr(1, "pairs", "value expected")
+			return false, s.badArgErr(1, "value expected")
 		}
 		st = th.stackSlice(s.arena)
 		obj := st[slot+1]
@@ -2339,13 +2339,13 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 			if nargs < 2 || !st[base+1].IsFunction() {
 				cf.kind = frameNative
 				if nargs < 2 {
-					return false, s.typeArgErr(2, "xpcall", "function", NilValue(), false)
+					return false, s.typeArgErr(2, "function", NilValue(), false)
 				}
-				return false, s.typeArgErr(2, "xpcall", "function", st[base+1], true)
+				return false, s.typeArgErr(2, "function", st[base+1], true)
 			}
 		} else if nargs < 1 {
 			cf.kind = frameNative
-			return false, s.badArgErr(1, "pcall", "value expected")
+			return false, s.badArgErr(1, "value expected")
 		}
 	}
 	// Rearrange stack slots to exact PUC-Rio lbaselib.c:475-499 layout for Lua pcall/xpcall:

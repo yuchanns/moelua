@@ -1017,6 +1017,8 @@ func (s *State) releaseInternalUserdataData(h arena.GoHandle) {
 		}
 	} else if _, ok := s.goRefs.GetAs[*gmatchState](h); ok {
 		s.subExtraMem(gmatchStateBytes)
+	} else if bs, ok := s.goRefs.GetAs[*luaBufBoxState](h); ok && bs != nil {
+		bs.free(s)
 	}
 }
 
@@ -1100,7 +1102,9 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		if u.gcRefsRef != arena.NullRef {
 			a.Free(u.gcRefsRef)
 		}
-		if u.dataRef != arena.NullGoHandle && s.goRefs != nil {
+		if u.isBufBox() {
+			s.freeBufBoxTemp(u)
+		} else if u.dataRef != arena.NullGoHandle && s.goRefs != nil {
 			if u.isInternal() {
 				s.releaseInternalUserdataData(u.dataRef)
 			}
@@ -1253,6 +1257,10 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 	}
 	tm := mt.RawGetStr(s, s.intern.tms[TMGC])
 	if tm.IsNil() {
+		return false
+	}
+	if s.isBufBoxCloseVal(tm) && obj.IsUserdata() {
+		s.freeBufBoxUserdata(s.asUserdata(obj))
 		return false
 	}
 	th := s.cur()
@@ -1604,9 +1612,10 @@ func (s *State) internNumberKey(v Value) (*LuaString, error) {
 
 // coerceArgString converts numeric argument argIdx to a Lua string via internNumberKey
 // (charging Arena memory and GC debt), writes the resulting Lua string back into the active
-// native frame's argument slot (matching lapi.c:415-435 lua_tolstring / lobject.c:464-468),
-// runs luaC_checkGC if due (rooting pin1 and pin2), and re-reads the live slot if GC ran.
-func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error) {
+// native frame's argument slot when inFrame is true (matching lapi.c:415-435 lua_tolstring /
+// lobject.c:464-468), runs luaC_checkGC if due (rooting pin1 and pin2), and re-reads the
+// live slot if GC ran.
+func (s *State) coerceArgString(argIdx int, v Value, inFrame bool, pin1, pin2 Value) (strArg, error) {
 	var pin tempPin
 	if s.allocCanFail() {
 		pin = s.pinTempValues(pin1, pin2, NilValue())
@@ -1617,31 +1626,33 @@ func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error)
 		return strArg{}, err
 	}
 	sv := StringValue(ls)
-	if th := s.cur(); th != nil && th.nframe > 0 {
-		frames := th.framesSlice(s.arena)
-		if cf := &frames[th.nframe-1]; cf.kind == frameNative {
-			slot := cf.base + argIdx
-			if slot >= cf.base && slot < th.top {
-				th.stackSlice(s.arena)[slot] = sv
-				if s.gcNeedsCheck() {
-					if !s.allocCanFail() {
-						pin = s.pinTempValues(pin1, pin2, NilValue())
-					}
-					err = s.gcStepAtCurSlow()
-					pin.unpin(s)
-					if err != nil {
-						return strArg{gcRan: true}, err
-					}
-					if nv := th.stackSlice(s.arena)[slot]; nv != sv {
-						if nv.IsString() {
-							return strArg{str: strings.Clone(s.strVal(nv)), val: nv, present: true, gcRan: true}, nil
+	if inFrame {
+		if th := s.cur(); th != nil && th.nframe > 0 {
+			frames := th.framesSlice(s.arena)
+			if cf := &frames[th.nframe-1]; cf.kind == frameNative {
+				slot := cf.base + argIdx
+				if slot >= cf.base && slot < th.top {
+					th.stackSlice(s.arena)[slot] = sv
+					if s.gcNeedsCheck() {
+						if !s.allocCanFail() {
+							pin = s.pinTempValues(pin1, pin2, NilValue())
 						}
-						return strArg{str: s.FormatValue(nv), val: nv, present: true, gcRan: true}, nil
+						err = s.gcStepAtCurSlow()
+						pin.unpin(s)
+						if err != nil {
+							return strArg{gcRan: true}, err
+						}
+						if nv := th.stackSlice(s.arena)[slot]; nv != sv {
+							if nv.IsString() {
+								return strArg{str: strings.Clone(s.strVal(nv)), val: nv, present: true, gcRan: true}, nil
+							}
+							return strArg{str: s.FormatValue(nv), val: nv, present: true, gcRan: true}, nil
+						}
+						return strArg{str: s.strOf(ls), val: sv, present: true, gcRan: true}, nil
 					}
-					return strArg{str: s.strOf(ls), val: sv, present: true, gcRan: true}, nil
+					pin.unpin(s)
+					return strArg{str: s.strOf(ls), val: sv, present: true}, nil
 				}
-				pin.unpin(s)
-				return strArg{str: s.strOf(ls), val: sv, present: true}, nil
 			}
 		}
 	}
@@ -1659,7 +1670,7 @@ func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error)
 	} else {
 		pin.unpin(s)
 	}
-	return strArg{str: strings.Clone(s.strOf(ls)), val: sv, present: true, gcRan: gcRan}, nil
+	return strArg{str: s.strOf(ls), val: sv, present: true, gcRan: gcRan}, nil
 }
 
 type strArg struct {
@@ -1671,21 +1682,21 @@ type strArg struct {
 
 // resolveStringArg converts v at argument slot idx to a Lua string, coercing numbers via
 // coerceArgString while keeping pin1 and pin2 rooted across any GC triggered by coercion.
-func (s *State) resolveStringArg(v Value, idx int, fnName string, pin1, pin2 Value) (strArg, error) {
+func (s *State) resolveStringArg(v Value, idx int, inFrame bool, target errTarget, pin1, pin2 Value) (strArg, error) {
 	if v.IsString() {
 		return strArg{str: s.strVal(v), val: v, present: true}, nil
 	}
 	if v.IsNumber() {
-		return s.coerceArgString(idx, v, pin1, pin2)
+		return s.coerceArgString(idx, v, inFrame, pin1, pin2)
 	}
-	return strArg{}, s.typeArgErr(idx+1, fnName, "string", v, true)
+	return strArg{}, s.typeArgErrMode(idx+1, "string", v, true, target)
 }
 
 // optStringArg reads optional string argument slot idx (re-reading the live frame stack
 // only when reread is true), returning def when missing or nil and delegating value
 // resolution to resolveStringArg.
-func (s *State) optStringArg(args []Value, idx int, def, fnName string, reread bool, pin1, pin2 Value) (strArg, error) {
-	if idx >= len(args) {
+func (s *State) optStringArg(args []Value, idx int, def string, reread bool, pin1, pin2 Value) (strArg, error) {
+	if idx < 0 || idx >= len(args) {
 		return strArg{str: def}, nil
 	}
 	v := args[idx]
@@ -1695,7 +1706,7 @@ func (s *State) optStringArg(args []Value, idx int, def, fnName string, reread b
 	if v.IsNil() {
 		return strArg{str: def}, nil
 	}
-	return s.resolveStringArg(v, idx, fnName, pin1, pin2)
+	return s.resolveStringArg(v, idx, true, errPushFrame, pin1, pin2)
 }
 
 type tempPin struct {
@@ -1733,24 +1744,258 @@ func (p *tempPin) unpin(s *State) {
 	}
 }
 
-// luaBufBox mirrors PUC-Rio Lua 5.5.1's luaL_Buffer box lifecycle (lauxlib.c:530-681):
-//   - ensureSlot lazily reserves a real live slot on the active frameNative (matching
-//     luaL_buffinit) right before any Lua callback, metamethod, or GC step can observe it,
-//     keeping pure non-GC hot paths free of Arena slice/stack overhead.
-//   - grow runs pending GC BEFORE accounting newCap on first spill (newbox -> resizebox).
-//   - pushResult delivers the interned result on the active native frame across either
-//     the unboxed GC check (lua_pushlstring) or boxed explicit step (lua_gc(LUA_GCSTEP, len))
-//     and re-reads the slot in case a finalizer replaced it via debug.setlocal.
-//   - release frees Temporary accounting and pops the frame slot on return, error, or self-close.
+// luaBufBoxState holds the heap-backed temporary memory accounting and optional
+// custom-resource buffer owned by a spilled luaL_Buffer UBox userdata (lauxlib.c:474-536).
+// Kept separate from stack-allocated luaBufBox so unboxed fast paths stay 0-alloc.
+type luaBufBoxState struct {
+	temp tempMemTracker
+	ext  arena.ExternalBuf
+}
+
+func (bs *luaBufBoxState) freeExt(s *State) {
+	if !bs.ext.Active() {
+		return
+	}
+	if s.arena != nil {
+		s.arena.FreeExternal(&bs.ext)
+	} else {
+		bs.ext.FreeDirect()
+	}
+}
+
+func (bs *luaBufBoxState) free(s *State) {
+	bs.freeExt(s)
+	if bs.temp.held != 0 {
+		bs.temp.release(s)
+	}
+}
+
+var bufBoxCloseDesc = NativeFunc{
+	Name: "__close",
+	Fn:   nativeBufBoxClose,
+}
+
+func (s *State) freeBufBoxTemp(u *Userdata) {
+	if held := int64(u.dataRef); held != 0 {
+		s.mem.SubExternalTemporary(held)
+		u.dataRef = 0
+	}
+}
+
+func (s *State) freeBufBoxUserdata(u *Userdata) {
+	if u == nil {
+		return
+	}
+	if u.isBufBox() {
+		s.freeBufBoxTemp(u)
+		return
+	}
+	if bs, ok := s.internalUserdataData[*luaBufBoxState](u); ok && bs != nil {
+		bs.free(s)
+	}
+}
+
+func (s *State) isBufBoxCloseVal(v Value) bool {
+	idx := s.natives.bufBoxCloseIdx
+	return idx != 0 && v.tag == tagStaticNative && v.staticNativeIdx() == uint32(idx)
+}
+
+func nativeBufBoxClose(s *State, args []Value) ([]Value, error) {
+	if len(args) > 0 && args[0].IsUserdata() {
+		s.freeBufBoxUserdata(s.asUserdata(args[0]))
+	}
+	return nil, nil
+}
+
+func asTableOrNil(s *State, v Value) *Table {
+	if v.IsTable() {
+		return s.asTable(v)
+	}
+	return nil
+}
+
+// getBufBoxMetaSlow handles the cold path of lauxlib.c:519-527 (getBoxMT) when
+// registry["_UBOX*"] is absent: interns "_UBOX*", runs registry __index if present,
+// and when nil creates the metatable with __gc/__close = boxgc and stores it (honoring
+// existing-key fast-set and registry __newindex).
+//
+//go:noinline
+func (s *State) getBufBoxMetaSlow(reg *Table) (*Table, bool, error) {
+	ls, err := s.InternKey("_UBOX*")
+	if err != nil {
+		return nil, false, err
+	}
+	// Root the interned "_UBOX*" short string across newBufBoxMetaTable and registry
+	// writeback so emergency GC under MemoryLimit/MemoryResource cannot sweep keyLS.
+	keyPin := s.pinTempValues(StringValue(ls), NilValue(), NilValue())
+	defer keyPin.unpin(s)
+	if !reg.hasMeta() {
+		mt, cerr := s.createBufBoxMetaRaw(reg, ls)
+		return mt, false, cerr
+	}
+	return s.getBufBoxMetaWithMeta(reg, ls)
+}
+
+//go:noinline
+func (s *State) newBufBoxMetaTable() (*Table, error) {
+	mt, err := s.NewTable(0, 2)
+	if err != nil {
+		return nil, err
+	}
+	mtPin := s.pinTempValues(TableValue(mt), NilValue(), NilValue())
+	defer mtPin.unpin(s)
+	closeFn := s.allocStaticNative(&bufBoxCloseDesc)
+	if closeFn.IsNil() {
+		if merr := s.ConsumeMemErr(); merr != nil {
+			return nil, merr
+		}
+		return nil, s.memError()
+	}
+	if err := mt.RawSet(s, StringValue(s.intern.tms[TMGC]), closeFn); err != nil {
+		return nil, err
+	}
+	if err := mt.RawSet(s, StringValue(s.intern.tms[TMClose]), closeFn); err != nil {
+		return nil, err
+	}
+	return mt, nil
+}
+
+//go:noinline
+func (s *State) createBufBoxMetaRaw(reg *Table, keyLS *LuaString) (*Table, error) {
+	mt, err := s.newBufBoxMetaTable()
+	if err != nil {
+		return nil, err
+	}
+	pin := s.pinTempValues(TableValue(mt), StringValue(keyLS), NilValue())
+	err = reg.RawSet(s, StringValue(keyLS), TableValue(mt))
+	pin.unpin(s)
+	if err != nil {
+		return nil, err
+	}
+	return mt, nil
+}
+
+//go:noinline
+func (s *State) getBufBoxMetaWithMeta(reg *Table, keyLS *LuaString) (*Table, bool, error) {
+	regVal := TableValue(reg)
+	keyVal := StringValue(keyLS)
+	th := s.cur()
+	onFrame := th != nil && th.nframe > 0 && th.framesSlice(s.arena)[th.nframe-1].kind == frameNative
+
+	// Match auxgetstr / lua_getfield (lapi.c): keep key on the active native frame
+	// during __index callbacks so debug.getlocal observes it.
+	var keySlot int
+	if onFrame {
+		var serr error
+		keySlot, serr = pushNativeSlot(s, th, keyVal, NilValue())
+		if serr != nil {
+			return nil, true, serr
+		}
+	}
+	v, err := s.finishGet(regVal, keyVal)
+	if onFrame {
+		popNativeSlot(s, th, keySlot, NilValue())
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	if !v.IsNil() {
+		return asTableOrNil(s, v), true, nil
+	}
+
+	mt, err := s.newBufBoxMetaTable()
+	if err != nil {
+		return nil, true, err
+	}
+	mtVal := TableValue(mt)
+	// Match lapi.c:859-876 (auxsetstr -> luaV_fastset): attempt an existing-key
+	// overwrite first so a rawset performed inside __index is updated in place
+	// without pushing [mt, mt, key] or invoking __newindex.
+	if _, ok := reg.trySetExistingStr(s, keyLS, mtVal); ok {
+		if merr := s.ConsumeMemErr(); merr != nil {
+			return nil, true, merr
+		}
+		return mt, true, nil
+	}
+	if !reg.hasMeta() {
+		mtPin := s.pinTempValues(mtVal, keyVal, NilValue())
+		err = reg.RawSet(s, keyVal, mtVal)
+		mtPin.unpin(s)
+		if err != nil {
+			return nil, true, err
+		}
+		return mt, true, nil
+	}
+	if !onFrame {
+		mtPin := s.pinTempValues(mtVal, keyVal, NilValue())
+		err = s.finishSet(regVal, keyVal, mtVal)
+		mtPin.unpin(s)
+		if err != nil {
+			return nil, true, err
+		}
+		return mt, true, nil
+	}
+	// Match lauxlib.c:524-525 (lua_copy + lua_setfield) + lapi.c:859-876 (auxsetstr):
+	// keep [mt (to install), mt (value), "_UBOX*" (key)] on the live native frame so
+	// __newindex can inspect or replace the to-be-installed metatable slot via debug.setlocal.
+	mtSlot := th.top
+	if mtSlot+3 > th.stackLen {
+		if serr := th.ensureStackWithRoots2(s, mtSlot+3, mtVal, keyVal, nil); serr != nil {
+			return nil, true, serr
+		}
+	}
+	st := th.stackSlice(s.arena)
+	st[mtSlot] = mtVal
+	st[mtSlot+1] = mtVal
+	st[mtSlot+2] = keyVal
+	th.top = mtSlot + 3
+	th.noteStack(th.top)
+
+	err = s.finishSet(regVal, keyVal, mtVal)
+	if !s.IsClosed() {
+		st = th.stackSlice(s.arena)
+		if mtSlot < len(st) {
+			mtVal = st[mtSlot]
+			if end := min(th.top, min(mtSlot+3, len(st))); mtSlot < end {
+				fillNil(st[mtSlot:end])
+			}
+			if th.top == mtSlot+3 {
+				th.top = mtSlot
+			}
+		}
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	return asTableOrNil(s, mtVal), true, nil
+}
+
+// luaBufBox mirrors PUC-Rio Lua 5.5.1's luaL_Buffer box lifecycle (lauxlib.c:474-681):
+//   - ensureSlot lazily reserves a live frameNative slot with a light userdata placeholder
+//     (matching luaL_buffinit) right before any Lua callback, error, or GC step can observe it.
+//   - grow runs pending GC BEFORE first spill, then replaces the placeholder with a fresh
+//     full userdata carrying registry["_UBOX*"] (__gc + __close) and registers it via markTBC
+//     (matching newbox + lua_toclose in lauxlib.c:589-594) before accounting newCap.
+//   - pushResult pushes resVal at boxSlot+1, runs non-yieldable lua_closeslot (lauxlib.c:640-641),
+//     runs post-push GC, re-reads any debug.setlocal mutation, and pops the buffer slots.
+//   - fail leaves any live placeholder/UBox TBC slot intact so enclosing pcall/xpcall
+//     (yieldably on coroutines), host boundary, or dead-coroutine coroutine.close performs
+//     the actual unwind and close (matching ldo.c:813, 968).
 type luaBufBox struct {
-	temp       tempMemTracker
-	ext        arena.ExternalBuf
+	state      *luaBufBoxState
+	udRef      arena.ObjRef
+	bufRef     arena.ObjRef
+	bufCap     int
 	slot       int
 	logicalCap int
 	extraSlots uint8
 	hasSlot    bool
 	onBox      bool
+	tbcArmed   bool
 	gcRan      bool
+	noScratch  bool
+	addVal     bool
+	closeUnmod bool
 }
 
 func (b *luaBufBox) ensureSlot(s *State) error {
@@ -1766,12 +2011,22 @@ func (b *luaBufBox) ensureSlotSlow(s *State, r1, r2 Value) error {
 	if th := s.cur(); th != nil && th.nframe > 0 {
 		if frames := th.framesSlice(s.arena); frames[th.nframe-1].kind == frameNative {
 			if th.top+need > th.stackLen {
+				origGen := th.stackGen
 				if err := th.ensureStackWithRoots2(s, th.top+need, r1, r2, nil); err != nil {
 					return err
 				}
+				if th.stackGen != origGen {
+					b.gcRan = true
+				}
 			}
 			b.slot = th.top
-			fillNil(th.stackSlice(s.arena)[b.slot : b.slot+need])
+			st := th.stackSlice(s.arena)
+			if b.extraSlots > 0 {
+				fillNil(st[b.slot : b.slot+int(b.extraSlots)])
+			}
+			// Match lauxlib.c:679 (luaL_buffinit -> lua_pushlightuserdata(L, B)):
+			// place a non-escaping light userdata token in the buffer slot while unboxed.
+			st[b.slot+int(b.extraSlots)] = LightUDTokenValue((uint64(th.nframe) << 32) | uint64(b.slot+1))
 			th.top = b.slot + need
 			th.noteStack(th.top)
 			b.hasSlot = true
@@ -1780,21 +2035,92 @@ func (b *luaBufBox) ensureSlotSlow(s *State, r1, r2 Value) error {
 	return nil
 }
 
+func (b *luaBufBox) releaseTemp(s *State) {
+	if b.udRef != arena.NullRef {
+		s.freeBufBoxTemp(arena.AsSmall[Userdata](s.arena, b.udRef))
+	} else if b.state != nil && b.state.temp.held != 0 {
+		b.state.temp.release(s)
+	}
+}
+
+// freeScratchBuf releases only the default-heap transient Arena scratch slot,
+// leaving any MemoryResource-owned UBox external buffer intact for TBC close or GC.
+func (b *luaBufBox) freeScratchBuf(s *State) {
+	if b.bufRef != arena.NullRef {
+		if !s.IsClosed() && s.arena != nil {
+			s.arena.FreeScratch(b.bufRef)
+		}
+		b.bufRef = arena.NullRef
+		b.bufCap = 0
+	}
+}
+
 func (b *luaBufBox) freeResBuf(s *State) {
-	if !b.ext.Active() {
-		return
+	b.freeScratchBuf(s)
+	if b.state != nil {
+		b.state.freeExt(s)
 	}
-	if s.arena != nil {
-		s.arena.FreeExternal(&b.ext)
-	} else {
-		b.ext.FreeDirect()
+}
+
+// tryFastCloseUnmodified handles the common case where the UBox TBC slot still holds
+// the unmodified built-in boxgc native with no active debug hooks and safe C call depth,
+// matching lua_closeslot / moveresults semantics without pushing a native call frame.
+func (b *luaBufBox) tryFastCloseUnmodified(s *State) bool {
+	if !b.tbcArmed || !b.hasSlot || s.IsClosed() || s.closeSelfPending {
+		return false
 	}
+	th := s.cur()
+	if th == nil || th.hookMask != 0 || th.inHook || s.nCcalls >= maxCCalls-1 {
+		return false
+	}
+	boxSlot := b.slot + int(b.extraSlots)
+	if int(th.tbclist) != boxSlot {
+		return false
+	}
+	st := th.stackSlice(s.arena)
+	boxVal := st[boxSlot]
+	if !b.closeUnmod {
+		tm := s.getTMByObj(boxVal, TMClose)
+		if !s.isBufBoxCloseVal(tm) {
+			return false
+		}
+	}
+	b.tbcArmed = false
+	th.popTBC(s.arena)
+	if th.openUpval != arena.NullRef {
+		th.closeUpvals(s, boxSlot)
+	}
+	if boxVal.IsUserdata() {
+		s.freeBufBoxUserdata(s.asUserdata(boxVal))
+	}
+	st[boxSlot] = NilValue()
+	return true
+}
+
+//go:noinline
+func (b *luaBufBox) closeTBCSlotSync(s *State, th *Thread, boxSlot int) error {
+	// Match lapi.c:212 (lua_closeslot -> luaF_close(L, level, CLOSEKTOP, 0)):
+	// non-yieldable close passing only (box), preserving th.top (resVal at boxSlot+1)
+	// and propagating any error raised by __close.
+	th.nny++
+	closeRes := th.closeAllSync(s, boxSlot, closeKeepTop, NilValue())
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	th.nny--
+	if s.closeSelfPending {
+		return errCoroCloseSelf
+	}
+	if closeRes.hasErr() {
+		return s.closeErrToLuaError(closeRes)
+	}
+	return nil
 }
 
 func (b *luaBufBox) release(s *State) {
 	b.freeResBuf(s)
-	if b.temp.held != 0 {
-		b.temp.release(s)
+	if b.state != nil {
+		b.state.free(s)
 	}
 	if b.hasSlot {
 		b.hasSlot = false
@@ -1811,48 +2137,398 @@ func (b *luaBufBox) release(s *State) {
 	}
 }
 
-// fail runs any active xpcall message handler while the boxed buffer and its
-// native frame slot are still live (matching ldebug.c:840-853 + lauxlib.c:589-594),
-// then releases the buffer and slot exactly once before returning the handled error.
+// fail propagates an error raised while a luaL_Buffer is live without closing an armed
+// UBox TBC slot, freeing its MemoryResource external buffer, or popping its frame slots:
+// the enclosing pcall/xpcall (yieldably on coroutines), host boundary, or dead-coroutine
+// coroutine.close performs the actual unwind and close (matching lauxlib.c + ldo.c:813, 968).
 func (b *luaBufBox) fail(s *State, err error) error {
-	if b.onBox && err != nil {
-		if th := s.cur(); th != nil {
-			err = s.handleNativeCallError(th, err)
-		}
+	b.freeScratchBuf(s)
+	if !b.tbcArmed && b.state != nil {
+		b.state.free(s)
 	}
-	b.release(s)
+	b.hasSlot = false
 	return err
 }
 
-// grow accounts a logical luaL_Buffer growth to newCap bytes while rooting r1 and r2.
-// On first box creation (lauxlib.c:589-593), any pending GC runs BEFORE accounting
-// newCap so finalizers observe Temporary==0 and can tighten or lift MemoryLimit before
-// the allocation check. Box storage is tracked as external temporary memory (matching
-// lauxlib.c:484-500 resizebox calling allocf directly without an emergency-GC retry):
-// every growth enforces MemoryLimit without advancing Collector GC debt ahead of
-// pushResult.
+func (b *luaBufBox) failBadArg(s *State, argNum int, detail string) error {
+	if err := b.ensureSlot(s); err != nil {
+		return b.fail(s, err)
+	}
+	return b.fail(s, s.badArgErr(argNum, detail))
+}
+
+func (b *luaBufBox) failStdlib(s *State, err error) error {
+	if serr := b.ensureSlot(s); serr != nil {
+		return b.fail(s, serr)
+	}
+	return b.fail(s, s.mapStdlibErr(err))
+}
+
+// growScratch maintains a default-heap Arena scratch buffer whose physical capacity b.bufCap
+// always covers minNeed (capped to wantCap in the returned slice so callers checking cap(out)
+// cannot skip logical growth), migrating cleanly to a Go heap slice and releasing b.bufRef
+// when exceeding arena.MaxSmallSize.
+func (b *luaBufBox) growScratch(s *State, wantCap, minNeed, curLen int) []byte {
+	if b.noScratch || s.memLimit != 0 || b.udRef == arena.NullRef {
+		return nil
+	}
+	if minNeed <= arena.MaxSmallSize {
+		if b.bufRef != arena.NullRef {
+			if b.bufCap >= minNeed {
+				retCap := min(wantCap, b.bufCap)
+				if retCap < minNeed {
+					retCap = b.bufCap
+				}
+				return s.arena.Bytes(b.bufRef, b.bufCap)[:curLen:retCap]
+			}
+			allocSize := max(min(wantCap, arena.MaxSmallSize), minNeed)
+			if newRef, newBuf, err := s.arena.AllocScratch(allocSize); err == nil {
+				if curLen > 0 {
+					copy(newBuf[:curLen], s.arena.Bytes(b.bufRef, b.bufCap)[:curLen])
+				}
+				s.arena.FreeScratch(b.bufRef)
+				b.bufRef = newRef
+				b.bufCap = len(newBuf)
+				retCap := min(wantCap, b.bufCap)
+				if retCap < minNeed {
+					retCap = b.bufCap
+				}
+				return newBuf[:curLen:retCap]
+			}
+			next := make([]byte, curLen, max(wantCap, minNeed))
+			if curLen > 0 {
+				copy(next, s.arena.Bytes(b.bufRef, b.bufCap)[:curLen])
+			}
+			s.arena.FreeScratch(b.bufRef)
+			b.bufRef = arena.NullRef
+			b.bufCap = 0
+			return next
+		}
+		allocSize := max(min(wantCap, arena.MaxSmallSize), minNeed)
+		if newRef, newBuf, err := s.arena.AllocScratch(allocSize); err == nil {
+			b.bufRef = newRef
+			b.bufCap = len(newBuf)
+			retCap := min(wantCap, b.bufCap)
+			if retCap < minNeed {
+				retCap = b.bufCap
+			}
+			return newBuf[:0:retCap]
+		}
+		return nil
+	}
+	if b.bufRef != arena.NullRef {
+		next := make([]byte, curLen, max(wantCap, minNeed))
+		if curLen > 0 {
+			copy(next, s.arena.Bytes(b.bufRef, b.bufCap)[:curLen])
+		}
+		s.arena.FreeScratch(b.bufRef)
+		b.bufRef = arena.NullRef
+		b.bufCap = 0
+		return next
+	}
+	return nil
+}
+
+// nonClosableTempErr mirrors lfunc.c:127-135 (checkclosemth -> luaG_runerror):
+// from a C/native frame (!isLua(L->ci)), luaG_runerror emits the exact message
+// without prepending an outer Lua src:line: prefix.
 //
-// When a custom MemoryResource is active (or b.ext is migrating back to Go's default
-// heap), grow returns a backing slice of cap == newCap for the caller to write into:
-// len == curLen when existing bytes were already preserved via ext, or len == 0 when
-// freshly allocated from a custom resource so the caller copies its prior slice once.
-// On the pure default-heap path, grow returns (nil, nil) so callers keep stack buffers.
-func (b *luaBufBox) grow(s *State, newCap, curLen int, r1, r2 Value) ([]byte, error) {
-	if !b.hasSlot {
-		if err := b.ensureSlotSlow(s, r1, r2); err != nil {
-			return nil, err
+//go:noinline
+func (s *State) nonClosableTempErr() error {
+	const msg = "variable '(C temporary)' got a non-closable value"
+	ls, err := s.InternKey(msg)
+	if err != nil {
+		return err
+	}
+	return &LuaError{Val: StringValue(ls)}
+}
+
+// exposeAddValSlot places addVal above the UBox slot (matching lauxlib.c:591-594, 667)
+// before propagating a lua_toclose or resizebox error from luaL_addvalue.
+//
+//go:noinline
+func (b *luaBufBox) exposeAddValSlot(s *State, addVal Value) {
+	if !b.addVal || !b.hasSlot || s.IsClosed() {
+		return
+	}
+	th := s.cur()
+	if th == nil {
+		return
+	}
+	boxSlot := b.slot + int(b.extraSlots)
+	if boxSlot+2 > th.stackLen {
+		if err := th.ensureStackWithRoots2(s, boxSlot+2, addVal, NilValue(), nil); err != nil {
+			return
 		}
 	}
+	st := th.stackSlice(s.arena)
+	st[boxSlot+1] = addVal
+	if th.top < boxSlot+2 {
+		th.top = boxSlot + 2
+		th.noteStack(th.top)
+	}
+}
+
+//go:noinline
+func (b *luaBufBox) popAddValSlot(s *State) {
+	if s.IsClosed() {
+		return
+	}
+	th := s.cur()
+	if th == nil {
+		return
+	}
+	boxSlot := b.slot + int(b.extraSlots)
+	st := th.stackSlice(s.arena)
+	if boxSlot+1 < len(st) {
+		st[boxSlot+1] = NilValue()
+	}
+	if th.top == boxSlot+2 {
+		th.top = boxSlot + 1
+	}
+}
+
+// grow accounts a logical luaL_Buffer growth to newCap bytes while rooting r1 and r2.
+// On first box creation (lauxlib.c:589-594), any pending GC runs BEFORE allocating the
+// UBox full userdata (with registry["_UBOX*"] __gc/__close + markTBC) and accounting
+// newCap. Box storage is tracked as external temporary memory (matching lauxlib.c:484-500
+// resizebox calling allocf directly without an emergency-GC retry): every growth enforces
+// MemoryLimit without advancing Collector GC debt ahead of pushResult.
+func (b *luaBufBox) grow(s *State, newCap, curLen int, r1, r2 Value) ([]byte, error) {
+	return b.growMin(s, newCap, newCap, curLen, r1, r2)
+}
+
+func (b *luaBufBox) growAddValue(s *State, newCap, curLen int, r1, addVal Value) ([]byte, error) {
+	b.addVal = true
+	nb, err := b.growMin(s, newCap, newCap, curLen, r1, addVal)
+	b.addVal = false
+	return nb, err
+}
+
+func (b *luaBufBox) growMin(s *State, newCap, minNeed, curLen int, r1, r2 Value) ([]byte, error) {
+	addValOnStack := false
 	if !b.onBox {
+		if !b.hasSlot {
+			if s.gcNeedsCheck() {
+				if err := b.ensureSlotSlow(s, r1, r2); err != nil {
+					return nil, err
+				}
+			} else if th := s.cur(); th != nil && th.nframe > 0 {
+				if frames := th.framesSlice(s.arena); frames[th.nframe-1].kind == frameNative {
+					need := 1 + int(b.extraSlots)
+					if th.top+need > th.stackLen {
+						origGen := th.stackGen
+						if err := th.ensureStackWithRoots2(s, th.top+need, r1, r2, nil); err != nil {
+							return nil, err
+						}
+						if th.stackGen != origGen {
+							b.gcRan = true
+						}
+					}
+					b.slot = th.top
+					if b.extraSlots > 0 {
+						fillNil(th.stackSlice(s.arena)[b.slot : b.slot+int(b.extraSlots)])
+					}
+					th.top = b.slot + need
+					th.noteStack(th.top)
+					b.hasSlot = true
+				}
+			}
+		}
 		if s.gcNeedsCheck() {
+			if b.addVal && b.hasSlot {
+				th := s.cur()
+				th.stackSlice(s.arena)[b.slot+int(b.extraSlots)] = r2
+			}
 			if err := s.gcStepCurRootsSlow(r1, r2, NilValue()); err != nil {
 				return nil, err
 			}
 			b.gcRan = true
 		}
+		if b.hasSlot {
+			var (
+				udVal   Value
+				u       *Userdata
+				err     error
+				pin     tempPin
+				havePin bool
+			)
+			if !s.allocCanFail() {
+				var ref arena.ObjRef
+				ref, err = s.collector.Alloc(int(unsafe.Sizeof(Userdata{})), gcKindUserdata)
+				if err != nil {
+					if b.addVal {
+						s.cur().stackSlice(s.arena)[b.slot+int(b.extraSlots)] = r2
+					}
+					return nil, s.memError()
+				}
+				u = arena.AsSmall[Userdata](s.arena, ref)
+				u.self = ref
+				u.hdr.Flags |= udFlagInternal | udFlagBufBox
+				udVal = UserdataValue(u)
+				b.udRef = ref
+			} else if !s.hasMemResource {
+				pin = s.pinTempValues(r1, r2, NilValue())
+				havePin = true
+				udVal, err = s.NewUserdata(nil, 0)
+				if err != nil {
+					pin.unpin(s)
+					if b.addVal {
+						s.cur().stackSlice(s.arena)[b.slot+int(b.extraSlots)] = r2
+					}
+					return nil, err
+				}
+				u = s.asUserdata(udVal)
+				u.hdr.Flags |= udFlagInternal | udFlagBufBox
+				b.udRef = u.self
+			} else {
+				pin = s.pinTempValues(r1, r2, NilValue())
+				havePin = true
+				bs := &luaBufBoxState{temp: tempMemTracker{external: true}}
+				udVal, err = s.NewUserdata(bs, 0)
+				if err != nil {
+					pin.unpin(s)
+					if b.addVal {
+						s.cur().stackSlice(s.arena)[b.slot+int(b.extraSlots)] = r2
+					}
+					return nil, err
+				}
+				u = s.asUserdata(udVal)
+				u.hdr.Flags |= udFlagInternal
+				b.state = bs
+			}
+			th := s.cur()
+			boxSlot := b.slot + int(b.extraSlots)
+			reg := s.registry()
+			var mt *Table
+			if ls, _ := s.intern.findShort("_UBOX*", true); ls != nil {
+				if v := reg.RawGetStr(s, ls); !v.IsNil() {
+					mt = asTableOrNil(s, v)
+					th.stackSlice(s.arena)[boxSlot] = udVal
+					goto haveMeta
+				}
+			}
+			// Cold path: _UBOX* absent from registry; pin r1/r2 before getBufBoxMetaSlow
+			// because table allocation or registry __index/__newindex may trigger GC.
+			if !havePin {
+				pin = s.pinTempValues(r1, r2, NilValue())
+				havePin = true
+			}
+			{
+				origStackGen := th.stackGen
+				if b.addVal {
+					// Match lauxlib.c:589-592 (luaL_addvalue -> prepbuffsize(B, len, -2)):
+					// keep [addVal, UBox] on the active native frame across getBoxMT.
+					if boxSlot+2 > th.stackLen {
+						if serr := th.ensureStackWithRoots2(s, boxSlot+2, udVal, r2, nil); serr != nil {
+							pin.unpin(s)
+							return nil, serr
+						}
+					}
+					st := th.stackSlice(s.arena)
+					st[boxSlot] = r2
+					st[boxSlot+1] = udVal
+					th.top = boxSlot + 2
+					th.noteStack(th.top)
+					addValOnStack = true
+				} else {
+					th.stackSlice(s.arena)[boxSlot] = udVal
+				}
+				var ranMeta bool
+				mt, ranMeta, err = s.getBufBoxMetaSlow(reg)
+				s.gcCheckArmed = false
+				if ranMeta || th.stackGen != origStackGen {
+					b.gcRan = true
+				}
+				if err != nil {
+					pin.unpin(s)
+					return nil, err
+				}
+				if addValOnStack {
+					// Match lauxlib.c:591 (lua_insert(L, -2)): place UBox at boxSlot and
+					// keep addVal at boxSlot+1 through lua_toclose and resizebox.
+					st := th.stackSlice(s.arena)
+					liveAddVal := st[boxSlot]
+					st[boxSlot] = udVal
+					st[boxSlot+1] = liveAddVal
+				}
+			}
+		haveMeta:
+			if mt != nil {
+				s.attachUserdataMeta(u, mt)
+			}
+			err = s.ConsumeMemErr()
+			pin.unpin(s)
+			if err != nil {
+				if !addValOnStack {
+					b.exposeAddValSlot(s, r2)
+				}
+				return nil, err
+			}
+			if boxSlot <= int(th.tbclist) {
+				if !addValOnStack {
+					b.exposeAddValSlot(s, r2)
+				}
+				return nil, fmt.Errorf("to-be-closed variable index out of order")
+			}
+			if mt == nil {
+				if !addValOnStack {
+					b.exposeAddValSlot(s, r2)
+				}
+				return nil, s.nonClosableTempErr()
+			}
+			closeTM := s.getTM(mt, TMClose)
+			if closeTM.IsNil() {
+				if !addValOnStack {
+					b.exposeAddValSlot(s, r2)
+				}
+				return nil, s.nonClosableTempErr()
+			}
+			th.linkTBC(s.arena, boxSlot)
+			b.tbcArmed = true
+			b.closeUnmod = b.noScratch && s.isBufBoxCloseVal(closeTM)
+		} else {
+			b.state = &luaBufBoxState{temp: tempMemTracker{external: true}}
+		}
 		b.onBox = true
-		b.temp.external = true
 	}
+	if b.udRef != arena.NullRef {
+		u := arena.AsSmall[Userdata](s.arena, b.udRef)
+		held := int64(u.dataRef)
+		delta := int64(newCap) - held
+		if delta > 0 {
+			if s.memLimit > 0 {
+				var rootBuf [2]Value
+				var roots []Value
+				if r1.IsGCObject() {
+					rootBuf[0] = r1
+					roots = rootBuf[:1]
+				}
+				if r2.IsGCObject() {
+					rootBuf[len(roots)] = r2
+					roots = rootBuf[:len(roots)+1]
+				}
+				if err := s.checkMemWithRoots(delta, roots); err != nil {
+					if !addValOnStack {
+						b.exposeAddValSlot(s, r2)
+					}
+					return nil, err
+				}
+				u = arena.AsSmall[Userdata](s.arena, b.udRef)
+			}
+			s.mem.AddExternalTemporaryUnchecked(delta)
+			u.dataRef = arena.GoHandle(newCap)
+		} else if delta < 0 {
+			s.mem.SubExternalTemporary(-delta)
+			u.dataRef = arena.GoHandle(newCap)
+		}
+		b.logicalCap = newCap
+		if addValOnStack {
+			b.popAddValSlot(s)
+		}
+		return b.growScratch(s, newCap, minNeed, curLen), nil
+	}
+	bs := b.state
 	var rootBuf [2]Value
 	var roots []Value
 	if r1.IsGCObject() {
@@ -1863,16 +2539,22 @@ func (b *luaBufBox) grow(s *State, newCap, curLen int, r1, r2 Value) ([]byte, er
 		rootBuf[len(roots)] = r2
 		roots = rootBuf[:len(roots)+1]
 	}
-	prevHeld := b.temp.held
-	if err := b.temp.setWithRoots(s, int64(newCap), roots); err != nil {
+	prevHeld := bs.temp.held
+	if err := bs.temp.setWithRoots(s, int64(newCap), roots); err != nil {
+		if !addValOnStack {
+			b.exposeAddValSlot(s, r2)
+		}
 		return nil, err
 	}
 	var out []byte
-	if s.hasMemResource || b.ext.Active() {
-		wasActive := b.ext.Active()
-		nextBuf, err := s.arena.ReallocExternal(&b.ext, newCap, curLen)
+	if s.hasMemResource || bs.ext.Active() {
+		wasActive := bs.ext.Active()
+		nextBuf, err := s.arena.ReallocExternal(&bs.ext, newCap, curLen)
 		if err != nil {
-			b.temp.setNoGC(s, prevHeld)
+			bs.temp.setNoGC(s, prevHeld)
+			if !addValOnStack {
+				b.exposeAddValSlot(s, r2)
+			}
 			return nil, s.memError()
 		}
 		if wasActive {
@@ -1882,6 +2564,9 @@ func (b *luaBufBox) grow(s *State, newCap, curLen int, r1, r2 Value) ([]byte, er
 		}
 	}
 	b.logicalCap = newCap
+	if addValOnStack {
+		b.popAddValSlot(s)
+	}
 	return out, nil
 }
 
@@ -1899,13 +2584,25 @@ func (b *luaBufBox) prepare(s *State, curLen, extra int, r1, r2 Value) ([]byte, 
 		capNow = luastdlib.LuaBufferSize
 	}
 	if capNow-curLen >= extra {
+		if b.bufRef != arena.NullRef && curLen+extra > b.bufCap {
+			return b.growScratch(s, capNow, curLen+extra, curLen), nil
+		}
 		return nil, nil
 	}
 	nextCap, ok := luastdlib.NextBufferSize(capNow, curLen, extra, maxLuaStringLen)
 	if !ok {
 		return nil, fmt.Errorf("resulting string too large")
 	}
-	return b.grow(s, nextCap, curLen, r1, r2)
+	return b.growMin(s, nextCap, curLen+extra, curLen, r1, r2)
+}
+
+// prepareAddValue mirrors lauxlib.c:663-671 (luaL_addvalue -> prepbuffsize(B, len, -2)),
+// exposing addVal below the new UBox on the active native frame if registry metamethods run.
+func (b *luaBufBox) prepareAddValue(s *State, curLen, extra int, r1, addVal Value) ([]byte, error) {
+	b.addVal = true
+	nb, err := b.prepare(s, curLen, extra, r1, addVal)
+	b.addVal = false
+	return nb, err
 }
 
 // prepareStepwise mirrors repeated luaL_addchar calls (lauxlib.h:201-203) over a
@@ -1921,13 +2618,16 @@ func (b *luaBufBox) prepareStepwise(s *State, curLen, addLen int, r1, r2 Value) 
 		capNow = luastdlib.LuaBufferSize
 	}
 	if capNow-curLen >= addLen {
+		if b.bufRef != arena.NullRef && curLen+addLen > b.bufCap {
+			return b.growScratch(s, capNow, curLen+addLen, curLen), nil
+		}
 		return nil, nil
 	}
 	if int64(addLen) > int64(maxLuaStringLen)-int64(curLen) {
 		return nil, fmt.Errorf("resulting string too large")
 	}
 	target := curLen + addLen
-	hadExt := b.ext.Active()
+	hadExt := b.bufRef != arena.NullRef || (b.state != nil && b.state.ext.Active())
 	copyLen := 0
 	if hadExt {
 		copyLen = curLen
@@ -1938,7 +2638,7 @@ func (b *luaBufBox) prepareStepwise(s *State, curLen, addLen int, r1, r2 Value) 
 		if !ok {
 			return nil, fmt.Errorf("resulting string too large")
 		}
-		nb, err := b.grow(s, nextCap, copyLen, r1, r2)
+		nb, err := b.growMin(s, nextCap, target, copyLen, r1, r2)
 		if err != nil {
 			return nil, err
 		}
@@ -1973,7 +2673,7 @@ func (b *luaBufBox) initSize(s *State, size int64, r1, r2 Value) ([]byte, error)
 // on the active native frame slot, re-reads any debug.setlocal mutation, and releases
 // the buffer slot. Fast path is a single inline check when no slot is open and GC is not due.
 func (b *luaBufBox) pushResult(s *State, resVal Value) (Value, error) {
-	if b.ext.Active() {
+	if b.bufRef != arena.NullRef || (b.state != nil && b.state.ext.Active()) {
 		b.freeResBuf(s)
 	}
 	if !b.hasSlot && !s.gcNeedsCheck() {
@@ -1982,43 +2682,149 @@ func (b *luaBufBox) pushResult(s *State, resVal Value) (Value, error) {
 	return b.pushResultSlow(s, resVal)
 }
 
+func pushNativeSlot(s *State, th *Thread, val, r1 Value) (int, error) {
+	slot := th.top
+	if slot >= th.stackLen {
+		if err := th.ensureStackWithRoots2(s, slot+1, val, r1, nil); err != nil {
+			return 0, err
+		}
+	}
+	th.stackSlice(s.arena)[slot] = val
+	th.top = slot + 1
+	th.noteStack(th.top)
+	return slot, nil
+}
+
+func (s *State) runNativeSlotGC(r1 Value, forceStep bool) error {
+	if forceStep {
+		s.collector.StepIfDue()
+		s.gcCheckArmed = false
+		if s.closeSelfPending {
+			return errCoroCloseSelf
+		}
+		return nil
+	}
+	if r1.IsNil() {
+		err := s.gcStepAtCurSlow()
+		s.gcCheckArmed = false
+		return err
+	}
+	return s.gcStepCurValSlow(r1)
+}
+
+func popNativeSlot(s *State, th *Thread, slot int, fallback Value) Value {
+	if th == nil || s.IsClosed() {
+		return fallback
+	}
+	st := th.stackSlice(s.arena)
+	if slot >= len(st) {
+		return fallback
+	}
+	v := st[slot]
+	if slot < th.top {
+		st[slot] = NilValue()
+		th.top = slot
+	}
+	return v
+}
+
 //go:noinline
 func (b *luaBufBox) pushResultSlow(s *State, resVal Value) (Value, error) {
-	if b.onBox && resVal.IsString() && s.collector != nil {
-		// Match lauxlib.c:640-642 (lua_pushexternalstring + lua_gc(LUA_GCSTEP, len)):
-		// exclude Arena slab-class rounding slack from GC pacing debt so boxed buffers
-		// cross GC thresholds at the logical string size rather than a rounded slab class.
-		if ls := s.asString(resVal); !ls.IsExternal() && int(ls.Len) > maxShortStringLen {
-			total := luaStringHeaderSize + int(ls.Len)
-			if _, slotBytes := arena.SizeClassFor(total); slotBytes > total {
-				s.collector.AdjustDebt(-int64(slotBytes - total))
+	if b.onBox {
+		if resVal.IsString() && s.collector != nil {
+			// Match lauxlib.c:640-642 (lua_pushexternalstring + lua_gc(LUA_GCSTEP, len)):
+			// exclude Arena slab-class rounding slack from GC pacing debt so boxed buffers
+			// cross GC thresholds at the logical string size rather than a rounded slab class.
+			if ls := s.asString(resVal); !ls.IsExternal() && int(ls.Len) > maxShortStringLen {
+				total := luaStringHeaderSize + int(ls.Len)
+				if _, slotBytes := arena.SizeClassFor(total); slotBytes > total {
+					s.collector.AdjustDebt(-int64(slotBytes - total))
+				}
+			}
+		}
+		// lua_pushexternalstring does not run luaC_checkGC before lua_closeslot; the
+		// explicit post-close lua_gc(LUA_GCSTEP, len) runs below.
+		s.gcCheckArmed = false
+	}
+
+	th := s.cur()
+	hasNativeFrame := b.hasSlot && th != nil && th.nframe > 0 && th.framesSlice(s.arena)[th.nframe-1].kind == frameNative
+	hasResSlot := false
+	resSlot := 0
+
+	if b.tbcArmed {
+		if !b.tryFastCloseUnmodified(s) {
+			if hasNativeFrame && !s.IsClosed() && !s.closeSelfPending {
+				boxSlot := b.slot + int(b.extraSlots)
+				if int(th.tbclist) >= boxSlot {
+					// Match lauxlib.c:640-641: push resVal onto the active frame stack
+					// at boxSlot+1 BEFORE non-yieldable lua_closeslot so __close sees
+					// and can mutate the result slot via debug.getlocal/setlocal.
+					var serr error
+					resSlot, serr = pushNativeSlot(s, th, resVal, NilValue())
+					if serr != nil {
+						return NilValue(), b.fail(s, serr)
+					}
+					hasResSlot = true
+					b.tbcArmed = false
+					if err := b.closeTBCSlotSync(s, th, boxSlot); err != nil {
+						return NilValue(), b.fail(s, err)
+					}
+					st := th.stackSlice(s.arena)
+					if boxSlot < len(st) {
+						st[boxSlot] = NilValue()
+					}
+				} else {
+					b.tbcArmed = false
+				}
+			} else {
+				b.tbcArmed = false
 			}
 		}
 	}
+
 	var err error
 	if s.gcNeedsCheck() {
 		if !b.hasSlot {
 			if err = b.ensureSlotSlow(s, resVal, NilValue()); err != nil {
-				b.release(s)
-				return NilValue(), err
+				return NilValue(), b.fail(s, err)
 			}
+			th = s.cur()
+			hasNativeFrame = b.hasSlot && th != nil && th.nframe > 0 && th.framesSlice(s.arena)[th.nframe-1].kind == frameNative
 		}
-		resVal, err = s.gcStepOnNativeSlot(resVal, NilValue(), b.onBox)
-		s.gcCheckArmed = false
+		if hasNativeFrame {
+			if !hasResSlot {
+				resSlot, err = pushNativeSlot(s, th, resVal, NilValue())
+				if err != nil {
+					return NilValue(), b.fail(s, err)
+				}
+				hasResSlot = true
+			}
+			err = s.runNativeSlotGC(NilValue(), b.onBox)
+		} else {
+			resVal, err = s.gcStepOnNativeSlot(resVal, NilValue(), b.onBox)
+			s.gcCheckArmed = false
+		}
+	}
+
+	if hasResSlot {
+		resVal = popNativeSlot(s, th, resSlot, resVal)
 	}
 	b.release(s)
-	return resVal, err
+	if err != nil {
+		return NilValue(), err
+	}
+	return resVal, nil
 }
 
 // finishValue releases Temporary box accounting, interns out while any custom-resource
 // working buffer stays live, releases that resource buffer, and delivers the result via pushResult.
 func (b *luaBufBox) finishValue(s *State, out string) (Value, error) {
-	b.temp.release(s)
+	b.releaseTemp(s)
 	ls, err := s.Intern(out)
 	b.freeResBuf(s)
 	if err != nil {
-		b.release(s)
-		return NilValue(), err
+		return NilValue(), b.fail(s, err)
 	}
 	return b.pushResult(s, StringValue(ls))
 }
@@ -2045,36 +2851,12 @@ func (b *luaBufBox) finishBytes(s *State, out []byte) (Value, error) {
 func (s *State) gcStepOnNativeSlot(val, r1 Value, forceStep bool) (Value, error) {
 	if th := s.cur(); th != nil && th.nframe > 0 {
 		if frames := th.framesSlice(s.arena); frames[th.nframe-1].kind == frameNative {
-			slot := th.top
-			if slot >= th.stackLen {
-				if err := th.ensureStackWithRoots2(s, slot+1, val, r1, nil); err != nil {
-					return NilValue(), err
-				}
+			slot, err := pushNativeSlot(s, th, val, r1)
+			if err != nil {
+				return NilValue(), err
 			}
-			th.stackSlice(s.arena)[slot] = val
-			th.top = slot + 1
-			th.noteStack(th.top)
-			var err error
-			if forceStep {
-				s.collector.StepIfDue()
-				s.gcCheckArmed = false
-				if s.closeSelfPending {
-					err = errCoroCloseSelf
-				}
-			} else if r1.IsNil() {
-				err = s.gcStepAtCurSlow()
-			} else {
-				err = s.gcStepCurValSlow(r1)
-			}
-			st := th.stackSlice(s.arena)
-			nv := val
-			if slot < len(st) {
-				nv = st[slot]
-				if slot < th.top {
-					st[slot] = NilValue()
-					th.top = slot
-				}
-			}
+			err = s.runNativeSlotGC(r1, forceStep)
+			nv := popNativeSlot(s, th, slot, val)
 			if err != nil {
 				return NilValue(), err
 			}
@@ -2478,7 +3260,7 @@ func (s *State) releaseResources() {
 }
 
 func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
-	optRes, err := s.optStringArg(args, 0, "collect", "collectgarbage", false, NilValue(), NilValue())
+	optRes, err := s.optStringArg(args, 0, "collect", false, NilValue(), NilValue())
 	if err != nil {
 		return nil, err
 	}
@@ -2517,7 +3299,7 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{FloatValue(float64(bytes) / 1024.0)}, nil
 	case "step":
-		n, err := s.optIntArg(args, 1, 0, "collectgarbage")
+		n, err := s.optIntArg(args, 1, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -2561,22 +3343,22 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		return []Value{StringValue(str)}, nil
 	case "param":
 		if len(args) < 2 {
-			return nil, s.typeArgErr(2, "collectgarbage", "string", NilValue(), false)
+			return nil, s.typeArgErr(2, "string", NilValue(), false)
 		}
 		arg1 := args[1]
 		if optRes.gcRan {
 			arg1 = s.nativeArgSlot(1, arg1)
 		}
-		nameRes, err := s.resolveStringArg(arg1, 1, "collectgarbage", NilValue(), NilValue())
+		nameRes, err := s.resolveStringArg(arg1, 1, true, errPushFrame, NilValue(), NilValue())
 		if err != nil {
 			return nil, err
 		}
 		name := cStringPrefix(nameRes.str)
 		param, ok := parseGCParam(name)
 		if !ok {
-			return nil, s.badArgErr(2, "collectgarbage", fmt.Sprintf("invalid option '%s'", name))
+			return nil, s.invalidOptionErr(2, name, errPushFrame)
 		}
-		nv, err := s.optIntArg(args, 2, -1, "collectgarbage")
+		nv, err := s.optIntArg(args, 2, -1)
 		if err != nil {
 			return nil, err
 		}
@@ -2598,6 +3380,6 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{IntValue(int64(prev))}, nil
 	default:
-		return nil, s.badArgErr(1, "collectgarbage", fmt.Sprintf("invalid option '%s'", opt))
+		return nil, s.invalidOptionErr(1, opt, errPushFrame)
 	}
 }

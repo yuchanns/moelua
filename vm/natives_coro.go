@@ -146,7 +146,7 @@ func nativeCoroCreate(s *State, args []Value) ([]Value, error) {
 		if len(args) >= 1 {
 			arg0 = args[0]
 		}
-		return nil, s.typeArgErr(1, "create", "function", arg0, len(args) >= 1)
+		return nil, s.typeArgErr(1, "function", arg0, len(args) >= 1)
 	}
 	if err := s.gcCheckAtCur(); err != nil {
 		return nil, err
@@ -706,13 +706,11 @@ func (s *State) checkResumeResultsSlow(co *Thread, nres int, nativeRes []Value) 
 }
 
 func nativeCoroResume(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, s.typeArgErr(1, "coroutine.resume", "thread", NilValue(), false)
+	coVal, err := s.checkTypeArg(args, 0, TypeThread)
+	if err != nil {
+		return nil, err
 	}
-	if !args[0].IsThread() {
-		return nil, s.typeArgErr(1, "coroutine.resume", "thread", args[0], true)
-	}
-	co := s.asThread(args[0])
+	co := s.asThread(coVal)
 	resumeArgs := args[1:]
 	_, out, uerr := s.resumeThreadMode(co, resumeArgs, resumeLua)
 	if uerr != nil {
@@ -745,14 +743,11 @@ func nativeCoroYield(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeCoroStatus(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || !args[0].IsThread() {
-		got := "no value"
-		if len(args) >= 1 {
-			got = s.objTypeName(args[0])
-		}
-		return nil, fmt.Errorf("bad argument #1 to 'status' (thread expected, got %s)", got)
+	coVal, err := s.checkTypeArg(args, 0, TypeThread)
+	if err != nil {
+		return nil, err
 	}
-	str9, err := s.Intern(s.asThread(args[0]).StatusString(s))
+	str9, err := s.Intern(s.asThread(coVal).StatusString(s))
 	if err != nil {
 		return nil, err
 	}
@@ -768,10 +763,11 @@ func nativeCoroRunning(s *State, _ []Value) ([]Value, error) {
 func nativeCoroIsYieldable(s *State, args []Value) ([]Value, error) {
 	th := s.cur()
 	if len(args) >= 1 {
-		if !args[0].IsThread() {
-			return nil, fmt.Errorf("bad argument #1 to 'isyieldable' (thread expected, got %s)", s.objTypeName(args[0]))
+		coVal, err := s.checkTypeArg(args, 0, TypeThread)
+		if err != nil {
+			return nil, err
 		}
-		th = s.asThread(args[0])
+		th = s.asThread(coVal)
 	}
 	return []Value{BoolValue(th.IsYieldable())}, nil
 }
@@ -880,7 +876,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 		if len(args) >= 1 {
 			arg0 = args[0]
 		}
-		return nil, s.typeArgErr(1, "wrap", "function", arg0, len(args) >= 1)
+		return nil, s.typeArgErr(1, "function", arg0, len(args) >= 1)
 	}
 	if err := s.gcCheckAtCur(); err != nil {
 		return nil, err
@@ -926,10 +922,11 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 func nativeCoroClose(s *State, args []Value) ([]Value, error) {
 	co := s.cur()
 	if len(args) >= 1 {
-		if !args[0].IsThread() {
-			return nil, fmt.Errorf("bad argument #1 to 'close' (thread expected, got %s)", s.objTypeName(args[0]))
+		coVal, err := s.checkTypeArg(args, 0, TypeThread)
+		if err != nil {
+			return nil, err
 		}
-		co = s.asThread(args[0])
+		co = s.asThread(coVal)
 	}
 	status := co.StatusString(s)
 	switch status {

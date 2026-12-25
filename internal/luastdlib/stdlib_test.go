@@ -9,69 +9,23 @@ import (
 )
 
 func TestStdlibLiveEdgeBranches(t *testing.T) {
-	// 1. Pack big-endian >8B negative sign-extension (pack.go) and EncodePackNum coercions/errors.
+	// 1. Pack big-endian >8B negative sign-extension (pack.go).
 	sc12 := NewPackScanner(">i12")
 	step12, ok, err := sc12.Next()
 	if err != nil || !ok {
 		t.Fatalf("PackScanner(>i12): ok=%v err=%v", ok, err)
 	}
-	tmp12, n12, err := EncodePackNum(step12, PackIntVal(-1234567890123))
+	tmp12, n12, err := EncodePackInt(step12, -1234567890123)
 	if err != nil {
-		t.Fatalf("EncodePackNum(>i12): %v", err)
+		t.Fatalf("EncodePackInt(>i12): %v", err)
 	}
 	packed12 := string(tmp12[:n12])
 	if got := hex.EncodeToString([]byte(packed12)); got != "fffffffffffffee08e04fb35" {
-		t.Fatalf("EncodePackNum(>i12, -1234567890123) = %s, want ffffffffffffffe08e04fb35", got)
+		t.Fatalf("EncodePackInt(>i12, -1234567890123) = %s, want ffffffffffffffe08e04fb35", got)
 	}
 	var unpacked []PackValue
 	if _, err := UnpackEach(">i12", packed12, 1, func(v PackValue) error { unpacked = append(unpacked, v); return nil }); err != nil || len(unpacked) != 1 || unpacked[0].Int != -1234567890123 {
 		t.Fatalf("UnpackEach(>i12) = (%v, %v)", unpacked, err)
-	}
-	scNum := NewPackScanner("=i4 f d i2 f")
-	numArgs := []PackValue{
-		PackFloatVal(42.0), PackIntVal(3), PackStringVal("2.5"),
-		PackStringVal("20.0"), PackStringVal("0x1.8p+1"),
-	}
-	var coerced []byte
-	for {
-		step, ok, err := scNum.Next()
-		if err != nil {
-			t.Fatalf("PackScanner coercions: %v", err)
-		}
-		if !ok {
-			break
-		}
-		tmp, n, err := EncodePackNum(step, numArgs[step.ArgIdx])
-		if err != nil {
-			t.Fatalf("EncodePackNum coercions[%d]: %v", step.ArgIdx, err)
-		}
-		coerced = append(coerced, tmp[:n]...)
-	}
-	unpacked = unpacked[:0]
-	if _, err := UnpackEach("=i4 f d i2 f", string(coerced), 1, func(v PackValue) error { unpacked = append(unpacked, v); return nil }); err != nil ||
-		len(unpacked) != 5 || unpacked[0].Int != 42 || unpacked[1].Flt != 3 || unpacked[2].Flt != 2.5 ||
-		unpacked[3].Int != 20 || unpacked[4].Flt != 3 {
-		t.Fatalf("UnpackEach coercions = (%v, %v)", unpacked, err)
-	}
-	for _, tc := range []struct {
-		f    string
-		arg  PackValue
-		want string
-	}{
-		{"i4", PackFloatVal(1.5), "no integer representation"},
-		{"i4", PackStringVal("1.5"), "no integer representation"},
-		{"i4", PackStringVal("abc"), "number expected"},
-		{"f", PackStringVal("abc"), "number expected"},
-		{"d", PackStringVal("abc"), "number expected"},
-	} {
-		sc := NewPackScanner(tc.f)
-		step, ok, err := sc.Next()
-		if err != nil || !ok {
-			t.Fatalf("PackScanner(%q) ok=%v err=%v", tc.f, ok, err)
-		}
-		if _, _, err := EncodePackNum(step, tc.arg); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Fatalf("EncodePackNum(%q) want err %q, got %v", tc.f, tc.want, err)
-		}
 	}
 
 	// 2. Pattern matching >32 captures error, position backref non-match (CAP_POSITION cast to size_t in PUC-Rio), and 256-byte ctype class complements.
@@ -125,66 +79,39 @@ func TestStdlibLiveEdgeBranches(t *testing.T) {
 		}
 	}
 
-	// 4. format string-to-%d/%f coercions, ISO C99 %a rounding, %#g decimal point, and NaN sign flags.
-	formatEdge := func(tmpl string, args []FormatArg) (string, error) {
-		sc := NewFormatScanner(tmpl)
-		var out []byte
-		for {
-			tok, ok := sc.Next()
-			if !ok {
-				return string(out), nil
-			}
-			switch tok.Kind {
-			case FormatTokLit:
-				out = append(out, tok.Lit...)
-			case FormatTokPercent:
-				out = append(out, '%')
-			case FormatTokConv:
-				conv, err := sc.ScanConv()
-				if err != nil {
-					return "", err
-				}
-				out, err = conv.AppendConv(out, args[conv.ArgIdx])
-				if err != nil {
-					return "", err
-				}
-			}
+	// 4. ISO C99 %a rounding, %#g decimal point, and NaN sign flags.
+	nan := math.NaN()
+	scFmt := NewFormatScanner("%.1a|%.1a|%.0a|%.1a|%.1a|%#.1g|%#.3g|%#.0G|%#.0g|%+f|% f|%+a|% G|%+10f|% 10A")
+	fmtArgs := []float64{
+		0x1.fcp+0, 0x1.f8p+0, 0x1.8p+0, 0x1.08p+0, 0x1.18p+0,
+		1.0, 1.0, 1e6, 0.0,
+		nan, nan, nan, nan, nan, nan,
+	}
+	var outFmt []byte
+	for tok, ok := scFmt.Next(); ok; tok, ok = scFmt.Next() {
+		if tok.Kind == FormatTokLit {
+			outFmt = append(outFmt, tok.Lit...)
+			continue
+		}
+		conv, err := scFmt.ScanConv()
+		if err != nil {
+			t.Fatalf("FormatScanner ScanConv: %v", err)
+		}
+		outFmt, err = conv.AppendFloat(outFmt, fmtArgs[conv.ArgIdx])
+		if err != nil {
+			t.Fatalf("FormatScanner AppendFloat: %v", err)
 		}
 	}
-	strArg := func(s string) FormatArg { return FormatArg{Kind: ArgString, Str: s} }
-	nan := FloatArg(math.NaN())
-	gotFmt, err := formatEdge("%d|%d|%f|%f|%.1a|%.1a|%.0a|%.1a|%.1a|%#.1g|%#.3g|%#.0G|%#.0g|%+f|% f|%+a|% G|%+10f|% 10A", []FormatArg{
-		strArg("123"), strArg("45.0"), strArg("8"), strArg("0x1.8p+0"),
-		FloatArg(0x1.fcp+0), FloatArg(0x1.f8p+0), FloatArg(0x1.8p+0), FloatArg(0x1.08p+0), FloatArg(0x1.18p+0),
-		FloatArg(1.0), FloatArg(1.0), FloatArg(1e6), FloatArg(0.0),
-		nan, nan, nan, nan, nan, nan,
-	})
-	if err != nil {
-		t.Fatalf("FormatScanner edge cases: %v", err)
-	}
-	wantFmt := "123|45|8.000000|1.500000|0x2.0p+0|0x2.0p+0|0x2p+0|0x1.0p+0|0x1.2p+0|1.|1.00|1.E+06|0.|+nan| nan|+nan| NAN|      +nan|       NAN"
+	gotFmt := string(outFmt)
+	wantFmt := "0x2.0p+0|0x2.0p+0|0x2p+0|0x1.0p+0|0x1.2p+0|1.|1.00|1.E+06|0.|+nan| nan|+nan| NAN|      +nan|       NAN"
 	if gotFmt != wantFmt {
 		t.Fatalf("FormatScanner edge cases:\n  got:  %q\n  want: %q", gotFmt, wantFmt)
-	}
-	for _, tc := range []struct {
-		spec string
-		arg  FormatArg
-		want string
-	}{
-		{"%d", strArg("1.5"), "no integer representation"},
-		{"%f", strArg("nope"), "number expected"},
-		{"%d", NilArg(), "number expected"},
-		{"%f", NilArg(), "number expected"},
-	} {
-		if _, err := formatEdge(tc.spec, []FormatArg{tc.arg}); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Fatalf("FormatScanner(%q) want err %q, got %v", tc.spec, tc.want, err)
-		}
 	}
 }
 
 func TestGSubRunBoundsOutput(t *testing.T) {
 	limitErr := fmt.Errorf("size limit exceeded")
-	onGrow := func(n, _ int) ([]byte, error) {
+	onGrow := func(n, _ int, _ bool) ([]byte, error) {
 		if n > 2048 {
 			return nil, limitErr
 		}
