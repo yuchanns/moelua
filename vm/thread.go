@@ -698,7 +698,8 @@ func (s *State) checkGrowStackRooted(th *Thread, n int, extra Value, roots []Val
 
 func stackOverflowErr(msg string) error {
 	if msg != "" {
-		return fmt.Errorf("stack overflow (%s)", msg)
+		// Match lauxlib.c:390 + lobject.c:603-606: C-string message stops at first NUL.
+		return fmt.Errorf("stack overflow (%s)", cStringPrefix(msg))
 	}
 	return fmt.Errorf("stack overflow")
 }
@@ -891,6 +892,22 @@ func (th *Thread) detachFromDeferred(a *arena.Arena, res []Value) []Value {
 		ref, n = next, nextLen
 	}
 	return res
+}
+
+//go:noinline
+func (th *Thread) argsInDeferred(a *arena.Arena, base int, args []Value) bool {
+	p := unsafe.SliceData(args)
+	for ref, n := th.deferredStacks, int(th.deferredStackLen); ref != arena.NullRef; {
+		next, nextLen := deferredStackNext(a, ref, n)
+		if base >= 0 && base < n {
+			st := arena.SliceFast[Value](a, ref, 0, n)
+			if p == &st[base] {
+				return true
+			}
+		}
+		ref, n = next, nextLen
+	}
+	return false
 }
 
 //go:noinline

@@ -849,7 +849,7 @@ func (s *State) tableLen(v Value) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, ok := s.CoerceInt(res)
+	n, ok := s.ToInteger(res)
 	if !ok {
 		return 0, fmt.Errorf("object length is not an integer")
 	}

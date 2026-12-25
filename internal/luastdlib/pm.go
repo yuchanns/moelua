@@ -646,7 +646,7 @@ func (it *GMatchIter) Next() (captures []CaptureVal, ok bool, err error) {
 type GSubConfig struct {
 	MaxRepl   int
 	MaxLen    int
-	OnGrow    func(newCap, curLen int) ([]byte, error)
+	OnGrow    func(newCap, curLen int, addVal bool) ([]byte, error)
 	GetRepl   func() (string, error)
 	FormatPos func(pos int64) (string, error)
 	Lookup    func(key CaptureVal) (string, bool, error)
@@ -664,18 +664,18 @@ type gsubState struct {
 	maxLen     int
 	srcHint    int
 	heapBuf    []byte
-	onGrow     func(newCap, curLen int) ([]byte, error)
+	onGrow     func(newCap, curLen int, addVal bool) ([]byte, error)
 	formatPos  func(pos int64) (string, error)
 }
 
 //go:noinline
-func (g *gsubState) growLogicalSlow(buf []byte, extra int) ([]byte, error) {
+func (g *gsubState) growLogicalSlow(buf []byte, extra int, addVal bool) ([]byte, error) {
 	nextCap, ok := NextBufferSize(g.logicalCap, g.logicalLen, extra, g.maxLen)
 	if !ok {
 		return nil, errResultTooLarge
 	}
 	if g.onGrow != nil {
-		nb, err := g.onGrow(nextCap, len(buf))
+		nb, err := g.onGrow(nextCap, len(buf), addVal)
 		if err != nil {
 			return nil, err
 		}
@@ -692,7 +692,7 @@ func (g *gsubState) growLogicalSlow(buf []byte, extra int) ([]byte, error) {
 	return buf, nil
 }
 
-func (g *gsubState) advanceLogical(buf []byte, extra int) ([]byte, error) {
+func (g *gsubState) advanceLogical(buf []byte, extra int, addVal bool) ([]byte, error) {
 	if extra <= 0 {
 		return buf, nil
 	}
@@ -700,7 +700,7 @@ func (g *gsubState) advanceLogical(buf []byte, extra int) ([]byte, error) {
 		g.logicalLen += extra
 		return buf, nil
 	}
-	return g.growLogicalSlow(buf, extra)
+	return g.growLogicalSlow(buf, extra, addVal)
 }
 
 //go:noinline
@@ -726,12 +726,12 @@ func (g *gsubState) appendPhysStr(buf []byte, str string) []byte {
 	return append(buf, str...)
 }
 
-func (g *gsubState) appendPiece(buf []byte, str string) ([]byte, error) {
+func (g *gsubState) appendPiece(buf []byte, str string, addVal bool) ([]byte, error) {
 	if len(str) == 0 {
 		return buf, nil
 	}
 	var err error
-	if buf, err = g.advanceLogical(buf, len(str)); err != nil {
+	if buf, err = g.advanceLogical(buf, len(str), addVal); err != nil {
 		return nil, err
 	}
 	return g.appendPhysStr(buf, str), nil
@@ -739,7 +739,7 @@ func (g *gsubState) appendPiece(buf []byte, str string) ([]byte, error) {
 
 func (g *gsubState) appendByte(buf []byte, c byte) ([]byte, error) {
 	var err error
-	if buf, err = g.advanceLogical(buf, 1); err != nil {
+	if buf, err = g.advanceLogical(buf, 1, false); err != nil {
 		return nil, err
 	}
 	if len(buf)+1 > cap(buf) {
@@ -753,9 +753,9 @@ func (g *gsubState) expandReplTemplate(ms *matchState, buf []byte, news string, 
 	for len(news) > 0 {
 		idx := strings.IndexByte(news, lEsc)
 		if idx < 0 {
-			return g.appendPiece(buf, news)
+			return g.appendPiece(buf, news, false)
 		}
-		if buf, err = g.appendPiece(buf, news[:idx]); err != nil {
+		if buf, err = g.appendPiece(buf, news[:idx], false); err != nil {
 			return nil, err
 		}
 		if idx+1 >= len(news) {
@@ -768,7 +768,7 @@ func (g *gsubState) expandReplTemplate(ms *matchState, buf []byte, news string, 
 				return nil, err
 			}
 		case ch == '0':
-			if buf, err = g.appendPiece(buf, ms.src[s:e]); err != nil {
+			if buf, err = g.appendPiece(buf, ms.src[s:e], false); err != nil {
 				return nil, err
 			}
 		case isDigit(ch):
@@ -781,11 +781,11 @@ func (g *gsubState) expandReplTemplate(ms *matchState, buf []byte, news string, 
 				if ferr != nil {
 					return nil, ferr
 				}
-				if buf, err = g.appendPiece(buf, posStr); err != nil {
+				if buf, err = g.appendPiece(buf, posStr, true); err != nil {
 					return nil, err
 				}
 			} else {
-				if buf, err = g.appendPiece(buf, cv.Str); err != nil {
+				if buf, err = g.appendPiece(buf, cv.Str, false); err != nil {
 					return nil, err
 				}
 			}
@@ -867,21 +867,21 @@ func GSubRun(s, pattern string, cfg GSubConfig) (string, int, bool, error) {
 					return "", 0, false, err
 				}
 				if ok {
-					if buf, err = gs.advanceLogical(buf, len(rep)); err != nil {
+					if buf, err = gs.advanceLogical(buf, len(rep), true); err != nil {
 						return "", 0, false, err
 					}
 					buf = gs.appendPhysStr(buf, s[copied:src])
 					buf = gs.appendPhysStr(buf, rep)
 					changed = true
 					copied = e
-				} else if buf, err = gs.advanceLogical(buf, e-src); err != nil {
+				} else if buf, err = gs.advanceLogical(buf, e-src, false); err != nil {
 					return "", 0, false, err
 				}
 			}
 			src = e
 			lastMatch = e
 		} else if src < len(s) {
-			if buf, err = gs.advanceLogical(buf, 1); err != nil {
+			if buf, err = gs.advanceLogical(buf, 1, false); err != nil {
 				return "", 0, false, err
 			}
 			src++
@@ -896,7 +896,7 @@ func GSubRun(s, pattern string, cfg GSubConfig) (string, int, bool, error) {
 		return s, n, false, nil
 	}
 	var tailErr error
-	if buf, tailErr = gs.advanceLogical(buf, len(s)-src); tailErr != nil {
+	if buf, tailErr = gs.advanceLogical(buf, len(s)-src, false); tailErr != nil {
 		return "", 0, false, tailErr
 	}
 	buf = gs.appendPhysStr(buf, s[copied:])

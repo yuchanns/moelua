@@ -1893,6 +1893,45 @@ func (a *Arena) Free(ref ObjRef) {
 	}
 }
 
+// AllocScratch allocates a transient noscan slab slot (size <= MaxSmallSize) directly
+// from the Arena's per-VM slab free lists without modifying live GC bytes in the ledger
+// (callers account temporary memory separately and must release via FreeScratch).
+func (a *Arena) AllocScratch(size int) (ObjRef, []byte, error) {
+	if size <= 0 || size > MaxSmallSize {
+		return NullRef, nil, ErrOutOfMemory
+	}
+	cls, need := SizeClassFor(size)
+	if a.limit == 0 {
+		if pid := a.classAvail[cls]; pid != 0 && a.allocBytes <= math.MaxInt64-int64(need) {
+			ref := a.allocSmallFromPage(pid, cls, need, false)
+			return ref, a.Bytes(ref, need), nil
+		}
+	}
+	beforeMeta := a.MetadataBytes()
+	ref, _, err := a.allocRawClass(cls, need, false)
+	if err != nil {
+		return NullRef, nil, err
+	}
+	if l := a.ledger; l != nil {
+		if metaDelta := a.MetadataBytes() - beforeMeta; metaDelta != 0 {
+			l.applyDelta(0, metaDelta, false)
+		}
+	}
+	return ref, a.Bytes(ref, need), nil
+}
+
+// FreeScratch releases a transient slot obtained from AllocScratch back to its slab
+// free list without modifying live GC bytes in the ledger.
+func (a *Arena) FreeScratch(ref ObjRef) {
+	if ref == NullRef {
+		return
+	}
+	_, metaFreed := a.freeRaw(ref)
+	if l := a.ledger; l != nil && metaFreed != 0 {
+		l.applyDelta(0, -metaFreed, false)
+	}
+}
+
 func (a *Arena) freeRaw(ref ObjRef) (liveFreed, metaFreed int64) {
 	if ref == NullRef {
 		return 0, 0

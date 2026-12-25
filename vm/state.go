@@ -1361,6 +1361,9 @@ func (s *State) consumeMemErrSlow() error {
 // stack if needed and returning "stack overflow (<msg>)" (or "stack overflow" if msg == "")
 // on overflow or memory exhaustion.
 func (s *State) CheckStack(n int64, msg string) error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
 	th := s.cur()
 	if th == nil || n < 0 || n > math.MaxInt32 || !s.checkGrowStack(th, int(n), nil) {
 		return stackOverflowErr(msg)
@@ -1397,19 +1400,6 @@ func (s *State) SetWarnings(on bool) { s.warnOn = on }
 
 // EmitWarning emits a Lua warning if warnings are currently enabled (matching lua_warning).
 func (s *State) EmitWarning(msg string) { s.emitWarning(msg) }
-
-// ToStringValue converts v to an owned Go string honoring __tostring / __name metamethods
-// (matching PUC-Rio luaL_tolstring without consulting global _G.tostring). Returned strings
-// are cloned copies independent of Lua GC, external string release, or State.Close.
-func (s *State) ToStringValue(v Value) (string, error) {
-	b := s.enterHostBoundary()
-	str, err := s.toStringValue(v)
-	if err != nil {
-		return "", b.fail(s, err)
-	}
-	b.restore()
-	return str, nil
-}
 
 // SetInterruptFlag attaches the CLI SIGINT flag to interpreter and JIT execution.
 func (s *State) SetInterruptFlag(flag *atomic.Bool) { s.intrFlag = flag }
@@ -1460,7 +1450,7 @@ func isAnyType[T any]() bool {
 // (such as *luaFile or *gmatchState), rejecting host-created userdata.
 func (s *State) internalUserdataData[T any](u *Userdata) (T, bool) {
 	var zero T
-	if s.IsClosed() || u == nil || !u.isInternal() || u.dataRef == arena.NullGoHandle || s.goRefs == nil {
+	if s.IsClosed() || u == nil || !u.isInternal() || u.isBufBox() || u.dataRef == arena.NullGoHandle || s.goRefs == nil {
 		return zero, false
 	}
 	return s.goRefs.GetAs[T](u.dataRef)
@@ -4296,6 +4286,19 @@ func (s *State) getMetatableOf(v Value) *Table {
 	}
 }
 
+func (s *State) attachUserdataMeta(u *Userdata, mt *Table) {
+	if mt == nil {
+		u.metaRef = arena.NullRef
+		return
+	}
+	u.metaRef = mt.self
+	mt.markProto(s)
+	if u.hdr.IsBlack() {
+		s.collector.Barrier(&u.hdr.GCHeader, mt.self)
+	}
+	s.registerFinalizable(u.self, mt)
+}
+
 func (s *State) setMetatableOf(v Value, mt *Table) {
 	var mtRef arena.ObjRef
 	if mt != nil {
@@ -4305,15 +4308,7 @@ func (s *State) setMetatableOf(v Value, mt *Table) {
 	case v.IsTable():
 		s.SetMetatable(s.asTable(v), mt)
 	case v.IsUserdata():
-		u := s.asUserdata(v)
-		u.metaRef = mtRef
-		if mt != nil {
-			mt.markProto(s)
-			if u.hdr.IsBlack() {
-				s.collector.Barrier(&u.hdr.GCHeader, mtRef)
-			}
-			s.registerFinalizable(u.self, mt)
-		}
+		s.attachUserdataMeta(s.asUserdata(v), mt)
 		s.protoEpoch++
 	case v.IsString():
 		s.stringMetaRef = mtRef

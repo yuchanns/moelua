@@ -2,7 +2,6 @@ package luastdlib
 
 import (
 	"errors"
-	"fmt"
 )
 
 const (
@@ -16,12 +15,8 @@ const (
 )
 
 var (
-	errInvalidUTF8      = errors.New("invalid UTF-8 code")
-	errUTF8ContByte     = errors.New("initial position is a continuation byte")
-	errUTF8PosOutBounds = errors.New("position out of bounds")
-	errUTF8InitBounds   = errors.New("initial position out of bounds")
-	errUTF8FinalBounds  = errors.New("final position out of bounds")
-	errUTF8OutOfBounds  = errors.New("out of bounds")
+	errInvalidUTF8  = errors.New("invalid UTF-8 code")
+	errUTF8ContByte = errors.New("initial position is a continuation byte")
 )
 
 var utf8Limits = [6]uint32{
@@ -86,8 +81,9 @@ func utf8Decode(s string, pos int, strict bool) (val uint32, next int, ok bool) 
 	return res, pos + 1, true
 }
 
-// appendUTF8Esc mirrors luaO_utf8esc in lobject.c.
-func appendUTF8Esc(dst []byte, x uint32) []byte {
+// AppendUTF8Esc mirrors luaO_utf8esc in lobject.c, appending the extended UTF-8
+// encoding of x (in [0, MaxUTF]) directly into dst.
+func AppendUTF8Esc(dst []byte, x uint32) []byte {
 	if x < 0x80 {
 		return append(dst, byte(x))
 	}
@@ -107,31 +103,6 @@ func appendUTF8Esc(dst []byte, x uint32) []byte {
 	return append(dst, buff[8-n:]...)
 }
 
-// Char encodes codepoints as UTF-8 bytes, mirroring Lua 5.5.1 utf8.char.
-// When lax is true, accepts extended UTF-8 codepoints in [0, 0x7FFFFFFF]
-// (exact Lua 5.5.1 utf8.char semantics). When lax is false, restricts to
-// strict Unicode scalar values (<= 0x10FFFF, excluding surrogates 0xD800..0xDFFF).
-func Char(codepoints []int64, lax bool) (string, error) {
-	if len(codepoints) == 0 {
-		return "", nil
-	}
-	buf := make([]byte, 0, len(codepoints))
-	for idx, cp := range codepoints {
-		u := uint64(cp)
-		if lax {
-			if u > uint64(MaxUTF) {
-				return "", fmt.Errorf("bad argument #%d to 'char' (value out of range)", idx+1)
-			}
-		} else {
-			if u > uint64(MaxUnicode) || (0xD800 <= u && u <= 0xDFFF) {
-				return "", fmt.Errorf("bad argument #%d to 'char' (value out of range)", idx+1)
-			}
-		}
-		buf = appendUTF8Esc(buf, uint32(u))
-	}
-	return string(buf), nil
-}
-
 // CodepointEach implements Lua 5.5.1 utf8.codepoint(s [, i [, j [, lax]]]),
 // invoking emit(codepoint) for each decoded character in [i, j] without allocating
 // an intermediate []int64 slice. Decoding stops immediately if emit returns an error.
@@ -139,10 +110,10 @@ func CodepointEach(s string, i, j int64, lax bool, emit func(cp int64) error) er
 	posi := uPosrelat(i, len(s))
 	pose := uPosrelat(j, len(s))
 	if posi < 1 {
-		return errUTF8OutOfBounds
+		return &ArgError{Arg: 2, Msg: "out of bounds"}
 	}
 	if pose > int64(len(s)) {
-		return errUTF8OutOfBounds
+		return &ArgError{Arg: 3, Msg: "out of bounds"}
 	}
 	if posi > pose {
 		return nil
@@ -162,20 +133,6 @@ func CodepointEach(s string, i, j int64, lax bool, emit func(cp int64) error) er
 	return nil
 }
 
-// Codepoint implements Lua 5.5.1 utf8.codepoint(s [, i [, j [, lax]]]).
-// Returns codepoints for all UTF-8 characters starting in the 1-based byte range [i, j].
-func Codepoint(s string, i, j int64, lax bool) ([]int64, error) {
-	var out []int64
-	err := CodepointEach(s, i, j, lax, func(cp int64) error {
-		out = append(out, cp)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 // Len implements Lua 5.5.1 utf8.len(s [, i [, j [, lax]]]).
 // On valid UTF-8, returns (count, 0, nil).
 // On invalid UTF-8 sequence, returns (0, errPos, nil) where errPos is the 1-based
@@ -185,11 +142,11 @@ func Len(s string, i, j int64, lax bool) (count int64, errPos int64, err error) 
 	posi := uPosrelat(i, len(s))
 	posj := uPosrelat(j, len(s))
 	if posi < 1 || posi-1 > int64(len(s)) {
-		return 0, 0, errUTF8InitBounds
+		return 0, 0, &ArgError{Arg: 2, Msg: "initial position out of bounds"}
 	}
 	posi--
 	if posj-1 >= int64(len(s)) {
-		return 0, 0, errUTF8FinalBounds
+		return 0, 0, &ArgError{Arg: 3, Msg: "final position out of bounds"}
 	}
 	posj--
 	var n int64
@@ -207,7 +164,7 @@ func Len(s string, i, j int64, lax bool) (count int64, errPos int64, err error) 
 // ValidCodesInit checks the initial condition performed by Lua 5.5.1 utf8.codes(s, lax).
 func ValidCodesInit(s string) error {
 	if len(s) > 0 && isUTF8Cont(s[0]) {
-		return errInvalidUTF8
+		return &ArgError{Arg: 1, Msg: "invalid UTF-8 code"}
 	}
 	return nil
 }
@@ -242,7 +199,7 @@ func Offset(s string, n int64, i int64) (start int64, end int64, ok bool, err er
 	length := int64(len(s))
 	posi := uPosrelat(i, len(s))
 	if posi < 1 || posi-1 > length {
-		return 0, 0, false, errUTF8PosOutBounds
+		return 0, 0, false, &ArgError{Arg: 3, Msg: "position out of bounds"}
 	}
 	posi--
 
@@ -293,13 +250,4 @@ func Offset(s string, n int64, i int64) (start int64, end int64, ok bool, err er
 	}
 	end = posi + 1
 	return start, end, true, nil
-}
-
-// OffsetDefault invokes Offset using Lua's default i (1 when n >= 0, len(s)+1 when n < 0).
-func OffsetDefault(s string, n int64) (start int64, end int64, ok bool, err error) {
-	i := int64(1)
-	if n < 0 {
-		i = int64(len(s)) + 1
-	}
-	return Offset(s, n, i)
 }
