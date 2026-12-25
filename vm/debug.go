@@ -387,26 +387,29 @@ func (s *State) Traceback(th *Thread, msg string, hasMsg bool, level int) string
 
 func nativeDebugTraceback(s *State, args []Value) ([]Value, error) {
 	th, rest := optThreadArg(s, args)
+	argOff := len(args) - len(rest)
 	var msg string
 	hasMsg := false
 	if len(rest) >= 1 && !rest[0].IsNil() {
 		if !rest[0].IsString() && !rest[0].IsNumber() {
 			return []Value{rest[0]}, nil
 		}
-		msg = s.FormatValue(rest[0])
+		res, err := s.resolveStringArg(rest[0], argOff, NilValue(), NilValue())
+		if err != nil {
+			return nil, err
+		}
+		msg = res.str
 		hasMsg = true
 	}
-	level := 1
+	defLevel := int64(1)
 	if th != s.cur() {
-		level = 0
+		defLevel = 0
 	}
-	if len(rest) >= 2 && !rest[1].IsNil() {
-		lv, ok := s.CoerceInt(rest[1])
-		if !ok {
-			return nil, fmt.Errorf("bad argument to 'traceback' (number expected)")
-		}
-		level = int(lv)
+	lv, err := s.OptInt(args, argOff+2, defLevel)
+	if err != nil {
+		return nil, err
 	}
+	level := int(lv)
 	if hasMsg && s.memLimit > 0 {
 		if err := s.checkMem(int64(len(msg)) + 256); err != nil {
 			return nil, err
@@ -433,10 +436,8 @@ const (
 
 const defaultGetInfoFlags = infoFlagF | infoFlagL | infoFlagN | infoFlagS | infoFlagR | infoFlagT | infoFlagU
 
-func parseGetInfoWhat(what string) (uint8, error) {
-	if len(what) > 0 && what[0] == '>' {
-		return 0, fmt.Errorf("bad argument #2 to 'getinfo' (invalid option '>')")
-	}
+func (s *State) parseGetInfoWhat(what string, optArg int) (uint8, error) {
+	what = cStringPrefix(what)
 	var flags uint8
 	for i := 0; i < len(what); i++ {
 		switch what[i] {
@@ -457,7 +458,7 @@ func parseGetInfoWhat(what string) (uint8, error) {
 		case 'L':
 			flags |= infoFlagActL
 		default:
-			return 0, fmt.Errorf("bad argument #2 to 'getinfo' (invalid option)")
+			return 0, s.ArgError(optArg, "invalid option")
 		}
 	}
 	return flags, nil
@@ -546,66 +547,76 @@ func fillCFrameInfo(s *State, flags uint8, cfunc Value, cname, namewhat string, 
 
 func nativeDebugGetInfo(s *State, args []Value) ([]Value, error) {
 	th, rest := optThreadArg(s, args)
-	if len(rest) == 0 {
-		return nil, s.badArgErr(1, "getinfo", "function or level expected")
+	argOff := len(args) - len(rest)
+	// Match ldblib.c:154-169: check optional options string and reject leading '>'
+	// before inspecting arg+1; validate remaining option characters only after
+	// resolving the function or an existing stack frame (out-of-range level returns nil).
+	optRes, err := s.optStringArg(args, argOff+1, "flnSrtu", true, NilValue(), NilValue())
+	if err != nil {
+		return nil, err
 	}
-	flags := defaultGetInfoFlags
-	if len(rest) >= 2 && !rest[1].IsNil() {
-		if !rest[1].IsString() && !rest[1].IsNumber() {
-			argNum := 2
-			if len(args) > len(rest) {
-				argNum = 3
-			}
-			return nil, s.typeArgErr(argNum, "getinfo", "string", rest[1], true)
-		}
-		var err error
-		flags, err = parseGetInfoWhat(s.FormatValue(rest[1]))
-		if err != nil {
-			return nil, err
+	if optRes.present {
+		if what := cStringPrefix(optRes.str); len(what) > 0 && what[0] == '>' {
+			return nil, s.ArgError(argOff+2, "invalid option '>'")
 		}
 	}
 
 	var fn Value
 	var cf *callFrame
 	cfIdx := -1
-	if rest[0].IsFunction() {
-		fn = rest[0]
-	} else {
-		lv, ok := s.CoerceInt(rest[0])
-		if ok {
-			cfIdx = s.visibleFrameAt(th, int(lv))
-			if cfIdx < 0 {
-				return []Value{NilValue()}, nil
+	hasFn := false
+	if len(rest) >= 1 {
+		if target := s.nativeArgSlot(argOff, rest[0]); target.IsFunction() {
+			fn = target
+			hasFn = true
+		}
+	}
+	if !hasFn {
+		lv, err := s.CheckInt(args, argOff+1)
+		if err != nil {
+			return nil, err
+		}
+		cfIdx = s.visibleFrameAt(th, int(lv))
+		if cfIdx < 0 {
+			return []Value{NilValue()}, nil
+		}
+	}
+
+	flags := defaultGetInfoFlags
+	if optRes.present {
+		flags, err = s.parseGetInfoWhat(optRes.str, argOff+2)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if cfIdx >= 0 {
+		frames := th.framesSlice(s.arena)
+		cf = &frames[cfIdx]
+		if cf.kind == frameLua {
+			if cl := s.frameClosure(cf); cl != nil {
+				fn = ClosureValue(cl)
 			}
-			frames := th.framesSlice(s.arena)
-			cf = &frames[cfIdx]
-			if cf.kind == frameLua {
-				if cl := s.frameClosure(cf); cl != nil {
-					fn = ClosureValue(cl)
-				}
-			}
-			if cf.kind != frameLua {
-				if flags&infoFlagF != 0 && cf.nativeFn == hostMsgHandlerVal {
-					if err := s.bindDebugHostMsgHandler(th, cfIdx); err != nil {
-						return nil, err
-					}
-					frames = th.framesSlice(s.arena)
-					cf = &frames[cfIdx]
-				}
-				cname, namewhat := s.funcNameFromCall(th, cfIdx)
-				ft, nt := int64(0), int64(0)
-				if cf.isHooked {
-					ft = int64(th.ftransfer)
-					nt = int64(th.ntransfer)
-				}
-				info, err := fillCFrameInfo(s, flags, cf.nativeFn, cname, namewhat, int64(cf.extraArgs), ft, nt)
-				if err != nil {
+		}
+		if cf.kind != frameLua {
+			if flags&infoFlagF != 0 && cf.nativeFn == hostMsgHandlerVal {
+				if err := s.bindDebugHostMsgHandler(th, cfIdx); err != nil {
 					return nil, err
 				}
-				return []Value{TableValue(info)}, nil
+				frames = th.framesSlice(s.arena)
+				cf = &frames[cfIdx]
 			}
-		} else {
-			return nil, fmt.Errorf("bad argument #1 to 'getinfo' (function or level expected)")
+			cname, namewhat := s.funcNameFromCall(th, cfIdx)
+			ft, nt := int64(0), int64(0)
+			if cf.isHooked {
+				ft = int64(th.ftransfer)
+				nt = int64(th.ntransfer)
+			}
+			info, err := fillCFrameInfo(s, flags, cf.nativeFn, cname, namewhat, int64(cf.extraArgs), ft, nt)
+			if err != nil {
+				return nil, err
+			}
+			return []Value{TableValue(info)}, nil
 		}
 	}
 
@@ -1112,14 +1123,12 @@ func (s *State) visibleFrameAt(th *Thread, target int) int {
 
 func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 	th, rest := optThreadArg(s, args)
-	if len(rest) < 2 {
-		return nil, fmt.Errorf("bad arguments to 'getlocal'")
+	argOff := len(args) - len(rest)
+	idx, err := s.CheckInt(args, argOff+2)
+	if err != nil {
+		return nil, err
 	}
-	idx, ok := s.CoerceInt(rest[1])
-	if !ok {
-		return nil, fmt.Errorf("bad argument to 'getlocal' (number expected)")
-	}
-	if rest[0].IsClosure() {
+	if len(rest) >= 1 && rest[0].IsClosure() {
 		p := s.boundProtoOf(s.asClosure(rest[0])).proto
 		if idx < 1 || int(idx) > int(p.NumParams) {
 			return []Value{NilValue()}, nil
@@ -1133,16 +1142,16 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{NilValue()}, nil
 	}
-	if rest[0].IsNative() {
+	if len(rest) >= 1 && rest[0].IsNative() {
 		return []Value{NilValue()}, nil
 	}
-	lv, ok := s.CoerceInt(rest[0])
-	if !ok {
-		return nil, fmt.Errorf("bad argument #1 to 'getlocal' (function or level expected)")
+	lv, err := s.CheckInt(args, argOff+1)
+	if err != nil {
+		return nil, err
 	}
 	cfIdx := s.visibleFrameAt(th, int(lv))
 	if cfIdx < 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'getlocal' (level out of range)")
+		return nil, s.ArgError(argOff+1, "level out of range")
 	}
 	cf := &th.framesSlice(s.arena)[cfIdx]
 	stack := th.stackSlice(s.arena)
@@ -1199,17 +1208,21 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 
 func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 	th, rest := optThreadArg(s, args)
-	if len(rest) < 3 {
-		return nil, fmt.Errorf("bad arguments to 'setlocal'")
+	argOff := len(args) - len(rest)
+	lv, err := s.CheckInt(args, argOff+1)
+	if err != nil {
+		return nil, err
 	}
-	lv, ok1 := s.CoerceInt(rest[0])
-	idx, ok2 := s.CoerceInt(rest[1])
-	if !ok1 || !ok2 {
-		return nil, fmt.Errorf("bad arguments to 'setlocal'")
+	idx, err := s.CheckInt(args, argOff+2)
+	if err != nil {
+		return nil, err
 	}
 	cfIdx := s.visibleFrameAt(th, int(lv))
 	if cfIdx < 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'setlocal' (level out of range)")
+		return nil, s.ArgError(argOff+1, "level out of range")
+	}
+	if _, err := s.CheckAny(args, argOff+3); err != nil {
+		return nil, err
 	}
 	cf := &th.framesSlice(s.arena)[cfIdx]
 	stack := th.stackSlice(s.arena)
@@ -1265,20 +1278,18 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeDebugGetUpvalue(s *State, args []Value) ([]Value, error) {
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad argument #2 to 'getupvalue' (number expected, got no value)")
+	idx, err := s.CheckInt(args, 2)
+	if err != nil {
+		return nil, err
 	}
-	idx, ok := s.CoerceInt(args[1])
-	if !ok {
-		return nil, fmt.Errorf("bad argument #2 to 'getupvalue' (number expected, got %s)", s.objTypeName(args[1]))
+	fn, err := s.CheckType(args, 1, TypeFunction)
+	if err != nil {
+		return nil, err
 	}
-	if !args[0].IsFunction() {
-		return nil, fmt.Errorf("bad argument #1 to 'getupvalue' (function expected, got %s)", s.objTypeName(args[0]))
-	}
-	if args[0].IsNative() {
-		n := s.nativeUpvalCount(args[0])
+	if fn.IsNative() {
+		n := s.nativeUpvalCount(fn)
 		if idx >= 1 && int(idx) <= n {
-			val, _ := s.nativeUpvalGet(args[0], int(idx)-1)
+			val, _ := s.nativeUpvalGet(fn, int(idx)-1)
 			str71, err := s.Intern("")
 			if err != nil {
 				return nil, err
@@ -1287,7 +1298,7 @@ func nativeDebugGetUpvalue(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, nil
 	}
-	cl := s.asClosure(args[0])
+	cl := s.asClosure(fn)
 	if idx < 1 || int(idx) > s.closureUpvalCount(cl) {
 		return nil, nil
 	}
@@ -1308,20 +1319,22 @@ func nativeDebugGetUpvalue(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeDebugSetUpvalue(s *State, args []Value) ([]Value, error) {
-	if len(args) < 3 {
-		return nil, fmt.Errorf("bad argument #3 to 'setupvalue' (value expected)")
+	val, err := s.CheckAny(args, 3)
+	if err != nil {
+		return nil, err
 	}
-	idx, ok := s.CoerceInt(args[1])
-	if !ok {
-		return nil, fmt.Errorf("bad argument #2 to 'setupvalue' (number expected, got %s)", s.objTypeName(args[1]))
+	idx, err := s.CheckInt(args, 2)
+	if err != nil {
+		return nil, err
 	}
-	if !args[0].IsFunction() {
-		return nil, fmt.Errorf("bad argument #1 to 'setupvalue' (function expected, got %s)", s.objTypeName(args[0]))
+	fn, err := s.CheckType(args, 1, TypeFunction)
+	if err != nil {
+		return nil, err
 	}
-	if args[0].IsNative() {
-		n := s.nativeUpvalCount(args[0])
+	if fn.IsNative() {
+		n := s.nativeUpvalCount(fn)
 		if idx >= 1 && int(idx) <= n {
-			s.nativeUpvalSet(args[0], int(idx)-1, args[2])
+			s.nativeUpvalSet(fn, int(idx)-1, val)
 			str73, err := s.Intern("")
 			if err != nil {
 				return nil, err
@@ -1330,12 +1343,12 @@ func nativeDebugSetUpvalue(s *State, args []Value) ([]Value, error) {
 		}
 		return nil, nil
 	}
-	cl := s.asClosure(args[0])
+	cl := s.asClosure(fn)
 	if idx < 1 || int(idx) > s.closureUpvalCount(cl) {
 		return nil, nil
 	}
 	uv := s.closureUpval(cl, int(idx)-1)
-	uv.Set(s, args[2])
+	uv.Set(s, val)
 	s.protoEpoch++
 	p := s.boundProtoOf(cl).proto
 	name := "(no name)"
@@ -1353,28 +1366,26 @@ func nativeDebugSetUpvalue(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeDebugUpvalueID(s *State, args []Value) ([]Value, error) {
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad arguments to 'upvalueid'")
+	idx, err := s.CheckInt(args, 2)
+	if err != nil {
+		return nil, err
 	}
-	idx, ok := s.CoerceInt(args[1])
-	if !ok {
-		return nil, fmt.Errorf("bad argument #2 to 'upvalueid'")
+	fn, err := s.CheckType(args, 1, TypeFunction)
+	if err != nil {
+		return nil, err
 	}
-	if args[0].IsNative() {
-		n := s.nativeUpvalCount(args[0])
+	if fn.IsNative() {
+		n := s.nativeUpvalCount(fn)
 		if idx < 1 || int(idx) > n {
 			return []Value{NilValue()}, nil
 		}
-		tok, err := s.nativeUpvalID(args[0], int(idx)-1)
+		tok, err := s.nativeUpvalID(fn, int(idx)-1)
 		if err != nil {
 			return nil, err
 		}
 		return []Value{LightUDTokenValue(tok)}, nil
 	}
-	if !args[0].IsClosure() {
-		return nil, fmt.Errorf("bad argument #1 to 'upvalueid' (function expected, got %s)", s.objTypeName(args[0]))
-	}
-	cl := s.asClosure(args[0])
+	cl := s.asClosure(fn)
 	if idx < 1 || int(idx) > s.closureUpvalCount(cl) {
 		return []Value{NilValue()}, nil
 	}
@@ -1382,57 +1393,54 @@ func nativeDebugUpvalueID(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeDebugUpvalueJoin(s *State, args []Value) ([]Value, error) {
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad argument #2 to 'upvaluejoin' (number expected, got no value)")
+	n1, err := s.CheckInt(args, 2)
+	if err != nil {
+		return nil, err
 	}
-	n1, ok1 := s.CoerceInt(args[1])
-	if !ok1 {
-		return nil, fmt.Errorf("bad argument #2 to 'upvaluejoin' (number expected, got %s)", s.objTypeName(args[1]))
+	fn1, err := s.CheckType(args, 1, TypeFunction)
+	if err != nil {
+		return nil, err
 	}
-	if !args[0].IsFunction() {
-		return nil, fmt.Errorf("bad argument #1 to 'upvaluejoin' (function expected, got %s)", s.objTypeName(args[0]))
-	}
-	if !args[0].IsClosure() {
-		if n1 < 1 || int(n1) > s.nativeUpvalCount(args[0]) {
-			return nil, fmt.Errorf("bad argument #2 to 'upvaluejoin' (invalid upvalue index)")
+	if !fn1.IsClosure() {
+		if n1 < 1 || int(n1) > s.nativeUpvalCount(fn1) {
+			return nil, s.ArgError(2, "invalid upvalue index")
 		}
-	} else if n1 < 1 || int(n1) > s.closureUpvalCount(s.asClosure(args[0])) {
-		return nil, fmt.Errorf("bad argument #2 to 'upvaluejoin' (invalid upvalue index)")
+	} else if n1 < 1 || int(n1) > s.closureUpvalCount(s.asClosure(fn1)) {
+		return nil, s.ArgError(2, "invalid upvalue index")
 	}
-	if len(args) < 4 {
-		return nil, fmt.Errorf("bad argument #4 to 'upvaluejoin' (number expected, got no value)")
+	n2, err := s.CheckInt(args, 4)
+	if err != nil {
+		return nil, err
 	}
-	n2, ok2 := s.CoerceInt(args[3])
-	if !ok2 {
-		return nil, fmt.Errorf("bad argument #4 to 'upvaluejoin' (number expected, got %s)", s.objTypeName(args[3]))
+	fn2, err := s.CheckType(args, 3, TypeFunction)
+	if err != nil {
+		return nil, err
 	}
-	if !args[2].IsFunction() {
-		return nil, fmt.Errorf("bad argument #3 to 'upvaluejoin' (function expected, got %s)", s.objTypeName(args[2]))
-	}
-	if !args[2].IsClosure() {
-		if n2 < 1 || int(n2) > s.nativeUpvalCount(args[2]) {
-			return nil, fmt.Errorf("bad argument #4 to 'upvaluejoin' (invalid upvalue index)")
+	if !fn2.IsClosure() {
+		if n2 < 1 || int(n2) > s.nativeUpvalCount(fn2) {
+			return nil, s.ArgError(4, "invalid upvalue index")
 		}
-	} else if n2 < 1 || int(n2) > s.closureUpvalCount(s.asClosure(args[2])) {
-		return nil, fmt.Errorf("bad argument #4 to 'upvaluejoin' (invalid upvalue index)")
+	} else if n2 < 1 || int(n2) > s.closureUpvalCount(s.asClosure(fn2)) {
+		return nil, s.ArgError(4, "invalid upvalue index")
 	}
-	if !args[0].IsClosure() {
-		return nil, fmt.Errorf("bad argument #1 to 'upvaluejoin' (Lua function expected)")
+	if !fn1.IsClosure() {
+		return nil, s.ArgError(1, "Lua function expected")
 	}
-	if !args[2].IsClosure() {
-		return nil, fmt.Errorf("bad argument #3 to 'upvaluejoin' (Lua function expected)")
+	if !fn2.IsClosure() {
+		return nil, s.ArgError(3, "Lua function expected")
 	}
-	c1, c2 := s.asClosure(args[0]), s.asClosure(args[2])
+	c1, c2 := s.asClosure(fn1), s.asClosure(fn2)
 	s.setClosureUpval(c1, int(n1-1), s.closureUpval(c2, int(n2-1)))
 	s.protoEpoch++
 	return nil, nil
 }
 
 func nativeDebugGetMetatable(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("bad argument #1 to 'getmetatable'")
+	v, err := s.CheckAny(args, 1)
+	if err != nil {
+		return nil, err
 	}
-	mt := s.getMetatableOf(args[0])
+	mt := s.getMetatableOf(v)
 	if mt == nil {
 		return []Value{NilValue()}, nil
 	}
@@ -1440,14 +1448,11 @@ func nativeDebugGetMetatable(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeDebugSetMetatable(s *State, args []Value) ([]Value, error) {
-	if len(args) < 2 {
-		return nil, fmt.Errorf("bad arguments to 'setmetatable'")
+	if err := s.ArgExpected(len(args) >= 2 && (args[1].IsNil() || args[1].IsTable()), args, 2, "nil or table"); err != nil {
+		return nil, err
 	}
 	var mt *Table
 	if !args[1].IsNil() {
-		if !args[1].IsTable() {
-			return nil, fmt.Errorf("bad argument #2 to 'setmetatable' (nil or table expected)")
-		}
 		mt = s.asTable(args[1])
 	}
 	s.setMetatableOf(args[0], mt)
@@ -1462,7 +1467,7 @@ func nativeDebugGetRegistry(s *State, _ []Value) ([]Value, error) {
 }
 
 func nativeDebugGetUserValue(s *State, args []Value) ([]Value, error) {
-	rawN, err := s.optIntArg(args, 1, 1, "getuservalue")
+	rawN, err := s.optIntArg(args, 1, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -1478,7 +1483,7 @@ func nativeDebugGetUserValue(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeDebugSetUserValue(s *State, args []Value) ([]Value, error) {
-	rawN, err := s.optIntArg(args, 2, 1, "setuservalue")
+	rawN, err := s.optIntArg(args, 2, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -1488,10 +1493,10 @@ func nativeDebugSetUserValue(s *State, args []Value) ([]Value, error) {
 		if len(args) >= 1 {
 			v = args[0]
 		}
-		return nil, s.typeArgErr(1, "setuservalue", "userdata", v, len(args) >= 1)
+		return nil, s.typeArgErr(1, "userdata", v, len(args) >= 1)
 	}
 	if len(args) < 2 {
-		return nil, s.badArgErr(2, "setuservalue", "value expected")
+		return nil, s.badArgErr(2, "value expected")
 	}
 	if n < 1 || !s.SetUserdataUValue(s.asUserdata(args[0]), n-1, args[1]) {
 		return []Value{NilValue()}, nil
@@ -1573,6 +1578,7 @@ func (s *State) syncThreadHookOldPC(th *Thread) {
 
 func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 	th, rest := optThreadArg(s, args)
+	argOff := len(args) - len(rest)
 	if len(rest) == 0 || rest[0].IsNil() {
 		if err := s.syncHookKey(th, NilValue()); err != nil {
 			return nil, err
@@ -1584,16 +1590,13 @@ func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 		th.hookCount = 0
 		return nil, nil
 	}
-	if len(rest) < 2 || (!rest[1].IsString() && !rest[1].IsNumber()) {
-		got := "no value"
-		if len(rest) >= 2 {
-			got = s.objTypeName(rest[1])
-		}
-		return nil, fmt.Errorf("bad argument #2 to 'sethook' (string expected, got %s)", got)
+	maskStr, err := s.checkStringArg(args, argOff+1)
+	if err != nil {
+		return nil, err
 	}
-	maskStr := s.FormatValue(rest[1])
-	if !rest[0].IsFunction() {
-		return nil, fmt.Errorf("bad argument #1 to 'sethook' (function expected, got %s)", s.objTypeName(rest[0]))
+	hookFn, err := s.CheckType(args, argOff+1, TypeFunction)
+	if err != nil {
+		return nil, err
 	}
 	var mask HookMask
 	const allMask = HookMaskCall | HookMaskRet | HookMaskLine
@@ -1610,21 +1613,19 @@ func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 			break
 		}
 	}
+	c, err := s.OptInt(args, argOff+3, 0)
+	if err != nil {
+		return nil, err
+	}
 	count := 0
-	if len(rest) >= 3 && !rest[2].IsNil() {
-		c, ok := s.CoerceInt(rest[2])
-		if !ok {
-			return nil, fmt.Errorf("bad argument #3 to 'sethook' (number expected, got %s)", s.objTypeName(rest[2]))
-		}
-		if c > 0 {
-			count = int(c)
-			mask |= HookMaskCount
-		}
+	if c > 0 {
+		count = int(c)
+		mask |= HookMaskCount
 	}
 	// Match PUC-Rio ldblib.c:382-393: always update registry._HOOKKEY[th] before
 	// calling lua_sethook, even when mask == 0 (which disables the active hook while
 	// preserving the table entry).
-	if err := s.syncHookKey(th, rest[0]); err != nil {
+	if err := s.syncHookKey(th, hookFn); err != nil {
 		return nil, err
 	}
 	s.clearHostHook(th)

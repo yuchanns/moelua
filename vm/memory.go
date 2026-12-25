@@ -361,6 +361,10 @@ func (b *tempByteBuf) grow(s *State, extra, minCap int) error {
 	if b.maxLen > 0 && newCap > b.maxLen {
 		newCap = b.maxLen
 	}
+	return b.growTo(s, newCap)
+}
+
+func (b *tempByteBuf) growTo(s *State, newCap int) error {
 	prevHeld := b.temp.held
 	if err := b.temp.setWithRoots(s, b.baseBytes+int64(newCap), b.roots); err != nil {
 		return err

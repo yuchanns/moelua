@@ -462,7 +462,7 @@ func (s *State) luaGRunError(th *Thread, msg string) error {
 	if gerr := s.gcCheckWithVal(sv); gerr != nil {
 		return gerr
 	}
-	return &LuaError{Val: sv}
+	return &LuaError{Val: sv, msg: msg, hasMsg: true}
 }
 
 // pushFormatVarInfo mirrors PUC-Rio ldebug.c:715-721 (formatvarinfo): formats
@@ -2060,7 +2060,7 @@ func (s *State) dispatchFlatSlow(th *Thread, intr uint8, slot, nargs, nresults, 
 		st = th.stackSlice(s.arena)
 		if nargs >= 1 && !st[slot+1].IsNil() {
 			if !st[slot+1].IsString() && !st[slot+1].IsNumber() {
-				return false, s.typeArgErr(1, "dofile", "string", st[slot+1], true)
+				return false, s.typeArgErr(1, "string", st[slot+1], true)
 			}
 			if st[slot+1].IsNumber() {
 				if _, ierr := s.coerceArgString(0, st[slot+1], NilValue(), NilValue()); ierr != nil {
@@ -2103,7 +2103,7 @@ func (s *State) dispatchFlatSlow(th *Thread, intr uint8, slot, nargs, nresults, 
 			th.stackSlice(s.arena)[slot+2] = errVal
 			th.top = slot + 3
 			th.noteStack(th.top)
-			return false, &LuaError{Val: errVal, onStack: true}
+			return false, &LuaError{Val: errVal, msg: s.FormatValue(errVal), hasMsg: true, onStack: true}
 		}
 		// Match lbaselib.c:423 (luaB_dofile -> lua_callk): +1 call depth on dofile's frameNative.
 		if cerr := s.acquireFrameCallDepth(th, dfIdx, false); cerr != nil {
@@ -2144,7 +2144,7 @@ func (s *State) dispatchFlatSlow(th *Thread, intr uint8, slot, nargs, nresults, 
 			}
 		}
 		if nargs < 1 {
-			return false, s.badArgErr(1, "pairs", "value expected")
+			return false, s.badArgErr(1, "value expected")
 		}
 		st = th.stackSlice(s.arena)
 		obj := st[slot+1]
@@ -2339,13 +2339,13 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 			if nargs < 2 || !st[base+1].IsFunction() {
 				cf.kind = frameNative
 				if nargs < 2 {
-					return false, s.typeArgErr(2, "xpcall", "function", NilValue(), false)
+					return false, s.typeArgErr(2, "function", NilValue(), false)
 				}
-				return false, s.typeArgErr(2, "xpcall", "function", st[base+1], true)
+				return false, s.typeArgErr(2, "function", st[base+1], true)
 			}
 		} else if nargs < 1 {
 			cf.kind = frameNative
-			return false, s.badArgErr(1, "pcall", "value expected")
+			return false, s.badArgErr(1, "value expected")
 		}
 	}
 	// Rearrange stack slots to exact PUC-Rio lbaselib.c:475-499 layout for Lua pcall/xpcall:
@@ -3005,7 +3005,7 @@ func (s *State) markTBCSlot(th *Thread, ev *frameEnv, reg, pc int) error {
 		if name, ok := findLocalName(ev.bp.proto, reg+1, pc); ok {
 			return fmt.Errorf("variable '%s' got a non-closable value", name)
 		}
-		return &LuaError{Val: StringValue(s.intern.fixedErrorString("variable '?' got a non-closable value"))}
+		return &LuaError{Val: StringValue(s.intern.fixedErrorString("variable '?' got a non-closable value")), msg: "variable '?' got a non-closable value", hasMsg: true}
 	}
 	return err
 }
@@ -4332,17 +4332,23 @@ func (s *State) vmObjTypeName(v Value) string {
 
 // objTypeName returns Lua 5.5's human-readable type name, honoring mt.__name and "light userdata".
 func (s *State) objTypeName(v Value) string {
+	name, _ := s.lookupObjTypeName(v)
+	return name
+}
+
+// Only a metatable name borrows storage from the Lua state.
+func (s *State) lookupObjTypeName(v Value) (name string, borrowed bool) {
 	if mt := s.getMetatableOf(v); mt != nil {
 		if key, ok := s.LookupString("__name"); ok {
 			if nm := mt.RawGetStr(s, key); nm.IsString() {
-				return cStringPrefix(s.strVal(nm))
+				return cStringPrefix(s.strVal(nm)), true
 			}
 		}
 	}
 	if v.IsLightUD() {
-		return "light userdata"
+		return "light userdata", false
 	}
-	return v.TypeName()
+	return v.TypeName(), false
 }
 
 func (s *State) mmBinError(th *Thread, p *bytecode.Proto, pc int, tm TM, p1, p2 Value, r1, r2 int) error {

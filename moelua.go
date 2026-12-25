@@ -83,6 +83,22 @@ const (
 // yieldable coroutine suspends the coroutine with zero yielded values.
 type HostHookFunc func(s *State, event HookEvent, line int) error
 
+// ValueType identifies a Lua 5.5.1 value type matching lua.h LUA_T* constants.
+type ValueType = vm.ValueType
+
+const (
+	TypeNone          = vm.TypeNone
+	TypeNil           = vm.TypeNil
+	TypeBoolean       = vm.TypeBoolean
+	TypeLightUserdata = vm.TypeLightUserdata
+	TypeNumber        = vm.TypeNumber
+	TypeString        = vm.TypeString
+	TypeTable         = vm.TypeTable
+	TypeFunction      = vm.TypeFunction
+	TypeUserdata      = vm.TypeUserdata
+	TypeThread        = vm.TypeThread
+)
+
 // ErrorKind classifies Lua 5.5.1 errors (matching lua.h LUA_ERR* and lauxlib.h LUA_ERRFILE).
 type ErrorKind = vm.ErrorKind
 
@@ -1144,14 +1160,7 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 }
 
 func (s *State) rawMetatableByName(name string) *vm.Table {
-	ls, ok := s.vm.LookupString(name)
-	if !ok {
-		return nil
-	}
-	if existing := s.vm.Registry().RawGetStr(s.vm, ls); existing.IsTable() {
-		return s.vm.AsTable(existing)
-	}
-	return nil
+	return s.vm.RawMetatableByName(name)
 }
 
 // GetMetatableByName retrieves a named metatable previously created with NewMetatable
@@ -1253,12 +1262,18 @@ func (s *State) TestUserdata[T any](v Value, name string) (T, bool) {
 	if !s.ready() {
 		return zero, false
 	}
-	u := s.vm.AsUserdata(v)
-	uMeta := s.vm.UserdataMeta(u)
-	if uMeta == nil || uMeta != s.rawMetatableByName(name) {
-		return zero, false
+	return s.vm.TestUserdata[T](v, name)
+}
+
+// CheckUserdata validates 1-based argument narg as a full userdata carrying registry
+// metatable name and a payload assignable to T (analogous to luaL_checkudata), raising
+// a Lua TypeError on mismatch.
+func (s *State) CheckUserdata[T any](args []Value, narg int, name string) (T, error) {
+	var zero T
+	if !s.ready() {
+		return zero, ErrStateClosed
 	}
-	return s.vm.UserdataData[T](u)
+	return s.vm.CheckUserdata[T](args, narg, name)
 }
 
 // Handle is a GC-anchored host reference to a Lua Value (analogous to luaL_ref).
@@ -2066,9 +2081,245 @@ func (th *Thread) SetHostHook(fn HostHookFunc, mask HookMask, count int) error {
 // Returned strings are safely cloned copies independent of Lua GC or State.Close.
 func (s *State) FormatValue(v Value) string {
 	if !s.ready() {
-		return vm.FormatValue(v)
+		return ""
 	}
-	return strings.Clone(s.vm.FormatValue(v))
+	return s.vm.FormatValue(v)
+}
+
+// ObjTypeName returns Lua 5.5.1's human-readable type name for v, honoring mt.__name
+// and reporting "light userdata" for light userdata (matching lauxlib.c:luaL_typeerror).
+func (s *State) ObjTypeName(v Value) string {
+	if !s.ready() {
+		return ""
+	}
+	return s.vm.ObjTypeName(v)
+}
+
+// IsNumber reports whether v is a number or a string convertible to a Lua numeral
+// (analogous to lua_isnumber).
+func (s *State) IsNumber(v Value) bool {
+	if !s.ready() {
+		return false
+	}
+	return s.vm.IsNumber(v)
+}
+
+// ToNumber converts a Lua number or numeric string to float64 (analogous to lua_tonumberx).
+func (s *State) ToNumber(v Value) (float64, bool) {
+	if !s.ready() {
+		return 0, false
+	}
+	return s.vm.ToNumber(v)
+}
+
+// ToInteger converts a Lua number or numeric string to an exact int64 (analogous to lua_tointegerx).
+func (s *State) ToInteger(v Value) (int64, bool) {
+	if !s.ready() {
+		return 0, false
+	}
+	return s.vm.ToInteger(v)
+}
+
+// FormatNumber formats an int or float Value into Lua 5.5.1's canonical decimal string
+// without allocating in the Lua VM (analogous to lua_numbertocstring).
+func (s *State) FormatNumber(v Value) (string, bool) {
+	if !s.ready() {
+		return "", false
+	}
+	return s.vm.FormatNumber(v)
+}
+
+// StringToNumber parses the entire Go string str as a Lua 5.5.1 numeral without allocating
+// in the Lua VM (analogous to lua_stringtonumber, except that Go strings are length-delimited
+// rather than NUL-terminated so embedded NUL bytes are rejected instead of ignored).
+func (s *State) StringToNumber(str string) (Value, bool) {
+	if !s.ready() {
+		return vm.NilValue(), false
+	}
+	return s.vm.StringToNumber(str)
+}
+
+// ToPointer returns a unique non-zero identifier for reference Lua values and 0 for
+// nil, booleans, numbers, and null light userdata (analogous to lua_topointer).
+func (s *State) ToPointer(v Value) uintptr {
+	if !s.ready() {
+		return 0
+	}
+	return s.vm.ToPointer(v)
+}
+
+// CoerceString implements lua_tolstring: returns (v, cloned, true, nil) for strings,
+// converts numbers into Arena-backed Lua strings with memory accounting and GC pacing,
+// and returns (Nil(), "", false, nil) for other types.
+func (s *State) CoerceString(v Value) (Value, string, bool, error) {
+	if !s.ready() {
+		return vm.NilValue(), "", false, ErrStateClosed
+	}
+	return s.vm.CoerceString(v)
+}
+
+// ToStringMeta converts v to a Lua string Value and cloned Go string honoring __tostring
+// and __name metamethods (analogous to luaL_tolstring).
+func (s *State) ToStringMeta(v Value) (Value, string, error) {
+	if !s.ready() {
+		return vm.NilValue(), "", ErrStateClosed
+	}
+	return s.vm.ToStringMeta(v)
+}
+
+// FormatString formats a Lua string using PUC-Rio lua_pushfstring specifiers
+// (%%, %s, %c, %d, %I, %f, %p, %U; unknown %X kept verbatim) with VM memory accounting
+// and GC pacing. Format and %s arguments stop at the first NUL byte per C strings; %c
+// emits raw bytes without NUL truncation. Zero pointers under %p format deterministically
+// as "0x0" (distinct from C lua_pushfstring's libc-dependent snprintf("%p", NULL) and
+// Lua string.format("%p", nil)'s "(null)").
+func (s *State) FormatString(format string, args ...any) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.FormatString(format, args...)
+}
+
+// Where returns the "short_src:line: " prefix for the Lua frame at level (0 = current,
+// 1 = caller), or "" if unavailable (analogous to luaL_where).
+func (s *State) Where(level int) string {
+	if !s.ready() {
+		return ""
+	}
+	return s.vm.Where(level)
+}
+
+// Errorf formats a Lua runtime error prefixed with Where(1) using lua_pushfstring
+// specifiers (analogous to luaL_error).
+func (s *State) Errorf(format string, args ...any) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.Errorf(format, args...)
+}
+
+// ArgError formats a Lua 5.5.1 bad-argument error for 1-based argument narg
+// (analogous to luaL_argerror).
+func (s *State) ArgError(narg int, extraMsg string) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.ArgError(narg, extraMsg)
+}
+
+// TypeError formats a Lua 5.5.1 type mismatch error for 1-based argument narg in args
+// (analogous to luaL_typeerror).
+func (s *State) TypeError(args []Value, narg int, tname string) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.TypeError(args, narg, tname)
+}
+
+// ArgCheck raises ArgError(narg, extraMsg) when cond is false (analogous to luaL_argcheck).
+func (s *State) ArgCheck(cond bool, narg int, extraMsg string) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.ArgCheck(cond, narg, extraMsg)
+}
+
+// ArgExpected raises TypeError(args, narg, tname) when cond is false (analogous to luaL_argexpected).
+func (s *State) ArgExpected(cond bool, args []Value, narg int, tname string) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.ArgExpected(cond, args, narg, tname)
+}
+
+// CheckAny verifies that 1-based argument narg is present (even if nil) and returns it
+// (analogous to luaL_checkany).
+func (s *State) CheckAny(args []Value, narg int) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.CheckAny(args, narg)
+}
+
+// CheckType verifies that 1-based argument narg has exact Lua type want and returns it
+// (analogous to luaL_checktype).
+func (s *State) CheckType(args []Value, narg int, want ValueType) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.CheckType(args, narg, want)
+}
+
+// CheckString validates 1-based argument narg as a Lua string or number and returns a
+// cloned Go string (analogous to luaL_checklstring).
+func (s *State) CheckString(args []Value, narg int) (string, error) {
+	if !s.ready() {
+		return "", ErrStateClosed
+	}
+	return s.vm.CheckString(args, narg)
+}
+
+// OptString returns def when 1-based argument narg is missing or nil, otherwise CheckString
+// (analogous to luaL_optlstring).
+func (s *State) OptString(args []Value, narg int, def string) (string, error) {
+	if !s.ready() {
+		return "", ErrStateClosed
+	}
+	return s.vm.OptString(args, narg, def)
+}
+
+// CheckNumber validates 1-based argument narg as a Lua number or numeric string
+// (analogous to luaL_checknumber).
+func (s *State) CheckNumber(args []Value, narg int) (float64, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.CheckNumber(args, narg)
+}
+
+// OptNumber returns def when 1-based argument narg is missing or nil, otherwise CheckNumber
+// (analogous to luaL_optnumber).
+func (s *State) OptNumber(args []Value, narg int, def float64) (float64, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.OptNumber(args, narg, def)
+}
+
+// CheckInt validates 1-based argument narg as an exact Lua integer (analogous to luaL_checkinteger).
+func (s *State) CheckInt(args []Value, narg int) (int64, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.CheckInt(args, narg)
+}
+
+// OptInt returns def when 1-based argument narg is missing or nil, otherwise CheckInt
+// (analogous to luaL_optinteger).
+func (s *State) OptInt(args []Value, narg int, def int64) (int64, error) {
+	if !s.ready() {
+		return 0, ErrStateClosed
+	}
+	return s.vm.OptInt(args, narg, def)
+}
+
+// CheckOption validates required 1-based argument narg against opts and returns its
+// 0-based index (analogous to luaL_checkoption with def == NULL).
+func (s *State) CheckOption(args []Value, narg int, opts []string) (int, error) {
+	if !s.ready() {
+		return -1, ErrStateClosed
+	}
+	return s.vm.CheckOption(args, narg, opts)
+}
+
+// OptOption validates optional 1-based argument narg against opts, substituting def
+// (including "") when narg is missing or nil, and returns its 0-based index
+// (analogous to luaL_checkoption with non-NULL def).
+func (s *State) OptOption(args []Value, narg int, def string, opts []string) (int, error) {
+	if !s.ready() {
+		return -1, ErrStateClosed
+	}
+	return s.vm.OptOption(args, narg, def, opts)
 }
 
 // RawEqual implements Lua 5.5 rawequal(a, b) for Values owned by s.
@@ -2172,6 +2423,3 @@ func (s *State) LenInt(v Value) (int64, error) {
 	}
 	return s.vm.TableLen(v)
 }
-
-// FormatValue formats any Lua Value as a Go string (matching tostring without metamethods).
-func FormatValue(v Value) string { return vm.FormatValue(v) }

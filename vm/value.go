@@ -200,7 +200,7 @@ func (e *LuaError) Error() string {
 	if e.hasMsg {
 		return e.msg
 	}
-	return FormatValue(e.Val)
+	return formatDetachedValue(e.Val)
 }
 
 // Kind returns the Lua 5.5.1 error classification of e (defaulting to ErrorRuntime).
@@ -379,6 +379,9 @@ func (v Value) IsFalse() bool { return v.tag == tagFalse }
 func (v Value) IsTrue() bool  { return v.tag == tagTrue }
 func (v Value) IsBool() bool  { return v.tag-tagFalse <= 1 }
 
+// ToBool converts v to a Lua boolean (false only for nil and false, matching lua_toboolean).
+func (v Value) ToBool() bool { return !v.IsFalsy() }
+
 // IsFalsy reports whether v is nil or false in 1 SUB + 1 CMP.
 func (v Value) IsFalsy() bool {
 	return v.tag-tagNil <= 1
@@ -387,6 +390,11 @@ func (v Value) IsFalsy() bool {
 // IsNumber reports whether v is an int64 or float64 in 1 CMP.
 func (v Value) IsNumber() bool {
 	return v.tag <= 1
+}
+
+// CanCoerceString reports whether v is a Lua string or number (matching lua_isstring).
+func (v Value) CanCoerceString() bool {
+	return v.IsString() || v.IsNumber()
 }
 
 func (v Value) IsString() bool       { return v.tag-tagFrozenString <= 1 }
@@ -399,6 +407,7 @@ func (v Value) IsNative() bool       { return v.tag == tagStaticNative || v.tag 
 func (v Value) IsThread() bool       { return v.tag == tagThread }
 func (v Value) IsUserdata() bool     { return v.tag == tagUserdata }
 func (v Value) IsLightUD() bool      { return v.tag-tagLightUD <= 1 }
+func (v Value) IsAnyUserdata() bool  { return v.IsUserdata() || v.IsLightUD() }
 func (v Value) IsFunction() bool {
 	return v.tag == tagClosure || v.tag == tagStaticNative || v.tag == tagNative
 }
@@ -530,6 +539,49 @@ var valTypeTags = [16]int{
 	tagUserdata:     7, // LUA_TUSERDATA
 	tagThread:       8, // LUA_TTHREAD
 	tagDeadKey:      0,
+}
+
+// ValueType identifies a Lua 5.5.1 value type matching lua.h LUA_T* constants.
+type ValueType int8
+
+const (
+	TypeNone          ValueType = -1 // LUA_TNONE
+	TypeNil           ValueType = 0  // LUA_TNIL
+	TypeBoolean       ValueType = 1  // LUA_TBOOLEAN
+	TypeLightUserdata ValueType = 2  // LUA_TLIGHTUSERDATA
+	TypeNumber        ValueType = 3  // LUA_TNUMBER
+	TypeString        ValueType = 4  // LUA_TSTRING
+	TypeTable         ValueType = 5  // LUA_TTABLE
+	TypeFunction      ValueType = 6  // LUA_TFUNCTION
+	TypeUserdata      ValueType = 7  // LUA_TUSERDATA
+	TypeThread        ValueType = 8  // LUA_TTHREAD
+)
+
+var valueTypeNames = [...]string{
+	"no value", // TypeNone (-1)
+	"nil",      // TypeNil (0)
+	"boolean",  // TypeBoolean (1)
+	"userdata", // TypeLightUserdata (2)
+	"number",   // TypeNumber (3)
+	"string",   // TypeString (4)
+	"table",    // TypeTable (5)
+	"function", // TypeFunction (6)
+	"userdata", // TypeUserdata (7)
+	"thread",   // TypeThread (8)
+}
+
+// String returns the Lua 5.5.1 type name for t (matching lua_typename / ltm.c:luaT_typenames_).
+func (t ValueType) String() string {
+	idx := int(t) + 1
+	if idx >= 0 && idx < len(valueTypeNames) {
+		return valueTypeNames[idx]
+	}
+	return "no value"
+}
+
+// Type returns the Lua 5.5.1 ValueType of v (matching lua_type).
+func (v Value) Type() ValueType {
+	return ValueType(v.TypeTag())
 }
 
 // TypeTag returns the Lua 5.5 numeric type tag (0..8 matching lua.h LUA_T*).
@@ -808,9 +860,9 @@ func FormatFloat(f float64) string {
 	return luastdlib.FormatFloat(f)
 }
 
-// FormatValue formats a scalar or non-string Lua Value without a State context.
-// For string Values (stored in per-State Arena storage), use (*State).FormatValue(v).
-func FormatValue(v Value) string {
+// formatDetachedValue formats a Lua Value without a State context as a last-resort fallback
+// for unmaterialized LuaError values. Callers with a State must use (*State).FormatValue.
+func formatDetachedValue(v Value) string {
 	switch {
 	case v.IsNil():
 		return "nil"
@@ -862,6 +914,9 @@ func (s *State) valueAddr(v Value) uintptr {
 // FormatValue formats a Lua Value owned by this State for tostring() / print() / host diagnostics.
 // Returned strings are safely cloned copies independent of Arena lifetime.
 func (s *State) FormatValue(v Value) string {
+	if s == nil || s.IsClosed() {
+		return ""
+	}
 	switch {
 	case v.IsNil():
 		return "nil"

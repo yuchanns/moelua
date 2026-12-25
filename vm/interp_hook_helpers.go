@@ -31,7 +31,7 @@ func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error
 	}
 	if s.intrFlag != nil && s.intrFlag.Load() {
 		s.intrFlag.Store(false)
-		return &LuaError{Val: StringValue(s.intern.fixedErrorString("interrupted!"))}
+		return &LuaError{Val: StringValue(s.intern.fixedErrorString("interrupted!")), msg: "interrupted!", hasMsg: true}
 	}
 	// Per PUC-Rio ldebug.c:952-955 (CIST_HOOKYIELD): when resuming an instruction
 	// previously suspended by a line/count hook yield, clear the flag and execute
@@ -398,7 +398,7 @@ func (s *State) finishHostHookErr(th *Thread, event HookEvent, savedTop, savedNF
 			if gerr := s.gcCheckWithVal(sv); gerr != nil {
 				return gerr
 			}
-			return &LuaError{Val: sv}
+			return &LuaError{Val: sv, msg: msg, hasMsg: true}
 		}
 		th.hookYielded = true
 		th.yieldStart = 0

@@ -137,7 +137,7 @@ func formatArgToInt(arg FormatArg, argIdx int) (int64, error) {
 		if i, ok := floatToInt(arg.Flt); ok {
 			return i, nil
 		}
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number has no integer representation)", argIdx)
+		return 0, &ArgError{Arg: argIdx, Kind: ArgErrMsg, Msg: "number has no integer representation"}
 	case ArgString:
 		if i, ok := StrToInt(arg.Str); ok {
 			return i, nil
@@ -146,11 +146,11 @@ func formatArgToInt(arg FormatArg, argIdx int) (int64, error) {
 			if i, ok := floatToInt(f); ok {
 				return i, nil
 			}
-			return 0, fmt.Errorf("bad argument #%d to 'format' (number has no integer representation)", argIdx)
+			return 0, &ArgError{Arg: argIdx, Kind: ArgErrMsg, Msg: "number has no integer representation"}
 		}
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
+		return 0, &ArgError{Arg: argIdx, Kind: ArgErrType, Msg: "number"}
 	default:
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
+		return 0, &ArgError{Arg: argIdx, Kind: ArgErrType, Msg: "number"}
 	}
 }
 
@@ -167,9 +167,9 @@ func formatArgToFloat(arg FormatArg, argIdx int) (float64, error) {
 			}
 			return f, nil
 		}
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
+		return 0, &ArgError{Arg: argIdx, Kind: ArgErrType, Msg: "number"}
 	default:
-		return 0, fmt.Errorf("bad argument #%d to 'format' (number expected)", argIdx)
+		return 0, &ArgError{Arg: argIdx, Kind: ArgErrType, Msg: "number"}
 	}
 }
 
@@ -497,7 +497,7 @@ func appendLiteralNonString(dst []byte, arg FormatArg, argIdx int) ([]byte, erro
 	case ArgNil:
 		return append(dst, "nil"...), nil
 	default:
-		return dst, fmt.Errorf("bad argument #%d to 'format' (value has no literal form)", argIdx)
+		return dst, &ArgError{Arg: argIdx, Kind: ArgErrMsg, Msg: "value has no literal form"}
 	}
 }
 
@@ -765,7 +765,7 @@ func (c ParsedConv) PrepareString(s string) (out string, pf parsedFormat, extra 
 		return s, pf, len(s), nil
 	}
 	if strings.IndexByte(s, 0) >= 0 {
-		return "", pf, 0, fmt.Errorf("bad argument #%d to 'format' (string contains zeros)", c.ArgIdx+2)
+		return "", pf, 0, &ArgError{Arg: c.ArgIdx + 2, Kind: ArgErrMsg, Msg: "string contains zeros"}
 	}
 	pf, err = checkAndParseFormat(c.Form, fmtFlagsC, true)
 	if err != nil {

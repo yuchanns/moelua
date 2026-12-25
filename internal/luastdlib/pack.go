@@ -191,14 +191,14 @@ func packGetDetails(h *packHeader, totalSize uint64, fmtStr string, pos int) (op
 	align := size
 	if opt == kPaddAlign {
 		if pos >= len(fmtStr) {
-			return kNop, 0, 0, pos, errors.New("invalid next option for option 'X'")
+			return kNop, 0, 0, pos, &ArgError{Arg: 1, Kind: ArgErrMsg, Msg: "invalid next option for option 'X'"}
 		}
 		opt2, align2, pos2, err2 := packGetOption(h, fmtStr, pos)
 		if err2 != nil {
 			return kNop, 0, 0, pos2, err2
 		}
 		if opt2 == kChar || align2 == 0 {
-			return kNop, 0, 0, pos2, errors.New("invalid next option for option 'X'")
+			return kNop, 0, 0, pos2, &ArgError{Arg: 1, Kind: ArgErrMsg, Msg: "invalid next option for option 'X'"}
 		}
 		align = align2
 		pos = pos2
@@ -210,7 +210,7 @@ func packGetDetails(h *packHeader, totalSize uint64, fmtStr string, pos int) (op
 			align = h.maxAlign
 		}
 		if !isPow2(align) {
-			return kNop, 0, 0, pos, errors.New("format asks for alignment not power of 2")
+			return kNop, 0, 0, pos, &ArgError{Arg: 1, Kind: ArgErrMsg, Msg: "format asks for alignment not power of 2"}
 		}
 		szModA := totalSize & (align - 1)
 		nToAlign = (align - szModA) & (align - 1)
@@ -291,7 +291,7 @@ func packArgToInt(v PackValue, argIdx int) (int64, error) {
 		if i, ok := floatToInt(v.Flt); ok {
 			return i, nil
 		}
-		return 0, fmt.Errorf("bad argument #%d to 'pack' (number has no integer representation)", argIdx)
+		return 0, &ArgError{Arg: argIdx, Kind: ArgErrMsg, Msg: "number has no integer representation"}
 	case PackString:
 		if i, ok := StrToInt(v.Str); ok {
 			return i, nil
@@ -300,11 +300,11 @@ func packArgToInt(v PackValue, argIdx int) (int64, error) {
 			if i, ok := floatToInt(f); ok {
 				return i, nil
 			}
-			return 0, fmt.Errorf("bad argument #%d to 'pack' (number has no integer representation)", argIdx)
+			return 0, &ArgError{Arg: argIdx, Kind: ArgErrMsg, Msg: "number has no integer representation"}
 		}
-		return 0, fmt.Errorf("bad argument #%d to 'pack' (number expected)", argIdx)
+		return 0, &ArgError{Arg: argIdx, Kind: ArgErrType, Msg: "number"}
 	default:
-		return 0, fmt.Errorf("bad argument #%d to 'pack' (number expected)", argIdx)
+		return 0, &ArgError{Arg: argIdx, Kind: ArgErrType, Msg: "number"}
 	}
 }
 
@@ -321,9 +321,9 @@ func packArgToFloat(v PackValue, argIdx int) (float64, error) {
 			}
 			return f, nil
 		}
-		return 0, fmt.Errorf("bad argument #%d to 'pack' (number expected)", argIdx)
+		return 0, &ArgError{Arg: argIdx, Kind: ArgErrType, Msg: "number"}
 	default:
-		return 0, fmt.Errorf("bad argument #%d to 'pack' (number expected)", argIdx)
+		return 0, &ArgError{Arg: argIdx, Kind: ArgErrType, Msg: "number"}
 	}
 }
 
@@ -386,7 +386,7 @@ func (sc *PackScanner) Next() (PackStep, bool, error) {
 		}
 		sc.pos = nextPos
 		if size > packMaxSize-nToAlign || size+nToAlign > packMaxSize-sc.totalSize {
-			return PackStep{}, false, errors.New("result too long")
+			return PackStep{}, false, &ArgError{Arg: sc.argIdx + 1, Kind: ArgErrMsg, Msg: "result too long"}
 		}
 		sc.totalSize += nToAlign + size
 		switch opt {
@@ -436,7 +436,7 @@ func EncodePackNum(step PackStep, v PackValue) (buf [packMaxIntSize]byte, n int,
 		if step.Size < packSizeLuaInt {
 			lim := int64(1) << (step.Size*8 - 1)
 			if iv < -lim || iv >= lim {
-				return buf, 0, fmt.Errorf("bad argument #%d to 'pack' (integer overflow)", argNum)
+				return buf, 0, &ArgError{Arg: argNum, Kind: ArgErrMsg, Msg: "integer overflow"}
 			}
 		}
 		packIntBytes(&buf, uint64(iv), step.IsLittle, int(step.Size), iv < 0)
@@ -447,7 +447,7 @@ func EncodePackNum(step PackStep, v PackValue) (buf [packMaxIntSize]byte, n int,
 			return buf, 0, err
 		}
 		if step.Size < packSizeLuaInt && uint64(iv) >= (uint64(1)<<(step.Size*8)) {
-			return buf, 0, fmt.Errorf("bad argument #%d to 'pack' (unsigned overflow)", argNum)
+			return buf, 0, &ArgError{Arg: argNum, Kind: ArgErrMsg, Msg: "unsigned overflow"}
 		}
 		packIntBytes(&buf, uint64(iv), step.IsLittle, int(step.Size), false)
 		return buf, int(step.Size), nil
@@ -476,14 +476,14 @@ func EncodePackNum(step PackStep, v PackValue) (buf [packMaxIntSize]byte, n int,
 		}
 		return buf, 8, nil
 	default:
-		return buf, 0, fmt.Errorf("bad argument #%d to 'pack' (invalid option)", argNum)
+		return buf, 0, &ArgError{Arg: argNum, Kind: ArgErrMsg, Msg: "invalid option"}
 	}
 }
 
 // EncodePackStringLen validates and encodes the unsigned length prefix for PackOptString.
 func EncodePackStringLen(step PackStep, slen uint64) (buf [packMaxIntSize]byte, n int, err error) {
 	if step.Size < packSizeLuaInt && slen >= (uint64(1)<<(step.Size*8)) {
-		return buf, 0, fmt.Errorf("bad argument #%d to 'pack' (string length does not fit in given size)", step.ArgIdx+2)
+		return buf, 0, &ArgError{Arg: step.ArgIdx + 2, Kind: ArgErrMsg, Msg: "string length does not fit in given size"}
 	}
 	packIntBytes(&buf, slen, step.IsLittle, int(step.Size), false)
 	return buf, int(step.Size), nil
@@ -518,28 +518,19 @@ func PackSize(fmtStr string) (int64, error) {
 		}
 		pos = nextPos
 		if opt == kString || opt == kZstr {
-			return 0, errors.New("variable-length format")
+			return 0, &ArgError{Arg: 1, Kind: ArgErrMsg, Msg: "variable-length format"}
 		}
 		if size > packMaxSize-nToAlign {
-			return 0, errors.New("format result too large")
+			return 0, &ArgError{Arg: 1, Kind: ArgErrMsg, Msg: "format result too large"}
 		}
 		step := size + nToAlign
 		if totalSize > packMaxSize-step {
-			return 0, errors.New("format result too large")
+			return 0, &ArgError{Arg: 1, Kind: ArgErrMsg, Msg: "format result too large"}
 		}
 		totalSize += step
 	}
 	return int64(totalSize), nil
 }
-
-// UnpackArgError identifies a Lua luaL_argcheck error in UnpackEach (argument #2 or #3)
-// while keeping Error() equal to Msg for standalone Go callers.
-type UnpackArgError struct {
-	Arg int
-	Msg string
-}
-
-func (e *UnpackArgError) Error() string { return e.Msg }
 
 // UnpackEach implements Lua 5.5.1 string.unpack(fmt, s [, pos]), invoking emit(val) for
 // each decoded item without allocating an intermediate []PackValue slice. Decoding stops
@@ -549,7 +540,7 @@ func UnpackEach(fmtStr, data string, init int64, emit func(PackValue) error) (in
 	fmtStr = trimAtNUL(fmtStr)
 	pos := posrelatI(init, len(data)) - 1
 	if pos > len(data) {
-		return 0, &UnpackArgError{Arg: 3, Msg: "initial position out of string"}
+		return 0, &ArgError{Arg: 3, Kind: ArgErrMsg, Msg: "initial position out of string"}
 	}
 	h := initPackHeader()
 	fpos := 0
@@ -562,7 +553,7 @@ func UnpackEach(fmtStr, data string, init int64, emit func(PackValue) error) (in
 		fpos = nextPos
 		rem := uint64(len(data) - pos)
 		if nToAlign > rem || size > rem-nToAlign {
-			return 0, &UnpackArgError{Arg: 2, Msg: "data string too short"}
+			return 0, &ArgError{Arg: 2, Kind: ArgErrMsg, Msg: "data string too short"}
 		}
 		pos += int(nToAlign)
 
@@ -611,7 +602,7 @@ func UnpackEach(fmtStr, data string, init int64, emit func(PackValue) error) (in
 			slen := uint64(rawLen)
 			avail := uint64(len(data) - pos - int(size))
 			if slen > avail {
-				return 0, &UnpackArgError{Arg: 2, Msg: "data string too short"}
+				return 0, &ArgError{Arg: 2, Kind: ArgErrMsg, Msg: "data string too short"}
 			}
 			start := pos + int(size)
 			if err := emit(PackStringVal(data[start : start+int(slen)])); err != nil {
@@ -622,7 +613,7 @@ func UnpackEach(fmtStr, data string, init int64, emit func(PackValue) error) (in
 		case kZstr:
 			idx := strings.IndexByte(data[pos:], 0)
 			if idx < 0 {
-				return 0, &UnpackArgError{Arg: 2, Msg: "unfinished string for format 'z'"}
+				return 0, &ArgError{Arg: 2, Kind: ArgErrMsg, Msg: "unfinished string for format 'z'"}
 			}
 			if err := emit(PackStringVal(data[pos : pos+idx])); err != nil {
 				return 0, err

@@ -1442,7 +1442,7 @@ func (s *State) checkAsyncInterrupt(th *Thread, ev *frameEnv, pc, entryDepth int
 	if s.intrFlag != nil && s.intrFlag.Load() {
 		s.intrFlag.Store(false)
 		th.framesSlice(s.arena)[ev.ci].pc = pc
-		lerr := &LuaError{Val: StringValue(s.intern.fixedErrorString("interrupted!"))}
+		lerr := &LuaError{Val: StringValue(s.intern.fixedErrorString("interrupted!")), msg: "interrupted!", hasMsg: true}
 		if s.handleError(th, entryDepth, lerr) {
 			return true, nil
 		}
@@ -3297,7 +3297,11 @@ func (u Unprotected) ToStringValue(v Value) (string, error) { return u.s.toStrin
 // CallToStringMeta invokes v's `__tostring` metamethod via a single-result unprotected call
 // (matching lauxlib.c:luaL_callmeta(L, obj, "__tostring")); ok reports whether the metafield existed.
 func (u Unprotected) CallToStringMeta(v Value) (Value, bool, error) {
-	res, _, ok, err := u.s.callToStringMetaSlot(v, -1)
+	mt := u.s.getMetatableOf(v)
+	if mt == nil {
+		return NilValue(), false, nil
+	}
+	res, _, ok, err := u.s.callToStringMetaSlot(v, mt, -1)
 	return res, ok, err
 }
 
@@ -4419,7 +4423,11 @@ func (s *State) ObjTypeName(v Value) string {
 	if s.IsClosed() {
 		return ""
 	}
-	return s.objTypeName(v)
+	name, borrowed := s.lookupObjTypeName(v)
+	if borrowed {
+		return strings.Clone(name)
+	}
+	return name
 }
 
 // maxUserdataUValues matches PUC-Rio lapi.c:1362 (0 <= nuvalue && nuvalue < SHRT_MAX).

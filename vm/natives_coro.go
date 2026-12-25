@@ -146,7 +146,7 @@ func nativeCoroCreate(s *State, args []Value) ([]Value, error) {
 		if len(args) >= 1 {
 			arg0 = args[0]
 		}
-		return nil, s.typeArgErr(1, "create", "function", arg0, len(args) >= 1)
+		return nil, s.typeArgErr(1, "function", arg0, len(args) >= 1)
 	}
 	if err := s.gcCheckAtCur(); err != nil {
 		return nil, err
@@ -707,10 +707,10 @@ func (s *State) checkResumeResultsSlow(co *Thread, nres int, nativeRes []Value) 
 
 func nativeCoroResume(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
-		return nil, s.typeArgErr(1, "coroutine.resume", "thread", NilValue(), false)
+		return nil, s.typeArgErr(1, "thread", NilValue(), false)
 	}
 	if !args[0].IsThread() {
-		return nil, s.typeArgErr(1, "coroutine.resume", "thread", args[0], true)
+		return nil, s.typeArgErr(1, "thread", args[0], true)
 	}
 	co := s.asThread(args[0])
 	resumeArgs := args[1:]
@@ -736,7 +736,7 @@ func nativeCoroYield(s *State, args []Value) ([]Value, error) {
 		if gerr := s.gcCheckWithVal(sv); gerr != nil {
 			return nil, gerr
 		}
-		return nil, &LuaError{Val: sv}
+		return nil, &LuaError{Val: sv, msg: msg, hasMsg: true}
 	}
 	cf := &th.framesSlice(s.arena)[th.nframe-1]
 	th.yieldStart = int32(cf.base)
@@ -745,14 +745,11 @@ func nativeCoroYield(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeCoroStatus(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || !args[0].IsThread() {
-		got := "no value"
-		if len(args) >= 1 {
-			got = s.objTypeName(args[0])
-		}
-		return nil, fmt.Errorf("bad argument #1 to 'status' (thread expected, got %s)", got)
+	v, err := s.CheckType(args, 1, TypeThread)
+	if err != nil {
+		return nil, err
 	}
-	str9, err := s.Intern(s.asThread(args[0]).StatusString(s))
+	str9, err := s.Intern(s.asThread(v).StatusString(s))
 	if err != nil {
 		return nil, err
 	}
@@ -768,10 +765,11 @@ func nativeCoroRunning(s *State, _ []Value) ([]Value, error) {
 func nativeCoroIsYieldable(s *State, args []Value) ([]Value, error) {
 	th := s.cur()
 	if len(args) >= 1 {
-		if !args[0].IsThread() {
-			return nil, fmt.Errorf("bad argument #1 to 'isyieldable' (thread expected, got %s)", s.objTypeName(args[0]))
+		v, err := s.CheckType(args, 1, TypeThread)
+		if err != nil {
+			return nil, err
 		}
-		th = s.asThread(args[0])
+		th = s.asThread(v)
 	}
 	return []Value{BoolValue(th.IsYieldable())}, nil
 }
@@ -849,7 +847,7 @@ func nativeCoroWrapIter(s *State, callArgs []Value) ([]Value, error) {
 			}
 		}
 		if errStatus == closeErrMem {
-			return nil, &LuaError{Val: errVal, kind: ErrorMemory, onStack: hasWrapFrame}
+			return nil, &LuaError{Val: errVal, msg: "not enough memory", hasMsg: true, kind: ErrorMemory, onStack: hasWrapFrame}
 		}
 		if errVal.IsString() {
 			if where := s.errorWhere(1); where != "" {
@@ -867,9 +865,9 @@ func nativeCoroWrapIter(s *State, callArgs []Value) ([]Value, error) {
 			}
 		}
 		if s.isMemErrString(errVal) {
-			return nil, &LuaError{Val: errVal, kind: ErrorMemory, onStack: hasWrapFrame}
+			return nil, &LuaError{Val: errVal, msg: "not enough memory", hasMsg: true, kind: ErrorMemory, onStack: hasWrapFrame}
 		}
-		return nil, &LuaError{Val: errVal, onStack: hasWrapFrame}
+		return nil, &LuaError{Val: errVal, msg: s.FormatValue(errVal), hasMsg: true, onStack: hasWrapFrame}
 	}
 	return res, nil
 }
@@ -880,7 +878,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 		if len(args) >= 1 {
 			arg0 = args[0]
 		}
-		return nil, s.typeArgErr(1, "wrap", "function", arg0, len(args) >= 1)
+		return nil, s.typeArgErr(1, "function", arg0, len(args) >= 1)
 	}
 	if err := s.gcCheckAtCur(); err != nil {
 		return nil, err
@@ -926,10 +924,11 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 func nativeCoroClose(s *State, args []Value) ([]Value, error) {
 	co := s.cur()
 	if len(args) >= 1 {
-		if !args[0].IsThread() {
-			return nil, fmt.Errorf("bad argument #1 to 'close' (thread expected, got %s)", s.objTypeName(args[0]))
+		v, err := s.CheckType(args, 1, TypeThread)
+		if err != nil {
+			return nil, err
 		}
-		co = s.asThread(args[0])
+		co = s.asThread(v)
 	}
 	status := co.StatusString(s)
 	switch status {

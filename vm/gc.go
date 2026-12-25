@@ -60,15 +60,6 @@ func (p GCParam) String() string {
 	return fmt.Sprintf("GCParam(%d)", p)
 }
 
-func parseGCParam(name string) (GCParam, bool) {
-	for i, n := range gcParamNames {
-		if n == name {
-			return GCParam(i), true
-		}
-	}
-	return 0, false
-}
-
 // ErrGCStopped is returned when GC control is invoked while the collector is internally
 // stopped (during GC work, a __gc finalizer, or State.Close teardown), matching PUC-Rio
 // lapi.c:lua_gc returning -1 under GCSTPGC | GCSTPCLS.
@@ -1590,16 +1581,37 @@ func (s *State) nativeArgSlot(argIdx int, fallback Value) Value {
 
 // internNumberKey formats numeric Value v into a stack buffer (for integers) and interns
 // it via InternKey without arming gcCheckArmed (matching lobject.c:luaO_tostring).
-func (s *State) internNumberKey(v Value) (*LuaString, error) {
-	var numBuf [20]byte
-	var raw string
+const smallIntDigits = "00010203040506070809" +
+	"10111213141516171819" +
+	"20212223242526272829" +
+	"30313233343536373839" +
+	"40414243444546474849" +
+	"50515253545556575859" +
+	"60616263646566676869" +
+	"70717273747576777879" +
+	"80818283848586878889" +
+	"90919293949596979899"
+
+//go:noinline
+func (s *State) internNumberKeySlow(v Value) (*LuaString, error) {
 	if v.IsInt() {
+		var numBuf [20]byte
 		b := strconv.AppendInt(numBuf[:0], v.Int(), 10)
-		raw = unsafe.String(unsafe.SliceData(b), len(b))
-	} else {
-		raw = FormatFloat(v.Float())
+		return s.InternKey(unsafe.String(unsafe.SliceData(b), len(b)))
 	}
-	return s.InternKey(raw)
+	return s.InternKey(FormatFloat(v.Float()))
+}
+
+func (s *State) internNumberKey(v Value) (*LuaString, error) {
+	if v.IsInt() {
+		if i := v.Int(); uint64(i) < 100 {
+			if i < 10 {
+				return s.InternKey(smallIntDigits[i*2+1 : i*2+2])
+			}
+			return s.InternKey(smallIntDigits[i*2 : i*2+2])
+		}
+	}
+	return s.internNumberKeySlow(v)
 }
 
 // coerceArgString converts numeric argument argIdx to a Lua string via internNumberKey
@@ -1636,7 +1648,7 @@ func (s *State) coerceArgString(argIdx int, v, pin1, pin2 Value) (strArg, error)
 						if nv.IsString() {
 							return strArg{str: strings.Clone(s.strVal(nv)), val: nv, present: true, gcRan: true}, nil
 						}
-						return strArg{str: s.FormatValue(nv), val: nv, present: true, gcRan: true}, nil
+						return strArg{str: "", val: nv, present: true, gcRan: true}, nil
 					}
 					return strArg{str: s.strOf(ls), val: sv, present: true, gcRan: true}, nil
 				}
@@ -1671,20 +1683,20 @@ type strArg struct {
 
 // resolveStringArg converts v at argument slot idx to a Lua string, coercing numbers via
 // coerceArgString while keeping pin1 and pin2 rooted across any GC triggered by coercion.
-func (s *State) resolveStringArg(v Value, idx int, fnName string, pin1, pin2 Value) (strArg, error) {
+func (s *State) resolveStringArg(v Value, idx int, pin1, pin2 Value) (strArg, error) {
 	if v.IsString() {
 		return strArg{str: s.strVal(v), val: v, present: true}, nil
 	}
 	if v.IsNumber() {
 		return s.coerceArgString(idx, v, pin1, pin2)
 	}
-	return strArg{}, s.typeArgErr(idx+1, fnName, "string", v, true)
+	return strArg{}, s.typeArgErr(idx+1, "string", v, true)
 }
 
 // optStringArg reads optional string argument slot idx (re-reading the live frame stack
 // only when reread is true), returning def when missing or nil and delegating value
 // resolution to resolveStringArg.
-func (s *State) optStringArg(args []Value, idx int, def, fnName string, reread bool, pin1, pin2 Value) (strArg, error) {
+func (s *State) optStringArg(args []Value, idx int, def string, reread bool, pin1, pin2 Value) (strArg, error) {
 	if idx >= len(args) {
 		return strArg{str: def}, nil
 	}
@@ -1695,7 +1707,7 @@ func (s *State) optStringArg(args []Value, idx int, def, fnName string, reread b
 	if v.IsNil() {
 		return strArg{str: def}, nil
 	}
-	return s.resolveStringArg(v, idx, fnName, pin1, pin2)
+	return s.resolveStringArg(v, idx, pin1, pin2)
 }
 
 type tempPin struct {
@@ -2119,7 +2131,7 @@ func (s *State) gcStepCoercedStr(ls *LuaString, r1 Value) (string, Value, error)
 		if nv.IsString() {
 			return s.strVal(nv), nv, nil
 		}
-		return s.FormatValue(nv), nv, nil
+		return "", nv, nil
 	}
 	return s.strOf(ls), sv, nil
 }
@@ -2477,12 +2489,17 @@ func (s *State) releaseResources() {
 	s.extraMemBytes = 0
 }
 
+var collectGarbageOpts = [...]string{
+	"collect", "stop", "restart", "count", "step",
+	"isrunning", "incremental", "generational", "param",
+}
+
 func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
-	optRes, err := s.optStringArg(args, 0, "collect", "collectgarbage", false, NilValue(), NilValue())
+	optIdx, err := s.OptOption(args, 1, "collect", collectGarbageOpts[:])
 	if err != nil {
 		return nil, err
 	}
-	opt := cStringPrefix(optRes.str)
+	opt := collectGarbageOpts[optIdx]
 	switch opt {
 	case "collect":
 		err := s.CollectFull()
@@ -2517,7 +2534,7 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{FloatValue(float64(bytes) / 1024.0)}, nil
 	case "step":
-		n, err := s.optIntArg(args, 1, 0, "collectgarbage")
+		n, err := s.optIntArg(args, 1, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -2560,23 +2577,12 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(str)}, nil
 	case "param":
-		if len(args) < 2 {
-			return nil, s.typeArgErr(2, "collectgarbage", "string", NilValue(), false)
-		}
-		arg1 := args[1]
-		if optRes.gcRan {
-			arg1 = s.nativeArgSlot(1, arg1)
-		}
-		nameRes, err := s.resolveStringArg(arg1, 1, "collectgarbage", NilValue(), NilValue())
+		paramIdx, err := s.CheckOption(args, 2, gcParamNames[:])
 		if err != nil {
 			return nil, err
 		}
-		name := cStringPrefix(nameRes.str)
-		param, ok := parseGCParam(name)
-		if !ok {
-			return nil, s.badArgErr(2, "collectgarbage", fmt.Sprintf("invalid option '%s'", name))
-		}
-		nv, err := s.optIntArg(args, 2, -1, "collectgarbage")
+		param := GCParam(paramIdx)
+		nv, err := s.optIntArg(args, 2, -1)
 		if err != nil {
 			return nil, err
 		}
@@ -2597,7 +2603,6 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 			return nil, err
 		}
 		return []Value{IntValue(int64(prev))}, nil
-	default:
-		return nil, s.badArgErr(1, "collectgarbage", fmt.Sprintf("invalid option '%s'", opt))
 	}
+	return nil, nil
 }
