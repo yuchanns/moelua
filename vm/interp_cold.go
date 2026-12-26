@@ -21,8 +21,14 @@ const (
 
 func (s *State) catchSlow(th *Thread, ev *frameEnv, pushed bool, err error) (bool, error) {
 	if err != nil {
+		if s.collector == nil {
+			return false, ErrStateClosed
+		}
 		if s.handleError(th, ev.entryDepth, err) {
 			return true, nil
+		}
+		if s.collector == nil {
+			return false, ErrStateClosed
 		}
 		if uerr := th.takeUncaughtErr(s); uerr != nil {
 			err = uerr
@@ -368,7 +374,11 @@ func (s *State) callXPCallHandler(th *Thread, msgh Value, errVal Value, errOnSta
 	defer func() { s.nCcalls = savedNCcalls }()
 	prevErrH := th.inErrHandler
 	th.inErrHandler = true
-	defer func() { th.inErrHandler = prevErrH }()
+	defer func() {
+		if s.collector != nil {
+			th.inErrHandler = prevErrH
+		}
+	}()
 	// Match PUC-Rio ldebug.c:840-848 (luaG_errormsg): call msgh right at the live
 	// error position (L->top, or L->top - 1 when the error object already sits on the
 	// active native frame), without inflating th.top to ci.top via luaFrameTop.
@@ -384,6 +394,9 @@ func (s *State) callXPCallHandler(th *Thread, msgh Value, errVal Value, errOnSta
 		}
 	}
 	hres, herr := s.callOnThreadAt(th, base, msgh, []Value{errVal}, false)
+	if s.collector == nil {
+		return NilValue(), closeErrRun, ErrStateClosed
+	}
 	if herr != nil {
 		if errors.Is(herr, errCoroCloseSelf) {
 			return NilValue(), closeErrRun, herr
@@ -400,6 +413,9 @@ func (s *State) callXPCallHandler(th *Thread, msgh Value, errVal Value, errOnSta
 		// Fallback if a non-xpHandled error escaped callOnThreadMode: re-enter at +1 call-depth level
 		// unless converting the error itself failed with LUA_ERRMEM.
 		conv := s.convertRuntimeError(th, herr, false)
+		if s.collector == nil {
+			return NilValue(), closeErrRun, ErrStateClosed
+		}
 		if s.closeSelfPending {
 			return NilValue(), closeErrRun, errCoroCloseSelf
 		}
@@ -620,7 +636,7 @@ func (s *State) convertRuntimeError(th *Thread, err error, normalize bool) runti
 }
 
 func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
-	if err == errYieldSentinel || err == errCoroCloseSelf || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
+	if s.collector == nil || s.closeDeferred || err == errYieldSentinel || err == errCoroCloseSelf || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
 		return false
 	}
 	var alreadyXPHandled bool
@@ -637,7 +653,7 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		origCallDepth = errors.Is(err, compiler.ErrCStackOverflow)
 	}
 	conv := s.convertRuntimeError(th, err, false)
-	if s.closeSelfPending {
+	if s.collector == nil || s.closeSelfPending {
 		return false
 	}
 	rawErrVal := conv.val
@@ -666,6 +682,9 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		} else if !alreadyXPHandled && !skipMsgh && entryDepth > 0 && th.uncaughtErr(s) == nil {
 			if outerCatch := s.activeXPCallFrame(th); outerCatch >= 0 && outerCatch < entryDepth {
 				errVal, errSt, uerr := s.callXPCallHandler(th, s.xpcallErrFunc(th, outerCatch), rawErrVal, errOnStack)
+				if s.collector == nil {
+					return false
+				}
 				if uerr != nil {
 					s.closeSelfPending = true
 					return false
@@ -693,6 +712,9 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 			uerr  error
 		)
 		errVal, errSt, uerr = s.callXPCallHandler(th, msgh, rawErrVal, errOnStack)
+		if s.collector == nil {
+			return false
+		}
 		if uerr != nil {
 			s.closeSelfPending = true
 			return false
@@ -731,6 +753,9 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		cf.closeHasErr = true
 		cf.closeResume = 2 // finish protected-call error return after all TBC close
 		cont, cerr := s.resumeCloseTBC(th, cf, entryDepth)
+		if s.collector == nil {
+			return false
+		}
 		if cerr != nil {
 			if errors.Is(cerr, errCoroCloseSelf) {
 				s.closeSelfPending = true
@@ -753,6 +778,9 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		errVal = cf.closeErr
 	} else {
 		closeRes := th.closeAllSync(s, calleeStart, errStatus, errVal)
+		if s.collector == nil {
+			return false
+		}
 		if s.closeSelfPending {
 			return false
 		}
@@ -771,6 +799,9 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 				uerr  error
 			)
 			errVal, errSt, uerr = s.callXPCallHandler(th, s.xpcallErrFunc(th, catchIdx), closeRes.errVal, false)
+			if s.collector == nil {
+				return false
+			}
 			if uerr != nil {
 				s.closeSelfPending = true
 				return false
@@ -796,6 +827,9 @@ func (s *State) handleError(th *Thread, entryDepth int, err error) bool {
 		}
 	}
 	if ferr := s.finishPCallError(th, catchIdx, errVal); ferr != nil {
+		if s.collector == nil {
+			return false
+		}
 		if errors.Is(ferr, errCoroCloseSelf) {
 			s.closeSelfPending = true
 			return false
@@ -1716,7 +1750,7 @@ func (s *State) callSlow(th *Thread, ev *frameEnv, w bytecode.Instruction, a, na
 			savedArgsDepth := th.nativeArgsDepth
 			th.nativeArgsDepth = savedArgsDepth + 1
 			res, err = nf.callMulti(s, args)
-			if s.collector == nil {
+			if s.collector == nil || s.closeDeferred {
 				return false, ErrStateClosed
 			}
 			if th.nativeArgsDepth > savedArgsDepth {
@@ -1814,6 +1848,9 @@ func (s *State) finishNativeReturnHook(th *Thread, funcIdx, nargs int, res []Val
 	if herr := s.fireNativeReturnHookCore(th, base, nargs, resStart, len(res)); herr != nil {
 		return nil, herr
 	}
+	if s.collector == nil {
+		return nil, ErrStateClosed
+	}
 	if len(res) > 0 {
 		out := make([]Value, len(res))
 		copy(out, th.stackSlice(s.arena)[resStart:resStart+len(res)])
@@ -1833,26 +1870,31 @@ func (s *State) finishFastNativeReturnHook(th *Thread, funcIdx, nargs int, rv Va
 	if herr := s.fireNativeReturnHookCore(th, funcIdx+1, nargs, resSlot, 1); herr != nil {
 		return NilValue(), herr
 	}
+	if s.collector == nil {
+		return NilValue(), ErrStateClosed
+	}
 	return th.stackSlice(s.arena)[resSlot], nil
 }
 
-func (s *State) enterNativeFrame(th *Thread, fn Value, funcIdx, nargs, nresults int, extraDepth uint8) (*NativeFunc, []Value, uint16, error) {
+func (s *State) enterNativeFrame(th *Thread, fn Value, funcIdx, nargs, nresults int, extraDepth uint8) ([]Value, uint16, error) {
 	th.top = funcIdx + 1 + nargs
 	th.noteStack(th.top)
 	if err := th.pushNativeFrame(s, fn, funcIdx, nresults, extraDepth); err != nil {
-		return nil, nil, 0, err
+		return nil, 0, err
 	}
 	if th.hookMask&HookMaskCall != 0 && !th.inHook && !th.suppressHook {
 		if herr := s.fireHookTransfer(th, HookCall, -1, th.top, 1, nargs); herr != nil {
-			return nil, nil, 0, herr
+			return nil, 0, herr
+		}
+		if s.collector == nil {
+			return nil, 0, ErrStateClosed
 		}
 	}
 	// Re-slice arguments after any call hook in case the hook grew stackRef or modified locals via debug.setlocal.
 	args := th.stackSlice(s.arena)[funcIdx+1 : funcIdx+1+nargs]
-	nf := s.asNative(fn)
 	savedArgsDepth := th.nativeArgsDepth
 	th.nativeArgsDepth = savedArgsDepth + 1
-	return nf, args, savedArgsDepth, nil
+	return args, savedArgsDepth, nil
 }
 
 func (s *State) finishNativeFrameErr(th *Thread, funcIdx, nargs int, err error) error {
@@ -1888,7 +1930,7 @@ func (s *State) callFastNativeScoped(th *Thread, nf *NativeFunc, args []Value, s
 	savedScope := th.saveCloseScope()
 	th.nativeArgsDepth = savedArgsDepth + 1
 	rv, err := nf.FastFn(s, args)
-	if s.IsClosed() {
+	if s.IsClosed() || s.closeDeferred {
 		return NilValue(), ErrStateClosed
 	}
 	if th.nativeArgsDepth > savedArgsDepth {
@@ -1903,7 +1945,7 @@ func (s *State) callMultiNativeScoped(th *Thread, nf *NativeFunc, args []Value, 
 	savedScope := th.saveCloseScope()
 	th.nativeArgsDepth = savedArgsDepth + 1
 	res, err := nf.callMulti(s, args)
-	if s.IsClosed() {
+	if s.IsClosed() || s.closeDeferred {
 		return nil, ErrStateClosed
 	}
 	if th.nativeArgsDepth > savedArgsDepth {
@@ -1919,14 +1961,15 @@ func (s *State) callMultiNativeScoped(th *Thread, nf *NativeFunc, args []Value, 
 // pushes a child frame) or entryDepth < 0 at a direct Go Call boundary (running any pushed TBC
 // closing frames synchronously before returning).
 func (s *State) callNativeFrame(th *Thread, fn Value, funcIdx, nargs, nresults int, extraDepth uint8, entryDepth int) ([]Value, bool, error) {
-	nf, args, savedArgsDepth, err := s.enterNativeFrame(th, fn, funcIdx, nargs, nresults, extraDepth)
+	args, savedArgsDepth, err := s.enterNativeFrame(th, fn, funcIdx, nargs, nresults, extraDepth)
 	if err != nil {
 		return nil, false, err
 	}
+	nf := s.asNative(fn)
 	var res []Value
 	if th.topScopeID == 0 {
 		res, err = nf.callMulti(s, args)
-		if s.collector == nil {
+		if s.collector == nil || s.closeDeferred {
 			return nil, false, ErrStateClosed
 		}
 		if th.nativeArgsDepth > savedArgsDepth {
@@ -1958,21 +2001,32 @@ func (s *State) callNativeFrame(th *Thread, fn Value, funcIdx, nargs, nresults i
 			return nil, false, herr
 		}
 	}
+	if s.collector == nil {
+		return nil, false, ErrStateClosed
+	}
 	th.popNativeFrameClean(s)
 	return res, false, nil
 }
 
-// callNativeFrameFast invokes a FastFn native on a real frameNative and returns its single
-// Value without allocating a return slice (9 register args on amd64, zero stack arg spills).
-func (s *State) callNativeFrameFast(th *Thread, fn Value, funcIdx, nargs, nresults int, extraDepth uint8, entryDepth int) (Value, bool, error) {
-	nf, args, savedArgsDepth, err := s.enterNativeFrame(th, fn, funcIdx, nargs, nresults, extraDepth)
+// callNativeFrameFast invokes an already-resolved FastFn native on a real frameNative
+// and returns its single Value without allocating a return slice.
+func (s *State) callNativeFrameFast(th *Thread, nf *NativeFunc, fn Value, funcIdx, nargs, nresults int, extraDepth uint8, entryDepth int) (Value, bool, error) {
+	args, savedArgsDepth, err := s.enterNativeFrame(th, fn, funcIdx, nargs, nresults, extraDepth)
 	if err != nil {
 		return NilValue(), false, err
 	}
+	return s.runFastNativeFrame(th, nf, args, savedArgsDepth, funcIdx, entryDepth)
+}
+
+// runFastNativeFrame executes an already-entered FastFn native frame and handles its
+// argument cleanup, GC check, <close> variables, return hook, closed-State guard, and pop.
+func (s *State) runFastNativeFrame(th *Thread, nf *NativeFunc, args []Value, savedArgsDepth uint16, funcIdx, entryDepth int) (Value, bool, error) {
+	nargs := len(args)
 	var rv Value
+	var err error
 	if th.topScopeID == 0 {
 		rv, err = nf.FastFn(s, args)
-		if s.collector == nil {
+		if s.collector == nil || s.closeDeferred {
 			return NilValue(), false, ErrStateClosed
 		}
 		if th.nativeArgsDepth > savedArgsDepth {
@@ -1983,6 +2037,9 @@ func (s *State) callNativeFrameFast(th *Thread, fn Value, funcIdx, nargs, nresul
 		}
 	} else {
 		rv, err = s.callFastNativeScoped(th, nf, args, savedArgsDepth)
+		if s.collector == nil || s.closeDeferred {
+			return NilValue(), false, ErrStateClosed
+		}
 	}
 	if err != nil {
 		return NilValue(), false, s.finishNativeFrameErr(th, funcIdx, nargs, err)
@@ -1995,11 +2052,18 @@ func (s *State) callNativeFrameFast(th *Thread, fn Value, funcIdx, nargs, nresul
 		}
 	}
 	if th.hasTBCAtOrAbove(funcIdx + 1) {
-		return s.finishNativeReturnTBCFast(th, funcIdx, nargs, rv, entryDepth)
+		rv, pushed, terr := s.finishNativeReturnTBCFast(th, funcIdx, nargs, rv, entryDepth)
+		if s.collector == nil {
+			return NilValue(), false, ErrStateClosed
+		}
+		return rv, pushed, terr
 	}
 	if th.hookMask&HookMaskRet != 0 && !th.inHook && !th.suppressHook {
 		var herr error
 		rv, herr = s.finishFastNativeReturnHook(th, funcIdx, nargs, rv)
+		if s.collector == nil {
+			return NilValue(), false, ErrStateClosed
+		}
 		if herr != nil {
 			return NilValue(), false, herr
 		}
@@ -2159,11 +2223,11 @@ func (s *State) dispatchFlatSlow(th *Thread, intr uint8, slot, nargs, nresults, 
 			st = th.stackSlice(s.arena)
 		}
 		if tm.IsNil() {
-			if err := th.ensureStack(s, childSlot+4+4); err != nil {
+			nextFn, err := s.staticNative(stdNext)
+			if err != nil {
 				return false, err
 			}
-			nextFn, err := s.NewNative(s.builtinNext)
-			if err != nil {
+			if err := th.ensureStack(s, childSlot+4+4); err != nil {
 				return false, err
 			}
 			st = th.stackSlice(s.arena)
@@ -2270,6 +2334,9 @@ func (s *State) dispatchFlatSlow(th *Thread, intr uint8, slot, nargs, nresults, 
 
 //go:noinline
 func (s *State) uncaughtProtectedErr(th *Thread, err error) error {
+	if s.collector == nil {
+		return ErrStateClosed
+	}
 	if uerr := th.takeUncaughtErr(s); uerr != nil {
 		err = uerr
 	}
@@ -2540,9 +2607,10 @@ func (s *State) pushProtectedCallMode(th *Thread, funcIdx, nargs, nresults int, 
 			pushed bool
 			err    error
 		)
-		isFast := s.asNative(targetVal).FastFn != nil
+		targetNF := s.asNative(targetVal)
+		isFast := targetNF.FastFn != nil
 		if isFast {
-			rv, pushed, err = s.callNativeFrameFast(th, targetVal, calleeIdx, calleeArgs, calleeNRes, targetExtra, entryDepth)
+			rv, pushed, err = s.callNativeFrameFast(th, targetNF, targetVal, calleeIdx, calleeArgs, calleeNRes, targetExtra, entryDepth)
 		} else {
 			res, pushed, err = s.callNativeFrame(th, targetVal, calleeIdx, calleeArgs, calleeNRes, targetExtra, entryDepth)
 		}
@@ -2803,6 +2871,10 @@ func (s *State) resumeCloseTBC(th *Thread, cf *callFrame, entryDepth int) (bool,
 			cf.oldTop = slot
 			cf.finish = finishClose
 			_, perr := s.dispatchFlatIntrinsic(th, intr, slot, nArgs, 0, entryDepth, extraDepth)
+			if s.collector == nil {
+				s.nCcalls = savedNCcalls
+				return false, ErrStateClosed
+			}
 			if perr != nil {
 				if errors.Is(perr, errYieldSentinel) {
 					return false, errYieldSentinel
@@ -2817,6 +2889,10 @@ func (s *State) resumeCloseTBC(th *Thread, cf *callFrame, entryDepth int) (bool,
 			return false, nil
 		}
 		_, pushed, err := s.callNativeFrame(th, tm, slot, nArgs, 0, extraDepth, entryDepth)
+		if s.collector == nil {
+			s.nCcalls = savedNCcalls
+			return false, ErrStateClosed
+		}
 		if pushed {
 			s.attachFrameCallDepth(th, cfIdx, true)
 			cf = &th.framesSlice(s.arena)[cfIdx]
@@ -2848,6 +2924,9 @@ func (s *State) resumeCloseTBC(th *Thread, cf *callFrame, entryDepth int) (bool,
 		if err := s.finishPCallError(th, cfIdx, cf.closeErr); err != nil {
 			return false, err
 		}
+		if s.collector == nil {
+			return false, ErrStateClosed
+		}
 		return false, nil
 	}
 	if cf.closeResume == 1 {
@@ -2858,6 +2937,9 @@ func (s *State) resumeCloseTBC(th *Thread, cf *callFrame, entryDepth int) (bool,
 			}
 			if herr := s.fireHookTransfer(th, HookReturn, -1, s.luaFrameTop(th), cf.closeRetSrc-cf.base+1, cf.closeRetN); herr != nil {
 				return false, herr
+			}
+			if s.collector == nil {
+				return false, ErrStateClosed
 			}
 			cf = &th.framesSlice(s.arena)[cfIdx]
 		}
@@ -3122,9 +3204,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, errCoroCloseSelf
 		}
 		if s.gcCheckOp() {
-			s.gcStepNow(ev.base + int(a) + 1)
-			if s.closeSelfPending {
-				return coldContinue, pc, errCoroCloseSelf
+			if err := s.gcStepNow(ev.base + int(a) + 1); err != nil {
+				return coldContinue, pc, err
 			}
 		}
 		return coldContinue, pc, nil
@@ -3838,7 +3919,7 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		)
 		isFast := nf.FastFn != nil
 		if isFast {
-			rv, pushed, err = s.callNativeFrameFast(th, fn, srcStart, nargs, -1, extraDepth, entryDepth)
+			rv, pushed, err = s.callNativeFrameFast(th, nf, fn, srcStart, nargs, -1, extraDepth, entryDepth)
 		} else {
 			res, pushed, err = s.callNativeFrame(th, fn, srcStart, nargs, -1, extraDepth, entryDepth)
 		}
@@ -4046,9 +4127,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			return coldContinue, pc, errCoroCloseSelf
 		}
 		if s.gcCheckOp() {
-			s.gcStepNow(ev.base + int(a) + 1)
-			if s.closeSelfPending {
-				return coldContinue, pc, errCoroCloseSelf
+			if err := s.gcStepNow(ev.base + int(a) + 1); err != nil {
+				return coldContinue, pc, err
 			}
 		}
 		return coldContinue, pc, nil
@@ -4099,9 +4179,8 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 			th.noteStack(th.top)
 			needReload := false
 			if s.gcCheckOp() {
-				s.gcStepNow(th.top)
-				if s.closeSelfPending {
-					return coldContinue, pc, errCoroCloseSelf
+				if err := s.gcStepNow(th.top); err != nil {
+					return coldContinue, pc, err
 				}
 				needReload = true
 			}
@@ -4550,9 +4629,8 @@ func (s *State) concatStep(th *Thread, cf *callFrame, start, cur, entryDepth int
 	}
 	th.top = start + 1
 	if !skipGC && s.gcCheckOp() {
-		s.gcStepNow(start + 1)
-		if s.closeSelfPending {
-			return false, errCoroCloseSelf
+		if err := s.gcStepNow(start + 1); err != nil {
+			return false, err
 		}
 	}
 	return false, nil

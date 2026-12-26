@@ -229,7 +229,13 @@ func (cl *Closure) upvalsSlice(a *arena.Arena) []arena.ObjRef {
 }
 
 func (an *ArenaNative) upvalsSlice(a *arena.Arena) []Value {
-	if an.upvalsRef == arena.NullRef || an.nUpvals == 0 {
+	if an.nUpvals == 0 {
+		return nil
+	}
+	if an.hdr.Flags&natFlagInlineUpval != 0 {
+		return unsafe.Slice(&(*arenaNative1)(unsafe.Pointer(an)).upval0, 1)
+	}
+	if an.upvalsRef == arena.NullRef {
 		return nil
 	}
 	return arena.SliceFast[Value](a, an.upvalsRef, 0, int(an.nUpvals))
@@ -303,11 +309,8 @@ type State struct {
 
 	natives nativeRegistry
 
-	// Cached stdlib builtin identities for TFORCALL / pairs / ipairs fast paths.
-	builtinNext       *NativeFunc
-	builtinIPairsIter *NativeFunc
-
 	openFiles []*fileInner // open non-std file handles flushed on os.exit / closed LIFO on State.Close
+	stdFiles  [3]*luaFile  // per-State shared stdin/stdout/stderr wrappers (buffers & modes survive IO reopen)
 
 	// Optional back-pointer to the owning high-level host wrapper (e.g. *moelua.State)
 	// so callbacks registered inside a reusable Template resolve the active cloned State.
@@ -330,6 +333,10 @@ type State struct {
 	// Lazily allocated protected-call Go message handler stack (allocated only when a
 	// caller installs a Go message handler).
 	prot *protCallState
+
+	// Active ephemeral host RequireLib loader (inline 24B fast path for single-level calls;
+	// recursive calls overflow into s.prot.reqLoaders), mirroring Lua 5.5 light C functions.
+	reqLoader requireLoaderSlot
 
 	// Owning high-level wrapper (e.g. *moelua.State) and its *State slot, kept separate from
 	// user-replaceable SetHost/Host[T] so Go callbacks reuse a single wrapper and Close /
@@ -355,12 +362,14 @@ type State struct {
 	preserveFramesInGC  bool
 	lastResumeErrStatus closeStatus
 	warnOn              bool
-	pkgAllowOS          bool
 	protErrKind         ErrorKind
 	protErrCallDepth    bool
 	protoShrinkArmed    bool
 	customCompiler      bool
 	applyEnvInSetup     bool
+	hasFullPkg          bool
+	closing             bool
+	closeDeferred       bool
 	extraMemBytes       int64
 
 	pins             pinTable      // noscan Arena-backed persistent host pins (State.Ref / moelua.Pin)
@@ -370,18 +379,11 @@ type State struct {
 	typeMetaRefs     [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
 	shapes           shapeRegistry
 	stringMetaRef    arena.ObjRef
-	fileMetaRef      arena.ObjRef
-	pkgRef           arena.ObjRef
-	stdinRef         arena.ObjRef
-	stdoutRef        arena.ObjRef
-	stderrRef        arena.ObjRef
+	stdRefs          [3]arena.ObjRef // latest std stream userdata refs (setup-free template fast path)
 	protoEpoch       uint64
 	nextDictGen      uint64
-	defaultInput     Value
-	defaultOutput    Value
 	lastUpvalTokenID uint64
 	gcSavedTop       int
-	fsSearchers      int
 	rng              [4]uint64    // Lua 5.5 xoshiro256** PRNG state
 	childExecDepth   atomic.Int32 // >0 while os.execute child process is running (ignores CLI SIGINT)
 	closeSelfNCcalls int32        // live nCcalls captured when coroutine.close() targets running thread (uses trailing 4B pad)
@@ -421,6 +423,9 @@ func (s *State) asNative(v Value) *NativeFunc {
 		if idx := v.staticNativeIdx(); idx != 0 {
 			return s.natives.entries[idx]
 		}
+		if v == hostRequireLoaderVal {
+			return &hostRequireLoaderDesc
+		}
 		return &hostMsgHandlerDesc
 	}
 	return s.asDynNative(v)
@@ -428,6 +433,9 @@ func (s *State) asNative(v Value) *NativeFunc {
 
 func (s *State) asDynNative(v Value) *NativeFunc {
 	an := arena.AsSmall[ArenaNative](s.arena, v.Ref())
+	if an.hdr.Flags&natFlagStaticDesc != 0 {
+		return s.natives.entries[uint32(an.goRef)]
+	}
 	nf, _ := s.goRefs.GetAs[*NativeFunc](an.goRef)
 	return nf
 }
@@ -481,20 +489,6 @@ func (s *State) registry() *Table {
 		return nil
 	}
 	return arena.AsSmall[Table](s.arena, s.registryRef)
-}
-
-func (s *State) fileMeta() *Table {
-	if s.fileMetaRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Table](s.arena, s.fileMetaRef)
-}
-
-func (s *State) pkgTbl() *Table {
-	if s.pkgRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Table](s.arena, s.pkgRef)
 }
 
 // Exported State-scoped value dereference helpers for embedding callers.
@@ -741,12 +735,21 @@ func newBootstrapStateWithLibs(mask LibMask, memLimit int64, memRes MemoryResour
 		return nil, newOutOfMemoryError()
 	}
 	s.mem.SetReady(true)
-	if err := s.OpenLibs(mask); err != nil {
-		s.Close()
-		if isMemError(err) {
-			return nil, newOutOfMemoryError()
+	if mask != 0 {
+		// Standard loaders now run through real Lua calls (luaL_requiref), whose call-site
+		// GC checks could otherwise leave the bootstrap collector mid-cycle with black
+		// objects; template snapshots require a paused, all-white heap, so keep automatic
+		// steps off while the bootstrap libraries are opened.
+		_ = s.collector.Stop()
+		err := s.OpenLibs(mask)
+		_ = s.collector.Restart()
+		if err != nil {
+			s.Close()
+			if isMemError(err) {
+				return nil, newOutOfMemoryError()
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	return s, nil
 }
@@ -789,16 +792,164 @@ func (h protHandlerSlot) callNative(s *State, args []Value) (Value, error) {
 	return h.handler.handleMessage(s, errVal)
 }
 
-// Reserved static native slot 0 dispatches host Go message handlers without
-// registering an entry in State.natives (stdlib entries start at index 1).
+// Reserved static native slot 0 dispatches host Go message handlers (bits == 0) and
+// ephemeral host RequireLib loaders (bits == 1<<32) without registering State.natives entries.
 var (
-	hostMsgHandlerDesc = NativeFunc{FastFn: nativeHostMsgHandler}
-	hostMsgHandlerVal  = staticNativeValue(0)
+	hostMsgHandlerDesc    = NativeFunc{FastFn: nativeHostMsgHandler}
+	hostMsgHandlerVal     = staticNativeValue(0)
+	hostRequireLoaderDesc = NativeFunc{Fn: nativeHostRequireLoader}
+	hostRequireLoaderVal  = Value{bits: 1 << 32, tag: tagStaticNative}
 )
+
+type requireLoader interface {
+	callRequire(s *State, args []Value) ([]Value, error)
+	materialize() *NativeFunc
+}
+
+type ownerRequireLoader[H any] func(H, []Value) ([]Value, error)
+
+func (fn ownerRequireLoader[H]) callRequire(s *State, args []Value) ([]Value, error) {
+	owner, _ := s.Owner().(H)
+	return fn(owner, args)
+}
+
+func (fn ownerRequireLoader[H]) materialize() *NativeFunc {
+	return &NativeFunc{
+		Collectable: true,
+		Fn: func(raw *State, args []Value) ([]Value, error) {
+			owner, _ := raw.Owner().(H)
+			return fn(owner, args)
+		},
+	}
+}
+
+type rawRequireLoader struct {
+	nf *NativeFunc
+}
+
+func (r rawRequireLoader) callRequire(s *State, args []Value) ([]Value, error) {
+	return r.nf.callMulti(s, args)
+}
+
+func (r rawRequireLoader) materialize() *NativeFunc {
+	if r.nf.Collectable {
+		return r.nf
+	}
+	cp := *r.nf
+	cp.Collectable = true
+	return &cp
+}
+
+type requireLoaderSlot struct {
+	loader requireLoader
+	thread arena.ObjRef
+	cfIdx  int32
+}
+
+const requireLoaderSlotBytes = int64(unsafe.Sizeof(requireLoaderSlot{}))
+
+func (s *State) pushRequireLoader(slot requireLoaderSlot) (int, error) {
+	if s.reqLoader.loader == nil {
+		s.reqLoader = slot
+		return 0, nil
+	}
+	if s.prot == nil {
+		if err := s.commitMetadataWithRoots(protCallStateBytes, NilValue(), NilValue(), nil); err != nil {
+			return -1, err
+		}
+		s.prot = &protCallState{}
+	}
+	p := s.prot
+	if len(p.reqLoaders) == cap(p.reqLoaders) {
+		oldCap := cap(p.reqLoaders)
+		newCap := max(oldCap*2, 4)
+		delta := int64(newCap-oldCap) * requireLoaderSlotBytes
+		if err := s.commitMetadataWithRoots(delta, NilValue(), NilValue(), nil); err != nil {
+			return -1, err
+		}
+		next := make([]requireLoaderSlot, len(p.reqLoaders), newCap)
+		copy(next, p.reqLoaders)
+		p.reqLoaders = next
+	}
+	p.reqLoaders = append(p.reqLoaders, slot)
+	return len(p.reqLoaders), nil
+}
+
+func (s *State) popRequireLoader(idx int) {
+	if idx == 0 {
+		s.reqLoader = requireLoaderSlot{}
+		return
+	}
+	p := s.prot
+	if p == nil {
+		return
+	}
+	oi := idx - 1
+	if oi < 0 || oi >= len(p.reqLoaders) {
+		return
+	}
+	p.reqLoaders[oi] = requireLoaderSlot{}
+	p.reqLoaders = p.reqLoaders[:oi]
+	if len(p.reqLoaders) == 0 {
+		oldCap := cap(p.reqLoaders)
+		p.reqLoaders = nil
+		if oldCap > 0 && !s.IsClosed() {
+			s.mem.AdjustMetadata(-int64(oldCap) * requireLoaderSlotBytes)
+		}
+	}
+}
+
+func (s *State) findRequireLoader(th *Thread, cfIdx int) (requireLoaderSlot, bool) {
+	if th == nil {
+		return requireLoaderSlot{}, false
+	}
+	if p := s.prot; p != nil {
+		for j := len(p.reqLoaders) - 1; j >= 0; j-- {
+			sl := p.reqLoaders[j]
+			if sl.thread == th.self && int(sl.cfIdx) == cfIdx {
+				return sl, true
+			}
+		}
+	}
+	if s.reqLoader.loader != nil && s.reqLoader.thread == th.self && int(s.reqLoader.cfIdx) == cfIdx {
+		return s.reqLoader, true
+	}
+	return requireLoaderSlot{}, false
+}
+
+func nativeHostRequireLoader(s *State, args []Value) ([]Value, error) {
+	th := s.cur()
+	if th == nil || th.nframe <= 0 {
+		return nil, nil
+	}
+	slot, ok := s.findRequireLoader(th, th.nframe-1)
+	if !ok {
+		return nil, nil
+	}
+	return slot.loader.callRequire(s, args)
+}
+
+// bindDebugHostRequireLoader lazily materializes a GC-managed ArenaNative for an active
+// host RequireLib frame when debug.getinfo("f") inspects it.
+func (s *State) bindDebugHostRequireLoader(th *Thread, cfIdx int) error {
+	slot, ok := s.findRequireLoader(th, cfIdx)
+	if !ok {
+		return nil
+	}
+	bound, err := s.NewNative(slot.loader.materialize())
+	if err != nil {
+		return err
+	}
+	cf := &th.framesSlice(s.arena)[cfIdx]
+	cf.nativeFn = bound
+	th.stackSlice(s.arena)[cf.funcIdx] = bound
+	return nil
+}
 
 type protCallState struct {
 	handlersBuf [4]protHandlerSlot
 	handlers    []protHandlerSlot
+	reqLoaders  []requireLoaderSlot
 }
 
 const (
@@ -813,6 +964,9 @@ func (s *State) protMetaBytes() int64 {
 	n := protCallStateBytes
 	if cap(s.prot.handlers) > len(s.prot.handlersBuf) {
 		n += int64(cap(s.prot.handlers)) * protHandlerSlotBytes
+	}
+	if cap(s.prot.reqLoaders) > 0 {
+		n += int64(cap(s.prot.reqLoaders)) * requireLoaderSlotBytes
 	}
 	return n
 }
@@ -1048,6 +1202,9 @@ func (s *State) applyActiveErrHandler(err error) (Value, error) {
 	}
 	th := s.cur()
 	conv := s.convertRuntimeError(th, err, false)
+	if s.collector == nil {
+		return NilValue(), ErrStateClosed
+	}
 	if s.closeSelfPending {
 		return NilValue(), errCoroCloseSelf
 	}
@@ -1059,6 +1216,9 @@ func (s *State) applyActiveErrHandler(err error) (Value, error) {
 	}
 	if j := s.activeXPCallFrame(th); j >= 0 {
 		errVal, _, uerr := s.callXPCallHandler(th, s.xpcallErrFunc(th, j), conv.val, errIsOnStack(err))
+		if s.collector == nil {
+			return NilValue(), ErrStateClosed
+		}
 		if uerr != nil {
 			s.closeSelfPending = true
 			return NilValue(), uerr
@@ -1071,7 +1231,7 @@ func (s *State) applyActiveErrHandler(err error) (Value, error) {
 // handleNativeCallError runs the active xpcall message handler while the native
 // call's +1 nCcalls level is still live (matching lua_call -> luaG_errormsg).
 func (s *State) handleNativeCallError(th *Thread, err error) error {
-	if err == nil || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) || isMemError(err) || isErrErr(err) {
+	if err == nil || s.collector == nil || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) || isMemError(err) || isErrErr(err) {
 		return err
 	}
 	if le, ok := err.(*LuaError); ok && le.xpHandled {
@@ -1082,6 +1242,9 @@ func (s *State) handleNativeCallError(th *Thread, err error) error {
 		return err
 	}
 	conv := s.convertRuntimeError(th, err, false)
+	if s.collector == nil {
+		return ErrStateClosed
+	}
 	if s.closeSelfPending {
 		return errCoroCloseSelf
 	}
@@ -1089,6 +1252,9 @@ func (s *State) handleNativeCallError(th *Thread, err error) error {
 		return s.memError()
 	}
 	errVal, errSt, uerr := s.callXPCallHandler(th, s.xpcallErrFunc(th, j), conv.val, errIsOnStack(err))
+	if s.collector == nil {
+		return ErrStateClosed
+	}
 	if uerr != nil {
 		s.closeSelfPending = true
 		return uerr
@@ -1597,10 +1763,29 @@ func (s *State) vmMetadataBytes() int64 {
 
 // allocStaticNative registers a State-owned stdlib descriptor and returns its Value.
 func (s *State) allocStaticNative(nf *NativeFunc) Value {
-	plan := s.natives.planRegister(nf)
-	if plan.exists {
-		return staticNativeValue(plan.existingIdx)
+	if idx, ok := s.natives.byFunc[nf]; ok {
+		return staticNativeValue(idx)
 	}
+	return s.allocStaticNativeSlow(nf)
+}
+
+// staticNative registers a State-owned stdlib descriptor and returns its Value,
+// propagating any memory-limit error.
+func (s *State) staticNative(nf *NativeFunc) (Value, error) {
+	if !s.memExceeded {
+		if val := s.allocStaticNative(nf); !val.IsNil() && !s.memExceeded {
+			return val, nil
+		}
+	}
+	if err := s.ConsumeMemErr(); err != nil {
+		return NilValue(), err
+	}
+	return NilValue(), s.memError()
+}
+
+//go:noinline
+func (s *State) allocStaticNativeSlow(nf *NativeFunc) Value {
+	plan := s.natives.planRegister()
 	if s.memLimit > 0 && plan.delta > 0 {
 		if err := s.commitMetadataWithRoots(plan.delta, NilValue(), NilValue(), nil); err != nil {
 			s.memExceeded = true
@@ -1673,21 +1858,64 @@ func (s *State) SetCurrentUpvalue(idx int, val Value) bool {
 }
 
 func (s *State) allocArenaNativeWithUpvals(nf *NativeFunc, upvals []Value) (Value, error) {
-	if len(upvals) > MaxNativeUpvals {
-		return NilValue(), fmt.Errorf("too many upvalues: %d (max %d)", len(upvals), MaxNativeUpvals)
-	}
-	var sizesBuf [2]int
-	sizes := sizesBuf[:1]
-	sizes[0] = int(unsafe.Sizeof(ArenaNative{}))
-	if len(upvals) > 0 {
-		sizes = append(sizes, len(upvals)*int(unsafe.Sizeof(Value{})))
-	}
-	for attempt := 0; ; attempt++ {
-		tx, err := s.beginReplaceTx(sizes, nil, 0, 0, 1, NilValue(), NilValue(), NilValue(), upvals)
+	return s.allocArenaNative(nf, 0, upvals)
+}
+
+// allocStaticClosureWithUpvals allocates a collectable ArenaNative closure whose descriptor
+// is stored in State.natives instead of State.goRefs, keeping upvalues in State.arena.
+func (s *State) allocStaticClosureWithUpvals(nf *NativeFunc, upvals []Value) (Value, error) {
+	idx, ok := s.natives.byFunc[nf]
+	if !ok {
+		var (
+			fnVal Value
+			err   error
+		)
+		if s.memLimit > 0 && len(upvals) > 0 {
+			mark := s.PinTempMark()
+			if err = s.PinTemp(upvals...); err != nil {
+				s.UnpinTemp(mark)
+				return NilValue(), err
+			}
+			fnVal, err = s.staticNative(nf)
+			s.UnpinTemp(mark)
+		} else {
+			fnVal, err = s.staticNative(nf)
+		}
 		if err != nil {
 			return NilValue(), err
 		}
-		v, err := s.allocArenaNativeWithUpvalsInTx(&tx, nf, upvals)
+		idx = fnVal.staticNativeIdx()
+	}
+	return s.allocArenaNative(nf, idx, upvals)
+}
+
+func (s *State) allocArenaNative(nf *NativeFunc, staticIdx uint32, upvals []Value) (Value, error) {
+	if len(upvals) > MaxNativeUpvals {
+		return NilValue(), fmt.Errorf("too many upvalues: %d (max %d)", len(upvals), MaxNativeUpvals)
+	}
+	if !s.allocCanFail() {
+		return s.allocArenaNativeInTx(nil, nf, staticIdx, upvals)
+	}
+	var sizesBuf [2]int
+	sizes := sizesBuf[:1]
+	if len(upvals) == 1 {
+		sizes[0] = int(unsafe.Sizeof(arenaNative1{}))
+	} else {
+		sizes[0] = int(unsafe.Sizeof(ArenaNative{}))
+		if len(upvals) > 1 {
+			sizes = append(sizes, len(upvals)*int(unsafe.Sizeof(Value{})))
+		}
+	}
+	goRefsCount := 1
+	if staticIdx != 0 {
+		goRefsCount = 0
+	}
+	for attempt := 0; ; attempt++ {
+		tx, err := s.beginReplaceTx(sizes, nil, 0, 0, goRefsCount, NilValue(), NilValue(), NilValue(), upvals)
+		if err != nil {
+			return NilValue(), err
+		}
+		v, err := s.allocArenaNativeInTx(&tx, nf, staticIdx, upvals)
 		if err == nil {
 			tx.Release(&s.mem)
 			return v, nil
@@ -1700,18 +1928,26 @@ func (s *State) allocArenaNativeWithUpvals(nf *NativeFunc, upvals []Value) (Valu
 }
 
 func (s *State) allocArenaNativeWithUpvalsInTx(tx *arena.ReserveTx, nf *NativeFunc, upvals []Value) (Value, error) {
+	return s.allocArenaNativeInTx(tx, nf, 0, upvals)
+}
+
+func (s *State) allocArenaNativeInTx(tx *arena.ReserveTx, nf *NativeFunc, staticIdx uint32, upvals []Value) (Value, error) {
 	// Allocate upvalues slice and unlinked zeroed ArenaNative header BEFORE touching
 	// GoRefs so a header-page denial cannot leave grown GoRefs metadata behind, and link
 	// onto allgc only after every allocation succeeds.
 	var uref arena.ObjRef
-	if len(upvals) > 0 {
+	inlineUpval := len(upvals) == 1
+	if len(upvals) > 1 {
 		var uerr error
 		uref, uerr = s.arena.AllocInTx(tx, len(upvals)*int(unsafe.Sizeof(Value{})), false)
 		if uerr != nil {
 			return NilValue(), s.memError()
 		}
 	}
-	const natSize = int(unsafe.Sizeof(ArenaNative{}))
+	natSize := int(unsafe.Sizeof(ArenaNative{}))
+	if inlineUpval {
+		natSize = int(unsafe.Sizeof(arenaNative1{}))
+	}
 	ref, err := s.arena.AllocInTx(tx, natSize, true)
 	if err != nil {
 		if uref != arena.NullRef {
@@ -1719,24 +1955,37 @@ func (s *State) allocArenaNativeWithUpvalsInTx(tx *arena.ReserveTx, nf *NativeFu
 		}
 		return NilValue(), s.memError()
 	}
-	h, herr := s.goRefs.AllocInTx(tx, nf)
-	if herr != nil {
-		s.arena.Free(ref)
-		if uref != arena.NullRef {
-			s.arena.Free(uref)
+	var h arena.GoHandle
+	if staticIdx != 0 {
+		h = arena.GoHandle(staticIdx)
+	} else {
+		var herr error
+		h, herr = s.goRefs.AllocInTx(tx, nf)
+		if herr != nil {
+			s.arena.Free(ref)
+			if uref != arena.NullRef {
+				s.arena.Free(uref)
+			}
+			return NilValue(), s.memError()
 		}
-		return NilValue(), s.memError()
 	}
 	s.collector.LinkNewGCObject(ref, natSize, gcKindNative)
 	an := arena.AsSmall[ArenaNative](s.arena, ref)
 	an.goRef = h
+	if staticIdx != 0 {
+		an.hdr.Flags |= natFlagStaticDesc
+	}
 	if nf.Collectable || len(upvals) > 0 {
 		an.hdr.Flags |= natFlagCollectable
 	}
 	if nf.internal {
 		an.hdr.Flags |= natFlagInternal
 	}
-	if len(upvals) > 0 {
+	if inlineUpval {
+		an.hdr.Flags |= natFlagInlineUpval
+		an.nUpvals = 1
+		(*arenaNative1)(unsafe.Pointer(an)).upval0 = upvals[0]
+	} else if len(upvals) > 1 {
 		copy(arena.SliceFast[Value](s.arena, uref, 0, len(upvals)), upvals)
 		an.upvalsRef = uref
 		an.nUpvals = uint16(len(upvals))
@@ -1816,43 +2065,6 @@ func (s *State) GlobalEnv() *Table {
 
 // Registry returns the State's Lua registry table (LUA_REGISTRYINDEX).
 func (s *State) Registry() *Table { return s.registry() }
-
-// PreloadTable returns the State's active registry _PRELOAD table, recreating it
-// on the registry if Lua replaced or cleared debug.getregistry()._PRELOAD.
-func (s *State) PreloadTable() *Table {
-	reg := s.registry()
-	if reg == nil {
-		return nil
-	}
-	key, err := s.InternKey("_PRELOAD")
-	if err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	if v := reg.RawGetStr(s, key); v.IsTable() {
-		return s.asTable(v)
-	}
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
-	if err := s.PinTemp(StringValue(key)); err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	t, err := s.NewTable(0, 4)
-	if err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	if err := s.PinTemp(TableValue(t)); err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	reg.RawSetStr(s, key, TableValue(t))
-	if s.memExceeded {
-		return nil
-	}
-	return t
-}
 
 // LookupString looks up str without populating the short-string intern cache.
 func (s *State) LookupString(str string) (*LuaString, bool) {
@@ -3320,8 +3532,13 @@ func (b hostBoundary) restore() {
 }
 
 func (b hostBoundary) fail(s *State, err error) error {
+	if s.collector == nil {
+		return err
+	}
 	err = s.finishHostBoundaryErr(b.th, b.savedNCcalls, b.closeLevel, b.entryDepth, err)
-	b.restore()
+	if s.collector != nil {
+		b.restore()
+	}
 	return err
 }
 
@@ -3332,12 +3549,15 @@ func (b hostBoundary) fail(s *State, err error) error {
 //
 //go:noinline
 func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entryDepth int, err error) error {
-	if err == nil || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
+	if err == nil || s.collector == nil || s.closeDeferred || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
 		return err
 	}
 	// Materialize and root the error value BEFORE unwinding frames so VM errors retain
 	// their failing file:line prefix (ldebug.c:luaG_addinfo).
 	p := s.prepareCloseError(th, err)
+	if s.collector == nil {
+		return ErrStateClosed
+	}
 	if s.closeSelfPending {
 		s.unwindFramesTo(th, entryDepth)
 		s.nCcalls = savedNCcalls
@@ -3352,6 +3572,9 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 	s.nCcalls = savedNCcalls
 	if th.hasTBCAtOrAbove(closeLevel) {
 		closeRes := th.closeAllSync(s, closeLevel, p.status, p.ev)
+		if s.collector == nil {
+			return ErrStateClosed
+		}
 		p.applyCloseResult(closeRes)
 		if s.closeSelfPending {
 			th.closeUpvals(s, closeLevel)
@@ -3496,6 +3719,9 @@ func (s *State) wrapProtectedErr(err error) error {
 		return s.materializeLuaError(out)
 	}
 	conv := s.convertRuntimeError(s.cur(), err, true)
+	if s.collector == nil {
+		return ErrStateClosed
+	}
 	if s.closeSelfPending {
 		return errCoroCloseSelf
 	}
@@ -3544,8 +3770,10 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 	s.protErrCallDepth = false
 	th.nny++
 	defer func() {
-		th.nny--
-		th.errFuncSlot = savedErrFunc
+		if s.collector != nil {
+			th.nny--
+			th.errFuncSlot = savedErrFunc
+		}
 		s.nCcalls = savedNCcalls
 		s.protErrKind = prevProtKind
 		s.protErrCause = prevProtCause
@@ -3620,6 +3848,9 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 		wantResults = 2
 	}
 	pushed, err := s.pushProtectedCallMode(th, base, nargs, wantResults, isXP, entryDepth, true, 0)
+	if s.collector == nil {
+		return nil, NilValue(), ErrStateClosed
+	}
 	if err != nil {
 		if errors.Is(err, errCoroCloseSelf) {
 			return nil, NilValue(), err
@@ -3632,6 +3863,9 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 	}
 	if pushed {
 		runErr := s.runThread(th, entryDepth)
+		if s.collector == nil {
+			return nil, NilValue(), ErrStateClosed
+		}
 		if uerr := th.takeUncaughtErr(s); uerr != nil {
 			runErr = uerr
 		}
@@ -3724,13 +3958,19 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 	savedErrFunc := th.errFuncSlot
 	if closeTBC && savedErrFunc != 0 {
 		th.errFuncSlot = 0
-		defer func() { th.errFuncSlot = savedErrFunc }()
+		defer func() {
+			if s.collector != nil {
+				th.errFuncSlot = savedErrFunc
+			}
+		}()
 	}
 	savedNCcalls := s.nCcalls
 	s.nCcalls++
 	th.nny++
 	defer func() {
-		th.nny--
+		if s.collector != nil {
+			th.nny--
+		}
 		s.nCcalls = savedNCcalls
 		if s.nCcalls == 0 {
 			s.closeSelfPending = false
@@ -3763,6 +4003,9 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 		th.noteStack(th.top)
 		var rerr error
 		fn, nargs, extraDepth, rerr = s.resolveCallChainOnStack(th, base, nargs)
+		if s.collector == nil {
+			return nil, ErrStateClosed
+		}
 		if rerr != nil {
 			rerr = s.handleNativeCallError(th, rerr)
 			if closeTBC || (savedNCcalls == 0 && th.nframe == 0) {
@@ -3802,6 +4045,9 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 			err error
 		)
 		defer func() {
+			if s.collector == nil {
+				return
+			}
 			if err != nil && !closeTBC && (savedNCcalls > 0 || entryDepth > 0) && !errors.Is(err, errCoroCloseSelf) {
 				// Unprotected internal native lua_call: keep frames & stack intact for
 				// enclosing catching boundary, releasing frame-owned call-depth slots before
@@ -3825,8 +4071,14 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 		nf := s.asNative(fn)
 		if s.hasFlatIntrinsicKind(nf.Intrinsic) {
 			pushed, perr := s.dispatchFlatIntrinsic(th, nf.Intrinsic, base, nargs, -1, entryDepth, extraDepth)
+			if s.collector == nil {
+				return nil, ErrStateClosed
+			}
 			if perr == nil && pushed {
 				perr = s.runThread(th, entryDepth)
+				if s.collector == nil {
+					return nil, ErrStateClosed
+				}
 				if uerr := th.takeUncaughtErr(s); uerr != nil {
 					perr = uerr
 				}
@@ -3846,17 +4098,23 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 			}
 		} else {
 			res, _, err = s.callNativeFrame(th, fn, base, nargs, -1, extraDepth, -1)
+			if s.collector == nil {
+				return nil, ErrStateClosed
+			}
 		}
 		if err != nil {
 			err = s.handleNativeCallError(th, err)
 			if closeTBC || (savedNCcalls == 0 && entryDepth == 0) {
 				err = s.finishHostBoundaryErr(th, savedNCcalls, base, entryDepth, err)
 			}
+			if s.collector == nil {
+				return nil, ErrStateClosed
+			}
 		}
 		if err == nil && len(res) > 0 {
 			res = th.detachIfAliased(s.arena, res, true)
 		}
-		if savedNCcalls == 0 {
+		if savedNCcalls == 0 && err != nil {
 			err = s.materializeLuaError(err)
 		}
 		return res, err
@@ -3907,10 +4165,16 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 		f.dirty = true
 	}
 	if herr := s.fireLuaCallHook(th, cl); herr != nil {
+		if s.collector == nil {
+			return nil, ErrStateClosed
+		}
 		herr = s.handleNativeCallError(th, herr)
 		return nil, s.finishCallError(th, funcIdx, entryDepth, savedNCcalls, herr, closeTBC)
 	}
 	err := s.runThread(th, entryDepth)
+	if s.collector == nil {
+		return nil, ErrStateClosed
+	}
 	if uerr := th.takeUncaughtErr(s); uerr != nil {
 		err = uerr
 	}
@@ -3959,6 +4223,9 @@ func (th *Thread) clearCallTop(s *State, funcIdx, entryDepth int) {
 }
 
 func (s *State) finishCallError(th *Thread, funcIdx, entryDepth, savedNCcalls int, err error, closeTBC bool) error {
+	if s.collector == nil {
+		return err
+	}
 	if !closeTBC && (savedNCcalls > 0 || entryDepth > 0) {
 		// Unprotected internal lua_call (sort comparator, metamethod, require, etc.):
 		// preserve frames, open upvalues, TBC vars, and stack top for the actual enclosing
@@ -4028,6 +4295,13 @@ func (s *State) call1OnThreadMode(th *Thread, fn Value, args []Value, closeTBC b
 				}
 
 				err := s.runFast(th, entryDepth)
+				if s.collector == nil {
+					s.nCcalls = savedNCcalls
+					if savedNCcalls == 0 {
+						s.closeSelfPending = false
+					}
+					return NilValue(), ErrStateClosed
+				}
 				if uerr := th.takeUncaughtErr(s); uerr != nil {
 					err = uerr
 				}
@@ -4072,7 +4346,7 @@ func (s *State) call1OnThreadMode(th *Thread, fn Value, args []Value, closeTBC b
 			nargs := len(args)
 			need := base + 1 + nargs + 8
 			if need <= maxStackSlots && need+stackSlack <= th.stackLen && entryDepth < th.framesCap {
-				return s.call1FastNative(th, fn, args, base, savedTop, entryDepth, closeTBC)
+				return s.call1FastNative(th, fn, nf, args, base, savedTop, entryDepth, closeTBC)
 			}
 		}
 	}
@@ -4083,7 +4357,7 @@ func (s *State) call1OnThreadMode(th *Thread, fn Value, args []Value, closeTBC b
 	return res[0], nil
 }
 
-func (s *State) call1FastNative(th *Thread, fn Value, args []Value, base, savedTop, entryDepth int, closeTBC bool) (Value, error) {
+func (s *State) call1FastNative(th *Thread, fn Value, nf *NativeFunc, args []Value, base, savedTop, entryDepth int, closeTBC bool) (Value, error) {
 	savedNCcalls := s.nCcalls
 	savedErrFunc := th.errFuncSlot
 	if closeTBC && savedErrFunc != 0 {
@@ -4099,8 +4373,36 @@ func (s *State) call1FastNative(th *Thread, fn Value, args []Value, base, savedT
 		copy(stack[base+1:base+1+nargs], args)
 	}
 	cleanupEnd := base + 1 + nargs
+	th.top = cleanupEnd
+	th.noteStack(cleanupEnd)
 
-	rv, _, err := s.callNativeFrameFast(th, fn, base, nargs, 1, 0, -1)
+	cf := &th.framesSlice(s.arena)[entryDepth]
+	if cf.dirty {
+		*cf = callFrame{}
+	}
+	cf.kind = frameNative
+	cf.clRef = arena.NullRef
+	cf.base = base + 1
+	cf.funcIdx = base
+	cf.nresults = 1
+	cf.nativeFn = fn
+	cf.extraArgs = 0
+	cf.dirty = true
+	th.nframe = entryDepth + 1
+	th.noteFrame(entryDepth + 1)
+
+	callArgs := stack[base+1 : cleanupEnd]
+	savedArgsDepth := th.nativeArgsDepth
+	th.nativeArgsDepth = savedArgsDepth + 1
+
+	rv, _, err := s.runFastNativeFrame(th, nf, callArgs, savedArgsDepth, base, -1)
+	if s.collector == nil {
+		s.nCcalls = savedNCcalls
+		if savedNCcalls == 0 {
+			s.closeSelfPending = false
+		}
+		return NilValue(), ErrStateClosed
+	}
 	if err == nil && s.closeSelfPending {
 		err = errCoroCloseSelf
 	}
@@ -4108,6 +4410,13 @@ func (s *State) call1FastNative(th *Thread, fn Value, args []Value, base, savedT
 		err = s.handleNativeCallError(th, err)
 		if closeTBC || (savedNCcalls == 0 && entryDepth == 0) {
 			err = s.finishHostBoundaryErr(th, savedNCcalls, base, entryDepth, err)
+		}
+		if s.collector == nil {
+			s.nCcalls = savedNCcalls
+			if savedNCcalls == 0 {
+				s.closeSelfPending = false
+			}
+			return NilValue(), ErrStateClosed
 		}
 	}
 	if savedNCcalls == 0 && err != nil {
@@ -4206,6 +4515,13 @@ func (s *State) call2Unprotected(th *Thread, fn, a, b Value) (Value, error) {
 				th.noteFrame(th.nframe)
 
 				err := s.runFast(th, entryDepth)
+				if s.collector == nil {
+					s.nCcalls = savedNCcalls
+					if savedNCcalls == 0 {
+						s.closeSelfPending = false
+					}
+					return NilValue(), ErrStateClosed
+				}
 				if uerr := th.takeUncaughtErr(s); uerr != nil {
 					err = uerr
 				}

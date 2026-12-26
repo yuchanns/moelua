@@ -469,6 +469,20 @@ func (s *State) UnpinTemp(mark int) {
 	s.tempRoots.len = int32(mark)
 }
 
+func (s *State) setTempRoot(idx int, v Value) {
+	ref := gcRefOf(v)
+	t := &s.tempRoots
+	if t.ref != arena.NullRef {
+		arena.SliceFast[arena.ObjRef](s.arena, t.ref, 0, int(t.cap))[idx] = ref
+	} else {
+		t.inline[idx] = ref
+	}
+}
+
+func (s *State) clearTempRoot(idx int) {
+	s.setTempRoot(idx, NilValue())
+}
+
 //go:noinline
 func (s *State) unpinTempShrinkToInline(mark int) {
 	t := &s.tempRoots

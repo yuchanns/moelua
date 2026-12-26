@@ -330,7 +330,7 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 		if arr.arrKind != arrInt || arr.arrCap < 4 {
 			t.Fatalf("expected arrInt cap>=4, got kind=%d cap=%d", arr.arrKind, arr.arrCap)
 		}
-		if err := s.rawSetStrVal(s.pkgTbl(), "searchers", TableValue(arr)); err != nil {
+		if err := s.rawSetStrVal(s.activePackageTable(), "searchers", TableValue(arr)); err != nil {
 			t.Fatal(err)
 		}
 		s.CollectFull()
@@ -662,11 +662,10 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 		name    string
 		preOpen LibMask
 		mask    LibMask
-		margin  int64
 	}{
-		{"LibString_shared", LibNone, LibString, 5500},
-		{"LibString_owned", LibTable, LibString, 5500},
-		{"LibPackage_shared", LibNone, LibPackage, 4352},
+		{"LibString_shared", LibNone, LibString},
+		{"LibString_owned", LibTable, LibString},
+		{"LibPackage_shared", LibNone, LibPackage},
 	} {
 		ref, err := NewStateWithLibs(LibBase, true, 0, nil)
 		if err != nil {
@@ -678,11 +677,15 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		ref.CollectFull()
+		before := ref.MemoryUsage()
 		if err := ref.OpenLibs(tc.mask); err != nil {
 			ref.Close()
 			t.Fatal(err)
 		}
 		ref.CollectFull()
+		// Fail roughly halfway through the library's retained cost.
+		margin := (ref.MemoryUsage() - before) / 2
 		wantEntries := len(ref.natives.entries)
 		wantMeta := ref.MemoryStats().Metadata
 		ref.Close()
@@ -697,14 +700,26 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for range 3 {
+		// Partial registrations that Lua keeps on error (e.g. registry._CLIBS) may let a
+		// later attempt fit, so only the first attempt must fail.
+		oomAttempts := 0
+		for i := range 3 {
 			retry.CollectFull()
-			retry.SetMemoryLimit(retry.MemoryUsage() + tc.margin)
-			if err := retry.OpenLibs(tc.mask); err == nil {
-				retry.Close()
-				t.Fatalf("%s: expected OOM at margin=%d", tc.name, tc.margin)
-			}
+			retry.SetMemoryLimit(retry.MemoryUsage() + margin)
+			err := retry.OpenLibs(tc.mask)
 			retry.SetMemoryLimit(0)
+			if err == nil {
+				if i == 0 {
+					retry.Close()
+					t.Fatalf("%s: expected OOM at margin=%d", tc.name, margin)
+				}
+				break
+			}
+			if !isMemError(err) {
+				retry.Close()
+				t.Fatalf("%s: expected memory error at margin=%d, got %v", tc.name, margin, err)
+			}
+			oomAttempts++
 			retry.CollectFull()
 		}
 		if err := retry.OpenLibs(tc.mask); err != nil {
@@ -716,8 +731,8 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 		gotMeta := retry.MemoryStats().Metadata
 		retry.Close()
 		if gotEntries != wantEntries || gotMeta != wantMeta {
-			t.Fatalf("%s after 3 OOM retries: natives=%d meta=%d, want natives=%d meta=%d",
-				tc.name, gotEntries, gotMeta, wantEntries, wantMeta)
+			t.Fatalf("%s after %d OOM retries: natives=%d meta=%d, want natives=%d meta=%d",
+				tc.name, oomAttempts, gotEntries, gotMeta, wantEntries, wantMeta)
 		}
 	}
 }

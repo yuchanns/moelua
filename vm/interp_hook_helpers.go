@@ -159,7 +159,7 @@ func (s *State) fireHookTransfer(th *Thread, event HookEvent, line, top int, ftr
 			// Match PUC-Rio ldo.c:452-469: only clear CIST_HOOKED / L->transferinfo on
 			// normal hook return; on hook error or hook yield, leave them intact so dead
 			// coroutines and xpcall handlers observe the hooked frame's exact transfer range.
-			if err == nil && !th.hookYielded {
+			if s.collector != nil && err == nil && !th.hookYielded {
 				if hookedIdx < th.nframe {
 					th.framesSlice(s.arena)[hookedIdx].isHooked = false
 				}
@@ -213,7 +213,11 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) (err e
 	// lua_closethread resets the stack before luaD_hook can enable hooks again.
 	// Keep hooks disabled until that reset has run the pending __close methods.
 	th.inHook = true
-	defer func() { th.inHook = errors.Is(err, errCoroCloseSelf) }()
+	defer func() {
+		if s.collector != nil {
+			th.inHook = errors.Is(err, errCoroCloseSelf)
+		}
+	}()
 	if th.hook.IsNil() {
 		return nil
 	}
@@ -361,6 +365,9 @@ func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
 	}
 
 	p := s.prepareCloseError(th, err)
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
 	if s.closeSelfPending {
 		return errCoroCloseSelf
 	}

@@ -379,11 +379,42 @@ func (s *State) stringArgView(v Value) (string, bool) {
 	return "", false
 }
 
+// tmplStdFile tags a standard stream slot in a frozen Template's GoRefs so each cloned
+// State binds all aliases of the same stream to one isolated per-State *luaFile.
+type tmplStdFile uint8
+
+func stdOSFile(idx int) *os.File {
+	switch idx {
+	case 0:
+		return os.Stdin
+	case 1:
+		return os.Stdout
+	default:
+		return os.Stderr
+	}
+}
+
+func (s *State) stdFileIndex(lf *luaFile) int {
+	for i, sf := range s.stdFiles {
+		if sf != nil && sf == lf {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *State) stdFile(idx int) *luaFile {
+	if s.stdFiles[idx] == nil {
+		s.stdFiles[idx] = &luaFile{f: stdOSFile(idx), isStd: true}
+	}
+	return s.stdFiles[idx]
+}
+
 func (s *State) stdinFile() (*luaFile, bool) {
-	if s.stdinRef == arena.NullRef {
+	if s.stdFiles[0] == nil {
 		return nil, false
 	}
-	return s.asLuaFile(userdataRefValue(s.stdinRef))
+	return s.stdFiles[0], true
 }
 
 type errReader struct {
@@ -588,6 +619,9 @@ func (s *State) beginCompileScope() compileScope {
 
 func (s *State) endCompileScope(cs compileScope, err error, materialize bool) error {
 	s.nCcalls = cs.savedNCcalls
+	if s.collector == nil {
+		return ErrStateClosed
+	}
 	th := cs.th
 	if th != nil {
 		if err != nil && !errors.Is(err, errCoroCloseSelf) {
@@ -613,6 +647,9 @@ func (s *State) endCompileScope(cs compileScope, err error, materialize bool) er
 					}
 				} else {
 					conv := s.convertRuntimeError(th, err, true)
+					if s.collector == nil {
+						return ErrStateClosed
+					}
 					errVal = conv.val
 					errStatus = conv.status
 				}
@@ -620,6 +657,9 @@ func (s *State) endCompileScope(cs compileScope, err error, materialize bool) er
 					err = errCoroCloseSelf
 				} else {
 					closeRes := th.closeAllSync(s, cs.closeLevel, errStatus, errVal)
+					if s.collector == nil {
+						return ErrStateClosed
+					}
 					if s.closeSelfPending {
 						err = errCoroCloseSelf
 					} else if closeRes.raised || closeRes.errVal != errVal || closeRes.status != errStatus {
@@ -1421,12 +1461,10 @@ var (
 		{Name: "lines", Fn: nativeFileLines},
 		{Name: "setvbuf", Fn: nativeFileSetvbuf},
 	}
-	stdFileMetaFuncs = [...]NativeFunc{
-		{Name: "__tostring", Fn: nativeFileToString},
-		{Name: "__close", Fn: nativeFileGCClose},
-		{Name: "__gc", Fn: nativeFileGCClose},
-	}
-	stdIOFuncs = [...]NativeFunc{
+	// liolib.c:metameth registers the same f_gc for both __gc and __close after __index=false.
+	stdFileMetaGCClose  = NativeFunc{Name: "__gc", Fn: nativeFileGCClose}
+	stdFileMetaToString = NativeFunc{Name: "__tostring", Fn: nativeFileToString}
+	stdIOFuncs          = [...]NativeFunc{
 		{Name: "open", Fn: nativeIOOpen},
 		{Name: "close", Fn: nativeIOClose},
 		{Name: "input", Fn: nativeIOInput},
@@ -1454,128 +1492,113 @@ var (
 	}
 )
 
-func (s *State) initIOLib() *Table {
-	fileMT, err := s.NewTable(0, 12)
-	if err != nil {
-		s.memExceeded = true
-		return nil
+func (s *State) openIOLib() (*Table, error) {
+	reg := s.registry()
+	if reg == nil {
+		return nil, fmt.Errorf("moelua: registry unavailable")
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	if err := s.PinTemp(TableValue(fileMT)); err != nil {
-		s.memExceeded = true
-		return nil
-	}
 
-	fileMethods, err := s.NewTable(0, 10)
-	if err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	if err := s.PinTemp(TableValue(fileMethods)); err != nil {
-		s.memExceeded = true
-		return nil
-	}
-
-	s.registerStaticFuncs(fileMethods, stdFileMethodFuncs[:])
-	if s.memExceeded {
-		return nil
-	}
-
-	fileMT.RawSetStr(s, s.intern.tms[TMIndex], TableValue(fileMethods))
-	if s.memExceeded {
-		return nil
-	}
-	if err := s.rawSetStrStr(fileMT, "__name", "FILE*"); err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	s.registerStaticFuncs(fileMT, stdFileMetaFuncs[:])
-	if s.memExceeded {
-		return nil
-	}
-
-	// Allocate std stream userdata without attaching fileMT or registering __gc finalizers
-	// until all fallible I/O setup succeeds, so OOM rollback cannot leave pending finalizers
-	// pointing at reverted native descriptors.
-	stdinUD, err := s.newFileUD(&luaFile{f: os.Stdin, isStd: true})
-	if err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	if err := s.PinTemp(stdinUD); err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	stdoutUD, err := s.newFileUD(&luaFile{f: os.Stdout, isStd: true})
-	if err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	if err := s.PinTemp(stdoutUD); err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	stderrUD, err := s.newFileUD(&luaFile{f: os.Stderr, isStd: true})
-	if err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	if err := s.PinTemp(stderrUD); err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	if s.memExceeded {
-		return nil
+	nativesCP := s.natives.checkpoint()
+	canRollbackNatives := true
+	fail := func(err error) (*Table, error) {
+		return nil, s.finishLibOpenErr(err, nativesCP, canRollbackNatives)
 	}
 
 	ioTbl, err := s.NewTable(0, 16)
 	if err != nil {
-		s.memExceeded = true
-		return nil
+		return fail(err)
 	}
 	if err := s.PinTemp(TableValue(ioTbl)); err != nil {
-		s.memExceeded = true
-		return nil
-	}
-	for _, entry := range [...]struct {
-		name string
-		val  Value
-	}{
-		{"stdin", stdinUD},
-		{"stdout", stdoutUD},
-		{"stderr", stderrUD},
-	} {
-		k, err := s.Intern(entry.name)
-		if err != nil {
-			s.memExceeded = true
-			return nil
-		}
-		ioTbl.RawSetStr(s, k, entry.val)
-		if s.memExceeded {
-			return nil
-		}
+		return fail(err)
 	}
 	s.registerStaticFuncs(ioTbl, stdIOFuncs[:])
 	s.allocStaticNative(&bufBoxCloseDesc)
 	if s.memExceeded {
-		return nil
+		return fail(nil)
 	}
 
-	// Infallible commit: attach fileMT and register finalizers once all fallible work succeeded.
-	fileMT.markProto(s)
-	s.fileMetaRef = fileMT.self
-	for _, ud := range [...]Value{stdinUD, stdoutUD, stderrUD} {
-		u := s.asUserdata(ud)
-		u.metaRef = fileMT.self
-		s.registerFinalizable(u.self, fileMT)
+	// Match liolib.c:createmeta: register/reuse registry["FILE*"] via normal table access.
+	// Disable native rollback before newMetatable: it may invoke registry metamethods or
+	// a GCCheckHostVal __gc finalizer that publishes static descriptors (or reuses
+	// bufBoxCloseDesc above) into live Lua state, and registry["FILE*"] receives static
+	// metamethods immediately after.
+	canRollbackNatives = false
+	fileMT, _, err := s.newMetatable(reg, "FILE*")
+	if err != nil {
+		return fail(err)
 	}
-	s.stdinRef = stdinUD.Ref()
-	s.stdoutRef = stdoutUD.Ref()
-	s.stderrRef = stderrUD.Ref()
-	s.defaultInput = stdinUD
-	s.defaultOutput = stdoutUD
-	return ioTbl
+	fileMTVal := TableValue(fileMT)
+	if err := s.PinTemp(fileMTVal); err != nil {
+		return fail(err)
+	}
+	if err := s.tableSetStr(fileMTVal, s.intern.tms[TMIndex], FalseValue()); err != nil {
+		return fail(err)
+	}
+	gcCloseVal, err := s.staticNative(&stdFileMetaGCClose)
+	if err != nil {
+		return fail(err)
+	}
+	if err := s.tableSetStr(fileMTVal, s.intern.tms[TMGC], gcCloseVal); err != nil {
+		return fail(err)
+	}
+	if err := s.tableSetStr(fileMTVal, s.intern.tms[TMClose], gcCloseVal); err != nil {
+		return fail(err)
+	}
+	if err := s.setStaticFunc(fileMTVal, &stdFileMetaToString); err != nil {
+		return fail(err)
+	}
+	fileMethods, err := s.NewTable(0, 10)
+	if err != nil {
+		return fail(err)
+	}
+	if err := s.PinTemp(TableValue(fileMethods)); err != nil {
+		return fail(err)
+	}
+	s.registerStaticFuncs(fileMethods, stdFileMethodFuncs[:])
+	if s.memExceeded {
+		return fail(nil)
+	}
+	if err := s.tableSetStr(fileMTVal, s.intern.tms[TMIndex], TableValue(fileMethods)); err != nil {
+		return fail(err)
+	}
+	fileMT.markProto(s)
+
+	// Match liolib.c:createstdfile: each stream gets a fresh userdata sharing this State's
+	// underlying stdFile buffer/mode, attaches registry["FILE*"] (luaL_setmetatable) before
+	// publishing to the registry and the module.
+	regVal := TableValue(reg)
+	var stdUDs [3]Value
+	for i, std := range [...]struct {
+		regKey string
+		field  string
+	}{
+		{ioInputKey, "stdin"},
+		{ioOutputKey, "stdout"},
+		{"", "stderr"},
+	} {
+		ud, err := s.newStdFileUD(s.stdFile(i))
+		if err != nil {
+			return fail(err)
+		}
+		if err := s.PinTemp(ud); err != nil {
+			return fail(err)
+		}
+		if std.regKey != "" {
+			if err := s.tableSetField(regVal, std.regKey, ud); err != nil {
+				return fail(err)
+			}
+		}
+		if err := s.rawSetStrVal(ioTbl, std.field, ud); err != nil {
+			return fail(err)
+		}
+		stdUDs[i] = ud
+	}
+	for i, ud := range stdUDs {
+		s.stdRefs[i] = ud.Ref()
+	}
+	return ioTbl, nil
 }
 
 func (s *State) openFilesMetaBytes() int64 {
@@ -1605,7 +1628,32 @@ func (s *State) appendOpenFileInTx(tx *arena.ReserveTx, fi *fileInner) error {
 	return nil
 }
 
-func (s *State) beginFileUDTx(isStd, hasWriter bool, ownedGoBytes int64, roots []Value) (arena.ReserveTx, error) {
+// fileMetaFromRegistry reads registry["FILE*"] via normal table access, matching
+// luaL_setmetatable(L, LUA_FILEHANDLE) in liolib.c:newprefile.
+func (s *State) fileMetaFromRegistry() (*Table, Value, error) {
+	reg := s.registry()
+	if reg == nil {
+		return nil, NilValue(), fmt.Errorf("moelua: registry unavailable")
+	}
+	if !reg.hasMeta() {
+		if ls, ok := s.LookupString("FILE*"); ok {
+			if mv := reg.RawGetStr(s, ls); mv.IsTable() {
+				return s.asTable(mv), mv, nil
+			}
+		}
+		return nil, NilValue(), nil
+	}
+	mv, err := s.tableGetField(TableValue(reg), "FILE*")
+	if err != nil {
+		return nil, NilValue(), err
+	}
+	if mv.IsTable() {
+		return s.asTable(mv), mv, nil
+	}
+	return nil, NilValue(), nil
+}
+
+func (s *State) beginFileUDTx(isStd, hasWriter bool, ownedGoBytes int64, fileMTVal Value) (arena.ReserveTx, error) {
 	if !s.allocCanFail() {
 		return arena.ReserveTx{}, nil
 	}
@@ -1619,7 +1667,7 @@ func (s *State) beginFileUDTx(isStd, hasWriter bool, ownedGoBytes int64, roots [
 		}
 		extra = safeAddInt64(extra, s.openFilesGrowMetaDelta())
 	}
-	return s.beginReplaceTx(sizes[:], nil, extra, 0, 1, NilValue(), NilValue(), NilValue(), roots)
+	return s.beginReplaceTx(sizes[:], nil, extra, 0, 1, fileMTVal, NilValue(), NilValue(), nil)
 }
 
 func closeUnregisteredFile(lf *luaFile) {
@@ -1646,7 +1694,7 @@ func closeUnregisteredFile(lf *luaFile) {
 	lf.ownedGoBytes = 0
 }
 
-func (s *State) allocFileUDInTx(tx *arena.ReserveTx, lf *luaFile) (Value, error) {
+func (s *State) allocFileUDInTx(tx *arena.ReserveTx, lf *luaFile, fileMT *Table) (Value, error) {
 	h, herr := s.goRefs.AllocInTx(tx, lf)
 	if herr != nil {
 		return NilValue(), s.memError()
@@ -1661,7 +1709,6 @@ func (s *State) allocFileUDInTx(tx *arena.ReserveTx, lf *luaFile) (Value, error)
 	u.self = ref
 	u.dataRef = h
 	if !lf.isStd {
-		u.metaRef = s.fileMetaRef
 		fi := &fileInner{f: lf.f, w: lf.w, cmd: lf.cmd, removePath: lf.removePath}
 		if err := s.appendOpenFileInTx(tx, fi); err != nil {
 			u.dataRef = arena.NullGoHandle
@@ -1680,46 +1727,68 @@ func (s *State) allocFileUDInTx(tx *arena.ReserveTx, lf *luaFile) (Value, error)
 		if len(s.openFiles)&63 == 0 {
 			s.compactOpenFiles()
 		}
-		if mt := s.fileMeta(); mt != nil {
-			s.registerFinalizable(u.self, mt)
-		}
+	}
+	if fileMT != nil {
+		s.attachUserdataMeta(u, fileMT)
 	}
 	s.armGCCheck()
 	return UserdataValue(u), nil
 }
 
-func (s *State) allocFileUDRetry(tx *arena.ReserveTx, lf *luaFile, roots []Value) (Value, error) {
-	v, err := s.allocFileUDInTx(tx, lf)
+func (s *State) allocFileUDRetry(tx *arena.ReserveTx, lf *luaFile, fileMT *Table, fileMTVal Value) (Value, error) {
+	v, err := s.allocFileUDInTx(tx, lf, fileMT)
 	if err == nil || !s.hasMemResource || (tx != nil && tx.GCTried()) {
 		return v, err
 	}
 	if tx != nil {
 		tx.Release(&s.mem)
 	}
-	if !s.tryEmergencyGCWithRoots(NilValue(), NilValue(), NilValue(), roots) {
+	if !s.tryEmergencyGCWithRoots(fileMTVal, NilValue(), NilValue(), nil) {
 		return NilValue(), err
 	}
-	ntx, berr := s.beginFileUDTx(lf.isStd, lf.w != nil, int64(len(lf.removePath))+lf.ownedGoBytes, roots)
+	ntx, berr := s.beginFileUDTx(lf.isStd, lf.w != nil, int64(len(lf.removePath))+lf.ownedGoBytes, fileMTVal)
 	if berr != nil {
 		return NilValue(), berr
 	}
 	defer ntx.Release(&s.mem)
-	return s.allocFileUDInTx(&ntx, lf)
+	return s.allocFileUDInTx(&ntx, lf, fileMT)
 }
 
-func (s *State) newFileUD(lf *luaFile) (Value, error) {
-	tx, err := s.beginFileUDTx(lf.isStd, lf.w != nil, int64(len(lf.removePath))+lf.ownedGoBytes, nil)
+func (s *State) newStdFileUD(lf *luaFile) (Value, error) {
+	tx, err := s.beginFileUDTx(true, false, 0, NilValue())
+	if err != nil {
+		return NilValue(), err
+	}
+	ud, err := s.allocFileUDRetry(&tx, lf, nil, NilValue())
+	tx.Release(&s.mem)
+	if err != nil {
+		return NilValue(), err
+	}
+	mark := s.PinTempMark()
+	if err := s.PinTemp(ud); err != nil {
+		s.UnpinTemp(mark)
+		return NilValue(), err
+	}
+	fileMT, _, err := s.fileMetaFromRegistry()
+	s.UnpinTemp(mark)
+	if err != nil {
+		return NilValue(), err
+	}
+	if fileMT != nil {
+		s.attachUserdataMeta(s.asUserdata(ud), fileMT)
+	}
+	return ud, nil
+}
+
+// registerFileUD commits a newly opened *luaFile into a Lua Userdata under tx, closing
+// any OS handle or started child process if userdata allocation fails.
+func (s *State) registerFileUD(tx *arena.ReserveTx, lf *luaFile, fileMT *Table, fileMTVal Value) (Value, error) {
+	ud, err := s.allocFileUDRetry(tx, lf, fileMT, fileMTVal)
 	if err != nil {
 		closeUnregisteredFile(lf)
 		return NilValue(), err
 	}
-	defer tx.Release(&s.mem)
-	v, err := s.allocFileUDRetry(&tx, lf, nil)
-	if err != nil {
-		closeUnregisteredFile(lf)
-		return NilValue(), err
-	}
-	return v, nil
+	return ud, nil
 }
 
 func (s *State) compactOpenFiles() {
@@ -1755,23 +1824,11 @@ func (s *State) flushOpenFiles() {
 	for i := len(s.openFiles) - 1; i >= 0; i-- {
 		_ = s.openFiles[i].flush()
 	}
-	if s.arena == nil || s.goRefs == nil {
-		return
-	}
-	flushUDRef := func(ref arena.ObjRef) {
-		if ref == arena.NullRef || !s.arena.IsLive(ref) || s.arena.Header(ref).Kind != gcKindUserdata {
-			return
-		}
-		u := arena.AsSmall[Userdata](s.arena, ref)
-		if lf, ok := s.internalUserdataData[*luaFile](u); ok && lf != nil && !lf.closed {
+	for i := 1; i <= 2; i++ {
+		if lf := s.stdFiles[i]; lf != nil && !lf.closed {
 			_ = lf.flushWriter()
 		}
 	}
-	if s.defaultOutput.IsUserdata() {
-		flushUDRef(s.defaultOutput.Ref())
-	}
-	flushUDRef(s.stdoutRef)
-	flushUDRef(s.stderrRef)
 }
 
 func (s *State) closeOpenFiles() {
@@ -1783,24 +1840,124 @@ func (s *State) closeOpenFiles() {
 	if oldCap > 0 && !s.IsClosed() {
 		s.mem.AdjustMetadata(-int64(oldCap) * openFilePtrBytes)
 	}
+	for i, lf := range s.stdFiles {
+		if lf == nil {
+			continue
+		}
+		if i >= 1 && !lf.closed {
+			_ = lf.flushWriter()
+		}
+		if freed := lf.memBytes(); freed > 0 && !s.IsClosed() {
+			s.subExtraMem(freed)
+		}
+		lf.r = nil
+		lf.w = nil
+		s.stdFiles[i] = nil
+	}
 }
 
 func (s *State) asLuaFile(v Value) (*luaFile, bool) {
 	return s.internalUserdataData[*luaFile](s.AsUserdata(v))
 }
 
-func (s *State) checkLuaFile(args []Value, idx int, requireOpen bool) (*luaFile, error) {
-	if idx >= len(args) {
-		return nil, s.typeArgErr(idx+1, "FILE*", NilValue(), false)
+// testLuaFile mirrors lauxlib.c:luaL_testudata(L, idx, LUA_FILEHANDLE): verifies v is a
+// userdata whose metatable rawequals registry["FILE*"] via normal registry access while
+// preserving internal *luaFile payload isolation.
+func (s *State) testLuaFile(v Value) (*luaFile, bool, error) {
+	u := s.AsUserdata(v)
+	if u == nil {
+		return nil, false, nil
 	}
-	lf, ok := s.asLuaFile(args[idx])
+	uMeta := s.UserdataMeta(u)
+	if uMeta == nil {
+		return nil, false, nil
+	}
+	matched, err := s.matchMetatableByName(v, uMeta, "FILE*")
+	if err != nil || !matched {
+		return nil, false, err
+	}
+	lf, ok := s.internalUserdataData[*luaFile](u)
+	return lf, ok, nil
+}
+
+func (s *State) strArgText(arg strArg) string {
+	if arg.val.IsString() {
+		return s.strVal(arg.val)
+	}
+	return arg.str
+}
+
+// liveNativeArgs re-slices the active native frame's live stack for arguments
+// starting at 0-based index start (preserving the caller's argument count), picking
+// up stack reallocations and debug.setlocal mutations across registry callbacks.
+func (s *State) liveNativeArgs(args []Value, start int) []Value {
+	if start >= len(args) {
+		return nil
+	}
+	if th, base, ok := s.argsAreCurrentFrame(args); ok {
+		lo := base + start
+		hi := base + len(args)
+		st := th.stackSlice(s.arena)
+		if lo >= base && hi <= th.top && hi <= len(st) {
+			return st[lo:hi]
+		}
+	}
+	return args[start:]
+}
+
+// setNativeSlot0 writes v into slot 0 (cf.base) of the active frameNative, growing
+// the stack and raising th.top to cf.base+1 when entered with 0 arguments (matching
+// liolib.c:io_close pushing IO_OUTPUT and io_lines replacing slot 1). Returns the live
+// frame argument slice starting at cf.base, or nil if no native frame is active.
+func (s *State) setNativeSlot0(v Value, nargs int) ([]Value, error) {
+	th := s.cur()
+	if th == nil || th.nframe == 0 {
+		return nil, nil
+	}
+	frames := th.framesSlice(s.arena)
+	cf := &frames[th.nframe-1]
+	if cf.kind != frameNative {
+		return nil, nil
+	}
+	wantLen := max(nargs, 1)
+	if th.top < cf.base+wantLen {
+		if err := s.ensureStackWithRoots(th, cf.base+wantLen+4, v, nil); err != nil {
+			return nil, err
+		}
+		th.top = cf.base + wantLen
+		th.noteStack(th.top)
+	}
+	st := th.stackSlice(s.arena)
+	st[cf.base] = v
+	return st[cf.base : cf.base+wantLen], nil
+}
+
+// checkFileArg mirrors liolib.c:tolstream/tofile for argument #1, returning whether the
+// registry was plain before testLuaFile ran so callers skip redundant registryPlain checks
+// and re-read live frame slots only when a registry metamethod could have run.
+func (s *State) checkFileArg(v Value, fromFrame, requireOpen bool) (*luaFile, bool, error) {
+	plain := s.registryPlain()
+	lf, ok, err := s.testLuaFile(v)
+	if err != nil {
+		return nil, plain, err
+	}
 	if !ok {
-		return nil, s.typeArgErr(idx+1, "FILE*", args[idx], true)
+		if !plain && fromFrame {
+			v = s.nativeArgSlot(0, v)
+		}
+		return nil, plain, s.typeArgErr(1, "FILE*", v, true)
 	}
 	if requireOpen && lf.closed {
-		return nil, fmt.Errorf("attempt to use a closed file")
+		return nil, plain, fmt.Errorf("attempt to use a closed file")
 	}
-	return lf, nil
+	return lf, plain, nil
+}
+
+func (s *State) checkLuaFile(args []Value, requireOpen bool) (*luaFile, bool, error) {
+	if len(args) == 0 {
+		return nil, true, s.typeArgErr(1, "FILE*", NilValue(), false)
+	}
+	return s.checkFileArg(args[0], true, requireOpen)
 }
 
 var (
@@ -1911,142 +2068,249 @@ func nativeIOOpen(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	mode := modeRes.str
+	// Match liolib.c:io_open: keep pre-fetched filename and mode strings rooted across
+	// newfile -> luaL_setmetatable("FILE*") so mode validation, accounting, and fopen
+	// use the exact strings fetched before the registry lookup.
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if err := s.PinTemp(fnRes.val, modeRes.val); err != nil {
+		return nil, err
+	}
+	fileMT, fileMTVal, err := s.fileMetaFromRegistry()
+	if err != nil {
+		return nil, err
+	}
+	if !fileMTVal.IsNil() {
+		if err := s.PinTemp(fileMTVal); err != nil {
+			return nil, err
+		}
+	}
+	mode := s.strArgText(modeRes)
 	if !isValidIOMode(mode) {
 		return nil, s.badArgErr(2, "invalid mode")
 	}
+	filename := s.strArgText(fnRes)
 	hasWriter := strings.TrimSuffix(mode, "b") != "r"
-	tx, err := s.beginFileUDTx(false, hasWriter, int64(len(fnRes.str)), args[:1])
+	tx, err := s.beginFileUDTx(false, hasWriter, int64(len(filename)), fileMTVal)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Release(&s.mem)
-	filename, _ := s.stringArgView(s.LiveArg(args, 0))
-	if modeRes.present {
-		mode, _ = s.stringArgView(s.LiveArg(args, 1))
-	}
 	lf, err := openFileWithMode(filename, mode)
 	if err != nil {
 		tx.Release(&s.mem)
 		return ioFail(s, err)
 	}
-	ud, err := s.allocFileUDRetry(&tx, lf, args[:1])
+	ud, err := s.registerFileUD(&tx, lf, fileMT, fileMTVal)
 	if err != nil {
-		closeUnregisteredFile(lf)
 		return nil, err
 	}
 	return []Value{ud}, nil
 }
 
+// openCheckFile mirrors liolib.c:opencheck: keeps the pre-fetched filename string rooted
+// across registry["FILE*"], allocates the file userdata, and raises on open failure.
+func (s *State) openCheckFile(args []Value, mode string) (Value, *luaFile, error) {
+	fnRes, err := s.checkStringArgRes(args, 0)
+	if err != nil {
+		return NilValue(), nil, err
+	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if err := s.PinTemp(fnRes.val); err != nil {
+		return NilValue(), nil, err
+	}
+	fileMT, fileMTVal, err := s.fileMetaFromRegistry()
+	if err != nil {
+		return NilValue(), nil, err
+	}
+	if !fileMTVal.IsNil() {
+		if err := s.PinTemp(fileMTVal); err != nil {
+			return NilValue(), nil, err
+		}
+	}
+	fname := s.strArgText(fnRes)
+	tx, err := s.beginFileUDTx(false, mode == "w", int64(len(fname)), fileMTVal)
+	if err != nil {
+		return NilValue(), nil, err
+	}
+	defer tx.Release(&s.mem)
+	lf, err := openFileWithMode(fname, mode)
+	if err != nil {
+		return NilValue(), nil, fmt.Errorf("cannot open file '%s' (%v)", fname, err)
+	}
+	ud, err := s.registerFileUD(&tx, lf, fileMT, fileMTVal)
+	if err != nil {
+		return NilValue(), nil, err
+	}
+	return ud, lf, nil
+}
+
+const (
+	ioInputKey  = "_IO_input"
+	ioOutputKey = "_IO_output"
+)
+
+// ioFile reads registry[key] via normal table access (liolib.c lua_getfield on
+// LUA_REGISTRYINDEX), so the registry stays the single source of the default streams.
+func (s *State) ioFile(key string) (Value, error) {
+	reg := s.registry()
+	if reg == nil {
+		return NilValue(), fmt.Errorf("moelua: registry unavailable")
+	}
+	return s.tableGetFieldNoAllocMiss(TableValue(reg), key)
+}
+
+// defaultIOFile mirrors liolib.c:getiofile.
+func (s *State) defaultIOFile(key, what string) (*luaFile, Value, error) {
+	v, err := s.ioFile(key)
+	if err != nil {
+		return nil, NilValue(), err
+	}
+	lf, ok := s.asLuaFile(v)
+	if !ok || lf.closed {
+		return nil, NilValue(), fmt.Errorf("default %s file is closed", what)
+	}
+	return lf, v, nil
+}
+
 func nativeIOClose(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 {
-		lf, ok := s.asLuaFile(s.defaultOutput)
-		if !ok || lf.closed {
-			return nil, fmt.Errorf("attempt to use a closed file")
+		v, err := s.ioFile(ioOutputKey)
+		if err != nil {
+			return nil, err
 		}
-		return s.closeFileResult(s.defaultOutput, lf)
+		live, err := s.setNativeSlot0(v, 0)
+		if err != nil {
+			return nil, err
+		}
+		return nativeFileClose(s, live)
 	}
 	return nativeFileClose(s, args)
 }
 
-func nativeIOInput(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || args[0].IsNil() {
-		return []Value{s.defaultInput}, nil
+// ioSetFile mirrors liolib.c:g_iofile: optionally store a new default stream in the
+// registry, then return the registry's current value.
+func ioSetFile(s *State, args []Value, key, mode string) ([]Value, error) {
+	if len(args) > 0 && !args[0].IsNil() {
+		reg := s.registry()
+		if reg == nil {
+			return nil, fmt.Errorf("moelua: registry unavailable")
+		}
+		var f Value
+		if args[0].IsString() || args[0].IsNumber() {
+			var err error
+			f, _, err = s.openCheckFile(args, mode)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			_, plain, err := s.checkLuaFile(args, true)
+			if err != nil {
+				return nil, err
+			}
+			f = args[0]
+			if !plain {
+				f = s.nativeArgSlot(0, f)
+			}
+		}
+		mark := s.PinTempMark()
+		err := s.PinTemp(f)
+		if err == nil {
+			err = s.tableSetField(TableValue(reg), key, f)
+		}
+		s.UnpinTemp(mark)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if args[0].IsString() || args[0].IsNumber() {
-		fnRes, err := s.checkStringArgRes(args, 0)
-		if err != nil {
-			return nil, err
-		}
-		tx, err := s.beginFileUDTx(false, false, int64(len(fnRes.str)), args[:1])
-		if err != nil {
-			return nil, err
-		}
-		defer tx.Release(&s.mem)
-		fname, _ := s.stringArgView(s.LiveArg(args, 0))
-		lf, err := openFileWithMode(fname, "r")
-		if err != nil {
-			return nil, fmt.Errorf("cannot open file '%s' (%v)", fname, err)
-		}
-		ud, err := s.allocFileUDRetry(&tx, lf, args[:1])
-		if err != nil {
-			closeUnregisteredFile(lf)
-			return nil, err
-		}
-		s.defaultInput = ud
-		return []Value{s.defaultInput}, nil
-	}
-	if _, err := s.checkLuaFile(args, 0, true); err != nil {
+	v, err := s.ioFile(key)
+	if err != nil {
 		return nil, err
 	}
-	s.defaultInput = args[0]
-	return []Value{s.defaultInput}, nil
+	return []Value{v}, nil
+}
+
+func nativeIOInput(s *State, args []Value) ([]Value, error) {
+	return ioSetFile(s, args, ioInputKey, "r")
 }
 
 func nativeIOOutput(s *State, args []Value) ([]Value, error) {
-	if len(args) == 0 || args[0].IsNil() {
-		return []Value{s.defaultOutput}, nil
-	}
-	if args[0].IsString() || args[0].IsNumber() {
-		fnRes, err := s.checkStringArgRes(args, 0)
-		if err != nil {
-			return nil, err
-		}
-		tx, err := s.beginFileUDTx(false, true, int64(len(fnRes.str)), args[:1])
-		if err != nil {
-			return nil, err
-		}
-		defer tx.Release(&s.mem)
-		fname, _ := s.stringArgView(s.LiveArg(args, 0))
-		lf, err := openFileWithMode(fname, "w")
-		if err != nil {
-			return nil, fmt.Errorf("cannot open file '%s' (%v)", fname, err)
-		}
-		ud, err := s.allocFileUDRetry(&tx, lf, args[:1])
-		if err != nil {
-			closeUnregisteredFile(lf)
-			return nil, err
-		}
-		s.defaultOutput = ud
-		return []Value{s.defaultOutput}, nil
-	}
-	if _, err := s.checkLuaFile(args, 0, true); err != nil {
-		return nil, err
-	}
-	s.defaultOutput = args[0]
-	return []Value{s.defaultOutput}, nil
+	return ioSetFile(s, args, ioOutputKey, "w")
 }
 
 func nativeIORead(s *State, args []Value) ([]Value, error) {
-	lf, ok := s.asLuaFile(s.defaultInput)
-	if !ok || lf.closed {
-		return nil, fmt.Errorf("default input file is closed")
+	plain := s.registryPlain()
+	lf, in, err := s.defaultIOFile(ioInputKey, "input")
+	if err != nil {
+		return nil, err
 	}
-	return fileRead(s, lf, args, 1)
+	fmts := args
+	if !plain {
+		fmts = s.liveNativeArgs(args, 0)
+	}
+	mark := s.PinTempMark()
+	if err := s.PinTemp(in); err != nil {
+		s.UnpinTemp(mark)
+		return nil, err
+	}
+	res, err := fileRead(s, lf, fmts, 1)
+	s.UnpinTemp(mark)
+	return res, err
 }
 
 func nativeIOWrite(s *State, args []Value) ([]Value, error) {
-	lf, ok := s.asLuaFile(s.defaultOutput)
-	if !ok || lf.closed {
-		return nil, fmt.Errorf("default output file is closed")
+	plain := s.registryPlain()
+	lf, out, err := s.defaultIOFile(ioOutputKey, "output")
+	if err != nil {
+		return nil, err
 	}
-	return fileWrite(s, lf, s.defaultOutput, args, 1)
+	vals := args
+	if !plain {
+		vals = s.liveNativeArgs(args, 0)
+	}
+	mark := s.PinTempMark()
+	if err := s.PinTemp(out); err != nil {
+		s.UnpinTemp(mark)
+		return nil, err
+	}
+	res, err := fileWrite(s, lf, out, vals, 1)
+	s.UnpinTemp(mark)
+	return res, err
 }
 
 func nativeIOFlush(s *State, _ []Value) ([]Value, error) {
-	lf, ok := s.asLuaFile(s.defaultOutput)
-	if !ok || lf.closed {
-		return nil, fmt.Errorf("attempt to use a closed file")
+	lf, out, err := s.defaultIOFile(ioOutputKey, "output")
+	if err != nil {
+		return nil, err
 	}
-	return flushFileResult(s, lf)
+	mark := s.PinTempMark()
+	if err := s.PinTemp(out); err != nil {
+		s.UnpinTemp(mark)
+		return nil, err
+	}
+	res, err := flushFileResult(s, lf)
+	s.UnpinTemp(mark)
+	return res, err
 }
 
 func nativeIOTmpfile(s *State, _ []Value) ([]Value, error) {
+	fileMT, fileMTVal, err := s.fileMetaFromRegistry()
+	if err != nil {
+		return nil, err
+	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if !fileMTVal.IsNil() {
+		if err := s.PinTemp(fileMTVal); err != nil {
+			return nil, err
+		}
+	}
 	nameEst := int64(len(os.TempDir()) + 32)
 	if runtime.GOOS == "windows" {
 		nameEst *= 2 // both os.File.Name() and removePath retain the path
 	}
-	tx, err := s.beginFileUDTx(false, true, nameEst, nil)
+	tx, err := s.beginFileUDTx(false, true, nameEst, fileMTVal)
 	if err != nil {
 		return nil, err
 	}
@@ -2068,9 +2332,8 @@ func nativeIOTmpfile(s *State, _ []Value) ([]Value, error) {
 		removePath:   remPath,
 		ownedGoBytes: int64(len(f.Name())),
 	}
-	ud, err := s.allocFileUDRetry(&tx, lf, nil)
+	ud, err := s.registerFileUD(&tx, lf, fileMT, fileMTVal)
 	if err != nil {
-		closeUnregisteredFile(lf)
 		return nil, err
 	}
 	return []Value{ud}, nil
@@ -2081,7 +2344,10 @@ func nativeIOType(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	lf, ok := s.asLuaFile(v)
+	lf, ok, err := s.testLuaFile(v)
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
 		return []Value{NilValue()}, nil
 	}
@@ -2163,20 +2429,31 @@ func nativeIOPopen(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	mode := modeRes.str
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if err := s.PinTemp(progRes.val, modeRes.val); err != nil {
+		return nil, err
+	}
+	fileMT, fileMTVal, err := s.fileMetaFromRegistry()
+	if err != nil {
+		return nil, err
+	}
+	if !fileMTVal.IsNil() {
+		if err := s.PinTemp(fileMTVal); err != nil {
+			return nil, err
+		}
+	}
+	mode := s.strArgText(modeRes)
 	if modeRes.present && !validPopenMode(mode) {
 		return nil, s.badArgErr(2, "invalid mode")
 	}
-	pipeOwned := safeAddInt64(execCmdBaseBytes, int64(len(progRes.str)))
-	tx, err := s.beginFileUDTx(false, false, pipeOwned, args[:1])
+	prog := s.strArgText(progRes)
+	pipeOwned := safeAddInt64(execCmdBaseBytes, int64(len(prog)))
+	tx, err := s.beginFileUDTx(false, false, pipeOwned, fileMTVal)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Release(&s.mem)
-	prog, _ := s.stringArgView(s.LiveArg(args, 0))
-	if modeRes.present {
-		mode, _ = s.stringArgView(s.LiveArg(args, 1))
-	}
 	// Flush buffered output streams before spawning the child process
 	// (matches Lua 5.5 liolib.c:l_popen calling fflush(NULL) before popen).
 	s.flushOpenFiles()
@@ -2216,16 +2493,15 @@ func nativeIOPopen(s *State, args []Value) ([]Value, error) {
 		f = pr
 	}
 	lf := &luaFile{f: f, cmd: cmd, ownedGoBytes: pipeOwned}
-	ud, err := s.allocFileUDRetry(&tx, lf, args[:1])
+	ud, err := s.registerFileUD(&tx, lf, fileMT, fileMTVal)
 	if err != nil {
-		closeUnregisteredFile(lf)
 		return nil, err
 	}
 	return []Value{ud}, nil
 }
 
 func nativeFileToString(s *State, args []Value) ([]Value, error) {
-	lf, err := s.checkLuaFile(args, 0, false)
+	lf, _, err := s.checkLuaFile(args, false)
 	if err != nil {
 		return nil, err
 	}
@@ -2258,8 +2534,11 @@ func (s *State) closeFileUD(fileVal Value, lf *luaFile) error {
 	return err
 }
 
-func (s *State) closeFileResult(fileVal Value, lf *luaFile) ([]Value, error) {
+func (s *State) finishCloseFile(fileVal Value, lf *luaFile, wantResult bool) ([]Value, error) {
 	if lf.isStd {
+		if !wantResult {
+			return nil, nil
+		}
 		// Per Lua 5.5 liolib.c:io_noclose: returns exactly 2 values (fail, "cannot close standard file").
 		str12, err := s.Intern("cannot close standard file")
 		if err != nil {
@@ -2268,31 +2547,145 @@ func (s *State) closeFileResult(fileVal Value, lf *luaFile) ([]Value, error) {
 		return []Value{NilValue(), StringValue(str12)}, nil
 	}
 	isPipe := lf.cmd != nil
-	err := s.closeFileUD(fileVal, lf)
-	if isPipe {
-		return execResult(s, err)
+	cerr := s.closeFileUD(fileVal, lf)
+	if !wantResult {
+		return nil, nil
 	}
-	if err != nil {
-		return ioFail(s, err)
+	if isPipe {
+		return execResult(s, cerr)
+	}
+	if cerr != nil {
+		return ioFail(s, cerr)
 	}
 	return []Value{TrueValue()}, nil
 }
 
-func nativeFileClose(s *State, args []Value) ([]Value, error) {
-	lf, err := s.checkLuaFile(args, 0, true)
+func (s *State) registryPlain() bool {
+	reg := s.registry()
+	return reg != nil && !reg.hasMeta()
+}
+
+// auxClose mirrors liolib.c:aux_close: performs tolstream (lookup #2 for close/gc, #1 for
+// io.lines EOF), marks only this userdata wrapper closed (leaving shared State stdFiles and
+// other aliases open), then runs the close handler's tolstream (lookup #3) before restoring
+// a standard stream wrapper or closing non-std OS resources. When wantResult is false
+// (f_gc / io.lines EOF), discarded return values are skipped to avoid unnecessary allocations.
+func (s *State) auxClose(fileVal Value, fromFrame, wantResult bool) ([]Value, error) {
+	lf, plain, err := s.checkFileArg(fileVal, fromFrame, false)
 	if err != nil {
 		return nil, err
 	}
-	return s.closeFileResult(args[0], lf)
+	if lf.closed {
+		return nil, fmt.Errorf("attempt to use a closed file")
+	}
+	// If the registry had no metatable before the check above, no Lua callback could run
+	// to alter registry["FILE*"] or stack slot 1, so the close handler's check matches.
+	if plain {
+		return s.finishCloseFile(fileVal, lf, wantResult)
+	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if err := s.PinTemp(fileVal); err != nil {
+		return nil, err
+	}
+	u := s.asUserdata(fileVal)
+	handle := u.dataRef
+	if !handle.IsNull() && s.goRefs != nil {
+		s.goRefs.Set(handle, closedLuaFile)
+	}
+	fileVal3 := fileVal
+	if fromFrame {
+		fileVal3 = s.nativeArgSlot(0, fileVal)
+	}
+	lf3, _, err := s.checkFileArg(fileVal3, fromFrame, false)
+	if err != nil {
+		if !lf.isStd {
+			freed := lf.memBytes()
+			_ = lf.closeFile()
+			if freed > 0 {
+				s.subExtraMem(freed)
+			}
+		}
+		return nil, err
+	}
+	if lf.isStd {
+		if fileVal3 == fileVal && !handle.IsNull() && s.goRefs != nil {
+			// Per Lua 5.5 liolib.c:io_noclose: restore this wrapper before returning (fail, msg).
+			s.goRefs.Set(handle, lf)
+		}
+		return s.finishCloseFile(fileVal, lf, wantResult)
+	}
+	if fileVal3 != fileVal {
+		freed := lf.memBytes()
+		_ = lf.closeFile()
+		if freed > 0 {
+			s.subExtraMem(freed)
+		}
+		if lf3 != nil && !lf3.closed {
+			return s.finishCloseFile(fileVal3, lf3, wantResult)
+		}
+	}
+	return s.finishCloseFile(fileVal, lf, wantResult)
+}
+
+func nativeFileClose(s *State, args []Value) ([]Value, error) {
+	lf, plain, err := s.checkLuaFile(args, true)
+	if err != nil {
+		return nil, err
+	}
+	if plain {
+		return s.finishCloseFile(args[0], lf, true)
+	}
+	return s.auxClose(s.nativeArgSlot(0, args[0]), true, true)
+}
+
+func (s *State) isFileGCCloseVal(v Value) bool {
+	if v.tag != tagStaticNative {
+		return false
+	}
+	idx := int(v.staticNativeIdx())
+	return idx > 0 && idx < len(s.natives.entries) && s.natives.entries[idx] == &stdFileMetaGCClose
+}
+
+func (s *State) tryFastFileGCClose(obj Value, u *Userdata, mt *Table) bool {
+	reg := s.registry()
+	if reg == nil || reg.hasMeta() {
+		return false
+	}
+	ls, ok := s.LookupString("FILE*")
+	if !ok {
+		return false
+	}
+	existing := reg.RawGetStr(s, ls)
+	if !existing.IsTable() || s.asTable(existing) != mt {
+		return false
+	}
+	lf, ok := s.internalUserdataData[*luaFile](u)
+	if !ok {
+		return false
+	}
+	if !lf.closed && !lf.isStd {
+		_ = s.closeFileUD(obj, lf)
+	}
+	return true
 }
 
 func nativeFileGCClose(s *State, args []Value) ([]Value, error) {
-	lf, err := s.checkLuaFile(args, 0, false)
+	lf, plain, err := s.checkLuaFile(args, false)
 	if err != nil {
 		return nil, err
 	}
-	if !lf.closed && !lf.isStd {
-		_ = s.closeFileUD(args[0], lf)
+	if lf.closed {
+		return nil, nil
+	}
+	if plain {
+		if !lf.isStd {
+			_ = s.closeFileUD(args[0], lf)
+		}
+		return nil, nil
+	}
+	if _, err := s.auxClose(s.nativeArgSlot(0, args[0]), true, false); err != nil {
+		return nil, err
 	}
 	return nil, nil
 }
@@ -2314,7 +2707,7 @@ func flushFileResult(s *State, lf *luaFile) ([]Value, error) {
 }
 
 func nativeFileFlush(s *State, args []Value) ([]Value, error) {
-	lf, err := s.checkLuaFile(args, 0, true)
+	lf, _, err := s.checkLuaFile(args, true)
 	if err != nil {
 		return nil, err
 	}
@@ -2322,7 +2715,7 @@ func nativeFileFlush(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeFileSetvbuf(s *State, args []Value) ([]Value, error) {
-	lf, err := s.checkLuaFile(args, 0, true)
+	lf, _, err := s.checkLuaFile(args, true)
 	if err != nil {
 		return nil, err
 	}
@@ -2388,7 +2781,7 @@ func nativeFileSetvbuf(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeFileSeek(s *State, args []Value) ([]Value, error) {
-	lf, err := s.checkLuaFile(args, 0, true)
+	lf, _, err := s.checkLuaFile(args, true)
 	if err != nil {
 		return nil, err
 	}
@@ -2953,11 +3346,15 @@ func fileRead(s *State, lf *luaFile, fmts []Value, argBase int) ([]Value, error)
 }
 
 func nativeFileRead(s *State, args []Value) ([]Value, error) {
-	lf, err := s.checkLuaFile(args, 0, true)
+	lf, plain, err := s.checkLuaFile(args, true)
 	if err != nil {
 		return nil, err
 	}
-	return fileRead(s, lf, args[1:], 2)
+	fmts := args[1:]
+	if !plain {
+		fmts = s.liveNativeArgs(args, 1)
+	}
+	return fileRead(s, lf, fmts, 2)
 }
 
 func fileWrite(s *State, lf *luaFile, fileVal Value, vals []Value, argBase int) ([]Value, error) {
@@ -2998,11 +3395,17 @@ func fileWrite(s *State, lf *luaFile, fileVal Value, vals []Value, argBase int) 
 }
 
 func nativeFileWrite(s *State, args []Value) ([]Value, error) {
-	lf, err := s.checkLuaFile(args, 0, true)
+	lf, plain, err := s.checkLuaFile(args, true)
 	if err != nil {
 		return nil, err
 	}
-	return fileWrite(s, lf, args[0], args[1:], 2)
+	fileVal, vals := args[0], args[1:]
+	if !plain {
+		if live := s.liveNativeArgs(args, 0); len(live) > 0 {
+			fileVal, vals = live[0], live[1:]
+		}
+	}
+	return fileWrite(s, lf, fileVal, vals, 2)
 }
 
 var linesIterDesc = NativeFunc{
@@ -3037,10 +3440,26 @@ func nativeLinesIter(s *State, _ []Value) ([]Value, error) {
 		return nil, fmt.Errorf("%s", s.strVal(res[1]))
 	}
 	if len(res) == 0 || res[0].IsNil() {
-		if curAutoClose && !lf.closed && !lf.isStd {
-			_ = s.closeFileUD(curFileVal, lf)
+		if curAutoClose {
+			if s.registryPlain() {
+				if _, err := s.auxClose(curFileVal, false, false); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := s.shrinkNativeFrameTop(0); err != nil {
+					return nil, err
+				}
+				live, err := s.setNativeSlot0(curFileVal, 0)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := s.auxClose(live[0], true, false); err != nil {
+					return nil, err
+				}
+			}
 		}
-		return []Value{NilValue()}, nil
+		// Match liolib.c:656 (io_readline returns 0 values at EOF).
+		return nil, nil
 	}
 	return res, nil
 }
@@ -3073,53 +3492,60 @@ func makeLinesIter(s *State, fileVal Value, fmts []Value, autoClose bool) ([]Val
 }
 
 func nativeFileLines(s *State, args []Value) ([]Value, error) {
-	if _, err := s.checkLuaFile(args, 0, true); err != nil {
+	_, plain, err := s.checkLuaFile(args, true)
+	if err != nil {
 		return nil, err
 	}
-	if len(args)-1 > 250 {
+	live := args
+	if !plain {
+		live = s.liveNativeArgs(args, 0)
+	}
+	if len(live)-1 > 250 {
 		return nil, s.badArgErr(252, "too many arguments")
 	}
-	return makeLinesIter(s, args[0], args[1:], false)
+	return makeLinesIter(s, live[0], live[1:], false)
 }
 
 func nativeIOLines(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || args[0].IsNil() {
-		if lf, ok := s.asLuaFile(s.defaultInput); !ok || lf.closed {
-			return nil, fmt.Errorf("default input file is closed")
+		nargs := len(args)
+		if nargs == 0 {
+			// Match liolib.c:390: push nil into slot 1 BEFORE reading registry._IO_input so
+			// registry __index callbacks observe slot 1 == nil via debug.getlocal(2, 1).
+			if _, err := s.setNativeSlot0(NilValue(), 0); err != nil {
+				return nil, err
+			}
+			nargs = 1
 		}
-		var fmts []Value
-		if len(args) > 1 {
-			fmts = args[1:]
+		in, err := s.ioFile(ioInputKey)
+		if err != nil {
+			return nil, err
 		}
-		if len(fmts) > 250 {
-			return nil, s.badArgErr(252, "too many arguments")
+		live, err := s.setNativeSlot0(in, nargs)
+		if err != nil {
+			return nil, err
 		}
-		return makeLinesIter(s, s.defaultInput, fmts, false)
+		return nativeFileLines(s, live)
 	}
-	fnRes, err := s.checkStringArgRes(args, 0)
+	// Match liolib.c:398-403: opencheck runs before aux_lines checks MAXARGLINE (250) and
+	// reads format arguments from the live frame after opencheck's registry lookup.
+	ud, lf, err := s.openCheckFile(args, "r")
 	if err != nil {
 		return nil, err
 	}
-	if len(args)-1 > 250 {
+	fmts := s.liveNativeArgs(args, 1)
+	if len(fmts) > 250 {
+		_ = s.closeFileUD(ud, lf)
 		return nil, s.badArgErr(252, "too many arguments")
 	}
-	tx, err := s.beginFileUDTx(false, false, int64(len(fnRes.str)), args[:1])
-	if err != nil {
+	mark := s.PinTempMark()
+	if err := s.PinTemp(ud); err != nil {
+		s.UnpinTemp(mark)
+		_ = s.closeFileUD(ud, lf)
 		return nil, err
 	}
-	defer tx.Release(&s.mem)
-	fname, _ := s.stringArgView(s.LiveArg(args, 0))
-	lf, err := openFileWithMode(fname, "r")
-	if err != nil {
-		return nil, fmt.Errorf("cannot open file '%s' (%v)", fname, err)
-	}
-	ud, err := s.allocFileUDRetry(&tx, lf, args[:1])
-	if err != nil {
-		closeUnregisteredFile(lf)
-		return nil, err
-	}
-	tx.Release(&s.mem)
-	res, err := makeLinesIter(s, ud, args[1:], true)
+	res, err := makeLinesIter(s, ud, fmts, true)
+	s.UnpinTemp(mark)
 	if err != nil {
 		_ = s.closeFileUD(ud, lf)
 		return nil, err
@@ -3707,7 +4133,7 @@ func nativeOSExit(s *State, args []Value) ([]Value, error) {
 	}
 	s.flushOpenFiles()
 	if len(args) >= 2 && !args[1].IsFalsy() {
-		s.Close()
+		s.finishClose()
 	}
 	os.Exit(code)
 	return nil, nil
@@ -3715,8 +4141,124 @@ func nativeOSExit(s *State, args []Value) ([]Value, error) {
 
 // --- package library & require ---
 
+func (s *State) stdRequirePkg(reqVal Value) (*Table, Value, bool) {
+	if !reqVal.IsDynNative() {
+		return nil, NilValue(), false
+	}
+	an := s.asArenaNative(reqVal)
+	if an.hdr.Flags&natFlagStdRequire == 0 {
+		return nil, NilValue(), false
+	}
+	uv, ok := an.getUpval(s.arena, 0)
+	if !ok || !uv.IsTable() {
+		return nil, NilValue(), false
+	}
+	return s.asTable(uv), uv, true
+}
+
+// activePackageTable resolves the active package table via raw reads (preferring
+// _G.require's package upvalue, then _G.package, then registry._LOADED.package) without
+// holding a strong GC root or invoking Lua metamethods.
+func (s *State) activePackageTable() *Table {
+	if env := s.GlobalEnv(); env != nil {
+		if reqKey, ok := s.LookupString("require"); ok {
+			if pkg, _, ok := s.stdRequirePkg(env.RawGetStr(s, reqKey)); ok {
+				return pkg
+			}
+		}
+		if pkgKey, ok := s.LookupString("package"); ok {
+			if pv := env.RawGetStr(s, pkgKey); pv.IsTable() {
+				if pkg := s.asTable(pv); pkg.isStdPkg() {
+					return pkg
+				}
+			}
+		}
+	}
+	if reg := s.registry(); reg != nil {
+		if loadedKey, ok := s.LookupString("_LOADED"); ok {
+			if lv := reg.RawGetStr(s, loadedKey); lv.IsTable() {
+				if pkgKey, ok := s.LookupString("package"); ok {
+					if pv := s.asTable(lv).RawGetStr(s, pkgKey); pv.IsTable() {
+						if pkg := s.asTable(pv); pkg.isStdPkg() {
+							return pkg
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// resolvePackageTable resolves the package table used by AddFS / AddSearcher via normal
+// metamethod-aware table access: prefers _G.require's first upvalue (matching loadlib.c:618
+// findloader), falling back to a genuine stdlib package table in _G.package or
+// registry._LOADED.package without retaining any strong GC root.
+func (s *State) resolvePackageTable() (*Table, Value, error) {
+	if envVal := s.globalEnvValue(); !envVal.IsNil() {
+		eMark := s.PinTempMark()
+		if err := s.PinTemp(envVal); err != nil {
+			s.UnpinTemp(eMark)
+			return nil, NilValue(), err
+		}
+		reqVal, err := s.tableGetFieldNoAllocMiss(envVal, "require")
+		if err != nil {
+			s.UnpinTemp(eMark)
+			return nil, NilValue(), err
+		}
+		if pkg, pkgVal, ok := s.stdRequirePkg(reqVal); ok {
+			s.UnpinTemp(eMark)
+			return pkg, pkgVal, nil
+		}
+		gv, err := s.tableGetFieldNoAllocMiss(envVal, "package")
+		s.UnpinTemp(eMark)
+		if err != nil {
+			return nil, NilValue(), err
+		}
+		if gv.IsTable() {
+			if pkg := s.asTable(gv); pkg.isStdPkg() {
+				return pkg, gv, nil
+			}
+		}
+	}
+	if reg := s.registry(); reg != nil {
+		loadedVal, err := s.tableGetFieldNoAllocMiss(TableValue(reg), "_LOADED")
+		if err != nil {
+			return nil, NilValue(), err
+		}
+		if !loadedVal.IsNil() {
+			lMark := s.PinTempMark()
+			if err := s.PinTemp(loadedVal); err != nil {
+				s.UnpinTemp(lMark)
+				return nil, NilValue(), err
+			}
+			lv, err := s.tableGetFieldNoAllocMiss(loadedVal, "package")
+			s.UnpinTemp(lMark)
+			if err != nil {
+				return nil, NilValue(), err
+			}
+			if lv.IsTable() {
+				if pkg := s.asTable(lv); pkg.isStdPkg() {
+					return pkg, lv, nil
+				}
+			}
+		}
+	}
+	return nil, NilValue(), nil
+}
+
+func (s *State) currentPkgVal() Value {
+	if v, ok := s.CurrentUpvalue(0); ok {
+		return v
+	}
+	if pkg := s.activePackageTable(); pkg != nil {
+		return TableValue(pkg)
+	}
+	return NilValue()
+}
+
 func (s *State) pkgField(name string) (Value, error) {
-	return s.tableGetField(TableValue(s.pkgTbl()), name)
+	return s.tableGetField(s.currentPkgVal(), name)
 }
 
 func (s *State) registryField(name string) (Value, error) {
@@ -3764,19 +4306,45 @@ func nativeSearcherPreload(s *State, args []Value) ([]Value, error) {
 	return []Value{v, StringValue(str27)}, nil
 }
 
+// pkgSearchPathField fetches package[field] ("path" or "cpath") via normal table access
+// and pins any returned Lua string into the caller's active PinTemp scope so borrowed
+// Arena/external string bytes stay live across emergency GC and FS callbacks.
+func (s *State) pkgSearchPathField(field string, optional bool) (string, error) {
+	pv, err := s.pkgField(field)
+	if err != nil {
+		return "", err
+	}
+	if pv.IsString() {
+		if err := s.PinTemp(pv); err != nil {
+			return "", err
+		}
+		return s.strVal(pv), nil
+	}
+	if optional {
+		return defaultLuaPath, nil
+	}
+	if pv.IsNumber() {
+		return s.FormatValue(pv), nil
+	}
+	return "", fmt.Errorf("'package.%s' must be a string", field)
+}
+
 func nativeSearcherLua(s *State, args []Value) ([]Value, error) {
-	name, err := s.checkStringArg(args, 0)
+	nameRes, err := s.checkStringArgRes(args, 0)
 	if err != nil {
 		return nil, err
 	}
-	pathVal, err := s.pkgField("path")
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if err := s.PinTemp(nameRes.val); err != nil {
+		return nil, err
+	}
+	pathStr, err := s.pkgSearchPathField("path", false)
 	if err != nil {
 		return nil, err
 	}
-	if !pathVal.IsString() && !pathVal.IsNumber() {
-		return nil, fmt.Errorf("'package.path' must be a string")
-	}
-	fname, errmsg, err := s.searchPath(name, s.FormatValue(pathVal), ".", string(filepath.Separator))
+	name := s.strArgText(nameRes)
+	fname, errmsg, err := s.searchPath(name, pathStr, ".", string(filepath.Separator))
 	if err != nil {
 		return nil, err
 	}
@@ -3791,8 +4359,6 @@ func nativeSearcherLua(s *State, args []Value) ([]Value, error) {
 	if ierr != nil {
 		return nil, ierr
 	}
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
 	if err := s.PinTemp(StringValue(fnameLS)); err != nil {
 		return nil, err
 	}
@@ -3811,18 +4377,21 @@ func nativeSearcherLua(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeSearcherC(s *State, args []Value) ([]Value, error) {
-	name, err := s.checkStringArg(args, 0)
+	nameRes, err := s.checkStringArgRes(args, 0)
 	if err != nil {
 		return nil, err
 	}
-	cpathVal, err := s.pkgField("cpath")
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if err := s.PinTemp(nameRes.val); err != nil {
+		return nil, err
+	}
+	cpathStr, err := s.pkgSearchPathField("cpath", false)
 	if err != nil {
 		return nil, err
 	}
-	if !cpathVal.IsString() && !cpathVal.IsNumber() {
-		return nil, fmt.Errorf("'package.cpath' must be a string")
-	}
-	fname, errmsg, err := s.searchPath(name, s.FormatValue(cpathVal), ".", string(filepath.Separator))
+	name := s.strArgText(nameRes)
+	fname, errmsg, err := s.searchPath(name, cpathStr, ".", string(filepath.Separator))
 	if err != nil {
 		return nil, err
 	}
@@ -3841,23 +4410,26 @@ func nativeSearcherC(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeSearcherCroot(s *State, args []Value) ([]Value, error) {
-	name, err := s.checkStringArg(args, 0)
+	nameRes, err := s.checkStringArgRes(args, 0)
 	if err != nil {
 		return nil, err
 	}
-	dot := strings.IndexByte(name, '.')
+	dot := strings.IndexByte(nameRes.str, '.')
 	if dot < 0 {
 		return nil, nil // root module: nothing to do (matching loadlib.c:searcher_Croot)
 	}
-	root := name[:dot]
-	cpathVal, err := s.pkgField("cpath")
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if err := s.PinTemp(nameRes.val); err != nil {
+		return nil, err
+	}
+	cpathStr, err := s.pkgSearchPathField("cpath", false)
 	if err != nil {
 		return nil, err
 	}
-	if !cpathVal.IsString() && !cpathVal.IsNumber() {
-		return nil, fmt.Errorf("'package.cpath' must be a string")
-	}
-	fname, errmsg, err := s.searchPath(root, s.FormatValue(cpathVal), ".", string(filepath.Separator))
+	name := s.strArgText(nameRes)
+	root := name[:dot]
+	fname, errmsg, err := s.searchPath(root, cpathStr, ".", string(filepath.Separator))
 	if err != nil {
 		return nil, err
 	}
@@ -4236,20 +4808,37 @@ func nativePackageLoadLib(s *State, args []Value) ([]Value, error) {
 	}, nil
 }
 
-func (s *State) packageSearchersTable() (*Table, error) {
-	pkg := s.pkgTbl()
+var (
+	errPackageNotOpened         = errors.New("moelua: package library is not opened")
+	errPackageSearchersNotTable = errors.New("moelua: package.searchers must be a table")
+)
+
+func (s *State) packageSearchersTable() (pkgVal Value, st *Table, stVal Value, err error) {
+	pkg, pkgVal, err := s.resolvePackageTable()
+	if err != nil {
+		return NilValue(), nil, NilValue(), err
+	}
 	if pkg == nil {
-		return nil, fmt.Errorf("moelua: package library is not opened")
+		return NilValue(), nil, NilValue(), errPackageNotOpened
 	}
-	key, ok := s.LookupString("searchers")
-	if !ok {
-		return nil, fmt.Errorf("moelua: package.searchers must be a table")
+	mark := s.PinTempMark()
+	if err := s.PinTemp(pkgVal); err != nil {
+		s.UnpinTemp(mark)
+		return NilValue(), nil, NilValue(), err
 	}
-	sv := pkg.RawGetStr(s, key)
+	sv, err := s.tableGetFieldNoAllocMiss(pkgVal, "searchers")
+	s.UnpinTemp(mark)
+	if err != nil {
+		return NilValue(), nil, NilValue(), err
+	}
 	if !sv.IsTable() {
-		return nil, fmt.Errorf("moelua: package.searchers must be a table")
+		return NilValue(), nil, NilValue(), errPackageSearchersNotTable
 	}
-	return s.asTable(sv), nil
+	return pkgVal, s.asTable(sv), sv, nil
+}
+
+func (s *State) isFSSearcher(v Value) bool {
+	return v.IsDynNative() && s.asArenaNative(v).hdr.Flags&natFlagFSSearcher != 0
 }
 
 // AddFS registers a Lua package.searchers loader backed by fsys (e.g. embed.FS or os.DirFS).
@@ -4263,29 +4852,49 @@ func (s *State) AddFS(fsys fs.FS) error {
 	if fsys == nil {
 		return fmt.Errorf("moelua: AddFS requires a non-nil fs.FS")
 	}
-	st, err := s.packageSearchersTable()
-	if err != nil {
-		return err
+	b := s.enterHostBoundary()
+	if err := s.addFS(fsys); err != nil {
+		if err == errPackageNotOpened || err == errPackageSearchersNotTable {
+			b.restore()
+			return err
+		}
+		return b.fail(s, err)
 	}
-	searcher, err := s.NewNative(&NativeFunc{
-		Name:        "searcher_fs",
-		Collectable: true,
-		Fn: func(s *State, args []Value) ([]Value, error) {
-			return searchFSModule(s, fsys, args)
-		},
-	})
+	b.restore()
+	return nil
+}
+
+func (s *State) addFS(fsys fs.FS) error {
+	pkgVal, st, stVal, err := s.packageSearchersTable()
 	if err != nil {
 		return err
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
+	if err := s.PinTemp(pkgVal, stVal); err != nil {
+		return err
+	}
+	searcher, err := s.NewNativeWithUpvals(&NativeFunc{
+		Name:        "searcher_fs",
+		Collectable: true,
+		Fn: func(s *State, args []Value) ([]Value, error) {
+			return searchFSModule(s, fsys, args)
+		},
+	}, []Value{pkgVal})
+	if err != nil {
+		return err
+	}
+	s.asArenaNative(searcher).hdr.Flags |= natFlagFSSearcher
 	if err := s.PinTemp(searcher); err != nil {
 		return err
 	}
 	n := st.Len(s)
-	pos := min(int64(2+s.fsSearchers), n+1)
-	if pos < 1 {
-		pos = 1
+	pos := int64(2)
+	for pos <= n && s.isFSSearcher(st.RawGetInt(s, pos)) {
+		pos++
+	}
+	if pos > n+1 {
+		pos = n + 1
 	}
 	rollback := func(from int64) {
 		for j := from; j < n; j++ {
@@ -4317,7 +4926,6 @@ func (s *State) AddFS(fsys fs.FS) error {
 		}
 		return err
 	}
-	s.fsSearchers++
 	return nil
 }
 
@@ -4329,16 +4937,32 @@ func (s *State) AddSearcher(fn *NativeFunc) error {
 	if fn == nil {
 		return fmt.Errorf("moelua: AddSearcher requires a non-nil searcher")
 	}
-	st, err := s.packageSearchersTable()
+	b := s.enterHostBoundary()
+	if err := s.addSearcher(fn); err != nil {
+		if err == errPackageNotOpened || err == errPackageSearchersNotTable {
+			b.restore()
+			return err
+		}
+		return b.fail(s, err)
+	}
+	b.restore()
+	return nil
+}
+
+func (s *State) addSearcher(fn *NativeFunc) error {
+	_, st, stVal, err := s.packageSearchersTable()
 	if err != nil {
+		return err
+	}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if err := s.PinTemp(stVal); err != nil {
 		return err
 	}
 	v, err := s.NewNative(fn)
 	if err != nil {
 		return err
 	}
-	mark := s.PinTempMark()
-	defer s.UnpinTemp(mark)
 	if err := s.PinTemp(v); err != nil {
 		return err
 	}
@@ -4347,20 +4971,20 @@ func (s *State) AddSearcher(fn *NativeFunc) error {
 }
 
 func searchFSModule(s *State, fsys fs.FS, args []Value) ([]Value, error) {
-	name, err := s.checkStringArg(args, 0)
+	nameRes, err := s.checkStringArgRes(args, 0)
 	if err != nil {
 		return nil, err
 	}
-	pathStr := defaultLuaPath
-	if pkg := s.pkgTbl(); pkg != nil {
-		str31, err := s.Intern("path")
-		if err != nil {
-			return nil, err
-		}
-		if pv := pkg.RawGetStr(s, str31); pv.IsString() {
-			pathStr = s.strVal(pv)
-		}
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if err := s.PinTemp(nameRes.val); err != nil {
+		return nil, err
 	}
+	pathStr, err := s.pkgSearchPathField("path", true)
+	if err != nil {
+		return nil, err
+	}
+	name := s.strArgText(nameRes)
 	if _, err := s.checkedReplaceSize(name, ".", "/"); err != nil {
 		return nil, err
 	}

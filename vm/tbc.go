@@ -409,6 +409,9 @@ func (sc *CloseScope) Close(err error) error {
 	}
 
 	p := s.prepareCloseError(th, err)
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
 	if s.closeSelfPending {
 		sc.clearScopeTop(s, th)
 		return errCoroCloseSelf
@@ -540,6 +543,9 @@ func (s *State) finishNativeReturnTBCFast(th *Thread, funcIdx, nargs int, rv Val
 
 func (s *State) runNativeReturnTBC(th *Thread, nfIdx int) error {
 	rerr := s.runThread(th, nfIdx)
+	if s.collector == nil {
+		return ErrStateClosed
+	}
 	if uerr := th.takeUncaughtErr(s); uerr != nil {
 		rerr = uerr
 	}

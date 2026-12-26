@@ -7,9 +7,8 @@ import (
 )
 
 const (
-	nativeFuncStructBytes = int64(unsafe.Sizeof(NativeFunc{}))
-	nativePtrBytes        = int64(unsafe.Sizeof((*NativeFunc)(nil)))
-	goMapEntryMetaBytes   = 32 // per-entry Go map bucket accounting unit
+	nativePtrBytes      = int64(unsafe.Sizeof((*NativeFunc)(nil)))
+	goMapEntryMetaBytes = 32 // per-entry Go map bucket accounting unit
 )
 
 // nativeRegistry owns immutable descriptors referenced by State-local noscan Values.
@@ -33,22 +32,14 @@ func (r *nativeRegistry) metaBytes() int64 {
 }
 
 type nativeRegPlan struct {
-	newCap      int
-	newBytes    int64
-	delta       int64
-	existingIdx uint32
-	exists      bool
+	newCap   int
+	newBytes int64
+	delta    int64
 }
 
-func (r *nativeRegistry) planRegister(nf *NativeFunc) nativeRegPlan {
-	if idx, ok := r.byFunc[nf]; ok {
-		return nativeRegPlan{existingIdx: idx, exists: true}
-	}
+// planRegister computes the growth plan for a descriptor already confirmed absent from byFunc.
+func (r *nativeRegistry) planRegister() nativeRegPlan {
 	oldBytes := r.metaBytes()
-	var oldDescBytes int64
-	if !r.shared && r.ownedBytes > 0 {
-		oldDescBytes = max(oldBytes-int64(cap(r.entries))*nativePtrBytes-int64(len(r.byFunc))*goMapEntryMetaBytes, 0)
-	}
 	needLen := len(r.entries) + 1
 	if len(r.entries) == 0 {
 		needLen = 2 // slot 0 sentinel + first entry
@@ -64,9 +55,8 @@ func (r *nativeRegistry) planRegister(nf *NativeFunc) nativeRegPlan {
 	default:
 		newCap = cap(r.entries)
 	}
-	newMapLen := int64(len(r.byFunc)) + 2
-	newDescBytes := oldDescBytes + nativeFuncStructBytes
-	newBytes := int64(newCap)*nativePtrBytes + newMapLen*goMapEntryMetaBytes + newDescBytes
+	newMapLen := int64(len(r.byFunc)) + 1
+	newBytes := int64(newCap)*nativePtrBytes + newMapLen*goMapEntryMetaBytes
 	return nativeRegPlan{
 		newCap:   newCap,
 		newBytes: newBytes,
@@ -75,28 +65,25 @@ func (r *nativeRegistry) planRegister(nf *NativeFunc) nativeRegPlan {
 }
 
 func (r *nativeRegistry) commitRegister(nf *NativeFunc, plan nativeRegPlan) uint32 {
-	if plan.exists {
-		return plan.existingIdx
-	}
 	if r.shared {
 		entries := make([]*NativeFunc, len(r.entries), plan.newCap)
 		copy(entries, r.entries)
 		r.entries = entries
-		r.byFunc = maps.Clone(r.byFunc)
+		byFunc := make(map[*NativeFunc]uint32, plan.newCap)
+		maps.Copy(byFunc, r.byFunc)
+		r.byFunc = byFunc
 		r.shared = false
 	} else if len(r.entries) == 0 {
 		r.entries = make([]*NativeFunc, 1, plan.newCap)
-		r.byFunc = make(map[*NativeFunc]uint32)
+		r.byFunc = make(map[*NativeFunc]uint32, plan.newCap)
 	} else if len(r.entries)+1 > cap(r.entries) {
 		entries := make([]*NativeFunc, len(r.entries), plan.newCap)
 		copy(entries, r.entries)
 		r.entries = entries
 	}
-	descriptor := *nf
 	idx := uint32(len(r.entries))
-	r.entries = append(r.entries, &descriptor)
+	r.entries = append(r.entries, nf)
 	r.byFunc[nf] = idx
-	r.byFunc[&descriptor] = idx
 	switch nf.Intrinsic {
 	case intrMathSqrt:
 		if r.sqrtIdx == 0 {

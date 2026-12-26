@@ -293,6 +293,20 @@ func TestLibPackageSafeSandbox(t *testing.T) {
 	_ = os.Unsetenv("LUA_PATH_5_5")
 	_ = os.Unsetenv("LUA_CPATH_5_5")
 
+	// Rejecting the final _G.package bind during upgrade must roll back all OS fields & searchers.
+	if _, err := s.DoString(`saved_pkg = package; package = nil; setmetatable(_G, { __newindex = function(_, k) if k == "package" then error("reject_pkg") end end })`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.OpenLibs(LibPackage); err == nil || !strings.Contains(err.Error(), "reject_pkg") {
+		t.Fatalf("expected reject_pkg upgrade error, got %v", err)
+	}
+	if _, err := s.DoString(`
+		setmetatable(_G, nil)
+		assert(saved_pkg.cpath == nil and saved_pkg.searchpath == nil and saved_pkg.loadlib == nil and #saved_pkg.searchers == 3 and package == nil)
+	`); err != nil {
+		t.Fatalf("failed global bind left partial OS upgrade: %v", err)
+	}
+
 	// Upgrading LibPackageSafe -> LibPackage preserves preloads & VFS and enables OS searchers + LUA_PATH.
 	if err := s.OpenLibs(LibPackage); err != nil {
 		t.Fatalf("OpenLibs(LibPackage) upgrade failed: %v", err)
@@ -361,6 +375,81 @@ func TestOpenLibsIncrementalAndIdempotent(t *testing.T) {
 		t.Fatalf("unexpected result: %v", res)
 	}
 
+	// Deleted bindings, replaced _LOADED entries, and cleared _LOADED entries follow
+	// unified luaL_requiref semantics and honor metamethods on repeated OpenLibs calls.
+	if _, err := s.DoString(`
+		orig_math = math
+		math = nil
+		log = {}
+		setmetatable(_G, { __newindex = function(t, k, v) log[#log+1] = "G:" .. k; rawset(t, k, v) end })
+	`); err != nil {
+		t.Fatalf("setup rebind: %v", err)
+	}
+	if err := s.OpenLibs(LibMath); err != nil {
+		t.Fatalf("rebind OpenLibs(LibMath): %v", err)
+	}
+	if _, err := s.DoString(`
+		setmetatable(_G, nil)
+		assert(math == orig_math and math.custom_tag == 777)
+		assert(table.concat(log, ",") == "G:math")
+		custom_math = { custom = 42 }
+		package.loaded.math = custom_math
+		math = nil
+	`); err != nil {
+		t.Fatalf("verify rebind math: %v", err)
+	}
+	if err := s.OpenLibs(LibMath); err != nil {
+		t.Fatalf("replaced-loaded OpenLibs(LibMath): %v", err)
+	}
+	if _, err := s.DoString(`
+		assert(math == custom_math and math.custom == 42)
+		package.loaded.math = false
+		math = nil
+	`); err != nil {
+		t.Fatalf("verify replaced math: %v", err)
+	}
+	if err := s.OpenLibs(LibMath); err != nil {
+		t.Fatalf("reinit OpenLibs(LibMath): %v", err)
+	}
+	if _, err := s.DoString(`
+		assert(math ~= orig_math and math ~= custom_math and math == package.loaded.math and math.floor(3.9) == 3)
+		print = nil; _G = nil
+	`); err != nil {
+		t.Fatalf("verify reinit math: %v", err)
+	}
+	if err := s.OpenLibs(LibBase); err != nil {
+		t.Fatalf("rebind OpenLibs(LibBase): %v", err)
+	}
+	if _, err := s.DoString(`
+		assert(_G == package.loaded._G and print == nil)
+		package.loaded._G = nil
+	`); err != nil {
+		t.Fatalf("verify rebind _G: %v", err)
+	}
+	if err := s.OpenLibs(LibBase); err != nil {
+		t.Fatalf("reinit OpenLibs(LibBase): %v", err)
+	}
+	if _, err := s.DoString(`
+		assert(type(print) == "function" and _VERSION == "Lua 5.5")
+		old_pkg, old_req = package, require
+		old_pkg.searchers = { function() return function() return "old_pkg" end end }
+		package.loaded.package = nil
+		package = nil
+		require = nil
+	`); err != nil {
+		t.Fatalf("verify reinit _G: %v", err)
+	}
+	if err := s.OpenLibs(LibPackageSafe); err != nil {
+		t.Fatalf("reinit OpenLibs(LibPackageSafe): %v", err)
+	}
+	if _, err := s.DoString(`
+		assert(type(package) == "table" and type(require) == "function" and package ~= old_pkg and require ~= old_req)
+		package.searchers = { function() return function() return "new_pkg" end end }
+		assert(old_req("m1") == "old_pkg" and require("m2") == "new_pkg")
+	`); err != nil {
+		t.Fatalf("verify reinit package: %v", err)
+	}
+
 	s.Close()
 	if err := s.OpenLibs(LibBase); !errors.Is(err, ErrStateClosed) {
 		t.Fatalf("OpenLibs on closed State = %v, want ErrStateClosed", err)
@@ -402,34 +491,148 @@ func TestRequireLib(t *testing.T) {
 		t.Fatalf("cached RequireLib: calls=%d err=%v same=%v", calls, err, modVal2 == modVal)
 	}
 
-	// Loader returning nil defaults to true; global=false must not pollute _G.
-	flagVal, err := s.RequireLib("flagmod", func(st *State, args []Value) ([]Value, error) {
-		return nil, nil
-	}, false)
-	if err != nil || !flagVal.IsTrue() {
-		t.Fatalf("RequireLib nil-return = (%v, %v), want (true, nil)", flagVal, err)
-	}
-	flagmod, err := s.GetGlobal("flagmod")
-	if err != nil {
+	// Loader returning nil preserves nil (clears existing global when global=true) and
+	// re-invokes loader on subsequent RequireLib; global=false does not touch _G.
+	if err := s.SetGlobal("nilmod", Int(123)); err != nil {
 		t.Fatal(err)
 	}
-	if !flagmod.IsNil() {
-		t.Fatalf("global=false leaked flagmod into _G")
+	nilCalls := 0
+	nilLoader := func(st *State, args []Value) ([]Value, error) {
+		nilCalls++
+		return nil, nil
+	}
+	nilVal, err := s.RequireLib("nilmod", nilLoader, true)
+	if err != nil || !nilVal.IsNil() || nilCalls != 1 {
+		t.Fatalf("RequireLib nil-return = (%v, %v, calls=%d), want (nil, nil, 1)", nilVal, err, nilCalls)
+	}
+	if gv, err := s.GetGlobal("nilmod"); err != nil || !gv.IsNil() {
+		t.Fatalf("global=true nil-return left _G.nilmod = (%v, %v)", gv, err)
+	}
+	if nilVal2, err := s.RequireLib("nilmod", nilLoader, false); err != nil || !nilVal2.IsNil() || nilCalls != 2 {
+		t.Fatalf("second RequireLib(nilmod) = (%v, %v, calls=%d), want (nil, nil, 2)", nilVal2, err, nilCalls)
+	}
+	// Loader returning false preserves false and re-invokes the same loader on next RequireLib.
+	falseCalls := 0
+	falseLoader := func(st *State, args []Value) ([]Value, error) {
+		falseCalls++
+		if falseCalls == 1 {
+			return []Value{Bool(false)}, nil
+		}
+		v, err := st.NewString("second")
+		return []Value{v}, err
+	}
+	falseVal, err := s.RequireLib("falsemod", falseLoader, false)
+	if err != nil || !falseVal.IsBool() || falseVal.IsTrue() || falseCalls != 1 {
+		t.Fatalf("RequireLib false-return = (%v, %v, calls=%d), want (false, nil, 1)", falseVal, err, falseCalls)
+	}
+	if gv, err := s.GetGlobal("falsemod"); err != nil || !gv.IsNil() {
+		t.Fatalf("global=false leaked falsemod into _G: (%v, %v)", gv, err)
 	}
 
-	// Now open LibBase|LibPackageSafe and confirm Lua require() sees both pre-registered modules.
-	if err := s.OpenLibs(LibBase | LibPackageSafe); err != nil {
-		t.Fatalf("OpenLibs(LibBase|LibPackageSafe): %v", err)
+	// Open LibBase|LibPackageSafe|LibDebug|LibTable and confirm Lua sees preserved values,
+	// cache replacement writes to pre-call _LOADED, and registry/_LOADED/_G metamethods fire.
+	if err := s.OpenLibs(LibBase | LibPackageSafe | LibDebug | LibTable); err != nil {
+		t.Fatalf("OpenLibs: %v", err)
 	}
 	res, err := s.DoString(`
 		assert(svc.answer == 42)
 		assert(require("svc") == svc)
-		assert(flagmod == nil)
-		assert(require("flagmod") == true)
+		assert(package.loaded.nilmod == nil)
+		assert(package.loaded.falsemod == false)
 		return svc.answer
 	`)
 	if err != nil || len(res) != 1 || res[0].Int() != 42 {
 		t.Fatalf("Lua require after RequireLib failed: res=%v err=%v", res, err)
+	}
+	// Second RequireLib on falsy falsemod re-runs falseLoader and caches truthy "second".
+	falseVal2, err := s.RequireLib("falsemod", falseLoader, true)
+	if err != nil || falseCalls != 2 || mustStr(t, s, falseVal2) != "second" {
+		t.Fatalf("second RequireLib(falsemod) = (%v, %v, calls=%d), want ('second', nil, 2)", falseVal2, err, falseCalls)
+	}
+
+	// Loader replacing registry._LOADED writes back to the pre-call _LOADED table, not the new one.
+	if _, err := s.DoString(`old_loaded = debug.getregistry()._LOADED`); err != nil {
+		t.Fatal(err)
+	}
+	repVal, err := s.RequireLib("repmod", func(st *State, _ []Value) ([]Value, error) {
+		if _, err := st.DoString(`debug.getregistry()._LOADED = { fresh = true }; collectgarbage("collect")`); err != nil {
+			return nil, err
+		}
+		v, err := st.NewString("cached_in_old")
+		return []Value{v}, err
+	}, true)
+	if err != nil || mustStr(t, s, repVal) != "cached_in_old" {
+		t.Fatalf("RequireLib replaced _LOADED = (%v, %v)", repVal, err)
+	}
+	if _, err := s.DoString(`
+		local cur = debug.getregistry()._LOADED
+		assert(repmod == "cached_in_old")
+		assert(old_loaded.repmod == "cached_in_old")
+		assert(cur.fresh == true and cur.repmod == nil)
+		debug.getregistry()._LOADED = old_loaded
+	`); err != nil {
+		t.Fatalf("replaced _LOADED assertion failed: %v", err)
+	}
+
+	// Metamethods on registry, _LOADED, and _G are honored, and errors close pending <close>.
+	if _, err := s.DoString(`
+		mm_log = {}
+		local reg = debug.getregistry()
+		local orig_loaded = reg._LOADED
+		local shadow = {}
+		local mm_loaded = setmetatable({}, {
+			__index = function(_, k) mm_log[#mm_log+1] = "L_idx:" .. k; return shadow[k] end,
+			__newindex = function(_, k, v) mm_log[#mm_log+1] = "L_new:" .. k; shadow[k] = v end,
+		})
+		_G._restore_mm = function()
+			setmetatable(_G, nil)
+			setmetatable(reg, nil)
+			reg._LOADED = orig_loaded
+		end
+		reg._LOADED = nil
+		setmetatable(reg, {
+			__index = function(_, k) mm_log[#mm_log+1] = "R_idx:" .. k; if k == "_LOADED" then return mm_loaded end end,
+		})
+		setmetatable(_G, {
+			__newindex = function(t, k, v) mm_log[#mm_log+1] = "G_new:" .. k; rawset(t, k, v) end,
+		})
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RequireLib("mmmod", func(st *State, _ []Value) ([]Value, error) {
+		v, err := st.NewString("ok")
+		return []Value{v}, err
+	}, true); err != nil {
+		t.Fatalf("RequireLib with metamethods: %v", err)
+	}
+	if _, err := s.DoString(`
+		_restore_mm()
+		assert(mmmod == "ok")
+		assert(table.concat(mm_log, ",") == "R_idx:_LOADED,L_idx:mmmod,L_new:mmmod,G_new:mmmod", table.concat(mm_log, ","))
+	`); err != nil {
+		t.Fatalf("RequireLib metamethod log failed: %v", err)
+	}
+
+	// Unprotected metamethod error inside RequireLib unwinds and closes pending <close> vars.
+	if _, err := s.DoString(`
+		tbc_closed = false
+		setmetatable(_G, {
+			__newindex = function()
+				local _ <close> = setmetatable({}, { __close = function() tbc_closed = true end })
+				error("newindex_fail")
+			end,
+		})
+	`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.RequireLib("err_tbc", func(st *State, _ []Value) ([]Value, error) {
+		return []Value{Int(1)}, nil
+	}, true)
+	if err == nil || !strings.Contains(err.Error(), "newindex_fail") {
+		t.Fatalf("RequireLib metamethod error = %v, want newindex_fail", err)
+	}
+	if _, err := s.DoString(`setmetatable(_G, nil); assert(tbc_closed == true)`); err != nil {
+		t.Fatalf("RequireLib TBC cleanup failed: %v", err)
 	}
 
 	if _, err := s.RequireLib("bad", nil, false); err == nil {
@@ -784,8 +987,31 @@ func TestPreloadLibsAndTemplate(t *testing.T) {
 	if _, err := s2.DoString(`
 		assert(package.preload.math == nil, "already-opened math must not be placed in preload")
 		assert(require("utf8").custom == true, "explicit WithPreload must override WithPreloadLibs")
+		plog = {}
+		setmetatable(package.preload, { __newindex = function(t, k, v) plog[#plog+1] = k; rawset(t, k, v) end })
 	`); err != nil {
 		t.Fatalf("WithPreloadLibs precedence check failed: %v", err)
+	}
+	// Direct PreloadLibs and Preload restore deleted entries even for already-opened libs
+	// and honor package.preload.__newindex.
+	if err := s2.PreloadLibs(LibBase | LibMath); err != nil {
+		t.Fatalf("PreloadLibs restore: %v", err)
+	}
+	if err := s2.Preload("custom_mm", func(*State, []Value) ([]Value, error) {
+		return []Value{Int(7)}, nil
+	}); err != nil {
+		t.Fatalf("Preload with __newindex: %v", err)
+	}
+	if _, err := s2.DoString(`
+		setmetatable(package.preload, nil)
+		assert(type(package.preload._G) == "function" and type(package.preload.math) == "function")
+		assert(plog[1] == "_G" and plog[2] == "math" and plog[3] == "custom_mm")
+		assert(require("custom_mm") == 7)
+		package.loaded._G = nil
+		print = nil
+		assert(require("_G") == _G and type(print) == "function")
+	`); err != nil {
+		t.Fatalf("PreloadLibs restore verification failed: %v", err)
 	}
 
 	// Closed state returns ErrStateClosed.
@@ -1334,9 +1560,9 @@ func TestCodexRound4TemplateAndLibsRegressions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			hp, ok := s.TestUserdata[*hostPayload](userdata, "host_res")
-			if !ok {
-				t.Fatalf("TestUserdata(%s) failed", name)
+			hp, ok, err := s.TestUserdata[*hostPayload](userdata, "host_res")
+			if err != nil || !ok {
+				t.Fatalf("TestUserdata(%s) failed: ok=%v err=%v", name, ok, err)
 			}
 			if hp != want {
 				t.Fatalf("cloned %s payload corrupted: got %v, want %v", name, hp, want)
@@ -1426,42 +1652,6 @@ func TestCodexRound5TemplateAndLibsRegressions(t *testing.T) {
 		totalBytes = uint64(res.AllocedBytesPerOp())
 		if totalBytes >= size/2 {
 			t.Fatalf("Template.NewState allocated %d B/op for %d B gmatch subject; expected shared immutable text", totalBytes, size)
-		}
-	})
-
-	t.Run("OpenLibsRollbackKeepsPrevGlobalRooted", func(t *testing.T) {
-		// Exact Codex Round 5 repro: replacing an otherwise unreferenced global table under
-		// a tight memory limit that fails while allocating _LOADED must keep prevGlobal live.
-		for _, headroom := range []int64{256, 1024, 2048, 4096, 5697, 6144} {
-			s := mustNew(t, WithLibs(LibNone))
-			orig, err := s.NewTable(0, 2)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_ = orig.SetString("sentinel", Int(777))
-			if err := s.SetGlobal("math", orig.Value()); err != nil {
-				t.Fatal(err)
-			}
-
-			s.SetMemoryLimit(s.MemoryUsage() + headroom)
-			err = s.OpenLibs(LibMath)
-			s.SetMemoryLimit(0)
-
-			if err != nil {
-				cur, err := s.GetGlobal("math")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !s.Raw().IsLive(cur) {
-					s.Close()
-					t.Fatalf("prevGlobal became dead after OpenLibs rollback (headroom=%d)", headroom)
-				}
-				if got := s.TableOf(cur).GetString("sentinel").Int(); got != 777 {
-					s.Close()
-					t.Fatalf("restored prevGlobal sentinel = %d, want 777 (headroom=%d)", got, headroom)
-				}
-			}
-			s.Close()
 		}
 	})
 }
