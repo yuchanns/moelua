@@ -434,16 +434,25 @@ func (s *State) pinTempSlow(vals []Value) error {
 		newCap *= 2
 	}
 	var (
-		newRef arena.ObjRef
-		err    error
+		newRef  arena.ObjRef
+		err     error
+		oldSlot int64
 	)
 	if t.ref == arena.NullRef {
 		newRef, err = s.allocArenaWithRootSlice(newCap*tempRootElemBytes, false, NilValue(), NilValue(), NilValue(), vals)
 	} else {
+		oldSlot = int64(s.arena.SlotSize(t.ref))
 		newRef, err = s.reallocArenaWithRootSlice(t.ref, n*tempRootElemBytes, newCap*tempRootElemBytes, false, NilValue(), NilValue(), NilValue(), vals)
 	}
 	if err != nil {
 		return err
+	}
+	// Keep Go-internal tempRoots backing pacing-neutral so spilling/growing cannot shift
+	// Lua's GC debt relative to PUC-Rio (memory limits still track the live Arena bytes).
+	if s.collector != nil {
+		if delta := int64(s.arena.SlotSize(newRef)) - oldSlot; delta != 0 {
+			s.collector.AdjustDebt(-delta)
+		}
 	}
 	actualCap := int32(min(s.arena.SlotSize(newRef)/tempRootElemBytes, maxTempRootsCap))
 	slots := arena.SliceFast[arena.ObjRef](s.arena, newRef, 0, int(actualCap))
@@ -489,7 +498,11 @@ func (s *State) unpinTempShrinkToInline(mark int) {
 	if mark > 0 {
 		copy(t.inline[:mark], arena.SliceFast[arena.ObjRef](s.arena, t.ref, 0, mark))
 	}
+	freed := int64(s.arena.SlotSize(t.ref))
 	s.arena.Free(t.ref)
+	if s.collector != nil && freed != 0 {
+		s.collector.AdjustDebt(freed)
+	}
 	t.ref = arena.NullRef
 	t.cap = 0
 	t.len = int32(mark)

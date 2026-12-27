@@ -607,21 +607,44 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 		t.Fatalf("pure Lua debug.sethook yield check failed: %v", err)
 	}
 
-	// 2. debug.gethook() returns "external hook", mask, count; mutual replacement with debug.sethook.
-	mustOK(t, s.SetHostHook(func(_ *moelua.State, _ moelua.HookEvent, _ int) error { return nil },
-		moelua.HookMaskCall|moelua.HookMaskLine, 5))
-	res, err := s.DoString(`
+	// 2. debug.gethook() returns "external hook", mask, count; strict mask/count semantics; mutual replacement.
+	countHits, lineHits := 0, 0
+	var countLineHook moelua.HostHookFunc = func(_ *moelua.State, ev moelua.HookEvent, _ int) error {
+		switch ev {
+		case moelua.HookCount:
+			countHits++
+		case moelua.HookLine:
+			lineHits++
+		}
+		return nil
+	}
+	mustOK(t, s.SetHostHook(countLineHook, moelua.HookMaskCall|moelua.HookMaskLine, 5))
+	if f, m, c, err := s.HostHook(); err != nil || f == nil || m != moelua.HookMaskCall|moelua.HookMaskLine || c != 5 {
+		t.Fatalf("HostHook() = (%v, %v, %d, %v)", f != nil, m, c, err)
+	}
+	_, err = s.DoString(`
 		local f, m, c = debug.gethook()
 		assert(f == "external hook", "got " .. tostring(f))
 		assert(m == "cl", "got " .. tostring(m))
 		assert(c == 5, "got " .. tostring(c))
+		local sum = 0; for i = 1, 10 do sum = sum + i end
 		debug.sethook()
 		local f2 = debug.gethook()
 		assert(f2 == nil, "expected nil after debug.sethook()")
-		return true
 	`)
-	if err != nil || len(res) != 1 || !res[0].IsTrue() {
-		t.Fatalf("debug.gethook external hook check failed: res=%v err=%v", res, err)
+	if err != nil || countHits != 0 || lineHits == 0 {
+		t.Fatalf("debug.gethook external hook check failed: err=%v countHits=%d lineHits=%d", err, countHits, lineHits)
+	}
+	// HookMaskCount with count <= 0 does not fire; mask == 0 disables hook while keeping base count.
+	mustOK(t, s.SetHostHook(countLineHook, moelua.HookMaskCount, -3))
+	_, err = s.DoString(`local sum = 0; for i = 1, 10 do sum = sum + i end`)
+	mustOK(t, err)
+	if _, m, c, err := s.HostHook(); err != nil || m != moelua.HookMaskCount || c != -3 || countHits != 0 {
+		t.Fatalf("count=-3: mask=%v c=%d countHits=%d err=%v", m, c, countHits, err)
+	}
+	mustOK(t, s.SetHostHook(countLineHook, 0, 7))
+	if f, m, c, err := s.HostHook(); err != nil || f != nil || m != 0 || c != 7 {
+		t.Fatalf("mask=0,count=7: f=%v m=%v c=%d err=%v", f != nil, m, c, err)
 	}
 
 	// 3. ErrHookYield on main thread raises "attempt to yield from outside a coroutine".
@@ -826,6 +849,287 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 	if !errors.Is(ls.SetHostHook(noop, moelua.HookMaskCount, 1), moelua.ErrStateClosed) ||
 		!errors.Is(th.SetHostHook(noop, moelua.HookMaskCount, 1), moelua.ErrStateClosed) {
 		t.Fatal("closed State/Thread SetHostHook did not return ErrStateClosed")
+	}
+
+	// 10. SetHostHook cleans direct & virtual registry._HOOKKEY and preserves old hook on __index error.
+	_, err = s.DoString(`
+		WK = setmetatable({}, {__mode = "v"})
+		local f1 = function() end; WK[1] = f1; debug.sethook(f1, "l", -5)
+	`)
+	mustOK(t, err)
+	if f, m, c, err := s.HostHook(); err != nil || f != nil || m != moelua.HookMaskLine || c != -5 {
+		t.Fatalf("HostHook during Lua hook = (%v, %v, %d, %v)", f != nil, m, c, err)
+	}
+	mustOK(t, s.SetHostHook(noop, moelua.HookMaskCall, 0))
+	mustOK(t, s.CollectGarbage())
+	_, err = s.DoString(`
+		assert(WK[1] == nil, "old Lua hook leaked on SetHostHook replace")
+		local f2 = function() end; WK[2] = f2; debug.sethook(f2, "l")
+		local r = debug.getregistry(); VH = r._HOOKKEY; r._HOOKKEY = nil
+		setmetatable(r, {__index = {_HOOKKEY = VH}})
+	`)
+	mustOK(t, err)
+	mustOK(t, s.SetHostHook(nil, 0, 0))
+	mustOK(t, s.CollectGarbage())
+	_, err = s.DoString(`
+		assert(WK[2] == nil, "old Lua hook leaked through virtual _HOOKKEY")
+		local r = debug.getregistry(); setmetatable(r, nil); r._HOOKKEY = VH; VH = nil
+		debug.sethook(function() end, "l")
+		r._HOOKKEY = nil
+		setmetatable(r, {__index = function(_, k) if k == "_HOOKKEY" then error("idx-fail", 0) end end})
+	`)
+	mustOK(t, err)
+	if err := s.SetHostHook(nil, 0, 0); err == nil || !strings.Contains(err.Error(), "idx-fail") {
+		t.Fatalf("expected virtual _HOOKKEY __index error, got %v", err)
+	}
+	if _, m, _, err := s.HostHook(); err != nil || m != moelua.HookMaskLine {
+		t.Fatalf("existing Lua hook lost after failed SetHostHook: mask=%v err=%v", m, err)
+	}
+	s.Raw().SetMetatable(s.Raw().Registry(), nil)
+	mustOK(t, s.SetHostHook(nil, 0, 0))
+
+	// 11. Coroutine host-hook inheritance across NewThread, create, and wrap with independent slots.
+	var inhA, inhB int
+	hA := func(_ *moelua.State, _ moelua.HookEvent, _ int) error { inhA++; return nil }
+	hB := func(_ *moelua.State, _ moelua.HookEvent, _ int) error { inhB++; return nil }
+	fnInh, err := s.DoString(`return function() local x = 1; x = x + 2; return x end`)
+	mustOK(t, err)
+	mustOK(t, s.SetHostHook(hA, moelua.HookMaskLine|moelua.HookMaskCount, 4))
+	coNew, err := s.NewThread(fnInh[0])
+	mustOK(t, err)
+	_, err = s.DoString(`
+		function _inh_fn() local x = 1; x = x + 2; return x end
+		C1 = coroutine.create(_inh_fn)
+		C2 = coroutine.create(_inh_fn)
+		W1 = coroutine.wrap(_inh_fn)
+	`)
+	mustOK(t, err)
+	c1Val, err := s.GetGlobal("C1")
+	mustOK(t, err)
+	c2Val, err := s.GetGlobal("C2")
+	mustOK(t, err)
+	c1, c2 := s.ThreadOf(c1Val), s.ThreadOf(c2Val)
+	if f, m, c, err := c1.HostHook(); err != nil || f == nil || m != moelua.HookMaskLine|moelua.HookMaskCount || c != 4 {
+		t.Fatalf("inherited C1 hook = (%v, %v, %d, %v)", f != nil, m, c, err)
+	}
+	mustOK(t, s.SetHostHook(nil, 0, 0))
+	mustOK(t, c2.SetHostHook(hB, moelua.HookMaskCount, 2))
+	inhA, inhB = 0, 0
+	if r, y, err := coNew.Resume(); err != nil || y || len(r) != 1 || r[0].Int() != 3 || inhA == 0 {
+		t.Fatalf("coNew resume: r=%v y=%v inhA=%d err=%v", r, y, inhA, err)
+	}
+	inhA = 0
+	if r, y, err := c1.Resume(); err != nil || y || len(r) != 1 || r[0].Int() != 3 || inhA == 0 {
+		t.Fatalf("C1 resume: r=%v y=%v inhA=%d err=%v", r, y, inhA, err)
+	}
+	inhA = 0
+	if r, err := s.DoString(`return W1()`); err != nil || len(r) != 1 || r[0].Int() != 3 || inhA == 0 {
+		t.Fatalf("W1 call: r=%v inhA=%d err=%v", r, inhA, err)
+	}
+	if _, _, err := c2.Resume(); err != nil || inhB == 0 {
+		t.Fatalf("C2 replacement hook failed: inhB=%d err=%v", inhB, err)
+	}
+
+	// 12. Mixed count+line host hook yield order, error override, and close-in-hook safety.
+	runMix := func(count int, yieldInCount bool) []string {
+		fn, derr := s.DoString(`return load("local a = 1\nlocal b = a + 2\nlocal c = b + 3\nreturn c\n")`)
+		mustOK(t, derr)
+		co, cerr := s.NewThread(fn[0])
+		mustOK(t, cerr)
+		var evs []string
+		mustOK(t, co.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, _ int) error {
+			info, ok, ierr := hs.GetStackInfo(0, "l")
+			mustOK(t, ierr)
+			if !ok {
+				t.Fatal("missing frame 0 in hook")
+			}
+			evs = append(evs, ev.String()+":"+string(rune('0'+info.CurrentLine)))
+			if (yieldInCount && ev == moelua.HookCount) || (!yieldInCount && ev == moelua.HookLine) {
+				return moelua.ErrHookYield
+			}
+			return nil
+		}, moelua.HookMaskCount|moelua.HookMaskLine, count))
+		for range 12 {
+			r, y, rerr := co.Resume()
+			mustOK(t, rerr)
+			if !y {
+				if len(r) != 1 || r[0].Int() != 6 {
+					t.Fatalf("unexpected mix result: %v", r)
+				}
+				break
+			}
+			evs = append(evs, "Y")
+		}
+		return evs
+	}
+	if got := strings.Join(runMix(1, true), ","); got != "count:1,line:1,Y,count:2,line:2,Y,count:3,line:3,Y,count:4,line:4,Y" {
+		t.Fatalf("mixed count=1 yield-in-count = %s", got)
+	}
+	if got := strings.Join(runMix(3, false), ","); got != "line:1,Y,count:2,line:2,Y,line:3,Y,count:4,line:4,Y" {
+		t.Fatalf("mixed count=3 yield-in-line = %s", got)
+	}
+	{
+		fn, derr := s.DoString(`return load("local a = 1\nlocal b = a + 2\nreturn b\n")`)
+		mustOK(t, derr)
+		co, cerr := s.NewThread(fn[0])
+		mustOK(t, cerr)
+		mustOK(t, co.SetHostHook(func(hs *moelua.State, ev moelua.HookEvent, line int) error {
+			if ev == moelua.HookCount {
+				return moelua.ErrHookYield
+			}
+			if line == 3 {
+				return hs.Errorf("line-overrides-count-yield")
+			}
+			return nil
+		}, moelua.HookMaskCount|moelua.HookMaskLine, 1))
+		sawErr := false
+		for range 5 {
+			_, y, rerr := co.Resume()
+			if rerr != nil {
+				if y || !strings.Contains(rerr.Error(), "line-overrides-count-yield") {
+					t.Fatalf("unexpected line-override result: y=%v err=%v", y, rerr)
+				}
+				if info, ok, ierr := co.GetStackInfo(0, "l"); ierr != nil || !ok || info.CurrentLine != 3 {
+					t.Fatalf("post-error line = (%+v, %v, %v), want line 3", info, ok, ierr)
+				}
+				sawErr = true
+				break
+			}
+			if !y {
+				t.Fatal("expected line error")
+			}
+		}
+		if !sawErr {
+			t.Fatal("expected line error before exhausting resumes")
+		}
+	}
+	for _, mask := range []moelua.HookMask{moelua.HookMaskCall, moelua.HookMaskRet, moelua.HookMaskLine, moelua.HookMaskCount, moelua.HookMaskLine | moelua.HookMaskCount} {
+		cs := mustNewState(t)
+		mustOK(t, cs.SetHostHook(func(st *moelua.State, _ moelua.HookEvent, _ int) error {
+			st.Close()
+			return nil
+		}, mask, 1))
+		if _, err := cs.DoString("return 1"); !errors.Is(err, moelua.ErrStateClosed) {
+			t.Fatalf("close-in-hook mask=%v got err=%v, want ErrStateClosed", mask, err)
+		}
+	}
+
+	// 13. Host debug reflection APIs, cross-State check, and closed-State error propagation.
+	fRes, err := s.DoString(`
+		local x, y = 10, 20
+		local function f1(a, b, ...) local c = a + b + x; return c, ... end
+		local function f2() return y end
+		return f1, f2, load(string.dump(f1, true))
+	`)
+	mustOK(t, err)
+	f1, f2, stripped := fRes[0], fRes[1], fRes[2]
+	fi, err := s.GetFuncInfo(f1, "nSlutrfL")
+	mustOK(t, err)
+	if fi.What != "Lua" || fi.NParams != 2 || !fi.IsVararg || fi.NUps != 1 || len(fi.ActiveLines) == 0 {
+		t.Fatalf("unexpected f1 GetFuncInfo: %+v", fi)
+	}
+	if si, err := s.GetFuncInfo(stripped, "SL"); err != nil || si.Source != "=?" || si.ActiveLines == nil || len(si.ActiveLines) != 0 {
+		t.Fatalf("unexpected stripped GetFuncInfo: %+v err=%v", si, err)
+	}
+	if _, err := s.GetFuncInfo(f1, ">S"); err == nil {
+		t.Fatal("expected error for leading '>'")
+	}
+	if _, err := s.GetFuncInfo(moelua.Int(1), "S"); err == nil {
+		t.Fatal("expected error for non-function")
+	}
+	if p1, ok, err := s.GetFuncParam(f1, 1); err != nil || !ok || p1 != "a" {
+		t.Fatalf("GetFuncParam(f1, 1) = (%q, %v, %v)", p1, ok, err)
+	}
+	id1, ok1, err := s.UpvalueID(f1, 1)
+	mustOK(t, err)
+	id2, ok2, err := s.UpvalueID(f2, 1)
+	mustOK(t, err)
+	if !ok1 || !ok2 || id1 == id2 {
+		t.Fatalf("UpvalueID mismatch: (%d,%v) vs (%d,%v)", id1, ok1, id2, ok2)
+	}
+	mustOK(t, s.UpvalueJoin(f2, 1, f1, 1))
+	if id2After, _, err := s.UpvalueID(f2, 1); err != nil || id2After != id1 {
+		t.Fatalf("UpvalueJoin did not unify IDs: %d vs %d err=%v", id2After, id1, err)
+	}
+	if name, ok, err := s.SetFuncUpvalue(f2, 1, moelua.Int(99)); err != nil || !ok || name != "y" {
+		t.Fatalf("SetFuncUpvalue = (%q, %v, %v)", name, ok, err)
+	}
+	if _, val, ok, err := s.GetFuncUpvalue(f1, 1); err != nil || !ok || val.Int() != 99 {
+		t.Fatalf("shared upvalue not updated: (%v, %v, %v)", val, ok, err)
+	}
+	gfn, err := s.NewFunc1("gfn", func(st *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+		v, _ := st.Upvalue(1)
+		return v, nil
+	}, moelua.Int(7))
+	mustOK(t, err)
+	if _, ok, err := s.SetFuncUpvalue(gfn, 1, moelua.Int(42)); err != nil || !ok {
+		t.Fatalf("SetFuncUpvalue on Go closure = (%v, %v)", ok, err)
+	}
+	if r, err := s.Call1(gfn); err != nil || r.Int() != 42 {
+		t.Fatalf("Go closure after SetFuncUpvalue = (%v, %v)", r, err)
+	}
+	if _, ok, err := s.UpvalueID(gfn, 1); err != nil || !ok {
+		t.Fatalf("Go closure UpvalueID = (%v, %v)", ok, err)
+	}
+	cfn, err := s.DoString(`return function(a, ...) local b = a + 1; coroutine.yield(); return a, b, ... end`)
+	mustOK(t, err)
+	co, err := s.NewThread(cfn[0])
+	mustOK(t, err)
+	_, y, err := co.Resume(moelua.Int(10), moelua.Int(20), moelua.Int(30))
+	mustOK(t, err)
+	depth, err := co.StackDepth()
+	mustOK(t, err)
+	has1, err := co.HasStack(1)
+	mustOK(t, err)
+	has2, err := co.HasStack(2)
+	mustOK(t, err)
+	if !y || depth != 2 || !has1 || has2 {
+		t.Fatalf("co stack depth=%d has1=%v has2=%v", depth, has1, has2)
+	}
+	if n, v, ok, err := co.GetLocal(1, -1); err != nil || !ok || n != "(vararg)" || v.Int() != 20 {
+		t.Fatalf("co vararg -1 = (%q, %v, %v, %v)", n, v, ok, err)
+	}
+	if _, ok, err := co.SetLocal(1, 1, moelua.Int(100)); err != nil || !ok {
+		t.Fatalf("co SetLocal(1, 1) = (%v, %v)", ok, err)
+	}
+	if _, ok, err := co.SetLocal(1, -1, moelua.Int(200)); err != nil || !ok {
+		t.Fatalf("co SetLocal(1, -1) = (%v, %v)", ok, err)
+	}
+	if tb, err := co.Traceback("hdr", 0); err != nil || !strings.HasPrefix(tb, "hdr\nstack traceback:") {
+		t.Fatalf("unexpected co.Traceback: (%q, %v)", tb, err)
+	}
+	finalRes, y, err := co.Resume()
+	mustOK(t, err)
+	if y || len(finalRes) != 4 || finalRes[0].Int() != 100 || finalRes[1].Int() != 11 || finalRes[2].Int() != 200 || finalRes[3].Int() != 30 {
+		t.Fatalf("unexpected resumed locals/varargs: %v", finalRes)
+	}
+	// Representative miss-vs-closed error propagation and cross-State thread rejection.
+	if _, _, ok, err := co.GetLocal(100, 1); err != nil || ok {
+		t.Fatalf("open miss co.GetLocal = (%v, %v)", ok, err)
+	}
+	if _, _, ok, err := s.GetFuncUpvalue(f1, 99); err != nil || ok {
+		t.Fatalf("open miss GetFuncUpvalue = (%v, %v)", ok, err)
+	}
+	s2 := mustNewState(t)
+	defer s2.Close()
+	if _, _, _, err := s2.Raw().GetLocal(co.Raw(), 0, 1); err == nil {
+		t.Fatal("expected cross-State vm.State.GetLocal error")
+	}
+	s.Close()
+	if _, _, _, err := s.HostHook(); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("closed State.HostHook = %v", err)
+	}
+	if _, _, _, err := co.GetLocal(100, 1); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("closed Thread.GetLocal = %v", err)
+	}
+	if _, err := co.Traceback("", 0); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("closed Thread.Traceback = %v", err)
+	}
+	if _, _, _, err := s.GetFuncUpvalue(f1, 99); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("closed GetFuncUpvalue = %v", err)
+	}
+	if err := s.UpvalueJoin(f1, 1, f2, 1); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("closed UpvalueJoin = %v", err)
 	}
 }
 

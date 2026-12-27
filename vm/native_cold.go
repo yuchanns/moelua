@@ -13,7 +13,8 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 	pc := ipc + 1
 	a := uint8(w >> bytecode.PosA)
 
-	switch bytecode.OpCode(w & 0x7f) {
+	op := bytecode.OpCode(w & 0x7f)
+	switch op {
 	case bytecode.OP_GETUPVAL:
 		uv := s.closureUpval(ev.cl, int(uint8(w>>bytecode.PosB)))
 		if uv.isClosed() {
@@ -162,33 +163,35 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 	case bytecode.OP_TFORCALL:
 		fn := regs[a]
 		c := int(uint8(w >> bytecode.PosC))
-		if s.nCcalls < maxCCalls-1 && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() {
-			t := s.asTable(regs[a+1])
-			if !t.hasMeta() && regs[a+3].IsInt() {
-				ni := regs[a+3].Int() + 1
-				v := t.RawGetInt(s, ni)
-				if v.IsNil() {
-					regs[a+3].SetNil()
-				} else {
-					regs[a+3].SetInt(ni)
-					if c >= 2 {
-						regs[a+4] = v
-						for k := 2; k < c; k++ {
-							regs[int(a)+3+k].SetNil()
+		if s.nCcalls < maxCCalls-1 && fn.tag == tagStaticNative {
+			if idx := fn.staticNativeIdx(); idx != 0 && s.natives.entries[idx].Intrinsic == intrIPairsIter && regs[a+1].IsTable() {
+				t := s.asTable(regs[a+1])
+				if !t.hasMeta() && regs[a+3].IsInt() {
+					ni := regs[a+3].Int() + 1
+					if ni >= 1 && uint64(ni-1) < uint64(t.arrLen) {
+						v := rawGetIntDense(t.arrKind, s.arena.PtrFast(t.arrRef), uintptr(ni-1))
+						if writeIPairsResult(regs, int(a)+3, c, ni, v) {
+							return pc + 1 - ev.insns.at(pc).Bx(), false, false, nil
 						}
+						return pc + 1, false, false, nil
 					}
+					return s.tforIPairsCold(t, ev, pc, regs, int(a)+3, c, ni), false, false, nil
 				}
-				w2 := ev.insns.at(pc)
-				pc++
-				if !regs[a+3].IsNil() {
-					pc -= w2.Bx()
-				}
-				return pc, false, false, nil
 			}
 		}
 		ev.frames[ev.ci].pc = pc
-		pushed, serr := s.tforCallSlow(th, ev, a, c)
-		return pc, pushed, false, serr
+		newPC, pushed, serr := s.tforCallStepSlow(th, ev, pc, a, c)
+		return newPC, pushed, false, serr
+
+	default:
+		if op == bytecode.OP_TFORPREP {
+			tmp := regs[a+3]
+			if tmp.IsFalsy() && ev.base+int(a)+2 > int(th.tbclist) && s.intrFlag == nil {
+				regs[a+3] = regs[a+2]
+				regs[a+2] = tmp
+				return pc + w.Bx(), false, false, nil
+			}
+		}
 	}
 
 cold:
@@ -206,4 +209,12 @@ cold:
 		return 0, false, true, nil
 	}
 	return pc, false, false, nil
+}
+
+//go:noinline
+func (s *State) tforIPairsCold(t *Table, ev *frameEnv, pc int, regs *[256]Value, base, c int, ni int64) int {
+	if writeIPairsResult(regs, base, c, ni, t.RawGetInt(s, ni)) {
+		return pc + 1 - ev.insns.at(pc).Bx()
+	}
+	return pc + 1
 }

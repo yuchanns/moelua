@@ -121,13 +121,12 @@ func (s *State) openSelectedLibs(load, preload LibMask) error {
 		return fmt.Errorf("moelua: registry unavailable")
 	}
 	// Match linit.c:49,61: acquire _PRELOAD once before the loop and keep it rooted until return.
-	preloadTbl, err := s.getSubTable(TableValue(reg), "_PRELOAD", 0)
+	preloadVal, err := s.getSubTable(TableValue(reg), "_PRELOAD", 0)
 	if err != nil {
 		return err
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	preloadVal := TableValue(preloadTbl)
 	if err := s.PinTemp(preloadVal); err != nil {
 		return err
 	}
@@ -498,11 +497,10 @@ func (s *State) SetPreload(name string, loader *NativeFunc) error {
 func (s *State) setPreload(reg *Table, name string, loader *NativeFunc) error {
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	preload, err := s.getSubTable(TableValue(reg), "_PRELOAD", 0)
+	preloadVal, err := s.getSubTable(TableValue(reg), "_PRELOAD", 0)
 	if err != nil {
 		return err
 	}
-	preloadVal := TableValue(preload)
 	if err := s.PinTemp(preloadVal); err != nil {
 		return err
 	}
@@ -557,29 +555,37 @@ func (s *State) checkNoEnv() (bool, error) {
 	return !v.IsFalsy(), nil
 }
 
-// getSubTable mirrors PUC-Rio lauxlib.c:luaL_getsubtable(L, idx, fname):
+// getSubTable mirrors PUC-Rio lauxlib.c:luaL_getsubtable(L, idx, fname).
+func (s *State) getSubTable(obj Value, name string, nrec int) (Value, error) {
+	v, _, err := s.getSubTableStatus(obj, name, nrec)
+	return v, err
+}
+
+// getSubTableStatus mirrors PUC-Rio lauxlib.c:luaL_getsubtable(L, idx, fname):
 // reads obj[name] via normal metamethod-aware access; if the result is a table,
-// returns it; otherwise allocates a fresh empty table (with optional record capacity hint
-// nrec), assigns obj[name] = tbl via normal metamethod-aware access, and returns tbl.
-func (s *State) getSubTable(obj Value, name string, nrec int) (*Table, error) {
+// returns (tblVal, true, nil); otherwise allocates a fresh empty table (with optional
+// record capacity hint nrec), assigns obj[name] = tblVal via normal metamethod-aware
+// access, and returns the live slot Value (preserving any debug.setlocal replacement
+// performed during __gc or __newindex) along with (false, nil).
+func (s *State) getSubTableStatus(obj Value, name string, nrec int) (Value, bool, error) {
 	var ls *LuaString
 	if obj.IsTable() && len(name) <= maxShortStringLen {
 		if found, _ := s.intern.findShort(name, true); found != nil {
 			t := s.asTable(obj)
 			v := t.RawGetStr(s, found)
 			if v.IsTable() {
-				return s.asTable(v), nil
+				return v, true, nil
 			}
 			ls = found
 			if !v.IsNil() || !t.hasMeta() {
 				goto create
 			}
-			v, err := s.finishGet(obj, StringValue(ls))
+			v, err := s.finishGetExposed(obj, StringValue(ls))
 			if err != nil {
-				return nil, err
+				return NilValue(), false, err
 			}
 			if v.IsTable() {
-				return s.asTable(v), nil
+				return v, true, nil
 			}
 			goto create
 		}
@@ -588,51 +594,67 @@ func (s *State) getSubTable(obj Value, name string, nrec int) (*Table, error) {
 		mark := s.PinTempMark()
 		if err := s.PinTemp(obj); err != nil {
 			s.UnpinTemp(mark)
-			return nil, err
+			return NilValue(), false, err
 		}
 		var err error
 		ls, err = s.InternKey(name)
 		s.UnpinTemp(mark)
 		if err != nil {
-			return nil, err
+			return NilValue(), false, err
 		}
-		v, err := s.tableGetStr(obj, ls)
+		v, err := s.tableGetStrExposed(obj, ls)
 		if err != nil {
-			return nil, err
+			return NilValue(), false, err
 		}
 		if v.IsTable() {
-			return s.asTable(v), nil
+			return v, true, nil
 		}
 	}
 create:
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	if err := s.PinTemp(obj, StringValue(ls)); err != nil {
-		return nil, err
+		return NilValue(), false, err
 	}
 	t, err := s.NewTable(0, nrec)
 	if err != nil {
-		return nil, err
+		return NilValue(), false, err
 	}
 	tVal := TableValue(t)
-	// Match lauxlib.c:1005 -> lapi.c:800: lua_newtable runs luaC_checkGC before lua_setfield.
-	if err := s.GCCheckHostVal(tVal); err != nil {
-		return nil, err
+	// Match lauxlib.c:1005 -> lapi.c:792-800: lua_newtable pushes the new table onto
+	// the active frame slot before running luaC_checkGC so a __gc finalizer observes
+	// and can replace the slot via debug.setlocal prior to lua_setfield.
+	if s.gcNeedsCheck() {
+		tVal, err = s.gcStepOnNativeSlot(tVal, NilValue(), false)
+		if err != nil {
+			return NilValue(), false, err
+		}
+	} else {
+		s.gcCheckArmed = false
 	}
 	if err := s.PinTemp(tVal); err != nil {
-		return nil, err
+		return NilValue(), false, err
 	}
 	if obj.IsTable() && !s.asTable(obj).hasMeta() {
 		s.asTable(obj).RawSetStr(s, ls, tVal)
 		if err := s.ConsumeMemErr(); err != nil {
-			return nil, err
+			return NilValue(), false, err
 		}
-		return t, nil
+		return tVal, false, nil
 	}
-	if err := s.tableSetStr(obj, ls, tVal); err != nil {
-		return nil, err
+	// Match lauxlib.c:1005-1007: keep the newly created table on the active frameNative
+	// stack while lua_setfield exposes a copy of the table plus the field key to __newindex.
+	pushedTh, keptSlot, err := s.pushCurNativeSlot(tVal)
+	if err != nil {
+		return NilValue(), false, err
 	}
-	return t, nil
+	if err := s.tableSetStrMode(obj, ls, tVal, tableStrSetExposeValAndKey); err != nil {
+		return NilValue(), false, err
+	}
+	if pushedTh != nil {
+		tVal = popNativeSlot(s, pushedTh, keptSlot, tVal)
+	}
+	return tVal, false, nil
 }
 
 // tryRequireLibHit resolves a cached truthy RequireLib hit without a loader descriptor or
@@ -742,21 +764,22 @@ func (s *State) requireLibWith(name string, staticLoader *NativeFunc, dynLoader 
 	if s.memExceeded {
 		return NilValue(), false, s.ConsumeMemErr()
 	}
-	loaded := preLoaded
-	if loaded == nil {
+	var loadedVal Value
+	if preLoaded != nil {
+		loadedVal = TableValue(preLoaded)
+	} else {
 		reg := s.registry()
 		if reg == nil {
 			return NilValue(), false, fmt.Errorf("moelua: registry unavailable")
 		}
 		var err error
-		loaded, err = s.getSubTable(TableValue(reg), "_LOADED", 16)
+		loadedVal, err = s.getSubTable(TableValue(reg), "_LOADED", 16)
 		if err != nil {
 			return NilValue(), false, err
 		}
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	loadedVal := TableValue(loaded)
 	if err := s.PinTemp(loadedVal); err != nil {
 		return NilValue(), false, err
 	}
@@ -1600,26 +1623,26 @@ func (s *State) openPackageLib(allowOS bool) (*Table, error) {
 		return fail(err)
 	}
 	loadedMark := s.PinTempMark()
-	loaded, err := s.getSubTable(TableValue(reg), "_LOADED", 16)
+	loadedVal, err := s.getSubTable(TableValue(reg), "_LOADED", 16)
 	if err != nil {
 		return fail(err)
 	}
-	if err := s.PinTemp(TableValue(loaded)); err != nil {
+	if err := s.PinTemp(loadedVal); err != nil {
 		return fail(err)
 	}
-	if err := s.rawSetStrVal(pkg, "loaded", TableValue(loaded)); err != nil {
+	if err := s.rawSetStrVal(pkg, "loaded", loadedVal); err != nil {
 		return fail(err)
 	}
 	s.UnpinTemp(loadedMark)
 	preloadMark := s.PinTempMark()
-	preload, err := s.getSubTable(TableValue(reg), "_PRELOAD", 0)
+	preloadVal, err := s.getSubTable(TableValue(reg), "_PRELOAD", 0)
 	if err != nil {
 		return fail(err)
 	}
-	if err := s.PinTemp(TableValue(preload)); err != nil {
+	if err := s.PinTemp(preloadVal); err != nil {
 		return fail(err)
 	}
-	if err := s.rawSetStrVal(pkg, "preload", TableValue(preload)); err != nil {
+	if err := s.rawSetStrVal(pkg, "preload", preloadVal); err != nil {
 		return fail(err)
 	}
 	s.UnpinTemp(preloadMark)

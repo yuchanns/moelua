@@ -24,7 +24,9 @@ func (s *State) isMainThread(th *Thread) bool {
 }
 
 func (s *State) ownsThread(th *Thread) bool {
-	return th != nil && th.self != arena.NullRef && s.arena.IsLive(th.self) && arena.AsSmall[Thread](s.arena, th.self) == th
+	return s != nil && s.arena != nil && th != nil && th.self != arena.NullRef &&
+		s.arena.IsLive(th.self) && arena.AsSmall[Thread](s.arena, th.self) == th &&
+		th.hdr.Kind == gcKindThread
 }
 
 func (s *State) setStringMeta(mt *Table) {

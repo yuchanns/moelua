@@ -50,7 +50,7 @@ reloadFrame:
 	for {
 		regcheckVerifyWindow(th, ev.base, winGen, ev.bp.proto.MaxStackSize, pc, len(ev.bp.proto.Code))
 		regs = nonNilWindow(regs)
-		if (th.hookMask != 0 && !th.inHook) || s.intrFlag != nil {
+		if th.hookMask != 0 || s.intrFlag != nil {
 			ev.frames[ev.ci].pc = pc
 			reload, err := s.checkInstructionHook(th, &ev, pc, entryDepth)
 			if err != nil {
@@ -890,27 +890,16 @@ reloadFrame:
 				if !t.hasMeta() && regs[a+3].IsInt() && s.nCcalls < maxCCalls-1 {
 					ni := regs[a+3].Int() + 1
 					v := t.RawGetInt(s, ni)
-					if v.IsNil() {
-						regs[a+3].SetNil()
+					if writeIPairsResult(regs, int(a)+3, c, ni, v) {
+						pc += 1 - ev.insns.at(pc).Bx()
 					} else {
-						regs[a+3].SetInt(ni)
-						if c >= 2 {
-							regs[a+4] = v
-							for k := 2; k < c; k++ {
-								regs[int(a)+3+k].SetNil()
-							}
-						}
-					}
-					w2 := ev.insns.at(pc)
-					pc++
-					if !regs[a+3].IsNil() {
-						pc -= w2.Bx()
+						pc++
 					}
 					continue
 				}
 			}
 			ev.frames[ev.ci].pc = pc
-			pushed, err = s.tforCallSlow(th, &ev, a, c)
+			pc, pushed, err = s.tforCallStepSlow(th, &ev, pc, a, c)
 			goto slowFinish
 
 		case bytecode.OP_TFORLOOP:

@@ -59,7 +59,7 @@ func regcheckVerifyWindow(th *Thread, base int, winGen uint32, maxStack uint8, p
 // a callFrame slot with !nf.dirty, every cold field MUST already be zero.
 func regcheckVerifyCleanFrame(nf *callFrame) {
 	if nf.kind != frameLua || nf.callDepthSlots != 0 || nf.finishCallDepthSlots != 0 || nf.finish != finishNone || nf.hasVarargTab() || nf.nextraargs != 0 ||
-		nf.isTailCall || nf.isHooked || nf.isFinalizer || nf.atCurrentPC || nf.extraArgs != 0 {
+		nf.isTailCall || nf.isHooked || nf.isFinalizer || nf.atCurrentPC || nf.hookYielded || nf.extraArgs != 0 {
 		panic(fmt.Sprintf("moelua: regcheck: fast OP_CALL reused dirty callFrame without dirty flag set (kind=%d callDepth=%d finishCallDepth=%d finish=%d tail=%v hooked=%v fin=%v)",
 			nf.kind, nf.callDepthSlots, nf.finishCallDepthSlots, nf.finish, nf.isTailCall, nf.isHooked, nf.isFinalizer))
 	}

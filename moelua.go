@@ -1182,17 +1182,21 @@ func (s *State) Registry() *Table {
 	return &Table{state: s, raw: reg}
 }
 
-// Traceback returns a Lua 5.5 formatted stack traceback for th (or the active thread when th
-// is nil), analogous to luaL_traceback(L, L1, msg, level). Returns "" if s is closed or th
-// belongs to another State.
-func (s *State) Traceback(th *Thread, msg string, level int) string {
+// Traceback returns a Lua 5.5.1 formatted stack traceback for th (or the active thread when
+// th is nil), analogous to luaL_traceback(L, L1, msg, level). Returns ErrStateClosed if s or
+// th is closed, an ownership error if th belongs to another State, or any Lua error raised
+// by registry.__index while resolving global function names.
+func (s *State) Traceback(th *Thread, msg string, level int) (string, error) {
 	if !s.ready() {
-		return ""
+		return "", ErrStateClosed
 	}
 	var rawTh *vm.Thread
 	if th != nil {
-		if !th.ready() || th.state != s {
-			return ""
+		if !th.ready() {
+			return "", ErrStateClosed
+		}
+		if th.state != s {
+			return "", fmt.Errorf("moelua: thread belongs to another State")
 		}
 		rawTh = th.raw
 	}
@@ -2139,12 +2143,19 @@ func (s *State) NewThread(fn Value) (*Thread, error) {
 	return &Thread{state: s, raw: raw}, nil
 }
 
-// ThreadOf wraps a Lua thread Value into a *Thread handle (returns nil if v is not a thread or s is closed).
+// ThreadOf wraps a live Lua thread Value belonging to s into a *Thread handle (returns
+// nil if s is closed or v is not a live thread slot in s). Callers must pass a Value
+// originating from s; raw Values carry only a local ObjRef, so cross-State ownership
+// checks apply to *Thread / *vm.Thread handles rather than raw Values.
 func (s *State) ThreadOf(v Value) *Thread {
-	if !s.ready() || !v.IsThread() {
+	if !s.ready() {
 		return nil
 	}
-	return &Thread{state: s, raw: s.vm.AsThread(v)}
+	raw := s.vm.AsThread(v)
+	if raw == nil {
+		return nil
+	}
+	return &Thread{state: s, raw: raw}
 }
 
 // Value returns the underlying Lua thread Value (Nil if th is nil or its State is closed).
@@ -2197,35 +2208,6 @@ func (th *Thread) Close() error {
 		return ErrStateClosed
 	}
 	return th.state.vm.CloseThread(th.raw)
-}
-
-func (s *State) setHostHook(th *vm.Thread, fn HostHookFunc, mask HookMask, count int) error {
-	var rawFn vm.HostHookFunc
-	if fn != nil {
-		rawFn = func(raw *vm.State, _ *vm.Thread, event vm.HookEvent, line int) error {
-			return fn(wrapVMState(raw), event, line)
-		}
-	}
-	return s.vm.SetHostHook(th, rawFn, mask, count)
-}
-
-// SetHostHook installs or clears a Go-level debug hook on the currently executing thread
-// (analogous to PUC-Rio lua_sethook). Passing fn == nil or mask == 0 (with count <= 0)
-// disables hooks on that thread.
-func (s *State) SetHostHook(fn HostHookFunc, mask HookMask, count int) error {
-	if !s.ready() {
-		return ErrStateClosed
-	}
-	return s.setHostHook(nil, fn, mask, count)
-}
-
-// SetHostHook installs or clears a Go-level debug hook on th (analogous to PUC-Rio lua_sethook).
-// Passing fn == nil or mask == 0 (with count <= 0) disables hooks on th.
-func (th *Thread) SetHostHook(fn HostHookFunc, mask HookMask, count int) error {
-	if !th.ready() {
-		return ErrStateClosed
-	}
-	return th.state.setHostHook(th.raw, fn, mask, count)
 }
 
 // FormatValue formats any Lua Value owned by s as a Go string (matching tostring without metamethods).

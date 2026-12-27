@@ -442,12 +442,12 @@ func (sc *CloseScope) Close(err error) error {
 // pcall/xpcall or host boundary to unwind before closing remaining outer TBC variables).
 //
 //go:noinline
-func (s *State) startNativeReturnTBC(th *Thread, funcIdx, nargs int, res []Value, rv Value, single bool, entryDepth int) (bool, error) {
+func (s *State) startNativeReturnTBC(th *Thread, funcIdx int, res []Value, rv Value, single bool, entryDepth int) (bool, error) {
 	nRet := len(res)
 	if single {
 		nRet = 1
 	}
-	retSrc := max(th.top, funcIdx+1+nargs)
+	retSrc := max(th.top, max(funcIdx+1, int(th.tbclist)+1))
 	if !single && nRet > 0 && retSrc+nRet+4 > th.stackLen-stackSlack && slicesOverlapValues(res, th.stackSlice(s.arena)) {
 		cp := make([]Value, nRet)
 		copy(cp, res)
@@ -487,13 +487,13 @@ func (s *State) startNativeReturnTBC(th *Thread, funcIdx, nargs int, res []Value
 // th.frames so finishHostBoundaryErr unwinds it before closing remaining TBC slots).
 //
 //go:noinline
-func (s *State) finishNativeReturnTBC(th *Thread, funcIdx, nargs int, res []Value, entryDepth int) ([]Value, bool, error) {
+func (s *State) finishNativeReturnTBC(th *Thread, funcIdx int, res []Value, entryDepth int) ([]Value, bool, error) {
 	nfIdx := th.nframe - 1
 	runDepth := entryDepth
 	if runDepth < 0 {
 		runDepth = nfIdx
 	}
-	pushed, cerr := s.startNativeReturnTBC(th, funcIdx, nargs, res, NilValue(), false, runDepth)
+	pushed, cerr := s.startNativeReturnTBC(th, funcIdx, res, NilValue(), false, runDepth)
 	if cerr != nil {
 		return nil, false, cerr
 	}
@@ -517,13 +517,13 @@ func (s *State) finishNativeReturnTBC(th *Thread, funcIdx, nargs int, res []Valu
 // finishNativeReturnTBCFast runs startNativeReturnTBC for single-return FastFn native frames.
 //
 //go:noinline
-func (s *State) finishNativeReturnTBCFast(th *Thread, funcIdx, nargs int, rv Value, entryDepth int) (Value, bool, error) {
+func (s *State) finishNativeReturnTBCFast(th *Thread, funcIdx int, rv Value, entryDepth int) (Value, bool, error) {
 	nfIdx := th.nframe - 1
 	runDepth := entryDepth
 	if runDepth < 0 {
 		runDepth = nfIdx
 	}
-	pushed, cerr := s.startNativeReturnTBC(th, funcIdx, nargs, nil, rv, true, runDepth)
+	pushed, cerr := s.startNativeReturnTBC(th, funcIdx, nil, rv, true, runDepth)
 	if cerr != nil {
 		return NilValue(), false, cerr
 	}

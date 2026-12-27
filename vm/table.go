@@ -727,24 +727,6 @@ func (ct *tableCounters) computeSizes() uint32 {
 	return optimal
 }
 
-func readArrElem(a *arena.Arena, ref arena.ObjRef, kind arrKind, idx int) Value {
-	if OptimizeEnabled {
-		switch kind {
-		case arrInt:
-			return IntValue(*(*int64)(unsafe.Add(a.PtrFast(ref), uintptr(idx)*8)))
-		case arrFloat:
-			return FloatValue(*(*float64)(unsafe.Add(a.PtrFast(ref), uintptr(idx)*8)))
-		case arrBool:
-			return BoolValue(*(*bool)(unsafe.Add(a.PtrFast(ref), uintptr(idx))))
-		case arrGeneric:
-			return *(*Value)(unsafe.Add(a.PtrFast(ref), uintptr(idx)*unsafe.Sizeof(Value{})))
-		default:
-			return NilValue()
-		}
-	}
-	return *(*Value)(unsafe.Add(a.PtrFast(ref), uintptr(idx)*unsafe.Sizeof(Value{})))
-}
-
 func (t *Table) putGenericArrAt(a *arena.Arena, idx uint32, val Value) {
 	arr := arena.SliceFast[Value](a, t.arrRef, 0, int(t.arrCap))
 	if idx >= t.arrLen {
@@ -993,7 +975,7 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 	case arrActionFree:
 		if oldArrRef != arena.NullRef {
 			for j := uint32(0); j < oldArrLen; j++ {
-				if v := readArrElem(s.arena, oldArrRef, oldArrKind, int(j)); !v.IsNil() {
+				if v := rawGetIntDense(oldArrKind, s.arena.PtrFast(oldArrRef), uintptr(j)); !v.IsNil() {
 					t.insertKeyChecked(s, IntValue(int64(j)+1), v)
 				}
 			}
@@ -1030,12 +1012,12 @@ func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHa
 					copy(newArr[:common], arena.SliceFast[Value](s.arena, oldArrRef, 0, int(common)))
 				} else {
 					for j := uint32(0); j < common; j++ {
-						newArr[j] = readArrElem(s.arena, oldArrRef, oldArrKind, int(j))
+						newArr[j] = rawGetIntDense(oldArrKind, s.arena.PtrFast(oldArrRef), uintptr(j))
 					}
 				}
 			}
 			for j := common; j < oldArrLen; j++ {
-				if v := readArrElem(s.arena, oldArrRef, oldArrKind, int(j)); !v.IsNil() {
+				if v := rawGetIntDense(oldArrKind, s.arena.PtrFast(oldArrRef), uintptr(j)); !v.IsNil() {
 					t.insertKeyChecked(s, IntValue(int64(j)+1), v)
 				}
 			}
@@ -1980,25 +1962,32 @@ func (t *Table) rawSetNonShortStr(s *State, k *LuaString, val Value) {
 	t.rawSetHashStr(s, k, val)
 }
 
+// rawGetIntDense reads 0-based dense array element off of kind from base = a.PtrFast(ref)
+// (caller guarantees off < uintptr(arrLen)).
+func rawGetIntDense(kind arrKind, base unsafe.Pointer, off uintptr) Value {
+	if OptimizeEnabled {
+		switch kind {
+		case arrInt:
+			return Value{bits: *(*uint64)(unsafe.Add(base, off*8)), tag: tagInt}
+		case arrFloat:
+			return Value{bits: *(*uint64)(unsafe.Add(base, off*8)), tag: tagFloat}
+		case arrGeneric:
+			return *(*Value)(unsafe.Add(base, off*unsafe.Sizeof(Value{})))
+		case arrBool:
+			return BoolValue(*(*bool)(unsafe.Add(base, off)))
+		default:
+			return NilValue()
+		}
+	}
+	return *(*Value)(unsafe.Add(base, off*unsafe.Sizeof(Value{})))
+}
+
 // RawGetInt looks up integer key i (1-based dense array fast path).
 func (t *Table) RawGetInt(s *State, i int64) Value {
 	if i >= 1 {
 		idx := uint64(i - 1)
 		if idx < uint64(t.arrLen) {
-			if OptimizeEnabled {
-				switch t.arrKind {
-				case arrInt:
-					return IntValue(t.arrIntSlice(s.arena)[idx])
-				case arrFloat:
-					return FloatValue(t.arrFloatSlice(s.arena)[idx])
-				case arrBool:
-					return BoolValue(t.arrBoolSlice(s.arena)[idx])
-				case arrGeneric:
-					return t.arrValSlice(s.arena)[idx]
-				}
-			} else {
-				return t.arrValSlice(s.arena)[idx]
-			}
+			return rawGetIntDense(t.arrKind, s.arena.PtrFast(t.arrRef), uintptr(idx))
 		}
 		if idx < uint64(t.arrCap) {
 			return NilValue()
@@ -2788,19 +2777,5 @@ func (t *Table) Next(s *State, key Value) (Value, Value, error) {
 }
 
 func (t *Table) arrAt(a *arena.Arena, idx int) Value {
-	if OptimizeEnabled {
-		switch t.arrKind {
-		case arrInt:
-			return IntValue(t.arrIntSlice(a)[idx])
-		case arrFloat:
-			return FloatValue(t.arrFloatSlice(a)[idx])
-		case arrBool:
-			return BoolValue(t.arrBoolSlice(a)[idx])
-		case arrGeneric:
-			return t.arrValSlice(a)[idx]
-		default:
-			return NilValue()
-		}
-	}
-	return t.arrValSlice(a)[idx]
+	return rawGetIntDense(t.arrKind, a.PtrFast(t.arrRef), uintptr(idx))
 }

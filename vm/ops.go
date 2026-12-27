@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"unsafe"
@@ -275,7 +276,26 @@ func (s *State) tableGet(obj, key Value) (Value, error) {
 	return s.finishGet(obj, key)
 }
 
-func (s *State) tableGetStr(obj Value, key *LuaString) (Value, error) {
+func (s *State) finishGetExposed(obj, key Value) (Value, error) {
+	var th *Thread
+	var slot int
+	var err error
+	if cur := s.cur(); cur != nil && cur.nframe > 0 &&
+		(cur.framesSlice(s.arena)[cur.nframe-1].kind == frameNative || cur.inHook) {
+		slot, err = pushNativeSlot(s, cur, key, NilValue())
+		if err != nil {
+			return NilValue(), err
+		}
+		th = cur
+	}
+	v, err := s.finishGet(obj, key)
+	if err == nil && th != nil {
+		popNativeSlot(s, th, slot, key)
+	}
+	return v, err
+}
+
+func (s *State) tableGetStrMode(obj Value, key *LuaString, expose bool) (Value, error) {
 	if obj.IsTable() {
 		t := s.asTable(obj)
 		v := t.RawGetStr(s, key)
@@ -283,18 +303,45 @@ func (s *State) tableGetStr(obj Value, key *LuaString) (Value, error) {
 			return v, nil
 		}
 	}
+	if expose {
+		return s.finishGetExposed(obj, StringValue(key))
+	}
 	return s.finishGet(obj, StringValue(key))
 }
 
-func (s *State) tableGetField(obj Value, key string) (Value, error) {
-	if obj.IsTable() && len(key) <= maxShortStringLen {
-		if ls, _ := s.intern.findShort(key, true); ls != nil {
-			t := s.asTable(obj)
-			v := t.RawGetStr(s, ls)
-			if !v.IsNil() || !t.hasMeta() {
-				return v, nil
+func (s *State) tableGetStr(obj Value, key *LuaString) (Value, error) {
+	return s.tableGetStrMode(obj, key, false)
+}
+
+// tableGetStrExposed mirrors PUC-Rio lapi.c:670-681 (lua_getfield/auxgetstr) for internal
+// stdlib callers: plain tables take the zero-overhead raw fast path, while metamethod
+// lookups inside a frameNative expose key on the active native stack across finishGet.
+func (s *State) tableGetStrExposed(obj Value, key *LuaString) (Value, error) {
+	return s.tableGetStrMode(obj, key, true)
+}
+
+type tableFieldGetMode uint8
+
+const (
+	tableFieldGetNormal tableFieldGetMode = iota
+	tableFieldGetNoAllocMiss
+	tableFieldGetExposed
+)
+
+func (s *State) tableGetFieldMode(obj Value, key string, mode tableFieldGetMode) (Value, error) {
+	expose := mode == tableFieldGetExposed
+	if obj.IsTable() {
+		t := s.asTable(obj)
+		if mode != tableFieldGetNormal && !t.hasMeta() {
+			if ls, ok := s.LookupString(key); ok {
+				return t.RawGetStr(s, ls), nil
 			}
-			return s.finishGet(obj, StringValue(ls))
+			return NilValue(), nil
+		}
+		if len(key) <= maxShortStringLen {
+			if ls, _ := s.intern.findShort(key, true); ls != nil {
+				return s.tableGetStrMode(obj, ls, expose)
+			}
 		}
 	}
 	mark := s.PinTempMark()
@@ -307,23 +354,24 @@ func (s *State) tableGetField(obj Value, key string) (Value, error) {
 	if err != nil {
 		return NilValue(), err
 	}
-	return s.tableGetStr(obj, ls)
+	return s.tableGetStrMode(obj, ls, expose)
+}
+
+func (s *State) tableGetField(obj Value, key string) (Value, error) {
+	return s.tableGetFieldMode(obj, key, tableFieldGetNormal)
 }
 
 // tableGetFieldNoAllocMiss reads obj[key] via normal metamethod-aware table access,
 // returning nil without interning key when obj is a plain table without a metatable
 // and key is not yet interned.
 func (s *State) tableGetFieldNoAllocMiss(obj Value, key string) (Value, error) {
-	if obj.IsTable() {
-		t := s.asTable(obj)
-		if !t.hasMeta() {
-			if ls, ok := s.LookupString(key); ok {
-				return t.RawGetStr(s, ls), nil
-			}
-			return NilValue(), nil
-		}
-	}
-	return s.tableGetField(obj, key)
+	return s.tableGetFieldMode(obj, key, tableFieldGetNoAllocMiss)
+}
+
+// tableGetFieldExposed is tableGetStrExposed for a Go string key, avoiding interning when
+// obj is a plain table without a metatable and key is not yet interned.
+func (s *State) tableGetFieldExposed(obj Value, key string) (Value, error) {
+	return s.tableGetFieldMode(obj, key, tableFieldGetExposed)
 }
 
 func (s *State) tableGetInt(obj Value, idx int64) (Value, error) {
@@ -362,9 +410,9 @@ func (s *State) finishGet(obj, key Value) (Value, error) {
 		s.UnpinTemp(mark)
 		return res, cerr
 	case indexTypeErr:
-		return NilValue(), fmt.Errorf("attempt to index a %s value", s.vmObjTypeName(step.errObj))
+		return NilValue(), s.nativeRunError(s.cur(), fmt.Sprintf("attempt to index a %s value", s.vmObjTypeName(step.errObj)))
 	default:
-		return NilValue(), fmt.Errorf("'__index' chain too long; possible loop")
+		return NilValue(), s.nativeRunError(s.cur(), "'__index' chain too long; possible loop")
 	}
 }
 
@@ -383,7 +431,49 @@ func (s *State) tableSet(obj, key, val Value) error {
 	return s.finishSet(obj, key, val)
 }
 
-func (s *State) tableSetStr(obj Value, key *LuaString, val Value) error {
+type tableStrSetMode uint8
+
+const (
+	tableStrSetNormal tableStrSetMode = iota
+	tableStrSetExposeKey
+	tableStrSetExposeValAndKey
+)
+
+func (s *State) finishSetExposed(obj, key, val Value, mode tableStrSetMode) error {
+	var th *Thread
+	var valSlot, keySlot int
+	var err error
+	if mode == tableStrSetExposeValAndKey {
+		th, valSlot, err = s.pushCurNativeSlot(val)
+		if err != nil {
+			return err
+		}
+		if th != nil {
+			_, keySlot, err = s.pushCurNativeSlot(key)
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		th, keySlot, err = s.pushCurNativeSlot(key)
+		if err != nil {
+			return err
+		}
+	}
+	err = s.finishSet(obj, key, val)
+	if err == nil && th != nil {
+		popNativeSlot(s, th, keySlot, key)
+		if mode == tableStrSetExposeValAndKey {
+			popNativeSlot(s, th, valSlot, val)
+		}
+	}
+	return err
+}
+
+// tableSetStrMode mirrors PUC-Rio lapi.c:860-875 (lua_setfield/auxsetstr): on plain tables
+// or existing keys it takes the raw fast path; on metatable misses tableStrSetExposeKey /
+// tableStrSetExposeValAndKey expose the corresponding slots on the active frameNative stack.
+func (s *State) tableSetStrMode(obj Value, key *LuaString, val Value, mode tableStrSetMode) error {
 	if obj.IsTable() {
 		t := s.asTable(obj)
 		if _, ok := t.trySetExistingStr(s, key, val); ok {
@@ -393,7 +483,14 @@ func (s *State) tableSetStr(obj Value, key *LuaString, val Value) error {
 			return s.rawSetStrPinned(obj, t, key, val)
 		}
 	}
+	if mode != tableStrSetNormal {
+		return s.finishSetExposed(obj, StringValue(key), val, mode)
+	}
 	return s.finishSet(obj, StringValue(key), val)
+}
+
+func (s *State) tableSetStr(obj Value, key *LuaString, val Value) error {
+	return s.tableSetStrMode(obj, key, val, tableStrSetNormal)
 }
 
 func (s *State) tableSetField(obj Value, key string, val Value) error {
@@ -477,9 +574,9 @@ func (s *State) finishSet(obj, key, val Value) error {
 		s.UnpinTemp(mark)
 		return cerr
 	case newIndexTypeErr:
-		return fmt.Errorf("attempt to index a %s value", s.vmObjTypeName(step.errObj))
+		return s.nativeRunError(s.cur(), fmt.Sprintf("attempt to index a %s value", s.vmObjTypeName(step.errObj)))
 	default:
-		return fmt.Errorf("'__newindex' chain too long; possible loop")
+		return s.nativeRunError(s.cur(), "'__newindex' chain too long; possible loop")
 	}
 }
 
@@ -767,6 +864,88 @@ func (s *State) concatStringRun(th *Thread, start, cur int) (int, error) {
 	return runStart, nil
 }
 
+// nativeRunError mirrors PUC-Rio ldebug.c:857-870 (luaG_runerror) when a VM operation
+// fails inside an active C/native frame (!isLua(ci)): runs luaC_checkGC, pushes msg onto
+// th's live stack without prepending an outer Lua file:line prefix, and returns an
+// onStack LuaError. Outside active native frames it returns a plain error so Lua callers
+// retain source:line info.
+func (s *State) nativeRunError(th *Thread, msg string) error {
+	if th != nil && th.nframe > 0 && th.framesSlice(s.arena)[th.nframe-1].kind != frameLua {
+		if gerr := s.gcCheckAtCur(); gerr != nil {
+			return gerr
+		}
+		ls, err := s.InternKey(msg)
+		if err != nil {
+			return err
+		}
+		errVal := StringValue(ls)
+		if _, err := pushNativeSlot(s, th, errVal, NilValue()); err != nil {
+			return err
+		}
+		kind := ErrorRuntime
+		if s.isMemErrString(errVal) {
+			kind = ErrorMemory
+		}
+		return &LuaError{Val: errVal, kind: kind, onStack: true}
+	}
+	return errors.New(msg)
+}
+
+// concatRangeOnStack reduces th.stack[start .. start+count-1] (count >= 2) right-to-left
+// in place (matching PUC-Rio lapi.c:1270-1280 lua_concat + lvm.c:696-745 luaV_concat),
+// leaving the result at th.stack[start] with th.top = start+1 and running luaC_checkGC.
+func (s *State) concatRangeOnStack(th *Thread, start, count int) error {
+	cur := start + count - 1
+	for cur > start {
+		th.top = cur + 1
+		st := th.stackSlice(s.arena)
+		lhs := st[cur-1]
+		rhs := st[cur]
+		if (lhs.IsString() || lhs.IsNumber()) && (rhs.IsString() || rhs.IsNumber()) {
+			prevCur := cur
+			nextCur, err := s.concatStringRun(th, start, cur)
+			if err != nil {
+				if _, ok := err.(*LuaError); ok {
+					return err
+				}
+				return s.nativeRunError(th, err.Error())
+			}
+			st = th.stackSlice(s.arena)
+			for i := nextCur + 1; i <= prevCur; i++ {
+				st[i] = NilValue()
+			}
+			cur = nextCur
+			th.top = cur + 1
+			continue
+		}
+		tm := s.getTMByObj(lhs, TMConcat)
+		if tm.IsNil() {
+			tm = s.getTMByObj(rhs, TMConcat)
+		}
+		if tm.IsNil() {
+			bad := lhs
+			if lhs.IsString() || lhs.IsNumber() {
+				bad = rhs
+			}
+			return s.nativeRunError(th, fmt.Sprintf("attempt to concatenate a %s value", s.vmObjTypeName(bad)))
+		}
+		res, err := s.call1Unprotected2(tm, lhs, rhs)
+		if err != nil {
+			return err
+		}
+		st = th.stackSlice(s.arena)
+		st[cur-1] = res
+		st[cur] = NilValue()
+		cur--
+		th.top = cur + 1
+	}
+	th.top = start + 1
+	if s.gcCheckOp() {
+		return s.gcStepNow(start + 1)
+	}
+	return nil
+}
+
 func (s *State) concat(vals []Value) (Value, error) {
 	if len(vals) == 0 {
 		ls, err := s.InternKey("")
@@ -792,54 +971,13 @@ func (s *State) concat(vals []Value) (Value, error) {
 	}
 	st := th.stackSlice(s.arena)
 	copy(st[start:start+len(vals)], vals)
-	cur := start + len(vals) - 1
-	th.top = cur + 1
+	th.top = start + len(vals)
 	th.noteStack(th.top)
 
-	for cur > start {
-		th.top = cur + 1
-		st = th.stackSlice(s.arena)
-		lhs := st[cur-1]
-		rhs := st[cur]
-		if (lhs.IsString() || lhs.IsNumber()) && (rhs.IsString() || rhs.IsNumber()) {
-			nextCur, err := s.concatStringRun(th, start, cur)
-			if err != nil {
-				return NilValue(), err
-			}
-			cur = nextCur
-			th.top = cur + 1
-			continue
-		}
-		tm := s.getTMByObj(lhs, TMConcat)
-		if tm.IsNil() {
-			tm = s.getTMByObj(rhs, TMConcat)
-		}
-		if tm.IsNil() {
-			bad := lhs
-			if lhs.IsString() || lhs.IsNumber() {
-				bad = rhs
-			}
-			return NilValue(), fmt.Errorf("attempt to concatenate a %s value", s.vmObjTypeName(bad))
-		}
-		res, err := s.call1Unprotected2(tm, lhs, rhs)
-		if err != nil {
-			return NilValue(), err
-		}
-		st = th.stackSlice(s.arena)
-		st[cur-1] = res
-		st[cur] = NilValue()
-		cur--
-		th.top = cur + 1
+	if err := s.concatRangeOnStack(th, start, len(vals)); err != nil {
+		return NilValue(), err
 	}
-
-	th.top = start + 1
-	if s.gcCheckOp() {
-		if err := s.gcStepNow(start + 1); err != nil {
-			return NilValue(), err
-		}
-	}
-	st = th.stackSlice(s.arena)
-	res := st[start]
+	res := th.stackSlice(s.arena)[start]
 	th.clearCallTop(s, start, th.nframe)
 	th.top = savedTop
 	return res, nil

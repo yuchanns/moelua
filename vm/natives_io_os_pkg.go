@@ -2265,7 +2265,7 @@ func (s *State) ioFile(key string) (Value, error) {
 	if reg == nil {
 		return NilValue(), fmt.Errorf("moelua: registry unavailable")
 	}
-	return s.tableGetFieldNoAllocMiss(TableValue(reg), key)
+	return s.tableGetFieldExposed(TableValue(reg), key)
 }
 
 // defaultIOFile mirrors liolib.c:getiofile.
@@ -2324,7 +2324,11 @@ func ioSetFile(s *State, args []Value, key, mode string) ([]Value, error) {
 		mark := s.PinTempMark()
 		err := s.PinTemp(f)
 		if err == nil {
-			err = s.tableSetField(TableValue(reg), key, f)
+			var ks *LuaString
+			ks, err = s.InternKey(key)
+			if err == nil {
+				err = s.tableSetStrMode(TableValue(reg), ks, f, tableStrSetExposeValAndKey)
+			}
 		}
 		s.UnpinTemp(mark)
 		if err != nil {
@@ -3556,7 +3560,7 @@ func nativeLinesIter(s *State, _ []Value) ([]Value, error) {
 					return nil, err
 				}
 			} else {
-				if err := s.shrinkNativeFrameTop(0); err != nil {
+				if err := s.setNativeFrameTop(0); err != nil {
 					return nil, err
 				}
 				live, err := s.setNativeSlot0(curFileVal, 0)
@@ -4562,91 +4566,229 @@ func nativeSearcherCroot(s *State, args []Value) ([]Value, error) {
 	return []Value{StringValue(ls)}, nil
 }
 
+type requireTempStack struct {
+	th            *Thread
+	frameBase     int
+	savedTop      int
+	inNativeFrame bool
+}
+
+func (r requireTempStack) restore(s *State) {
+	if !r.inNativeFrame {
+		stSlice := r.th.stackSlice(s.arena)
+		if end := min(max(r.th.top, r.frameBase+8), len(stSlice)); r.frameBase < end {
+			fillNil(stSlice[r.frameBase:end])
+		}
+		r.th.top = r.savedTop
+	}
+}
+
 func nativeRequire(s *State, args []Value) ([]Value, error) {
 	nameRes, err := s.checkStringArgRes(args, 0)
 	if err != nil {
 		return nil, err
 	}
-	key := s.asString(nameRes.val)
 	name := nameRes.str
+	key := s.asString(nameRes.val)
+	if nul := strings.IndexByte(name, 0); nul >= 0 {
+		// Match loadlib.c:651 (luaL_checkstring): LOADED lookups/writes, searchers,
+		// and not-found diagnostics use the C-string prefix while slot 1 stays raw.
+		name = name[:nul]
+		key = nil
+	}
+	th := s.cur()
+	// Fast path for cached require hits on a plain registry + plain _LOADED table
+	// (skipping 6-slot stack setup/teardown while still exposing slots 1..2 to return hooks).
+	if s.registryPlain() {
+		if loadedVal, lerr := s.tableGetFieldNoAllocMiss(TableValue(s.registry()), "_LOADED"); lerr == nil && loadedVal.IsTable() && !s.asTable(loadedVal).hasMeta() {
+			lk := key
+			if lk == nil {
+				lk, _ = s.LookupString(name)
+			}
+			if lk != nil {
+				if existing := s.asTable(loadedVal).RawGetStr(s, lk); !existing.IsFalsy() {
+					if th.hookMask&HookMaskRet != 0 && !th.inHook && !th.suppressHook &&
+						th.nframe > 0 && th.framesSlice(s.arena)[th.nframe-1].kind == frameNative {
+						frameBase := th.framesSlice(s.arena)[th.nframe-1].base
+						if err := s.ensureStackWithRoots(th, frameBase+3, nameRes.val, []Value{loadedVal, existing}); err != nil {
+							return nil, err
+						}
+						stSlice := th.stackSlice(s.arena)
+						stSlice[frameBase] = nameRes.val
+						stSlice[frameBase+1] = loadedVal
+						if end := min(th.top, len(stSlice)); frameBase+2 < end {
+							fillNil(stSlice[frameBase+2 : end])
+						}
+						th.top = frameBase + 2
+					}
+					return []Value{existing}, nil
+				}
+			}
+		}
+	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	if err := s.PinTemp(nameRes.val); err != nil {
 		return nil, err
 	}
-	loadedVal, err := s.registryField("_LOADED")
+	if key == nil {
+		kls, kerr := s.InternKey(name)
+		if kerr != nil {
+			return nil, kerr
+		}
+		key = kls
+		if err := s.PinTemp(StringValue(key)); err != nil {
+			return nil, err
+		}
+	}
+	// Mirror PUC-Rio loadlib.c:618-677 (ll_require + findloader) & lauxlib.c:658-680:
+	//   slot 1 (frameBase+0): module name (lua_settop(L, 1))
+	//   slot 2 (frameBase+1): registry._LOADED
+	//   slot 3 (frameBase+2): package.searchers
+	//   slot 4 (frameBase+3): luaBufBox (light-userdata placeholder -> full _UBOX* TBC userdata)
+	//   slot 5 (frameBase+4): loader data (extra) — mutable via debug.setlocal(2, 5, ...)
+	savedTop := th.top
+	inNativeFrame := th.nframe > 0 && th.framesSlice(s.arena)[th.nframe-1].kind == frameNative
+	var frameBase int
+	if inNativeFrame {
+		frameBase = th.framesSlice(s.arena)[th.nframe-1].base
+		if err := s.ensureStackWithRoots(th, frameBase+8, nameRes.val, nil); err != nil {
+			return nil, err
+		}
+		stSlice := th.stackSlice(s.arena)
+		stSlice[frameBase] = nameRes.val
+		if end := min(th.top, len(stSlice)); frameBase+1 < end {
+			fillNil(stSlice[frameBase+1 : end])
+		}
+		th.top = frameBase + 1
+	} else {
+		frameBase = s.luaFrameTop(th)
+		if err := s.ensureStackWithRoots(th, frameBase+8, nameRes.val, nil); err != nil {
+			return nil, err
+		}
+		th.stackSlice(s.arena)[frameBase] = nameRes.val
+		th.top = frameBase + 1
+	}
+	tempArea := requireTempStack{
+		th:            th,
+		frameBase:     frameBase,
+		savedTop:      savedTop,
+		inNativeFrame: inNativeFrame,
+	}
+	loadedVal, err := s.tableGetFieldExposed(TableValue(s.registry()), "_LOADED")
 	if err != nil {
 		return nil, err
 	}
-	// Root _LOADED (and later searchers / loader / extra / result) on the active thread
-	// stack across all Lua callbacks so GC cannot prematurely finalize them while require runs.
-	th := s.cur()
-	savedTop := th.top
-	baseTop := s.luaFrameTop(th)
-	if err := s.ensureStackWithRoots(th, baseTop+5, loadedVal, nil); err != nil {
+	if err := s.ensureStackWithRoots(th, frameBase+8, loadedVal, nil); err != nil {
 		return nil, err
 	}
-	stSlice := th.stackSlice(s.arena)
-	stSlice[baseTop] = loadedVal
-	stSlice[baseTop+1] = NilValue()
-	stSlice[baseTop+2] = NilValue()
-	th.top = baseTop + 3
-	okRet := false
-	defer func() {
-		if okRet {
-			stSlice := th.stackSlice(s.arena)
-			stSlice[baseTop] = NilValue()
-			stSlice[baseTop+1] = NilValue()
-			stSlice[baseTop+2] = NilValue()
-			th.top = savedTop
-		}
-	}()
-	existing, err := s.tableGetStr(loadedVal, key)
+	th.stackSlice(s.arena)[frameBase+1] = loadedVal
+	th.top = frameBase + 2
+	existing, err := s.tableGetStrExposed(loadedVal, key)
 	if err != nil {
 		return nil, err
 	}
 	if !existing.IsFalsy() {
-		okRet = true
+		tempArea.restore(s)
 		return []Value{existing}, nil
 	}
-	sv, err := s.pkgField("searchers")
+	sv, err := s.tableGetFieldExposed(s.currentPkgVal(), "searchers")
 	if err != nil {
 		return nil, err
 	}
+	// Match loadlib.c:621-624: leave package.searchers live at slot 3 before type-checking
+	// so xpcall handlers and luaL_where GC callbacks observe the actual field value.
+	if err := s.ensureStackWithRoots(th, frameBase+8, sv, nil); err != nil {
+		return nil, err
+	}
+	th.stackSlice(s.arena)[frameBase+2] = sv
+	th.top = frameBase + 3
+	th.noteStack(th.top)
 	if !sv.IsTable() {
-		return nil, fmt.Errorf("'package.searchers' must be a table")
-	}
-	st := s.asTable(sv)
-	th.stackSlice(s.arena)[baseTop+1] = sv
-	var errs strings.Builder
-	hasErrPrefix := false
-	ensureErrPrefix := func() error {
-		if hasErrPrefix {
-			return nil
+		if inNativeFrame {
+			return nil, s.finishLuaError("'package.searchers' must be a table", errPushFrame, nativeArgErr{})
 		}
-		if s.memLimit > 0 {
-			if merr := s.checkMem(int64(len(name)) + 64); merr != nil {
-				return merr
-			}
-		}
-		errs.WriteString("module '")
-		errs.WriteString(name)
-		errs.WriteString("' not found:")
-		hasErrPrefix = true
-		return nil
+		tempArea.restore(s)
+		return nil, s.finishLuaError("'package.searchers' must be a table", errReturnOnly, nativeArgErr{})
 	}
+	// Match loadlib.c:625-626 + lauxlib.c:658-680: initialize a real luaL_Buffer at slot 4
+	// (frameBase+3), starting as a light-userdata placeholder and spilling to a full _UBOX*
+	// TBC userdata once diagnostic bytes exceed LUAL_BUFFERSIZE (1024 B).
+	var box luaBufBox
+	if err := box.ensureSlot(s); err != nil {
+		return nil, err
+	}
+	var stackBuf [luastdlib.LuaBufferSize]byte
+	errBuf := append(stackBuf[:0], '\n', '\t')
 	var loader, extra Value
 	for i := int64(1); ; i++ {
-		searcher := st.RawGetInt(s, i)
-		if searcher.IsNil() {
-			if cerr := ensureErrPrefix(); cerr != nil {
-				return nil, cerr
-			}
-			return nil, errors.New(errs.String())
+		searchersVal := th.stackSlice(s.arena)[frameBase+2]
+		if !searchersVal.IsTable() {
+			return nil, box.fail(s, fmt.Errorf("'package.searchers' must be a table"))
 		}
-		res, err := s.callUnprotected(searcher, StringValue(key))
+		searcher := s.asTable(searchersVal).RawGetInt(s, i)
+		if searcher.IsNil() {
+			// Match loadlib.c:631-633 + lauxlib.c:624-645: finalize msg via luaL_pushresult
+			// (synchronously closing any boxed _UBOX* with the result string at slot 5 and
+			// leaving the finalized result at slot 4) before raising the not-found error.
+			errBuf = errBuf[:len(errBuf)-2]
+			resVal, ferr := box.finishBytes(s, errBuf)
+			if ferr != nil {
+				tempArea.restore(s)
+				return nil, ferr
+			}
+			if inNativeFrame {
+				if _, perr := pushNativeSlot(s, th, resVal, NilValue()); perr != nil {
+					return nil, perr
+				}
+			}
+			var diag string
+			if resVal.IsString() {
+				diag = cStringPrefix(s.strVal(resVal))
+			} else if resVal.IsNumber() {
+				diag = s.FormatValue(resVal)
+				ds, derr := s.InternKey(diag)
+				if derr != nil {
+					tempArea.restore(s)
+					return nil, derr
+				}
+				if inNativeFrame {
+					th.stackSlice(s.arena)[frameBase+3] = StringValue(ds)
+				}
+			} else {
+				diag = "(null)"
+			}
+			errMsg := "module '" + name + "' not found:" + diag
+			if inNativeFrame {
+				return nil, s.finishLuaError(errMsg, errPushFrame, nativeArgErr{})
+			}
+			tempArea.restore(s)
+			return nil, s.finishLuaError(errMsg, errReturnOnly, nativeArgErr{})
+		}
+		searcherArg := StringValue(key)
+		if s.gcNeedsCheck() {
+			// Match loadlib.c:635 (lua_pushstring -> luaC_checkGC) with [searcher, name]
+			// live at slots 5..6 before lua_call(L, 1, 2).
+			if err := th.ensureStackWithRoots2(s, frameBase+7, searcher, searcherArg, nil); err != nil {
+				return nil, box.fail(s, err)
+			}
+			st := th.stackSlice(s.arena)
+			st[frameBase+4] = searcher
+			st[frameBase+5] = searcherArg
+			th.top = frameBase + 6
+			th.noteStack(th.top)
+			gerr := s.runNativeSlotGC(NilValue(), false)
+			searcherArg = popNativeSlot(s, th, frameBase+5, searcherArg)
+			searcher = popNativeSlot(s, th, frameBase+4, searcher)
+			if gerr != nil {
+				return nil, box.fail(s, gerr)
+			}
+		} else {
+			s.gcCheckArmed = false
+		}
+		res, err := s.callUnprotected(searcher, searcherArg)
 		if err != nil {
-			return nil, err
+			return nil, box.fail(s, err)
 		}
 		if len(res) > 0 && res[0].IsFunction() {
 			loader = res[0]
@@ -4658,45 +4800,89 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 			break
 		}
 		if len(res) > 0 && (res[0].IsString() || res[0].IsNumber()) {
-			th.stackSlice(s.arena)[baseTop+2] = res[0]
-			if cerr := ensureErrPrefix(); cerr != nil {
-				return nil, cerr
-			}
-			smsg := s.FormatValue(res[0])
-			if s.memLimit > 0 {
-				if merr := s.checkMem(int64(errs.Len()) + int64(len(smsg)) + 64); merr != nil {
-					return nil, merr
+			msgVal := res[0]
+			var smsg string
+			if msgVal.IsString() {
+				smsg = s.strVal(msgVal)
+			} else {
+				// Match loadlib.c:635-643 + lauxlib.c:663-671 (luaL_addvalue -> lua_tolstring):
+				// convert numeric diagnostic to a Lua string on stack, run luaC_checkGC, and
+				// observe any debug.setlocal replacement before growing the diagnostic buffer.
+				var cerr error
+				smsg, msgVal, _, cerr = s.coerceValStringRooted(msgVal, NilValue())
+				if cerr != nil {
+					return nil, box.fail(s, cerr)
 				}
 			}
-			errs.WriteString("\n\t")
-			errs.WriteString(smsg)
+			// Keep msgVal rooted via box.prepareAddValue across any UBox spill / emergency GC.
+			if nb, perr := box.prepareAddValue(s, len(errBuf), len(smsg), NilValue(), msgVal); perr != nil {
+				return nil, box.fail(s, perr)
+			} else if nb != nil {
+				errBuf = adoptLuaBuf(errBuf, nb)
+			}
+			if msgVal.IsString() {
+				smsg = s.strVal(msgVal)
+			}
+			errBuf = append(errBuf, smsg...)
+			if nb, perr := box.prepare(s, len(errBuf), 2, NilValue(), NilValue()); perr != nil {
+				return nil, box.fail(s, perr)
+			} else if nb != nil {
+				errBuf = adoptLuaBuf(errBuf, nb)
+			}
+			errBuf = append(errBuf, '\n', '\t')
 		}
 	}
-	stSlice = th.stackSlice(s.arena)
-	stSlice[baseTop+1] = loader
-	stSlice[baseTop+2] = extra
-	res, err := s.callUnprotected(loader, StringValue(key), extra)
+	// Release transient scratch bytes while keeping slot 4 (light placeholder or _UBOX* TBC
+	// userdata) live on the stack through loader execution and native return.
+	box.freeScratchBuf(s)
+	if err := s.ensureStackWithRoots(th, frameBase+8, loader, []Value{extra}); err != nil {
+		return nil, box.fail(s, err)
+	}
+	stSlice := th.stackSlice(s.arena)
+	stSlice[frameBase+4] = extra
+	th.top = frameBase + 5
+	res, err := s.callUnprotected(loader, stSlice[frameBase], extra)
 	if err != nil {
-		return nil, err
+		return nil, box.fail(s, err)
 	}
 	if len(res) > 0 && !res[0].IsNil() {
-		th.stackSlice(s.arena)[baseTop+1] = res[0]
-		if err := s.tableSetStr(loadedVal, key, res[0]); err != nil {
-			return nil, err
+		if err := s.ensureStackWithRoots(th, frameBase+8, res[0], nil); err != nil {
+			return nil, box.fail(s, err)
 		}
+		stSlice = th.stackSlice(s.arena)
+		stSlice[frameBase+5] = res[0]
+		th.top = frameBase + 6
+		if err := s.tableSetStrMode(stSlice[frameBase+1], key, res[0], tableStrSetExposeKey); err != nil {
+			return nil, box.fail(s, err)
+		}
+		popNativeSlot(s, th, frameBase+5, res[0])
 	}
-	finalVal, err := s.tableGetStr(loadedVal, key)
+	finalVal, err := s.tableGetStrExposed(th.stackSlice(s.arena)[frameBase+1], key)
 	if err != nil {
-		return nil, err
+		return nil, box.fail(s, err)
 	}
 	if finalVal.IsNil() {
-		finalVal = TrueValue()
-		if err := s.tableSetStr(loadedVal, key, finalVal); err != nil {
-			return nil, err
+		if err := s.ensureStackWithRoots(th, frameBase+8, NilValue(), nil); err != nil {
+			return nil, box.fail(s, err)
 		}
+		stSlice = th.stackSlice(s.arena)
+		stSlice[frameBase+5] = TrueValue()
+		stSlice[frameBase+6] = TrueValue()
+		th.top = frameBase + 7
+		if err := s.tableSetStrMode(stSlice[frameBase+1], key, TrueValue(), tableStrSetExposeKey); err != nil {
+			return nil, box.fail(s, err)
+		}
+		popNativeSlot(s, th, frameBase+6, NilValue())
+		finalVal = popNativeSlot(s, th, frameBase+5, TrueValue())
 	}
-	okRet = true
-	return []Value{finalVal, extra}, nil
+	finalExtra := popNativeSlot(s, th, frameBase+4, extra)
+	if !inNativeFrame {
+		box.release(s)
+		tempArea.restore(s)
+	}
+	// Leave slots 1..4 live with th.top == frameBase+4 so finishNativeReturnHook /
+	// startNativeReturnTBC places [finalVal, finalExtra] at slots 5..6 (ftransfer=5, ntransfer=2).
+	return []Value{finalVal, finalExtra}, nil
 }
 
 func (s *State) checkedReplaceSize(src, oldStr, newStr string) (int64, error) {
