@@ -214,11 +214,7 @@ func msghandler(s *vm.State, errVal vm.Value) (vm.Value, error) {
 		}
 		msg = fmt.Sprintf("(error object is a %s value)", errVal.TypeName())
 	}
-	ls, err := s.Intern(s.Traceback(nil, msg, true, 1))
-	if err != nil {
-		return vm.NilValue(), err
-	}
-	return vm.StringValue(ls), nil
+	return s.Unprotected().Traceback(nil, msg, true, 1)
 }
 
 type cliState struct {
