@@ -324,7 +324,7 @@ func wrapVMState(raw *vm.State) *State {
 	return st
 }
 
-func applyStateConfig(st *State, cfg *stateConfig) error {
+func applyStateConfig(st *State, cfg *stateConfig, loadMask LibMask, openLibsNow bool) error {
 	raw := st.vm
 	if cfg.out != nil {
 		raw.SetOutput(cfg.out)
@@ -332,14 +332,29 @@ func applyStateConfig(st *State, cfg *stateConfig) error {
 	if cfg.errOut != nil {
 		raw.SetErrOutput(cfg.errOut)
 	}
+	if openLibsNow {
+		if cfg.hasLibs || cfg.preloadLibs != 0 {
+			if err := raw.OpenSelectedLibs(loadMask, cfg.preloadLibs); err != nil {
+				return err
+			}
+		}
+	}
 	for _, fsys := range cfg.fsList {
 		if err := st.AddFS(fsys); err != nil {
 			return err
 		}
 	}
-	if cfg.preloadLibs != 0 {
-		if err := raw.PreloadLibs(cfg.preloadLibs); err != nil {
-			return err
+	if !openLibsNow && cfg.preloadLibs != 0 {
+		// Mirror luaL_openselectedlibs(L, load, preload): libraries already opened via
+		// loadMask take precedence over preloadLibs in the same construction call.
+		preloadMask := cfg.preloadLibs &^ loadMask
+		if loadMask&(LibPackage|LibPackageSafe) != 0 {
+			preloadMask &^= LibPackage | LibPackageSafe
+		}
+		if preloadMask != 0 {
+			if err := raw.PreloadLibs(preloadMask); err != nil {
+				return err
+			}
 		}
 	}
 	for _, p := range cfg.preloads {
@@ -374,7 +389,7 @@ func New(opts ...Option) (*State, error) {
 	}
 	st := &State{vm: raw}
 	bindState(raw, st)
-	if err := applyStateConfig(st, &cfg); err != nil {
+	if err := applyStateConfig(st, &cfg, mask, false); err != nil {
 		st.Close()
 		return nil, err
 	}
@@ -431,7 +446,7 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 				return err
 			}
 		}
-		if err := applyStateConfig(st, &cfg); err != nil {
+		if err := applyStateConfig(st, &cfg, mask, false); err != nil {
 			return err
 		}
 		if setup != nil {
@@ -461,19 +476,22 @@ func (t *Template) NewState(opts ...Option) (*State, error) {
 			opt(&cfg)
 		}
 	}
-	raw, err := t.raw.Clone(cfg.noEnv, cfg.memLimit, cfg.memRes)
+	raw, err := t.raw.CloneDetached(cfg.memLimit, cfg.memRes)
 	if err != nil {
 		return nil, err
 	}
 	st := &State{vm: raw}
 	bindState(raw, st)
-	if cfg.hasLibs {
-		if err := raw.OpenLibs(cfg.libs); err != nil {
-			st.Close()
-			return nil, err
-		}
+	// Bind before the environment step: a registry LUA_NOENV metamethod may call into Go.
+	if err := raw.InitCloneEnv(cfg.noEnv); err != nil {
+		st.Close()
+		return nil, err
 	}
-	if err := applyStateConfig(st, &cfg); err != nil {
+	var loadMask LibMask
+	if cfg.hasLibs {
+		loadMask = cfg.libs
+	}
+	if err := applyStateConfig(st, &cfg, loadMask, true); err != nil {
 		st.Close()
 		return nil, err
 	}
@@ -608,58 +626,24 @@ func (s *State) AddSearcher(name string, fn GoFunc) error {
 	return s.vm.AddSearcher(newNativeGoFunc(name, fn))
 }
 
-// Preload registers a Go module loader into package.preload[name] so Lua require(name)
-// invokes loader lazily and caches its result in package.loaded[name].
-// Passing a nil loader removes any existing preload entry for name.
+// Preload registers a Go module loader into package.preload[name] using normal table
+// access so Lua require(name) invokes loader lazily and caches its result in
+// package.loaded[name]. Passing a nil loader removes any existing preload entry for name.
 func (s *State) Preload(name string, loader GoFunc) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
-	mark := s.vm.PinTempMark()
-	defer s.vm.UnpinTemp(mark)
-	v := vm.NilValue()
-	var ls *vm.LuaString
+	var nf *vm.NativeFunc
 	if loader != nil {
-		var err error
-		ls, err = s.vm.InternKey(name)
-		if err != nil {
-			return err
-		}
-		// Root the interned name across the loader allocation (emergency GC recount).
-		if err := s.vm.PinTemp(vm.StringValue(ls)); err != nil {
-			return err
-		}
-		v, err = s.NewFunc(name, loader)
-		if err != nil {
-			return err
-		}
-		// Root the newly created loader across PreloadTable().RawSetStr (emergency GC recount).
-		if err := s.vm.PinTemp(v); err != nil {
-			return err
-		}
-	} else {
-		var ok bool
-		ls, ok = s.vm.LookupString(name)
-		if !ok {
-			return nil
-		}
-		if err := s.vm.PinTemp(vm.StringValue(ls)); err != nil {
-			return err
-		}
+		nf = newNativeGoFunc(name, loader)
 	}
-	pt := s.vm.PreloadTable()
-	if err := s.vm.ConsumeMemErr(); err != nil {
-		return err
-	}
-	if pt == nil {
-		return fmt.Errorf("moelua: registry unavailable")
-	}
-	pt.RawSetStr(s.vm, ls, v)
-	return s.vm.ConsumeMemErr()
+	return s.vm.SetPreload(name, nf)
 }
 
-// OpenLibs opens the selected Lua 5.5.1 standard libraries on s (idempotent per library).
-// Mirrors the load bitmask of PUC-Rio Lua 5.5's luaL_openselectedlibs.
+// OpenLibs opens the selected Lua 5.5.1 standard libraries on s via unified luaL_requiref
+// module registration semantics, mirroring the load bitmask of PUC-Rio Lua 5.5's
+// luaL_openselectedlibs. Repeated calls honor registry/_LOADED/_G metamethods and
+// restore deleted bindings.
 func (s *State) OpenLibs(mask LibMask) error {
 	if !s.ready() {
 		return ErrStateClosed
@@ -668,8 +652,8 @@ func (s *State) OpenLibs(mask LibMask) error {
 }
 
 // PreloadLibs registers lazy loaders for the selected Lua 5.5.1 standard libraries into
-// package.preload without populating globals, mirroring the preload bitmask of PUC-Rio Lua 5.5's
-// luaL_openselectedlibs(L, load, preload). Libraries already opened on s are skipped.
+// package.preload via normal table access without populating globals, mirroring
+// luaL_openselectedlibs(L, 0, mask). Repeated calls restore deleted preload entries.
 func (s *State) PreloadLibs(mask LibMask) error {
 	if !s.ready() {
 		return ErrStateClosed
@@ -677,9 +661,10 @@ func (s *State) PreloadLibs(mask LibMask) error {
 	return s.vm.PreloadLibs(mask)
 }
 
-// RequireLib mirrors PUC-Rio Lua 5.5's luaL_requiref: if package.loaded[name] is absent or
-// falsy, invokes loader(s, [String(name)]), caches the returned module (defaulting to true
-// if nil/false) in package.loaded[name], and optionally sets global _G[name] when global is true.
+// RequireLib mirrors PUC-Rio Lua 5.5's luaL_requiref: reads registry._LOADED[name] via
+// normal table access; if falsy, invokes loader(s, [String(name)]) for a single result,
+// stores that exact result (preserving nil/false) back into the pre-call _LOADED table,
+// and optionally assigns _G[name] via normal table access when global is true.
 func (s *State) RequireLib(name string, loader GoFunc, global bool) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
@@ -687,7 +672,7 @@ func (s *State) RequireLib(name string, loader GoFunc, global bool) (Value, erro
 	if loader == nil {
 		return vm.NilValue(), fmt.Errorf("moelua: RequireLib %q requires a non-nil loader", name)
 	}
-	return s.vm.RequireLib(name, newNativeGoFunc(name, loader), global)
+	return s.vm.RequireLibOwner(name, loader, global)
 }
 
 // CollectGarbage executes a full deterministic Lua 5.5 GC cycle (including weak-table
@@ -1108,78 +1093,34 @@ func (s *State) SetMetatable(v Value, mt *Table) error {
 }
 
 // NewMetatable creates and registers a named metatable in the Lua registry (analogous to
-// luaL_newmetatable). If a table is already registered under name, it returns (existing, false, nil);
-// otherwise it allocates a new table with __name = name, stores it in the registry, and returns
-// (mt, true, nil). Returns an error if the State is closed or the memory limit prevents allocation
-// or registration, consuming any deferred VM memory error.
+// luaL_newmetatable) using normal metamethod-aware registry access. If a table is already
+// registered under name, it returns (existing, false, nil). If registry[name] holds a
+// non-nil, non-table value (including false), it preserves the existing value and returns a
+// name-conflict error. Otherwise it allocates a new table with __name = name, stores it in
+// the registry, and returns (mt, true, nil).
 func (s *State) NewMetatable(name string) (*Table, bool, error) {
 	if !s.ready() {
 		return nil, false, ErrStateClosed
 	}
-	key, err := s.vm.InternKey(name)
+	mt, created, err := s.vm.NewMetatable(name)
 	if err != nil {
 		return nil, false, err
 	}
-	reg := s.vm.Registry()
-	if existing := reg.RawGetStr(s.vm, key); existing.IsTable() {
-		return &Table{state: s, raw: s.vm.AsTable(existing)}, false, nil
-	}
-	// Root the interned name across the metatable allocation and insertions (emergency GC recount).
-	mark := s.vm.PinTempMark()
-	defer s.vm.UnpinTemp(mark)
-	if err := s.vm.PinTemp(vm.StringValue(key)); err != nil {
-		return nil, false, err
-	}
-	mt, err := s.vm.NewTable(0, 4)
-	if err != nil {
-		return nil, false, err
-	}
-	if err := s.vm.GCCheckHostVal(vm.TableValue(mt)); err != nil {
-		return nil, false, err
-	}
-	if err := s.vm.PinTemp(vm.TableValue(mt)); err != nil {
-		return nil, false, err
-	}
-	nameKey, err := s.vm.InternKey("__name")
-	if err != nil {
-		return nil, false, err
-	}
-	if err := s.vm.PinTemp(vm.StringValue(nameKey)); err != nil {
-		return nil, false, err
-	}
-	mt.RawSetStr(s.vm, nameKey, vm.StringValue(key))
-	if err := s.vm.ConsumeMemErr(); err != nil {
-		return nil, false, err
-	}
-	reg.RawSetStr(s.vm, key, vm.TableValue(mt))
-	if err := s.vm.ConsumeMemErr(); err != nil {
-		return nil, false, err
-	}
-	return &Table{state: s, raw: mt}, true, nil
-}
-
-func (s *State) rawMetatableByName(name string) *vm.Table {
-	ls, ok := s.vm.LookupString(name)
-	if !ok {
-		return nil
-	}
-	if existing := s.vm.Registry().RawGetStr(s.vm, ls); existing.IsTable() {
-		return s.vm.AsTable(existing)
-	}
-	return nil
+	return &Table{state: s, raw: mt}, created, nil
 }
 
 // GetMetatableByName retrieves a named metatable previously created with NewMetatable
-// (analogous to luaL_getmetatable), or nil if none exists.
-func (s *State) GetMetatableByName(name string) *Table {
+// via normal metamethod-aware registry access (analogous to luaL_getmetatable).
+// Returns (nil, nil) if none exists or registry[name] is not a table.
+func (s *State) GetMetatableByName(name string) (*Table, error) {
 	if !s.ready() {
-		return nil
+		return nil, ErrStateClosed
 	}
-	raw := s.rawMetatableByName(name)
-	if raw == nil {
-		return nil
+	raw, err := s.vm.GetMetatableByName(name)
+	if err != nil || raw == nil {
+		return nil, err
 	}
-	return &Table{state: s, raw: raw}
+	return &Table{state: s, raw: raw}, nil
 }
 
 // GetMetafield retrieves the raw field named event from v's metatable, or Nil() if v has
@@ -1259,21 +1200,26 @@ func (s *State) Traceback(th *Thread, msg string, level int) string {
 }
 
 // TestUserdata verifies that v is a full host userdata whose metatable matches the
-// registry metatable named name and whose Go payload is assignable to T. When T is any,
-// a matching full host userdata whose Go payload is nil returns (nil, true), distinguishing
-// nil payload from metatable mismatch, non-userdata (including light userdata), or
-// VM-internal userdata.
-func (s *State) TestUserdata[T any](v Value, name string) (T, bool) {
+// registry metatable named name (via normal metamethod-aware registry access) and whose
+// Go payload is assignable to T. When T is any, a matching full host userdata whose Go
+// payload is nil returns (nil, true, nil), distinguishing nil payload from metatable
+// mismatch, non-userdata (including light userdata), or VM-internal userdata.
+func (s *State) TestUserdata[T any](v Value, name string) (T, bool, error) {
 	var zero T
 	if !s.ready() {
-		return zero, false
+		return zero, false, ErrStateClosed
 	}
 	u := s.vm.AsUserdata(v)
 	uMeta := s.vm.UserdataMeta(u)
-	if uMeta == nil || uMeta != s.rawMetatableByName(name) {
-		return zero, false
+	if uMeta == nil {
+		return zero, false, nil
 	}
-	return s.vm.UserdataData[T](u)
+	match, err := s.vm.MatchMetatableByName(v, uMeta, name)
+	if err != nil || !match {
+		return zero, false, err
+	}
+	val, ok := s.vm.UserdataData[T](u)
+	return val, ok, nil
 }
 
 // Handle is a GC-anchored host reference to a Lua Value (analogous to luaL_ref).
@@ -1765,7 +1711,11 @@ func (s *State) CheckUserdata[T any](args []Value, arg int, name string) (T, err
 		return zero, s.vm.TypeError(args, arg, name)
 	}
 	v := s.vm.LiveArg(args, arg-1)
-	if val, ok := s.TestUserdata[T](v, name); ok {
+	val, ok, err := s.TestUserdata[T](v, name)
+	if err != nil {
+		return zero, err
+	}
+	if ok {
 		return val, nil
 	}
 	return zero, s.vm.TypeError(args, arg, name)

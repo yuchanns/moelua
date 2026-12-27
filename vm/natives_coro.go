@@ -125,6 +125,9 @@ func (s *State) CloseThread(co *Thread) error {
 			}
 		}()
 		closeRes := s.closeThreadSync(co)
+		if s.collector == nil {
+			return ErrStateClosed
+		}
 		if s.closeSelfPending {
 			if s.nCcalls == 0 {
 				s.closeSelfPending = false
@@ -335,7 +338,7 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 	s.nCcalls++
 	restored := false
 	defer func() {
-		if !restored {
+		if !restored && s.collector != nil {
 			s.restoreResumedParent(co, parent, parentStatus, savedNCcalls)
 		}
 	}()
@@ -373,6 +376,9 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 			s.popResumeCallerArgs(parent, mode)
 			if intr := s.flatIntrinsicKind(fn); intr != intrNone {
 				pushed, err := s.dispatchFlatIntrinsic(co, intr, 0, len(args), -1, 0, 0)
+				if s.collector == nil {
+					return false, nil, ErrStateClosed
+				}
 				if errors.Is(err, errYieldSentinel) {
 					goto yielded
 				}
@@ -388,6 +394,9 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 				goto returned
 			}
 			res, pushed, err := s.callNativeFrame(co, fn, 0, len(args), -1, 0, 0)
+			if s.collector == nil {
+				return false, nil, ErrStateClosed
+			}
 			if pushed {
 				goto runCoro
 			}
@@ -428,6 +437,9 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 			return s.failResume(co, err, mode)
 		}
 		if herr := s.fireLuaCallHook(co, cl); herr != nil {
+			if s.collector == nil {
+				return false, nil, ErrStateClosed
+			}
 			if errors.Is(herr, errCoroCloseSelf) {
 				goto closeSelf
 			}
@@ -523,6 +535,9 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 		}
 		if co.nframe == 0 {
 			co.closeAllSync(s, 0, closeKeepTop, NilValue())
+			if s.collector == nil {
+				return false, nil, ErrStateClosed
+			}
 			goto returned
 		}
 	}
@@ -530,6 +545,9 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 runCoro:
 	{
 		err := s.runThread(co, 0)
+		if s.collector == nil {
+			return false, nil, ErrStateClosed
+		}
 		if uerr := co.takeUncaughtErr(s); uerr != nil {
 			err = uerr
 		}
@@ -543,6 +561,9 @@ runCoro:
 			return s.failResume(co, err, mode)
 		}
 		co.closeAllSync(s, 0, closeKeepTop, NilValue())
+		if s.collector == nil {
+			return false, nil, ErrStateClosed
+		}
 		goto returned
 	}
 
@@ -578,6 +599,9 @@ func (s *State) closeThreadSync(co *Thread) closeSyncResult {
 	co.errFuncSlot = 0
 	co.nny++
 	closeRes := co.closeAllSync(s, 0, initStatus, errVal)
+	if s.collector == nil {
+		return closeRes
+	}
 	co.nny--
 	co.closing = false
 	co.status = ThreadDead
@@ -589,7 +613,13 @@ func (s *State) closeThreadSync(co *Thread) closeSyncResult {
 }
 
 func (s *State) failResume(co *Thread, err error, mode resumeMode) (bool, []Value, error) {
+	if s.collector == nil {
+		return false, nil, ErrStateClosed
+	}
 	conv := s.convertRuntimeError(co, err, false)
+	if s.collector == nil {
+		return false, nil, ErrStateClosed
+	}
 	if s.closeSelfPending {
 		ok, vals, ferr := s.finishCoroCloseSelf(co, mode)
 		if !ok || ferr != nil {
@@ -664,6 +694,9 @@ func (s *State) finishCoroCloseSelf(co *Thread, mode resumeMode) (bool, []Value,
 	}
 	co.nny++
 	closeRes := co.closeAllSync(s, 0, closeOK, NilValue())
+	if s.collector == nil {
+		return false, nil, ErrStateClosed
+	}
 	co.nny--
 	co.closing = false
 	co.status = ThreadDead
@@ -830,6 +863,9 @@ func nativeCoroWrapIter(s *State, callArgs []Value) ([]Value, error) {
 		}
 		if !wasActive && co.status == ThreadDead && co.errStatus != closeOK {
 			closeRes := s.closeThreadSync(co)
+			if s.collector == nil {
+				return nil, ErrStateClosed
+			}
 			errVal = closeRes.errVal
 			errStatus = closeRes.status
 			if s.closeSelfPending {
@@ -886,12 +922,11 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 	for attempt := 0; ; attempt++ {
 		var tx arena.ReserveTx
 		if s.allocCanFail() {
-			sizes := [5]int{
+			sizes := [4]int{
 				int(unsafe.Sizeof(Thread{})),
 				stackBytesForSlots(defaultStackSlots),
 				defaultFrameCap * int(unsafe.Sizeof(callFrame{})),
-				int(unsafe.Sizeof(ArenaNative{})),
-				int(unsafe.Sizeof(Value{})),
+				int(unsafe.Sizeof(arenaNative1{})),
 			}
 			var err error
 			tx, err = s.beginReplaceTx(sizes[:], nil, 0, 0, 1, fn, NilValue(), NilValue(), nil)
@@ -945,6 +980,9 @@ func nativeCoroClose(s *State, args []Value) ([]Value, error) {
 		savedNCcalls := s.nCcalls
 		defer func() { s.nCcalls = savedNCcalls }()
 		closeRes := s.closeThreadSync(co)
+		if s.collector == nil {
+			return nil, ErrStateClosed
+		}
 		if s.closeSelfPending {
 			return nil, errCoroCloseSelf
 		}

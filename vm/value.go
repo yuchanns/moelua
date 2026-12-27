@@ -124,11 +124,24 @@ const (
 	// natFlagInternal marks a VM-owned ArenaNative closure (e.g. coroutine.wrap,
 	// io.lines, string.gmatch) whose upvalues must not be accessed by host Upvalue APIs.
 	natFlagInternal uint8 = 1 << 1
+	// natFlagStaticDesc marks an ArenaNative whose descriptor lives in State.natives
+	// (indexed by uint32(goRef)) instead of State.goRefs.
+	natFlagStaticDesc uint8 = 1 << 2
+	// natFlagFSSearcher marks a package.searchers entry registered by AddFS so subsequent
+	// AddFS calls insert right after existing FS searchers without a State-global counter.
+	natFlagFSSearcher uint8 = 1 << 3
+	// natFlagStdRequire marks a standard require() closure created by openPackageLib whose
+	// upvalue 0 is its bound package table.
+	natFlagStdRequire uint8 = 1 << 4
+	// natFlagInlineUpval marks a 1-upvalue ArenaNative stored in a 48-byte arenaNative1 slot
+	// with upval0 packed inline at offset 32 (avoiding a separate 16-byte upvalues allocation).
+	natFlagInlineUpval uint8 = 1 << 5
 )
 
 // ArenaNative is a 32-byte noscan Lua C-closure / dynamic native function stored in State.arena.
-// The Go *NativeFunc callback descriptor is bridged via goRef in State.goRefs and released
-// when Lua's Arena GC sweeps this ArenaNative.
+// The Go *NativeFunc callback descriptor is bridged via goRef in State.goRefs (or indexed
+// directly in State.natives when natFlagStaticDesc is set) and released when Lua's Arena GC
+// sweeps this ArenaNative.
 type ArenaNative struct {
 	hdr         arena.WorkHeader // 12B: Kind=gcKindNative, Flags=natFlag*
 	upvalsRef   arena.ObjRef     // 4B: raw Arena []Value of captured C upvalues
@@ -141,6 +154,18 @@ type ArenaNative struct {
 const (
 	_ = uint(32 - unsafe.Sizeof(ArenaNative{}))
 	_ = uint(unsafe.Sizeof(ArenaNative{}) - 32)
+)
+
+// arenaNative1 packs a 1-upvalue ArenaNative and its single Value upvalue into a single
+// 48-byte Arena slab slot (hdr.Flags&natFlagInlineUpval != 0).
+type arenaNative1 struct {
+	ArenaNative
+	upval0 Value // 16B inline upvalue[0]
+}
+
+const (
+	_ = uint(48 - unsafe.Sizeof(arenaNative1{}))
+	_ = uint(unsafe.Sizeof(arenaNative1{}) - 48)
 )
 
 func (an *ArenaNative) isCollectable() bool {

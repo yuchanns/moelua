@@ -1272,7 +1272,7 @@ func nativeUTF8Codes(s *State, args []Value) ([]Value, error) {
 	if lax {
 		iter = utf8CodesLaxIter
 	}
-	native1, err := s.NewNative(iter)
+	native1, err := s.staticNative(iter)
 	if pinned {
 		s.UnpinTemp(mark)
 	}

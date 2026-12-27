@@ -135,6 +135,7 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 	shrunkBytes := stackBytesForSlots(40 + stackSlack)
 	_, shrunkSlot := arena.SizeClassFor(shrunkBytes)
 	s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "nested_inner", Fn: func(s *State, args []Value) ([]Value, error) {
+		mustNoErr(t, s.RestartGC())
 		th := s.cur()
 		if th.deferredStacks != arena.NullRef || th.stackLen < 1024 {
 			t.Errorf("pre-shrink state invalid: deferred=%v stackLen=%d", th.deferredStacks, th.stackLen)
@@ -183,6 +184,8 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 	}
 	s.arena.Free(warmFree)
 	for _, script := range []string{`local a, b = nested_outer(55); assert(a == 11 and b == 42)`, `local ok, e = pcall(nested_outer, -1); assert(not ok and e == 77)`} {
+		// Keep automatic steps from shrinking the pre-grown stack before nested_inner runs.
+		mustNoErr(t, s.StopGC())
 		if err := s.mainThread().ensureStack(s, 1024); err != nil {
 			t.Fatal(err)
 		}

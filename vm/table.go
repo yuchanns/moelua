@@ -22,10 +22,13 @@ const (
 const (
 	tblFlagIsProtoBit          = 0
 	tblFlagIsProto       uint8 = 1 << tblFlagIsProtoBit
+	tblFlagPkgUpgrading  uint8 = 1 << 2 // LibPackageSafe -> LibPackage upgrade in progress on this table
 	tblFlagHasHashBit          = 3
 	tblFlagHasHash       uint8 = 1 << tblFlagHasHashBit
 	tblFlagIndexProxy    uint8 = 1 << 4 // unmutated single-entry {__index = protoTable} proxy metatable
 	tblFlagProxyPoisoned uint8 = 1 << 5 // proto table had one of its proxy metatables mutated in place
+	tblFlagPkgSafe       uint8 = 1 << 6 // sandboxed package table created by openPackageLib(false)
+	tblFlagPkgFull       uint8 = 1 << 7 // full OS-enabled package table created/upgraded by openPackageLib(true)
 )
 
 // hashNode is a 40-byte noscan Brent chained hash slot stored inside State.arena.
@@ -127,7 +130,11 @@ const (
 	_ = uint(unsafe.Sizeof(Table{}) - 80)
 )
 
-func (t *Table) isProto() bool { return t.hdr.Flags&tblFlagIsProto != 0 }
+func (t *Table) isProto() bool        { return t.hdr.Flags&tblFlagIsProto != 0 }
+func (t *Table) isSafePkg() bool      { return t.hdr.Flags&tblFlagPkgSafe != 0 }
+func (t *Table) isUpgradingPkg() bool { return t.hdr.Flags&tblFlagPkgUpgrading != 0 }
+func (t *Table) isFullPkg() bool      { return t.hdr.Flags&tblFlagPkgFull != 0 }
+func (t *Table) isStdPkg() bool       { return t.hdr.Flags&(tblFlagPkgSafe|tblFlagPkgFull) != 0 }
 
 func (t *Table) arrIntSlice(a *arena.Arena) []int64 {
 	return arena.SliceFast[int64](a, t.arrRef, 0, int(t.arrLen))
