@@ -1261,26 +1261,36 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 	th.nny++
 	// Match PUC-Rio lgc.c:983-985: set CIST_FIN on the CALLER frame (or base_ci when
 	// nframe == 0) while invoking the finalizer, NOT on the finalizer's own callee frame.
+	callerIdx := -1
+	var prevFin, prevBaseFin bool
 	if savedNFrame > 0 {
-		callerIdx := savedNFrame - 1
+		callerIdx = savedNFrame - 1
 		cf := &th.framesSlice(s.arena)[callerIdx]
-		prevFin := cf.isFinalizer
+		prevFin = cf.isFinalizer
 		cf.isFinalizer = true
 		cf.dirty = true
-		defer func() {
-			if s.collector != nil && th.nframe > callerIdx {
+	} else {
+		prevBaseFin = th.baseFinalizer
+		th.baseFinalizer = true
+	}
+	finFlagCleared := false
+	restoreFinFlag := func() {
+		if finFlagCleared {
+			return
+		}
+		finFlagCleared = true
+		if s.collector == nil {
+			return
+		}
+		if callerIdx >= 0 {
+			if th.nframe > callerIdx {
 				th.framesSlice(s.arena)[callerIdx].isFinalizer = prevFin
 			}
-		}()
-	} else {
-		prevBaseFin := th.baseFinalizer
-		th.baseFinalizer = true
-		defer func() {
-			if s.collector != nil {
-				th.baseFinalizer = prevBaseFin
-			}
-		}()
+		} else {
+			th.baseFinalizer = prevBaseFin
+		}
 	}
+	defer restoreFinFlag()
 	_, err := s.callOnThreadMode(th, tm, []Value{obj}, false)
 	if s.collector == nil {
 		return true
@@ -1329,24 +1339,51 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 		} else if th.openUpval != arena.NullRef {
 			th.closeUpvals(s, closeLevel)
 		}
-		if th.top > savedTop {
+		// Match lgc.c:984-991: clear CIST_FIN, restore hooks and GCSTPGC, emit the
+		// 5-fragment warning with ev still on top of the stack (L->top.p - 1), then pop ev.
+		pushedErr := th.ensureStackWithRoots(s, savedTop+1, ev, nil) == nil
+		if pushedErr {
 			st := th.stackSlice(s.arena)
-			if end := min(th.top, len(st)); savedTop < end {
-				fillNil(st[savedTop:end])
+			st[savedTop] = ev
+			if th.top > savedTop+1 {
+				if end := min(th.top, len(st)); savedTop+1 < end {
+					fillNil(st[savedTop+1 : end])
+				}
 			}
+			th.top = savedTop + 1
+			th.noteStack(th.top)
+		} else {
+			if th.top > savedTop {
+				st := th.stackSlice(s.arena)
+				if end := min(th.top, len(st)); savedTop < end {
+					fillNil(st[savedTop:end])
+				}
+			}
+			th.top = savedTop
+			th.shrinkStack(s)
 		}
-		th.top = savedTop
+		restoreFinFlag()
 		th.nny--
 		th.errFuncSlot = savedErrFunc
 		th.suppressHook = savedSuppress
-		th.shrinkStack(s)
-		if ev.IsString() {
-			s.emitWarning("error in __gc (", s.strVal(ev), ")")
-		} else {
-			s.emitWarning("error in __gc (error object is not a string)")
+		s.collector.ClearFinalizerGCStop()
+		s.warnError("__gc", ev)
+		if s.collector == nil {
+			return true
 		}
-		return false
+		if pushedErr {
+			if th.top > savedTop {
+				st := th.stackSlice(s.arena)
+				if end := min(th.top, len(st)); savedTop < end {
+					fillNil(st[savedTop:end])
+				}
+			}
+			th.top = savedTop
+			th.shrinkStack(s)
+		}
+		return s.closeDeferred || s.closeSelfPending
 	}
+	restoreFinFlag()
 	th.nny--
 	th.errFuncSlot = savedErrFunc
 	th.suppressHook = savedSuppress
@@ -3306,6 +3343,9 @@ func (s *State) releaseResources() {
 		s.shapes = shapeRegistry{}
 	}
 	s.detachHost()
+	s.warnFn = nil
+	s.warnMode = warnStateOff
+	s.errOut = nil
 	s.mainThreadRef = arena.NullRef
 	s.curRef = arena.NullRef
 	s.registryRef = arena.NullRef

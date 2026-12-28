@@ -3192,6 +3192,8 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		defer s.Close()
 		s.SetErrOutput(&buf)
 		clFmt, err := s.LoadChunk([]byte(`
+			warn("init_on")
+			warn("@off")
 			warn("ignored")
 			warn("@on")
 			warn("hello ", 123, "!")
@@ -3205,7 +3207,7 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		if res, err := s.Call(clFmt); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
 			t.Fatalf("warn formatting failed: res=%v err=%v", res, err)
 		}
-		if got := buf.String(); got != "Lua warning: hello 123!\n" {
+		if got := buf.String(); got != "Lua warning: init_on\nLua warning: hello 123!\n" {
 			t.Fatalf("unexpected warn output: %q", got)
 		}
 
@@ -3221,8 +3223,6 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		clBig, err := s2.LoadChunk([]byte(`
 			local args = {}
 			for i = 1, 200 do args[i] = big end
-			warn(table.unpack(args))
-			warn("@on")
 			warn(table.unpack(args))
 			return "ok"
 		`), "=warn_big")
