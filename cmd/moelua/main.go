@@ -232,9 +232,8 @@ func newCLIState(noEnv, jit bool) (*cliState, error) {
 	if jit {
 		s.SetJITEnabled(true)
 	}
-	// Match luaL_newstate (lauxlib.c:1201): warnings start ON so LUA_INIT warnings are emitted;
-	// runArgs turns them off after handleLuaInit unless -W is passed.
-	s.SetWarnings(true)
+	// Warnings start ON in vm.NewState() (matching luaL_newstate, lauxlib.c:1201) so LUA_INIT
+	// warnings are emitted; runArgs turns them off after handleLuaInit unless -W is passed.
 	// Match lua.c:754: stand-alone interpreter switches GC to generational mode at startup.
 	if _, err := s.SetGCMode(vm.GCGenerational); err != nil {
 		s.Close()
@@ -410,8 +409,8 @@ func (c *cliState) handleLuaInit(progName string) (bool, error) {
 }
 
 func (c *cliState) runArgs(progName string, argv []string, n int) (bool, error) {
-	// Match lua.c:runargs: reset warnings off after LUA_INIT before processing CLI options.
-	c.s.SetWarnings(false)
+	// Match lua.c:runargs (lua.c:358): reset warnings off after LUA_INIT before processing CLI options.
+	c.s.Warning("@off", false)
 	for i := 1; i < n; i++ {
 		arg := argv[i]
 		if !strings.HasPrefix(arg, "-") {
@@ -425,7 +424,7 @@ func (c *cliState) runArgs(progName string, argv []string, n int) (bool, error) 
 		}
 		switch arg[1] {
 		case 'W':
-			c.s.SetWarnings(true)
+			c.s.Warning("@on", false)
 		case 'e':
 			chunk := arg[2:]
 			if chunk == "" {
@@ -520,9 +519,11 @@ func (c *cliState) doREPL(noEnv bool) error {
 		defer input.editor.Close()
 	}
 	if !noEnv {
-		if rl, ok := os.LookupEnv("LUA_READLINELIB"); ok && rl != "" {
-			// Match lua.c:531-533: emitted via lua_warning (visible only when warnings are on).
-			s.EmitWarning(fmt.Sprintf("unable to load readline library '%s'", rl))
+		if rl, ok := os.LookupEnv("LUA_READLINELIB"); ok {
+			// Match lua.c:531-533: emitted as 3 lua_warning fragments (visible only when warnings are on).
+			s.Warning("unable to load readline library '", true)
+			s.Warning(rl, true)
+			s.Warning("'", false)
 		}
 	}
 repl:
