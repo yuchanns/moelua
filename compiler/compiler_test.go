@@ -287,7 +287,7 @@ func TestOfficialLua55TestesCompileAndVerify(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			proto, err := compiler.Compile("@"+file, string(srcBytes))
+			proto, err := compiler.Compile("@"+file, string(srcBytes), compiler.SkipFileHeader(true))
 			if err != nil {
 				t.Fatalf("Compile(%s) failed: %v", name, err)
 			}
@@ -450,14 +450,21 @@ func TestLoadKXExtraArg(t *testing.T) {
 }
 
 func TestLexerBOMShebangAndSyntaxErrors(t *testing.T) {
-	// BOM + shebang + exact line number.
-	p, err := compiler.Compile("@script.lua", "\xef\xbb\xbf#!/usr/bin/env lua\nreturn require'debug'.getinfo(1).currentline")
+	// Default memory compilation (SkipFileHeader=false) does NOT strip BOM or '#' even with '@'.
+	if _, err := compiler.Compile("@script.lua", "\xef\xbb\xbfreturn 1"); err == nil || !strings.Contains(err.Error(), "<\\239>") {
+		t.Fatalf("expected default Compile to reject UTF-8 BOM with <\\239>, got %v", err)
+	}
+	if _, err := compiler.Compile("@script.lua", "#!/usr/bin/env lua\nreturn 1"); err == nil || !strings.Contains(err.Error(), "'#'") {
+		t.Fatalf("expected default Compile to reject shebang with '#', got %v", err)
+	}
+	// Explicit SkipFileHeader(true): BOM + shebang + exact line number (matching luaL_loadfilex).
+	p, err := compiler.Compile("@script.lua", "\xef\xbb\xbf#!/usr/bin/env lua\nreturn require'debug'.getinfo(1).currentline", compiler.SkipFileHeader(true))
 	if err != nil {
-		t.Fatalf("Compile with BOM+shebang failed: %v", err)
+		t.Fatalf("Compile with SkipFileHeader(true) failed: %v", err)
 	}
 	wrap := &bytes.Buffer{}
 	wrap.WriteString("\xef\xbb\xbf#!/usr/bin/env lua\nprint(require'debug'.getinfo(1).currentline)\n")
-	p2, err := compiler.Compile("@script.lua", wrap.String())
+	p2, err := compiler.Compile("@script.lua", wrap.String(), compiler.SkipFileHeader(true))
 	if err != nil {
 		t.Fatalf("Compile failed: %v", err)
 	}
@@ -466,9 +473,9 @@ func TestLexerBOMShebangAndSyntaxErrors(t *testing.T) {
 	}
 	_ = p
 
-	// Bad BOMs must fail.
+	// Bad BOMs must fail even with SkipFileHeader(true).
 	for _, bad := range []string{"\xef", "\xef\xbb", "\xefprint(1)", "\xef\xbbprint(1)"} {
-		if _, err := compiler.Compile("@badbom.lua", bad); err == nil {
+		if _, err := compiler.Compile("@badbom.lua", bad, compiler.SkipFileHeader(true)); err == nil {
 			t.Fatalf("expected bad BOM %q to fail", bad)
 		}
 	}

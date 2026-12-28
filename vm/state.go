@@ -2297,19 +2297,33 @@ func visitProtoStrings(p *bytecode.Proto, fn func(string)) {
 }
 
 // protoFixedGoBytes returns the non-string Go-side retained storage of one *bytecode.Proto.
+// Fixed-buffer slices aliasing caller memory (PF_FIXED) are excluded, matching lfunc.c:276-280.
 func protoFixedGoBytes(p *bytecode.Proto) int64 {
 	if p == nil {
 		return 0
 	}
-	return bytecodeProtoStructBytes +
-		int64(cap(p.Code))*int64(unsafe.Sizeof(bytecode.Instruction(0))) +
+	total := bytecodeProtoStructBytes +
 		int64(cap(p.Consts))*int64(unsafe.Sizeof(bytecode.Constant{})) +
 		int64(cap(p.Upvalues))*int64(unsafe.Sizeof(bytecode.UpvalDesc{})) +
 		int64(cap(p.Protos))*int64(unsafe.Sizeof((*bytecode.Proto)(nil))) +
-		int64(cap(p.LineInfo)) +
-		int64(cap(p.AbsLineInfo))*int64(unsafe.Sizeof(bytecode.AbsLineInfo{})) +
 		int64(cap(p.LocVars))*int64(unsafe.Sizeof(bytecode.LocVar{})) +
 		int64(cap(p.ICSlot))*int64(unsafe.Sizeof(int32(0)))
+	if !p.IsFixed() {
+		return total +
+			int64(cap(p.Code))*int64(unsafe.Sizeof(bytecode.Instruction(0))) +
+			int64(cap(p.LineInfo)) +
+			int64(cap(p.AbsLineInfo))*int64(unsafe.Sizeof(bytecode.AbsLineInfo{}))
+	}
+	if !p.HasFixedCode() {
+		total += int64(cap(p.Code)) * int64(unsafe.Sizeof(bytecode.Instruction(0)))
+	}
+	if !p.HasFixedLineInfo() {
+		total += int64(cap(p.LineInfo))
+	}
+	if !p.HasFixedAbsLineInfo() {
+		total += int64(cap(p.AbsLineInfo)) * int64(unsafe.Sizeof(bytecode.AbsLineInfo{}))
+	}
+	return total
 }
 
 var staticOneBytePtrs = func() [256]*byte {
@@ -2335,6 +2349,7 @@ func singleProtoUniqueStrBytes(p *bytecode.Proto) int64 {
 }
 
 func singleProtoUniqueStrBytesBudgeted(s *State, p *bytecode.Proto, budgetCap, baseNeed int64) (int64, bool) {
+	fixedStrings := p.HasFixedStrings()
 	const keyMapEntryBytes = int64(unsafe.Sizeof(protoStrKey{})) + 1
 	var inline [16]protoStrKey
 	nInline := 0
@@ -2347,7 +2362,7 @@ func singleProtoUniqueStrBytesBudgeted(s *State, p *bytecode.Proto, budgetCap, b
 	}
 	var total int64
 	addStr := func(str string) bool {
-		if str == "" || isStaticOneByteStr(str) {
+		if str == "" || (fixedStrings && len(str) > maxShortStringLen) || isStaticOneByteStr(str) {
 			return true
 		}
 		k := protoStrKeyOf(str)
@@ -2584,11 +2599,20 @@ func buildOwnedProtoPlan(plan *ownedProtoPlan, s *State, root *bytecode.Proto, b
 				return
 			}
 		}
-		recordPass1(pIdx, cur.Source)
+		fixedStrings := cur.HasFixedStrings()
+		if !fixedStrings || len(cur.Source) <= maxShortStringLen {
+			recordPass1(pIdx, cur.Source)
+			if aborted {
+				return
+			}
+		}
 		for _, c := range cur.Consts {
 			if c.Kind == bytecode.ConstString {
 				if len(c.Str) > maxShortStringLen {
 					plan.longStrCount++
+					if fixedStrings {
+						continue
+					}
 				}
 				recordPass1(pIdx, c.Str)
 				if aborted {
@@ -2597,12 +2621,18 @@ func buildOwnedProtoPlan(plan *ownedProtoPlan, s *State, root *bytecode.Proto, b
 			}
 		}
 		for _, uv := range cur.Upvalues {
+			if fixedStrings && len(uv.Name) > maxShortStringLen {
+				continue
+			}
 			recordPass1(pIdx, uv.Name)
 			if aborted {
 				return
 			}
 		}
 		for _, lv := range cur.LocVars {
+			if fixedStrings && len(lv.Name) > maxShortStringLen {
+				continue
+			}
 			recordPass1(pIdx, lv.Name)
 			if aborted {
 				return
@@ -2652,8 +2682,9 @@ func buildOwnedProtoPlan(plan *ownedProtoPlan, s *State, root *bytecode.Proto, b
 		hasSingleShared := false
 		var sharedBuf [8]*protoSharedStr
 		sharedItems := sharedBuf[:0]
+		fixedStrings := cur.HasFixedStrings()
 		recordPass2 := func(str string) {
-			if str == "" || isStaticOneByteStr(str) {
+			if str == "" || (fixedStrings && len(str) > maxShortStringLen) || isStaticOneByteStr(str) {
 				return
 			}
 			k := protoStrKeyOf(str)
@@ -2770,16 +2801,29 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, owned bool, ownedPlan *own
 				consts[i] = FloatValue(c.Float)
 			case bytecode.ConstString:
 				var ls *LuaString
-				if len(c.Str) > maxShortStringLen && longStrs != nil {
-					if cached, ok := longStrs[c.Str]; ok {
-						ls = cached
-					} else {
-						str2, err := s.intern.internInTx(tx, c.Str)
+				if len(c.Str) > maxShortStringLen {
+					if longStrs != nil {
+						if cached, ok := longStrs[c.Str]; ok {
+							ls = cached
+						}
+					}
+					if ls == nil {
+						var (
+							str2 *LuaString
+							err  error
+						)
+						if p.IsFixed() {
+							str2, err = s.newExternalStringInTx(tx, unsafe.Slice(unsafe.StringData(c.Str), len(c.Str)), nil)
+						} else {
+							str2, err = s.intern.internInTx(tx, c.Str)
+						}
 						if err != nil {
 							return nil, nil, err
 						}
 						ls = str2
-						longStrs[c.Str] = ls
+						if longStrs != nil {
+							longStrs[c.Str] = ls
+						}
 					}
 				} else {
 					str3, err := s.intern.internInTx(tx, c.Str)
@@ -2919,7 +2963,9 @@ type loadPlan struct {
 	sizes          []int
 	strSizes       []int
 	extraBytes     int64
+	extStrExtra    int64
 	protoMetaDelta int64
+	goRefsCount    int
 	newShortCount  int
 	numProtos      int
 	longStrCount   int
@@ -2988,10 +3034,18 @@ func (s *State) loadPreflightPlan(p *bytecode.Proto, withIC, owned bool, ownedPl
 			} else if _, ok := seen[c.Str]; ok {
 				continue
 			}
-			strBytes := int64(luaStringHeaderSize + len(c.Str))
-			addMin := arenaSlotSize(int(strBytes))
-			if len(c.Str) > maxShortStringLen {
-				addMin = safeAddInt64(addMin, goMapEntryMetaBytes)
+			isFixedLong := cur.IsFixed() && len(c.Str) > maxShortStringLen
+			var strBytes int64
+			var addMin int64
+			if isFixedLong {
+				strBytes = int64(luaStringExtSize)
+				addMin = safeAddInt64(safeAddInt64(arenaSlotSize(int(strBytes)), externalStringGoBytes), goMapEntryMetaBytes)
+			} else {
+				strBytes = int64(luaStringHeaderSize + len(c.Str))
+				addMin = arenaSlotSize(int(strBytes))
+				if len(c.Str) > maxShortStringLen {
+					addMin = safeAddInt64(addMin, goMapEntryMetaBytes)
+				}
 			}
 			minNeed = safeAddInt64(minNeed, addMin)
 			if budgetCap >= 0 && minNeed > budgetCap {
@@ -3029,7 +3083,11 @@ func (s *State) loadPreflightPlan(p *bytecode.Proto, withIC, owned bool, ownedPl
 			} else {
 				plan.longStrCount++
 			}
-			if s.intern.isBootstrapping() {
+			if isFixedLong {
+				plan.extStrExtra = safeAddInt64(plan.extStrExtra, externalStringGoBytes)
+				plan.goRefsCount++
+				plan.sizes = append(plan.sizes, int(strBytes))
+			} else if s.intern.isBootstrapping() {
 				plan.strSizes = append(plan.strSizes, int(strBytes))
 			} else {
 				plan.sizes = append(plan.sizes, int(strBytes))
@@ -3146,7 +3204,7 @@ type loadTxResult struct {
 }
 
 //go:noinline
-func (s *State) beginLoadTx(p *bytecode.Proto, owned bool, env Value, hasEnv bool, ownedPlan *ownedProtoPlan) (loadTxResult, error) {
+func (s *State) beginLoadTx(p *bytecode.Proto, owned bool, ownedPlan *ownedProtoPlan) (loadTxResult, error) {
 	availNow := func() int64 {
 		used := s.mem.Stats().Budget()
 		if used >= s.memLimit {
@@ -3174,7 +3232,14 @@ func (s *State) beginLoadTx(p *bytecode.Proto, owned bool, env Value, hasEnv boo
 			live = safeAddInt64(live, sLive)
 			meta = safeAddInt64(meta, sMeta)
 		}
-		totalExtra := safeAddInt64(plan.extraBytes, plan.protoMetaDelta)
+		if plan.goRefsCount > 0 {
+			gMeta, gok := s.goRefs.AllocBatchCost(plan.goRefsCount)
+			if !gok {
+				return 0, 0, false
+			}
+			meta = safeAddInt64(meta, gMeta)
+		}
+		totalExtra := safeAddInt64(safeAddInt64(plan.extraBytes, plan.extStrExtra), plan.protoMetaDelta)
 		return live, safeAddInt64(safeAddInt64(live, meta), totalExtra), true
 	}
 	tryPlan := func() (plan loadPlan, baseLive, baseNeed, longStrTemp int64, fits bool) {
@@ -3229,12 +3294,7 @@ func (s *State) beginLoadTx(p *bytecode.Proto, owned bool, env Value, hasEnv boo
 	if !fits {
 		availBefore := availNow()
 		shortBefore := s.intern.nuse
-		var ran bool
-		if hasEnv && env.IsGCObject() {
-			ran = s.tryEmergencyGCWithRoots(env, NilValue(), NilValue(), nil)
-		} else {
-			ran = s.mem.TryEmergencyGC()
-		}
+		ran := s.mem.TryEmergencyGC()
 		gcTried = ran
 		if !ran || (availNow() <= availBefore && s.intern.nuse >= shortBefore) {
 			return loadTxResult{}, s.memError()
@@ -3275,7 +3335,7 @@ func (s *State) beginLoadTx(p *bytecode.Proto, owned bool, env Value, hasEnv boo
 				targetBytes := target * elemSize
 				var minNeed int64
 				if curBuckets == 0 {
-					minNeed = safeAddInt64(safeAddInt64(baseLive, safeAddInt64(plan.extraBytes, plan.protoMetaDelta)), int64(targetBytes-minStrBuckets*elemSize))
+					minNeed = safeAddInt64(safeAddInt64(baseLive, safeAddInt64(safeAddInt64(plan.extraBytes, plan.extStrExtra), plan.protoMetaDelta)), int64(targetBytes-minStrBuckets*elemSize))
 				} else {
 					minNeed = safeAddInt64(baseNeed, int64(targetBytes))
 				}
@@ -3324,6 +3384,21 @@ func (s *State) Load(p *bytecode.Proto) (*Closure, error) {
 	return s.loadProto(p, false, NilValue(), false)
 }
 
+// LoadWithEnv instantiates a host-borrowed immutable verified *bytecode.Proto as a top-level
+// Closure bound to env as upvalue 0 (ignored when p has zero upvalues).
+func (s *State) LoadWithEnv(p *bytecode.Proto, env Value) (*Closure, error) {
+	if s.IsClosed() {
+		return nil, ErrStateClosed
+	}
+	if env.IsGCObject() {
+		envPin := s.pinTempValues(env, NilValue(), NilValue())
+		cl, err := s.loadProto(p, false, env, true)
+		envPin.unpin(s)
+		return cl, err
+	}
+	return s.loadProto(p, false, env, true)
+}
+
 // LoadOwned instantiates a State-owned *bytecode.Proto (compiled or undumped for this State)
 // as a top-level Closure with _ENV as upvalue 0, charging its Go-side bytecode storage to s
 // until the ArenaProto is collected.
@@ -3332,19 +3407,16 @@ func (s *State) LoadOwned(p *bytecode.Proto) (*Closure, error) {
 }
 
 func (s *State) loadProto(p *bytecode.Proto, owned bool, env Value, hasEnv bool) (*Closure, error) {
+	if s.IsClosed() {
+		return nil, ErrStateClosed
+	}
 	for attempt := 0; ; attempt++ {
 		cl, gcTried, err := s.loadProtoOnce(p, owned, env, hasEnv)
 		if err == nil {
 			return cl, nil
 		}
 		if attempt == 0 && s.hasMemResource && !gcTried {
-			var ran bool
-			if hasEnv && env.IsGCObject() {
-				ran = s.tryEmergencyGCWithRoots(env, NilValue(), NilValue(), nil)
-			} else {
-				ran = s.mem.TryEmergencyGC()
-			}
-			if ran {
+			if s.mem.TryEmergencyGC() {
 				continue
 			}
 		}
@@ -3361,7 +3433,7 @@ func (s *State) loadProtoOnce(p *bytecode.Proto, owned bool, env Value, hasEnv b
 	)
 	if s.memLimit > 0 {
 		var err error
-		res, err = s.beginLoadTx(p, owned, env, hasEnv, &ownedPlan)
+		res, err = s.beginLoadTx(p, owned, &ownedPlan)
 		if err != nil {
 			return nil, true, err
 		}
@@ -3470,7 +3542,11 @@ func (s *State) loadProtoOnce(p *bytecode.Proto, owned bool, env Value, hasEnv b
 
 // UndumpAndLoad decodes, verifies, and loads a Lua 5.5.1 binary chunk.
 func (s *State) UndumpAndLoad(chunk []byte) (*Closure, error) {
-	p, err := s.undumpBytes(chunk)
+	chunkName := ""
+	if len(chunk) > 0 && chunk[0] == 0x1b {
+		chunkName = "\x1b"
+	}
+	p, err := s.undumpBytes(chunk, chunkName, false)
 	if err != nil {
 		return nil, err
 	}

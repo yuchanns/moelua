@@ -269,7 +269,7 @@ func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool
 	var fn vm.Value
 	var err error
 	if path == "-" && !literalFile {
-		fn, err = c.s.LoadChunkReader(c.s.StdinReader(), "=stdin")
+		fn, err = c.s.LoadFileReader(c.s.StdinReader(), "=stdin")
 	} else {
 		f, oerr := os.Open(path)
 		if oerr != nil {
@@ -286,7 +286,7 @@ func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool
 			lMessage(progName, fmt.Sprintf("cannot read %s", path))
 			return false, nil
 		}
-		fn, err = c.s.LoadChunkReader(f, "@"+path)
+		fn, err = c.s.LoadFileReader(f, "@"+path)
 		_ = f.Close()
 		if err != nil {
 			var pe *os.PathError

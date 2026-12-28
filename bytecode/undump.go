@@ -35,10 +35,16 @@ type byteReadReader interface {
 	io.ByteReader
 }
 
+var isLittleEndian = func() bool {
+	var v uint16 = 1
+	return *(*byte)(unsafe.Pointer(&v)) == 1
+}()
+
 type loader struct {
 	data     []byte         // slice fast path (br == nil)
 	br       byteReadReader // streaming path (br != nil)
 	off      int
+	fixed    bool              // Lua 5.5 fixed-buffer ('B') mode: zero-copy Code/LineInfo/AbsLineInfo/strings
 	strings  []string          // 1-indexed saved strings for Lua 5.5 deduplication
 	checkMem func(int64) error // optional incremental memory budget check
 	memUsed  int64
@@ -55,6 +61,21 @@ func Undump(data []byte) (*Proto, error) {
 // invoking checkMem(totalBytes) before allocating decoded Proto buffers when checkMem != nil.
 func UndumpWithLimit(data []byte, checkMem func(int64) error) (*Proto, error) {
 	return undumpWithLoader(&loader{data: data, checkMem: checkMem})
+}
+
+// UndumpFixed parses and verifies a PUC-Rio Lua 5.5.1 binary chunk in Lua 5.5 fixed-buffer
+// ('B') mode (matching lundump.c with fixed=1). Code, LineInfo, AbsLineInfo (when aligned on
+// little-endian hosts), and long string payloads (> 40 bytes) alias data directly without
+// copying, while short strings (<= 40 bytes) are copied per lundump.c:163-174; data must
+// remain immutable for the lifetime of the returned Proto and any closures/values bound to it.
+func UndumpFixed(data []byte) (*Proto, error) {
+	return undumpWithLoader(&loader{data: data, fixed: true})
+}
+
+// UndumpFixedWithLimit is like UndumpFixed, invoking checkMem(totalBytes) before allocating
+// non-fixed Proto metadata buffers when checkMem != nil.
+func UndumpFixedWithLimit(data []byte, checkMem func(int64) error) (*Proto, error) {
+	return undumpWithLoader(&loader{data: data, fixed: true, checkMem: checkMem})
 }
 
 // UndumpReader streams and verifies a PUC-Rio Lua 5.5.1 binary chunk from r without
@@ -83,6 +104,28 @@ func UndumpReaderWithLimit(r io.Reader, checkMem func(int64) error) (*Proto, err
 	return undumpWithLoader(&loader{br: br, checkMem: checkMem, memUsed: initMem})
 }
 
+// FormatError is a structured PUC-Rio Lua 5.5.1 binary-chunk format error carrying the
+// canonical lundump.c reason string (e.g., "truncated chunk", "truncated fixed buffer").
+type FormatError struct {
+	Reason string
+	Detail string
+}
+
+func (e *FormatError) Error() string {
+	if e.Detail != "" {
+		return "undump: " + e.Reason + " " + e.Detail
+	}
+	return "undump: " + e.Reason
+}
+
+func formatErr(reason, detail string) error {
+	return &FormatError{Reason: reason, Detail: detail}
+}
+
+func formatErrf(reason, format string, args ...any) error {
+	return &FormatError{Reason: reason, Detail: fmt.Sprintf(format, args...)}
+}
+
 func undumpWithLoader(l *loader) (*Proto, error) {
 	if err := l.checkHeader(); err != nil {
 		return nil, err
@@ -96,7 +139,7 @@ func undumpWithLoader(l *loader) (*Proto, error) {
 		return nil, err
 	}
 	if int(nup) != len(p.Upvalues) {
-		return nil, fmt.Errorf("undump: root upvalue count mismatch (%d != %d)", nup, len(p.Upvalues))
+		return nil, formatErrf("corrupted chunk", "root upvalue count mismatch (%d != %d)", nup, len(p.Upvalues))
 	}
 	if err := VerifyWithLimit(p, func(extra int64) error {
 		if l.checkMem == nil {
@@ -158,7 +201,7 @@ func growUndumpSlice[T any](l *loader, s []T, add, initCap, maxTotal int) ([]T, 
 func (l *loader) readByte() (byte, error) {
 	if l.br == nil {
 		if l.off >= len(l.data) {
-			return 0, fmt.Errorf("undump: truncated chunk at offset %d", l.off)
+			return 0, formatErrf("truncated chunk", "at offset %d", l.off)
 		}
 		b := l.data[l.off]
 		l.off++
@@ -167,7 +210,7 @@ func (l *loader) readByte() (byte, error) {
 	b, err := l.br.ReadByte()
 	if err != nil {
 		if err == io.EOF {
-			return 0, fmt.Errorf("undump: truncated chunk at offset %d", l.off)
+			return 0, formatErrf("truncated chunk", "at offset %d", l.off)
 		}
 		return 0, err
 	}
@@ -186,14 +229,14 @@ func (l *loader) readBytes(n int) ([]byte, error) {
 func (l *loader) readBytesTracked(n int) ([]byte, int64, error) {
 	if l.br == nil {
 		if n < 0 || n > len(l.data)-l.off {
-			return nil, 0, fmt.Errorf("undump: truncated chunk reading %d bytes at offset %d", n, l.off)
+			return nil, 0, formatErrf("truncated chunk", "reading %d bytes at offset %d", n, l.off)
 		}
 		b := l.data[l.off : l.off+n]
 		l.off += n
 		return b, 0, nil
 	}
 	if n < 0 {
-		return nil, 0, fmt.Errorf("undump: truncated chunk reading %d bytes at offset %d", n, l.off)
+		return nil, 0, formatErrf("truncated chunk", "reading %d bytes at offset %d", n, l.off)
 	}
 	if n == 0 {
 		return nil, 0, nil
@@ -203,7 +246,7 @@ func (l *loader) readBytesTracked(n int) ([]byte, int64, error) {
 		l.off += got
 		if err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return nil, 0, fmt.Errorf("undump: truncated chunk reading %d bytes at offset %d", n, l.off)
+				return nil, 0, formatErrf("truncated chunk", "reading %d bytes at offset %d", n, l.off)
 			}
 			return nil, 0, err
 		}
@@ -222,7 +265,7 @@ func (l *loader) readBytesTracked(n int) ([]byte, int64, error) {
 		l.off += got
 		if err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return nil, 0, fmt.Errorf("undump: truncated chunk reading %d bytes at offset %d", n, l.off)
+				return nil, 0, formatErrf("truncated chunk", "reading %d bytes at offset %d", n, l.off)
 			}
 			return nil, 0, err
 		}
@@ -252,7 +295,7 @@ func (l *loader) readBytesTracked(n int) ([]byte, int64, error) {
 		l.off += got
 		if err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return nil, 0, fmt.Errorf("undump: truncated chunk reading %d bytes at offset %d", n, l.off)
+				return nil, 0, formatErrf("truncated chunk", "reading %d bytes at offset %d", n, l.off)
 			}
 			return nil, 0, err
 		}
@@ -281,7 +324,7 @@ func (l *loader) readVarint(limit uint64) (uint64, error) {
 			return 0, err
 		}
 		if x > lim {
-			return 0, fmt.Errorf("undump: varint overflow at offset %d", l.off)
+			return 0, formatErrf("integer overflow", "at offset %d", l.off)
 		}
 		x = (x << 7) | uint64(b&0x7f)
 		if (b & 0x80) == 0 {
@@ -296,7 +339,7 @@ func (l *loader) readInt() (int, error) {
 }
 
 func (l *loader) readSize() (int, error) {
-	v, err := l.readVarint(math.MaxInt32)
+	v, err := l.readVarint(math.MaxInt)
 	return int(v), err
 }
 
@@ -326,28 +369,28 @@ func (l *loader) checkHeader() error {
 		return err
 	}
 	if string(sig) != luaSignature {
-		return fmt.Errorf("undump: not a Lua binary chunk")
+		return formatErr("not a binary chunk", "")
 	}
 	ver, err := l.readByte()
 	if err != nil {
 		return err
 	}
 	if ver != luacVersion {
-		return fmt.Errorf("undump: version mismatch (got 0x%02x, want 0x%02x)", ver, luacVersion)
+		return formatErrf("version mismatch", "(got 0x%02x, want 0x%02x)", ver, luacVersion)
 	}
 	format, err := l.readByte()
 	if err != nil {
 		return err
 	}
 	if format != luacFormat {
-		return fmt.Errorf("undump: format mismatch (got %d)", format)
+		return formatErrf("format mismatch", "(got %d)", format)
 	}
 	ld, err := l.readBytes(len(luacData))
 	if err != nil {
 		return err
 	}
 	if string(ld) != luacData {
-		return fmt.Errorf("undump: corrupted LUAC_DATA")
+		return formatErr("corrupted chunk", "LUAC_DATA")
 	}
 	// int (4 bytes on LP64)
 	intSz, err := l.readByte()
@@ -355,14 +398,14 @@ func (l *loader) checkHeader() error {
 		return err
 	}
 	if intSz != 4 {
-		return fmt.Errorf("undump: unsupported C int size %d", intSz)
+		return formatErrf("int size mismatch", "(got %d)", intSz)
 	}
 	ib, err := l.readBytes(4)
 	if err != nil {
 		return err
 	}
 	if int32(binary.LittleEndian.Uint32(ib)) != int32(luacInt) {
-		return fmt.Errorf("undump: C int format mismatch")
+		return formatErr("int format mismatch", "")
 	}
 	// Instruction (4 bytes)
 	instSz, err := l.readByte()
@@ -370,14 +413,14 @@ func (l *loader) checkHeader() error {
 		return err
 	}
 	if instSz != 4 {
-		return fmt.Errorf("undump: unsupported instruction size %d", instSz)
+		return formatErrf("instruction size mismatch", "(got %d)", instSz)
 	}
 	instb, err := l.readBytes(4)
 	if err != nil {
 		return err
 	}
 	if binary.LittleEndian.Uint32(instb) != luacInst {
-		return fmt.Errorf("undump: instruction format mismatch")
+		return formatErr("instruction format mismatch", "")
 	}
 	// lua_Integer (8 bytes)
 	lintSz, err := l.readByte()
@@ -385,14 +428,14 @@ func (l *loader) checkHeader() error {
 		return err
 	}
 	if lintSz != 8 {
-		return fmt.Errorf("undump: unsupported lua_Integer size %d", lintSz)
+		return formatErrf("Lua integer size mismatch", "(got %d)", lintSz)
 	}
 	lib, err := l.readBytes(8)
 	if err != nil {
 		return err
 	}
 	if int64(binary.LittleEndian.Uint64(lib)) != luacInt {
-		return fmt.Errorf("undump: lua_Integer format mismatch")
+		return formatErr("Lua integer format mismatch", "")
 	}
 	// lua_Number (8 bytes)
 	lnumSz, err := l.readByte()
@@ -400,14 +443,14 @@ func (l *loader) checkHeader() error {
 		return err
 	}
 	if lnumSz != 8 {
-		return fmt.Errorf("undump: unsupported lua_Number size %d", lnumSz)
+		return formatErrf("Lua number size mismatch", "(got %d)", lnumSz)
 	}
 	lnb, err := l.readBytes(8)
 	if err != nil {
 		return err
 	}
 	if math.Float64frombits(binary.LittleEndian.Uint64(lnb)) != luacNum {
-		return fmt.Errorf("undump: lua_Number format mismatch")
+		return formatErr("Lua number format mismatch", "")
 	}
 	return nil
 }
@@ -428,17 +471,33 @@ func (l *loader) readString() (string, bool, error) {
 			return "", false, nil
 		}
 		if idx > uint64(len(l.strings)) {
-			return "", false, fmt.Errorf("undump: invalid string backref %d (have %d)", idx, len(l.strings))
+			return "", false, formatErrf("invalid string index", "%d (have %d)", idx, len(l.strings))
 		}
 		return l.strings[idx-1], true, nil
 	}
 	slen := size - 1
+	strSlotBytes := int64(unsafe.Sizeof(""))
+	// Match PUC-Rio lundump.c:163-173: short strings (<= 40 B) always go through loadVector
+	// ("truncated chunk") and are copied; only long strings (> 40 B) in fixed mode use getaddr
+	// ("truncated fixed buffer") and alias caller-owned fixed memory directly.
+	if l.fixed && slen > maxShortLen {
+		if size > len(l.data)-l.off {
+			return "", false, formatErrf("truncated fixed buffer", "reading %d string bytes at offset %d", size, l.off)
+		}
+		raw := l.data[l.off : l.off+size]
+		l.off += size
+		if err := l.accountMem(strSlotBytes); err != nil {
+			return "", false, err
+		}
+		s := unsafe.String(&raw[0], slen)
+		l.strings = append(l.strings, s)
+		return s, true, nil
+	}
 	// Lua 5.5.1 writes slen + 1 bytes including trailing '\0'.
 	raw, rawCap, err := l.readBytesTracked(slen + 1)
 	if err != nil {
 		return "", false, err
 	}
-	strSlotBytes := int64(unsafe.Sizeof(""))
 	// Account the retained Go string + l.strings table slot across the transient peak
 	// while raw is still live, then immediately release rawCap once string(raw[:slen]) is copied.
 	if l.checkMem != nil {
@@ -474,6 +533,10 @@ func (l *loader) readFunction() (*Proto, error) {
 		return nil, err
 	}
 	p.Flag = flag &^ PFFixed
+	if l.fixed {
+		p.Flag |= PFFixed
+		p.fixedMask |= fixedStrings
+	}
 	if p.MaxStackSize, err = l.readByte(); err != nil {
 		return nil, err
 	}
@@ -488,18 +551,28 @@ func (l *loader) readFunction() (*Proto, error) {
 	}
 	if l.br == nil {
 		if ncode > (len(l.data)-l.off)/4 {
-			return nil, fmt.Errorf("undump: truncated chunk reading %d instructions", ncode)
+			if l.fixed {
+				return nil, formatErrf("truncated fixed buffer", "reading %d instructions", ncode)
+			}
+			return nil, formatErrf("truncated chunk", "reading %d instructions", ncode)
 		}
-		if err := l.accountMem(int64(ncode) * 4); err != nil {
-			return nil, err
-		}
-		codeBytes, err := l.readBytes(ncode * 4)
-		if err != nil {
-			return nil, err
-		}
-		p.Code = make([]Instruction, ncode)
-		for i := range ncode {
-			p.Code[i] = Instruction(binary.LittleEndian.Uint32(codeBytes[i*4 : i*4+4]))
+		if ncode > 0 {
+			codeBytes, err := l.readBytes(ncode * 4)
+			if err != nil {
+				return nil, err
+			}
+			if l.fixed && isLittleEndian && uintptr(unsafe.Pointer(&codeBytes[0]))%4 == 0 {
+				p.Code = unsafe.Slice((*Instruction)(unsafe.Pointer(&codeBytes[0])), ncode)
+				p.fixedMask |= fixedCode
+			} else {
+				if err := l.accountMem(int64(ncode) * 4); err != nil {
+					return nil, err
+				}
+				p.Code = make([]Instruction, ncode)
+				for i := range ncode {
+					p.Code[i] = Instruction(binary.LittleEndian.Uint32(codeBytes[i*4 : i*4+4]))
+				}
+			}
 		}
 	} else if ncode > 0 {
 		const batchInsts = 16 // fits in l.scratch (64 B) with zero heap escape
@@ -513,7 +586,7 @@ func (l *loader) readFunction() (*Proto, error) {
 			l.off += got
 			if rerr != nil {
 				if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
-					return nil, fmt.Errorf("undump: truncated chunk reading %d instructions", ncode)
+					return nil, formatErrf("truncated chunk", "reading %d instructions", ncode)
 				}
 				return nil, rerr
 			}
@@ -532,7 +605,7 @@ func (l *loader) readFunction() (*Proto, error) {
 	const constStructBytes = int64(unsafe.Sizeof(Constant{}))
 	if l.br == nil {
 		if nconst > len(l.data)-l.off {
-			return nil, fmt.Errorf("undump: truncated chunk reading %d constants", nconst)
+			return nil, formatErrf("truncated chunk", "reading %d constants", nconst)
 		}
 		if err := l.accountMem(int64(nconst) * constStructBytes); err != nil {
 			return nil, err
@@ -575,7 +648,7 @@ func (l *loader) readFunction() (*Proto, error) {
 				return nil, err
 			}
 			if !ok {
-				return nil, fmt.Errorf("undump: null constant string")
+				return nil, formatErr("bad format for constant string", "")
 			}
 			c = Constant{
 				Kind:    ConstString,
@@ -583,7 +656,7 @@ func (l *loader) readFunction() (*Proto, error) {
 				IsShort: len(s) <= maxShortLen,
 			}
 		default:
-			return nil, fmt.Errorf("undump: invalid constant tag 0x%02x", tag)
+			return nil, formatErrf("invalid constant", "tag 0x%02x", tag)
 		}
 		if l.br == nil {
 			p.Consts[i] = c
@@ -600,7 +673,7 @@ func (l *loader) readFunction() (*Proto, error) {
 	const upvalStructBytes = int64(unsafe.Sizeof(UpvalDesc{}))
 	if l.br == nil {
 		if nup > (len(l.data)-l.off)/3 {
-			return nil, fmt.Errorf("undump: truncated chunk reading %d upvalues", nup)
+			return nil, formatErrf("truncated chunk", "reading %d upvalues", nup)
 		}
 		if err := l.accountMem(int64(nup) * upvalStructBytes); err != nil {
 			return nil, err
@@ -636,7 +709,7 @@ func (l *loader) readFunction() (*Proto, error) {
 	const protoPtrBytes = int64(unsafe.Sizeof((*Proto)(nil)))
 	if l.br == nil {
 		if np > len(l.data)-l.off {
-			return nil, fmt.Errorf("undump: truncated chunk reading %d protos", np)
+			return nil, formatErrf("truncated chunk", "reading %d protos", np)
 		}
 		if err := l.accountMem(int64(np) * protoPtrBytes); err != nil {
 			return nil, err
@@ -674,18 +747,26 @@ func (l *loader) readFunction() (*Proto, error) {
 	if nline > 0 {
 		if l.br == nil {
 			if nline > len(l.data)-l.off {
-				return nil, fmt.Errorf("undump: truncated chunk reading %d lineinfo bytes", nline)
-			}
-			if err := l.accountMem(int64(nline)); err != nil {
-				return nil, err
+				if l.fixed {
+					return nil, formatErrf("truncated fixed buffer", "reading %d lineinfo bytes", nline)
+				}
+				return nil, formatErrf("truncated chunk", "reading %d lineinfo bytes", nline)
 			}
 			lb, err := l.readBytes(nline)
 			if err != nil {
 				return nil, err
 			}
-			p.LineInfo = make([]int8, nline)
-			for i, b := range lb {
-				p.LineInfo[i] = int8(b)
+			if l.fixed {
+				p.LineInfo = unsafe.Slice((*int8)(unsafe.Pointer(&lb[0])), nline)
+				p.fixedMask |= fixedLineInfo
+			} else {
+				if err := l.accountMem(int64(nline)); err != nil {
+					return nil, err
+				}
+				p.LineInfo = make([]int8, nline)
+				for i, b := range lb {
+					p.LineInfo[i] = int8(b)
+				}
 			}
 		} else {
 			const batchLines = 64 // fits in l.scratch (64 B) with zero heap escape
@@ -699,7 +780,7 @@ func (l *loader) readFunction() (*Proto, error) {
 				l.off += got
 				if rerr != nil {
 					if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
-						return nil, fmt.Errorf("undump: truncated chunk reading %d lineinfo bytes", nline)
+						return nil, formatErrf("truncated chunk", "reading %d lineinfo bytes", nline)
 					}
 					return nil, rerr
 				}
@@ -720,20 +801,28 @@ func (l *loader) readFunction() (*Proto, error) {
 		}
 		if l.br == nil {
 			if nabs > (len(l.data)-l.off)/8 {
-				return nil, fmt.Errorf("undump: truncated chunk reading %d abslineinfo entries", nabs)
-			}
-			if err := l.accountMem(int64(nabs) * 8); err != nil {
-				return nil, err
+				if l.fixed {
+					return nil, formatErrf("truncated fixed buffer", "reading %d abslineinfo entries", nabs)
+				}
+				return nil, formatErrf("truncated chunk", "reading %d abslineinfo entries", nabs)
 			}
 			ab, err := l.readBytes(nabs * 8)
 			if err != nil {
 				return nil, err
 			}
-			p.AbsLineInfo = make([]AbsLineInfo, nabs)
-			for i := range nabs {
-				p.AbsLineInfo[i] = AbsLineInfo{
-					PC:   int32(binary.LittleEndian.Uint32(ab[i*8 : i*8+4])),
-					Line: int32(binary.LittleEndian.Uint32(ab[i*8+4 : i*8+8])),
+			if l.fixed && isLittleEndian && uintptr(unsafe.Pointer(&ab[0]))%4 == 0 {
+				p.AbsLineInfo = unsafe.Slice((*AbsLineInfo)(unsafe.Pointer(&ab[0])), nabs)
+				p.fixedMask |= fixedAbsLineInfo
+			} else {
+				if err := l.accountMem(int64(nabs) * 8); err != nil {
+					return nil, err
+				}
+				p.AbsLineInfo = make([]AbsLineInfo, nabs)
+				for i := range nabs {
+					p.AbsLineInfo[i] = AbsLineInfo{
+						PC:   int32(binary.LittleEndian.Uint32(ab[i*8 : i*8+4])),
+						Line: int32(binary.LittleEndian.Uint32(ab[i*8+4 : i*8+8])),
+					}
 				}
 			}
 		} else {
@@ -748,7 +837,7 @@ func (l *loader) readFunction() (*Proto, error) {
 				l.off += got
 				if rerr != nil {
 					if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
-						return nil, fmt.Errorf("undump: truncated chunk reading %d abslineinfo entries", nabs)
+						return nil, formatErrf("truncated chunk", "reading %d abslineinfo entries", nabs)
 					}
 					return nil, rerr
 				}
@@ -769,7 +858,7 @@ func (l *loader) readFunction() (*Proto, error) {
 	const locVarStructBytes = int64(unsafe.Sizeof(LocVar{}))
 	if l.br == nil {
 		if nloc > len(l.data)-l.off {
-			return nil, fmt.Errorf("undump: truncated chunk reading %d locals", nloc)
+			return nil, formatErrf("truncated chunk", "reading %d locals", nloc)
 		}
 		if err := l.accountMem(int64(nloc) * locVarStructBytes); err != nil {
 			return nil, err

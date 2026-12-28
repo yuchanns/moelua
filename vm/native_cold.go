@@ -51,16 +51,18 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 	case bytecode.OP_SETFIELD:
 		ra := regs[a]
 		if ra.IsTable() {
-			t := s.asTable(ra)
-			var val Value
-			if w.K() {
-				val = ev.consts[uint8(w>>bytecode.PosC)]
-			} else {
-				val = regs[uint8(w>>bytecode.PosC)]
-			}
-			ic := icAt(ev.bp.ic, ev.bp.icSlots[ipc])
-			if ic.setFieldFast(s, t, val, s.protoEpoch) {
-				return pc, false, false, nil
+			if icSlots := ev.bp.icSlots; uint(ipc) < uint(len(icSlots)) {
+				t := s.asTable(ra)
+				var val Value
+				if w.K() {
+					val = ev.consts[uint8(w>>bytecode.PosC)]
+				} else {
+					val = regs[uint8(w>>bytecode.PosC)]
+				}
+				ic := icAt(ev.bp.ic, icSlots[ipc])
+				if ic.setFieldFast(s, t, val, s.protoEpoch) {
+					return pc, false, false, nil
+				}
 			}
 		}
 		ev.frames[ev.ci].pc = pc

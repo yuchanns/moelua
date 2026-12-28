@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"unsafe"
@@ -1329,6 +1330,147 @@ func (w *limitedStringWriter) WriteString(str string) (int, error) {
 	return len(str), nil
 }
 
+func (s *State) resolveDumpProto(fn Value) (*bytecode.Proto, error) {
+	if s.isClosedOrClosing() {
+		return nil, ErrStateClosed
+	}
+	if !fn.IsClosure() {
+		return nil, fmt.Errorf("Lua function expected")
+	}
+	ref := fn.Ref()
+	if !s.arena.IsLive(ref) || s.arena.Header(ref).Kind != gcKindClosure {
+		return nil, fmt.Errorf("Lua function expected")
+	}
+	cl := s.asClosure(fn)
+	if int(cl.protoIdx) >= len(s.protos) || s.protos[cl.protoIdx] == nil || s.protos[cl.protoIdx].proto == nil {
+		return nil, fmt.Errorf("Lua function expected")
+	}
+	if s.closeSelfPending {
+		return nil, errCoroCloseSelf
+	}
+	return s.protos[cl.protoIdx].proto, nil
+}
+
+func (s *State) dumpToLimitedBuf(p *bytecode.Proto, strip bool, w *limitedStringWriter) error {
+	var checkDumpMem func(int64) error
+	if s.memLimit > 0 {
+		checkDumpMem = func(n int64) error {
+			w.buf.baseBytes = n
+			return w.buf.syncTemp(s)
+		}
+	}
+	return bytecode.DumpToWithLimit(w, p, strip, checkDumpMem)
+}
+
+// Dump serializes Lua function value fn into PUC-Rio Lua 5.5.1 binary bytecode format
+// (matching PUC-Rio lua_dump). Rejects non-Lua functions (Go/native functions or non-functions).
+func (s *State) Dump(fn Value, strip bool) ([]byte, error) {
+	p, err := s.resolveDumpProto(fn)
+	if err != nil {
+		return nil, err
+	}
+	if s.memLimit <= 0 && !s.hasMemResource {
+		return bytecode.Dump(p, strip)
+	}
+	var temp tempMemTracker
+	roots := [1]Value{fn}
+	w := limitedStringWriter{
+		s: s,
+		buf: tempByteBuf{
+			temp:   &temp,
+			roots:  roots[:],
+			maxLen: maxLuaStringLen,
+		},
+	}
+	defer w.buf.release(s)
+	if err := s.dumpToLimitedBuf(p, strip, &w); err != nil {
+		return nil, err
+	}
+	if w.buf.ext.Active() {
+		out := make([]byte, len(w.buf.buf))
+		copy(out, w.buf.buf)
+		return out, nil
+	}
+	out := w.buf.buf
+	w.buf.buf = nil
+	return out, nil
+}
+
+type stateDumpWriter struct {
+	s *State
+	w io.Writer
+}
+
+func (dw *stateDumpWriter) Write(p []byte) (int, error) {
+	if dw.s.isClosedOrClosing() {
+		return 0, ErrStateClosed
+	}
+	n, err := dw.w.Write(p)
+	if err != nil {
+		return n, err
+	}
+	if dw.s.isClosedOrClosing() {
+		return n, ErrStateClosed
+	}
+	return n, nil
+}
+
+type stateDumpStringWriter struct {
+	stateDumpWriter
+	sw io.StringWriter
+}
+
+func (dw *stateDumpStringWriter) WriteString(str string) (int, error) {
+	if dw.s.isClosedOrClosing() {
+		return 0, ErrStateClosed
+	}
+	n, err := dw.sw.WriteString(str)
+	if err != nil {
+		return n, err
+	}
+	if dw.s.isClosedOrClosing() {
+		return n, ErrStateClosed
+	}
+	return n, nil
+}
+
+// DumpTo streams Lua function value fn in PUC-Rio Lua 5.5.1 binary bytecode format directly
+// to w (matching PUC-Rio lua_dump). Rejects nil writers and non-Lua functions.
+func (s *State) DumpTo(w io.Writer, fn Value, strip bool) error {
+	if s.isClosedOrClosing() {
+		return ErrStateClosed
+	}
+	if w == nil {
+		return fmt.Errorf("dump: nil writer")
+	}
+	p, err := s.resolveDumpProto(fn)
+	if err != nil {
+		return err
+	}
+	pin := s.pinTempValues(fn, NilValue(), NilValue())
+	var temp tempMemTracker
+	defer func() {
+		temp.release(s)
+		pin.unpin(s)
+	}()
+	var checkDumpMem func(int64) error
+	if s.memLimit > 0 {
+		checkDumpMem = func(n int64) error {
+			if s.isClosedOrClosing() {
+				return ErrStateClosed
+			}
+			return temp.set(s, n)
+		}
+	}
+	var dst io.Writer
+	if sw, ok := w.(io.StringWriter); ok {
+		dst = &stateDumpStringWriter{stateDumpWriter: stateDumpWriter{s: s, w: w}, sw: sw}
+	} else {
+		dst = &stateDumpWriter{s: s, w: w}
+	}
+	return bytecode.DumpToWithLimit(dst, p, strip, checkDumpMem)
+}
+
 func nativeStringDump(s *State, args []Value) ([]Value, error) {
 	if len(args) == 0 || !args[0].IsClosure() {
 		return nil, s.badArgErr(1, "Lua function expected")
@@ -1349,14 +1491,7 @@ func nativeStringDump(s *State, args []Value) ([]Value, error) {
 		},
 	}
 	defer w.buf.release(s)
-	var checkDumpMem func(int64) error
-	if s.memLimit > 0 {
-		checkDumpMem = func(n int64) error {
-			w.buf.baseBytes = n
-			return w.buf.syncTemp(s)
-		}
-	}
-	if err := bytecode.DumpToWithLimit(&w, p, strip, checkDumpMem); err != nil {
+	if err := s.dumpToLimitedBuf(p, strip, &w); err != nil {
 		return nil, err
 	}
 	// Dumper scratch (4 KiB flush buffer + dedup map) is now unreachable; keep cap(w.buf.buf)

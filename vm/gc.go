@@ -1738,6 +1738,11 @@ func (s *State) pinTempValuesSlow(v1, v2, v3 Value) tempPin {
 }
 
 func (p *tempPin) unpin(s *State) {
+	if s.IsClosed() {
+		p.pinned = false
+		p.node = nil
+		return
+	}
 	if p.pinned {
 		p.pinned = false
 		s.UnpinTemp(p.mark)

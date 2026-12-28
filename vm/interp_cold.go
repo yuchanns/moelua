@@ -1103,27 +1103,29 @@ func (s *State) getTabUpSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 	if tv.IsTable() {
 		t := s.asTable(tv)
 		if OptimizeEnabled {
-			ic := icAt(ev.bp.ic, ev.bp.icSlots[ipc])
-			if sh := t.shapePtr(s.arena); sh != nil && key.IsShort() {
-				if slot := sh.lookupKey(s, key); slot >= 0 {
-					v := t.slotAt(s.arena, int(slot))
-					if !v.IsNil() || !t.hasMeta() {
-						ic.setOwnSlotFor(sh, slot, !t.hasMeta(), false, 0)
-						regs[a] = v
-						return false, nil
+			if icSlots := ev.bp.icSlots; uint(ipc) < uint(len(icSlots)) {
+				ic := icAt(ev.bp.ic, icSlots[ipc])
+				if sh := t.shapePtr(s.arena); sh != nil && key.IsShort() {
+					if slot := sh.lookupKey(s, key); slot >= 0 {
+						v := t.slotAt(s.arena, int(slot))
+						if !v.IsNil() || !t.hasMeta() {
+							ic.setOwnSlotFor(sh, slot, !t.hasMeta(), false, 0)
+							regs[a] = v
+							return false, nil
+						}
 					}
-				}
-			} else if t.shapePtr(s.arena) == nil {
-				if slot, ok := t.hashFindStrSlot(s, key); ok {
-					v := s.tableHashValAt(t, slot)
-					if !v.IsNil() {
-						ic.setEnvSlotFor(s, t, int32(slot), !t.hasMeta())
-						regs[a] = v
-						return false, nil
-					}
-					if !t.hasMeta() {
-						regs[a] = v
-						return false, nil
+				} else if t.shapePtr(s.arena) == nil {
+					if slot, ok := t.hashFindStrSlot(s, key); ok {
+						v := s.tableHashValAt(t, slot)
+						if !v.IsNil() {
+							ic.setEnvSlotFor(s, t, int32(slot), !t.hasMeta())
+							regs[a] = v
+							return false, nil
+						}
+						if !t.hasMeta() {
+							regs[a] = v
+							return false, nil
+						}
 					}
 				}
 			}
@@ -1166,7 +1168,7 @@ func (s *State) getFieldSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 	key := s.asString(ev.consts[c])
 	if rb.IsTable() {
 		t := s.asTable(rb)
-		if sh := t.shapePtr(s.arena); OptimizeEnabled && sh != nil && key.IsShort() {
+		if sh := t.shapePtr(s.arena); OptimizeEnabled && uint(ipc) < uint(len(ev.bp.icSlots)) && sh != nil && key.IsShort() {
 			var canCacheIC bool
 			sh, canCacheIC = s.resolvePoisonedProxyShape(t, sh)
 			ic := icAt(ev.bp.ic, ev.bp.icSlots[ipc])
@@ -1294,7 +1296,7 @@ func (s *State) setFieldSlow(th *Thread, ev *frameEnv, ipc int, w bytecode.Instr
 	firstTM := NilValue()
 	if ra.IsTable() {
 		t := s.asTable(ra)
-		if sh := t.shapePtr(s.arena); OptimizeEnabled && sh != nil && key.IsShort() {
+		if sh := t.shapePtr(s.arena); OptimizeEnabled && uint(ipc) < uint(len(ev.bp.icSlots)) && sh != nil && key.IsShort() {
 			var canCacheIC bool
 			sh, canCacheIC = s.resolvePoisonedProxyShape(t, sh)
 			ic := icAt(ev.bp.ic, ev.bp.icSlots[ipc])
@@ -3244,16 +3246,19 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 		}
 		if tv.IsTable() {
 			t := s.asTable(tv)
-			if OptimizeEnabled {
-				ic := icAt(ev.bp.ic, ev.bp.icSlots[pc-1])
-				if ic.setTabUpFast(s, t, val) {
-					return coldContinue, pc, nil
+			if OptimizeEnabled && t.hasHash() {
+				if icSlots := ev.bp.icSlots; uint(pc-1) < uint(len(icSlots)) {
+					if icAt(ev.bp.ic, icSlots[pc-1]).setTabUpFast(s, t, val) {
+						return coldContinue, pc, nil
+					}
 				}
 			}
 			key := s.asString(ev.consts[b])
 			if slot, ok := t.trySetExistingStr(s, key, val); ok {
 				if OptimizeEnabled && slot >= 0 && !t.isProto() && !val.IsNil() {
-					icAt(ev.bp.ic, ev.bp.icSlots[pc-1]).setEnvSlotFor(s, t, int32(slot), !t.hasMeta())
+					if icSlots := ev.bp.icSlots; uint(pc-1) < uint(len(icSlots)) {
+						icAt(ev.bp.ic, icSlots[pc-1]).setEnvSlotFor(s, t, int32(slot), !t.hasMeta())
+					}
 				}
 				return coldContinue, pc, nil
 			}
@@ -3268,8 +3273,10 @@ func (s *State) coldOpImpl(th *Thread, ev *frameEnv, ipc int, w bytecode.Instruc
 				}
 				th.top = top
 				if OptimizeEnabled && t.shapeRef == arena.NullRef && !t.isProto() && !val.IsNil() {
-					if slot, ok := t.hashFindStrSlot(s, key); ok {
-						icAt(ev.bp.ic, ev.bp.icSlots[pc-1]).setEnvSlotFor(s, t, int32(slot), true)
+					if icSlots := ev.bp.icSlots; uint(pc-1) < uint(len(icSlots)) {
+						if slot, ok := t.hashFindStrSlot(s, key); ok {
+							icAt(ev.bp.ic, icSlots[pc-1]).setEnvSlotFor(s, t, int32(slot), true)
+						}
 					}
 				}
 				return coldContinue, pc, nil

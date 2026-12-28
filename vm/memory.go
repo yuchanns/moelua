@@ -305,7 +305,9 @@ func (t *tempMemTracker) sub(s *State, delta int64) {
 
 func (t *tempMemTracker) release(s *State) {
 	if t.held > 0 {
-		t.subAccount(s, t.held)
+		if !s.IsClosed() {
+			t.subAccount(s, t.held)
+		}
 		t.held = 0
 	}
 }

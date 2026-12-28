@@ -64,17 +64,29 @@ func verifyProto(p *Proto, checkMem func(int64) error, memUsed *int64) error {
 	}
 
 	n := len(p.Code)
+	isFixed := p.Flag&PFFixed != 0
 	if checkMem != nil {
-		scratchBytes := int64(n)*6 + int64(len(p.Protos))
+		var scratchBytes int64
+		if isFixed {
+			scratchBytes = int64(n)*2 + int64(len(p.Protos))
+		} else {
+			scratchBytes = int64(n)*6 + int64(len(p.Protos))
+		}
 		if err := checkMem(*memUsed + scratchBytes); err != nil {
 			return err
 		}
-		*memUsed += int64(n) * 4 // ICSlot is retained on Proto
+		if !isFixed {
+			*memUsed += int64(n) * 4 // ICSlot is retained on Proto
+		}
 	}
 	maxStack := int(p.MaxStackSize)
-	p.ICSlot = make([]int32, n)
-	for i := range p.ICSlot {
-		p.ICSlot[i] = -1
+	if isFixed {
+		p.ICSlot = nil
+	} else {
+		p.ICSlot = make([]int32, n)
+		for i := range p.ICSlot {
+			p.ICSlot[i] = -1
+		}
 	}
 	isExtraArg := make([]bool, n)
 	isMMBin := make([]bool, n)
@@ -177,8 +189,10 @@ func verifyProto(p *Proto, checkMem func(int64) error, memUsed *int64) error {
 			if err := checkShortStrConst(pc, op, "C", inst.C()); err != nil {
 				return err
 			}
-			p.ICSlot[pc] = int32(icCount)
-			icCount++
+			if p.ICSlot != nil {
+				p.ICSlot[pc] = int32(icCount)
+				icCount++
+			}
 		case OP_SETTABUP:
 			if inst.A() >= len(p.Upvalues) {
 				return fmt.Errorf("verify: pc %d SETTABUP A=%d >= %d", pc, inst.A(), len(p.Upvalues))
@@ -193,8 +207,10 @@ func verifyProto(p *Proto, checkMem func(int64) error, memUsed *int64) error {
 			} else if err := checkReg(pc, op, "C", inst.C()); err != nil {
 				return err
 			}
-			p.ICSlot[pc] = int32(icCount)
-			icCount++
+			if p.ICSlot != nil {
+				p.ICSlot[pc] = int32(icCount)
+				icCount++
+			}
 		case OP_GETTABLE:
 			if err := checkReg(pc, op, "A", inst.A()); err != nil {
 				return err
@@ -225,8 +241,10 @@ func verifyProto(p *Proto, checkMem func(int64) error, memUsed *int64) error {
 			if err := checkShortStrConst(pc, op, "C", inst.C()); err != nil {
 				return err
 			}
-			p.ICSlot[pc] = int32(icCount)
-			icCount++
+			if p.ICSlot != nil {
+				p.ICSlot[pc] = int32(icCount)
+				icCount++
+			}
 		case OP_SETFIELD:
 			if err := checkReg(pc, op, "A", inst.A()); err != nil {
 				return err
@@ -241,8 +259,10 @@ func verifyProto(p *Proto, checkMem func(int64) error, memUsed *int64) error {
 			} else if err := checkReg(pc, op, "C", inst.C()); err != nil {
 				return err
 			}
-			p.ICSlot[pc] = int32(icCount)
-			icCount++
+			if p.ICSlot != nil {
+				p.ICSlot[pc] = int32(icCount)
+				icCount++
+			}
 		case OP_SETTABLE:
 			if err := checkReg(pc, op, "A", inst.A()); err != nil {
 				return err
@@ -482,8 +502,10 @@ func verifyProto(p *Proto, checkMem func(int64) error, memUsed *int64) error {
 			if op == OP_CALL && inst.C() >= 2 && inst.A()+inst.C()-2 >= maxStack {
 				return fmt.Errorf("verify: pc %d CALL results A=%d C=%d >= maxstack %d", pc, inst.A(), inst.C(), maxStack)
 			}
-			p.ICSlot[pc] = int32(icCount)
-			icCount++
+			if p.ICSlot != nil {
+				p.ICSlot[pc] = int32(icCount)
+				icCount++
+			}
 		case OP_RETURN:
 			if inst.B() == 0 {
 				if err := checkReg(pc, op, "A", inst.A()); err != nil {

@@ -186,6 +186,14 @@ const (
 	PFFixed        uint8 = 4 // PF_FIXED
 )
 
+// Fixed-buffer backing ownership flags on Proto (for exact Go-side memory accounting).
+const (
+	fixedCode        uint8 = 1 << 0
+	fixedLineInfo    uint8 = 1 << 1
+	fixedAbsLineInfo uint8 = 1 << 2
+	fixedStrings     uint8 = 1 << 3
+)
+
 // ConstKind discriminates Proto constants.
 type ConstKind uint8
 
@@ -239,6 +247,7 @@ type Proto struct {
 	NumParams       uint8
 	Flag            uint8
 	MaxStackSize    uint8
+	fixedMask       uint8 // fixedCode | fixedLineInfo | fixedAbsLineInfo | fixedStrings
 
 	Code        []Instruction
 	Consts      []Constant
@@ -256,6 +265,31 @@ type Proto struct {
 
 func (p *Proto) IsVararg() bool {
 	return p.Flag&(PFVarargHidden|PFVarargTable) != 0
+}
+
+// IsFixed reports whether p was loaded in Lua 5.5 fixed-buffer ('B') mode (PF_FIXED).
+func (p *Proto) IsFixed() bool {
+	return p != nil && p.Flag&PFFixed != 0
+}
+
+// HasFixedCode reports whether p.Code aliases caller-owned fixed-buffer memory.
+func (p *Proto) HasFixedCode() bool {
+	return p != nil && p.fixedMask&fixedCode != 0
+}
+
+// HasFixedLineInfo reports whether p.LineInfo aliases caller-owned fixed-buffer memory.
+func (p *Proto) HasFixedLineInfo() bool {
+	return p != nil && p.fixedMask&fixedLineInfo != 0
+}
+
+// HasFixedAbsLineInfo reports whether p.AbsLineInfo aliases caller-owned fixed-buffer memory.
+func (p *Proto) HasFixedAbsLineInfo() bool {
+	return p != nil && p.fixedMask&fixedAbsLineInfo != 0
+}
+
+// HasFixedStrings reports whether p's long strings (> 40 bytes) alias caller-owned fixed-buffer memory.
+func (p *Proto) HasFixedStrings() bool {
+	return p != nil && p.fixedMask&fixedStrings != 0
 }
 
 // OpNames lists opcode names for diagnostics and listings.

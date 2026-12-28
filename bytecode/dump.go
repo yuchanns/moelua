@@ -175,13 +175,24 @@ func (d *dumper) writeStringLiteral(s string) {
 			return
 		}
 		if len(s) >= cap(d.buf) {
-			n, err := io.WriteString(d.w, s)
-			d.written += n
-			if err == nil && n < len(s) {
-				err = io.ErrShortWrite
+			if sw, ok := d.w.(io.StringWriter); ok {
+				n, err := sw.WriteString(s)
+				d.written += n
+				if err == nil && n < len(s) {
+					err = io.ErrShortWrite
+				}
+				if err != nil {
+					d.err = err
+				}
+				return
 			}
-			if err != nil {
-				d.err = err
+			for len(s) > 0 {
+				n := copy(d.buf[:cap(d.buf)], s)
+				d.buf = d.buf[:n]
+				if err := d.flush(); err != nil {
+					return
+				}
+				s = s[n:]
 			}
 			return
 		}
@@ -506,7 +517,7 @@ func (d *dumper) writeFunction(p *Proto) error {
 		return err
 	}
 	d.writeByte(p.NumParams)
-	d.writeByte(p.Flag &^ PFFixed)
+	d.writeByte(p.Flag)
 	d.writeByte(p.MaxStackSize)
 	if err := d.writeCode(p); err != nil {
 		return err

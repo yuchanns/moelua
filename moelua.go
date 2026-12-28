@@ -1485,39 +1485,167 @@ func (s *State) CompileReader(name string, r io.Reader) (*Chunk, error) {
 	return &Chunk{proto: p}, nil
 }
 
-// Load instantiates an immutable *Chunk as a Lua closure bound to this State's _ENV.
-func (s *State) Load(chunk *Chunk) (Value, error) {
+type loadOptionKind uint8
+
+const (
+	loadOptionMode loadOptionKind = iota + 1
+	loadOptionEnv
+)
+
+// LoadOption configures State chunk loading (Load, LoadBytes, LoadString, LoadReader, LoadFile,
+// DoBytes, DoReader, DoFile).
+type LoadOption struct {
+	kind loadOptionKind
+	mode string
+	env  Value
+}
+
+// WithLoadMode restricts accepted chunk formats (matching PUC-Rio lua_load / luaL_loadbufferx):
+// "t" accepts text source only, "b" accepts binary chunks only, "bt" accepts both (default),
+// and "B" (e.g. "B", "Bt") enables Lua 5.5 fixed-buffer binary loading on LoadBytes, LoadString,
+// and DoBytes where the backing bytes remain immutable for the lifetime of loaded closures and
+// values. Passing an explicit empty string "" rejects both text and binary chunks.
+func WithLoadMode(mode string) LoadOption {
+	return LoadOption{kind: loadOptionMode, mode: mode}
+}
+
+// WithLoadEnv binds env as the loaded chunk's first upvalue (_ENV) instead of the State's global
+// table (matching Lua 5.5.1 load / loadfile env). Any Lua Value is valid, including Nil().
+// Ignored when a loaded binary function has zero upvalues.
+func WithLoadEnv(env Value) LoadOption {
+	return LoadOption{kind: loadOptionEnv, env: env}
+}
+
+func applyLoadOptions(opts []LoadOption) vm.LoadOptions {
+	var cfg vm.LoadOptions
+	for _, opt := range opts {
+		switch opt.kind {
+		case loadOptionMode:
+			cfg.Mode = opt.mode
+			cfg.HasMode = true
+		case loadOptionEnv:
+			cfg.Env = opt.env
+			cfg.HasEnv = true
+		}
+	}
+	return cfg
+}
+
+var nilValue = vm.NilValue()
+
+func (s *State) finishLoad(v Value, err error) (Value, error) {
+	if err == nil {
+		if err = s.vm.GCCheckHostVal(v); err == nil {
+			return v, nil
+		}
+	}
+	return nilValue, err
+}
+
+// Load instantiates an immutable *Chunk as a Lua closure bound to this State's _ENV
+// (or a custom environment via WithLoadEnv). WithLoadMode is rejected because a *Chunk
+// has already been parsed or undumped.
+func (s *State) Load(chunk *Chunk, opts ...LoadOption) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
 	if chunk == nil || chunk.proto == nil {
 		return vm.NilValue(), fmt.Errorf("moelua: nil chunk")
 	}
-	cl, err := s.vm.Load(chunk.proto)
+	var (
+		cl  *vm.Closure
+		err error
+	)
+	if len(opts) == 0 {
+		cl, err = s.vm.Load(chunk.proto)
+	} else {
+		cfg := applyLoadOptions(opts)
+		if cfg.HasMode {
+			return vm.NilValue(), fmt.Errorf("moelua: WithLoadMode is not supported on pre-compiled *Chunk")
+		}
+		if cfg.HasEnv {
+			cl, err = s.vm.LoadWithEnv(chunk.proto, cfg.Env)
+		} else {
+			cl, err = s.vm.Load(chunk.proto)
+		}
+	}
 	if err != nil {
 		return vm.NilValue(), err
 	}
-	v := vm.ClosureValue(cl)
-	if err := s.vm.GCCheckHostVal(v); err != nil {
-		return vm.NilValue(), err
-	}
-	return v, nil
+	return s.finishLoad(vm.ClosureValue(cl), nil)
 }
 
-// LoadReader streams a Lua 5.5.1 text or binary chunk from r (stripping UTF-8 BOM and
-// leading '#' line) and binds it as a closure against this State's _ENV.
-func (s *State) LoadReader(chunkName string, r io.Reader) (Value, error) {
+// LoadBytes loads a Lua 5.5.1 text or binary chunk from raw bytes without stripping UTF-8 BOM
+// or leading '#' comment lines (matching PUC-Rio luaL_loadbufferx). Use WithLoadMode to restrict
+// formats (including Lua 5.5 fixed-buffer "B" mode where data must remain immutable for the
+// lifetime of loaded closures and values) and WithLoadEnv to bind a custom _ENV.
+func (s *State) LoadBytes(chunkName string, data []byte, opts ...LoadOption) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
-	v, err := s.vm.LoadChunkReader(r, chunkName)
-	if err != nil {
-		return vm.NilValue(), err
+	if len(opts) == 0 {
+		return s.finishLoad(s.vm.LoadChunk(data, chunkName))
 	}
-	if err := s.vm.GCCheckHostVal(v); err != nil {
-		return vm.NilValue(), err
+	return s.finishLoad(s.vm.LoadChunk(data, chunkName, applyLoadOptions(opts)))
+}
+
+// LoadString loads a Lua 5.5.1 text or binary chunk from src without stripping UTF-8 BOM
+// or leading '#' comment lines (matching PUC-Rio luaL_loadbufferx). Supports WithLoadMode
+// (including fixed-buffer "B" mode over immutable Go string memory) and WithLoadEnv.
+func (s *State) LoadString(chunkName, src string, opts ...LoadOption) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
 	}
-	return v, nil
+	if len(opts) == 0 {
+		return s.finishLoad(s.vm.LoadChunkString(src, chunkName))
+	}
+	return s.finishLoad(s.vm.LoadChunkString(src, chunkName, applyLoadOptions(opts)))
+}
+
+// LoadReader streams a Lua 5.5.1 text or binary chunk from r without stripping UTF-8 BOM
+// or leading '#' comment lines (matching PUC-Rio lua_load). Use WithLoadMode to restrict
+// formats and WithLoadEnv to bind a custom _ENV.
+func (s *State) LoadReader(chunkName string, r io.Reader, opts ...LoadOption) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	if len(opts) == 0 {
+		return s.finishLoad(s.vm.LoadChunkReader(r, chunkName))
+	}
+	return s.finishLoad(s.vm.LoadChunkReader(r, chunkName, applyLoadOptions(opts)))
+}
+
+// LoadFile opens and streams a Lua 5.5.1 text or binary file, stripping an optional UTF-8 BOM
+// and initial '#' comment line (matching PUC-Rio lauxlib.c:luaL_loadfilex). Use WithLoadMode
+// to restrict formats and WithLoadEnv to bind a custom _ENV.
+func (s *State) LoadFile(path string, opts ...LoadOption) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	if len(opts) == 0 {
+		return s.finishLoad(s.vm.LoadFile(path))
+	}
+	return s.finishLoad(s.vm.LoadFile(path, applyLoadOptions(opts)))
+}
+
+// Dump serializes any Lua function Value fn into PUC-Rio Lua 5.5.1 binary bytecode format
+// (matching PUC-Rio lua_dump). If strip is true, debug info is omitted. Returns an error if
+// s is closed or fn is not a Lua function.
+func (s *State) Dump(fn Value, strip bool) ([]byte, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	return s.vm.Dump(fn, strip)
+}
+
+// DumpTo streams any Lua function Value fn in PUC-Rio Lua 5.5.1 binary bytecode format directly
+// to w (matching PUC-Rio lua_dump). If strip is true, debug info is omitted. Returns an error
+// if s is closed, w is nil, or fn is not a Lua function.
+func (s *State) DumpTo(w io.Writer, fn Value, strip bool) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.DumpTo(w, fn, strip)
 }
 
 // ToString returns a safe Go string copy of a Lua string Value, or ("", false) if v is not a string
@@ -1803,70 +1931,51 @@ func (s *State) CallProtected1WithHandler(fn Value, msgh MessageHandler, args ..
 	return s.vm.CallProtected1WithOwnerHandler(fn, msgh, args...)
 }
 
-// DoString compiles and executes a Lua 5.5.1 source snippet.
+// DoString compiles and executes a Lua 5.5.1 text source snippet (text-only mode "t",
+// without stripping UTF-8 BOM or leading '#' lines, matching PUC-Rio luaL_loadstring).
 func (s *State) DoString(src string) ([]Value, error) {
 	return s.DoStringNamed("=(dostring)", src)
 }
 
-// DoStringNamed compiles and executes a Lua 5.5.1 source snippet with a custom chunk name.
+// DoStringNamed compiles and executes a Lua 5.5.1 text source snippet with a custom chunk name
+// (text-only mode "t", without stripping UTF-8 BOM or leading '#' lines).
 func (s *State) DoStringNamed(name, src string) ([]Value, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	// Match luaL_loadbufferx -> lapi.c:1125 (lua_load): check GC before compiling/parsing.
-	if err := s.vm.GCCheckHostVal(vm.NilValue()); err != nil {
-		return nil, err
-	}
-	p, err := s.vm.CompileString(name, src)
-	if err != nil {
-		return nil, err
-	}
-	cl, err := s.vm.LoadOwned(p)
-	if err != nil {
-		return nil, err
-	}
-	fn := vm.ClosureValue(cl)
-	if err := s.vm.GCCheckHostVal(fn); err != nil {
-		return nil, err
-	}
-	return s.Call(fn)
-}
-
-// DoReader streams and executes a Lua 5.5.1 text or binary chunk from r (handling UTF-8 BOM
-// and initial '#' comment line) without buffering the entire input in memory first.
-func (s *State) DoReader(chunkName string, r io.Reader) ([]Value, error) {
-	fn, err := s.LoadReader(chunkName, r)
+	fn, err := s.finishLoad(s.vm.LoadTextString(src, name))
 	if err != nil {
 		return nil, err
 	}
 	return s.Call(fn)
 }
 
-// DoFile streams and executes a Lua 5.5.1 source or binary file (handling UTF-8 BOM and initial '#' comment).
-func (s *State) DoFile(path string) ([]Value, error) {
-	if !s.ready() {
-		return nil, ErrStateClosed
-	}
-	fn, err := s.vm.LoadFile(path)
+// DoReader streams and executes a Lua 5.5.1 text or binary chunk from r without stripping
+// UTF-8 BOM or leading '#' lines (matching PUC-Rio lua_load). Supports WithLoadMode and WithLoadEnv.
+func (s *State) DoReader(chunkName string, r io.Reader, opts ...LoadOption) ([]Value, error) {
+	fn, err := s.LoadReader(chunkName, r, opts...)
 	if err != nil {
-		return nil, err
-	}
-	if err := s.vm.GCCheckHostVal(fn); err != nil {
 		return nil, err
 	}
 	return s.Call(fn)
 }
 
-// DoBytes loads and executes raw Lua text or binary bytes (stripping UTF-8 BOM and leading '#' line).
-func (s *State) DoBytes(chunkName string, data []byte) ([]Value, error) {
-	if !s.ready() {
-		return nil, ErrStateClosed
-	}
-	fn, err := s.vm.LoadChunk(data, chunkName)
+// DoFile streams and executes a Lua 5.5.1 source or binary file (stripping optional UTF-8 BOM
+// and initial '#' comment line per luaL_loadfilex). Supports WithLoadMode and WithLoadEnv.
+func (s *State) DoFile(path string, opts ...LoadOption) ([]Value, error) {
+	fn, err := s.LoadFile(path, opts...)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.vm.GCCheckHostVal(fn); err != nil {
+	return s.Call(fn)
+}
+
+// DoBytes loads and executes raw Lua text or binary bytes without stripping UTF-8 BOM or
+// leading '#' lines (matching PUC-Rio luaL_loadbufferx). Supports WithLoadMode (including "B")
+// and WithLoadEnv.
+func (s *State) DoBytes(chunkName string, data []byte, opts ...LoadOption) ([]Value, error) {
+	fn, err := s.LoadBytes(chunkName, data, opts...)
+	if err != nil {
 		return nil, err
 	}
 	return s.Call(fn)
