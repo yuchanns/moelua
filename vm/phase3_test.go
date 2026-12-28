@@ -2787,11 +2787,11 @@ func TestStreamingLoadAndDump(t *testing.T) {
 			end
 			return sum, #long, escaped
 		`
-		pFast, err := compiler.Compile("@stream.lua", src)
+		pFast, err := compiler.Compile("@stream.lua", src, compiler.SkipFileHeader(true))
 		if err != nil {
 			t.Fatal(err)
 		}
-		pStream, err := compiler.CompileReader("@stream.lua", &tinyChunkReader{data: []byte(src), step: 3})
+		pStream, err := compiler.CompileReader("@stream.lua", &tinyChunkReader{data: []byte(src), step: 3}, compiler.SkipFileHeader(true))
 		if err != nil {
 			t.Fatalf("CompileReader failed: %v", err)
 		}

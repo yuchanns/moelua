@@ -2297,6 +2297,8 @@ op_TAILCALL:
 	MOVD	(R9)(R8<<3), R10            // R10 = *boundProto
 	MOVBU	BP_ISVARARG(R10), R11
 	CBNZ	R11, exit_cold              // vararg -> Go
+	MOVD	BP_ICSLOTS(R10), R11
+	CBZ	R11, exit_cold              // fixed proto without IC -> Go
 	// Load current callFrame cf = &frames[curCI]
 	MOVD	CTX_CI(R19), R12
 	MOVD	$CF_SIZE, R13
@@ -2401,6 +2403,8 @@ op_CALL:
 	MOVD	(R9)(R8<<3), R10            // R10 = *boundProto
 	MOVBU	BP_ISVARARG(R10), R11
 	CBNZ	R11, exit_cold              // vararg -> Go
+	MOVD	BP_ICSLOTS(R10), R11
+	CBZ	R11, exit_cold              // fixed proto without IC -> Go
 	MOVD	CTX_TH(R19), R12            // R12 = *Thread
 	MOVD	TH_NFRAME(R12), R13         // newCI = th.nframe
 	MOVD	TH_FRAMESCAP(R12), R14
@@ -2673,6 +2677,7 @@ ret_check_bp:
 	MOVD	R22, CTX_CONSTS(R19)
 	MOVD	R14, CTX_ICSLOTS(R19)
 	MOVD	R15, CTX_IC(R19)
+	CBZ	R14, exit_reload            // fixed-buffer caller (no IC slots) -> Go fallback
 ret_same_bp:
 	MOVD	CF_PC(R4), R14
 	ADD	R14<<2, R16, R20            // R_PC = insns + caller.pc*4

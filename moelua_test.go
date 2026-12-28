@@ -1591,9 +1591,13 @@ func TestGoClosureUpvalues(t *testing.T) {
 }
 
 func TestStreamingPublicAPI(t *testing.T) {
-	// 1. CompileReader + Chunk.DumpTo + LoadChunkReader round-trip.
-	src := "\xef\xbb\xbf#!/usr/bin/env lua\nreturn 6 * 7\n"
-	ch, err := moelua.CompileReader("@stream_api.lua", strings.NewReader(src))
+	// 1. CompileReader + Chunk.DumpTo + LoadChunkReader round-trip (memory stream does not strip BOM/#).
+	fileSrc := "\xef\xbb\xbf#!/usr/bin/env lua\nreturn debug.getinfo(1).currentline, 6 * 7\n"
+	memSrc := "return 6 * 7\n"
+	if _, err := moelua.CompileReader("@stream_api.lua", strings.NewReader(fileSrc)); err == nil {
+		t.Fatalf("expected CompileReader on memory stream to reject BOM/shebang")
+	}
+	ch, err := moelua.CompileReader("@stream_api.lua", strings.NewReader(memSrc))
 	if err != nil {
 		t.Fatalf("CompileReader failed: %v", err)
 	}
@@ -1626,15 +1630,21 @@ func TestStreamingPublicAPI(t *testing.T) {
 		t.Fatalf("DoReader large source under 128KiB memLimit failed: res=%v err=%v", resMem, err)
 	}
 
-	// 3. State.DoFile streams text (with BOM/shebang) and binary files.
+	// 3. State.DoFile streams text (stripping BOM + single '#' line while preserving line 2) and binary files.
 	dir := t.TempDir()
 	textPath := filepath.Join(dir, "script.lua")
-	if err := os.WriteFile(textPath, []byte(src), 0o600); err != nil {
+	if err := os.WriteFile(textPath, []byte(fileSrc), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	resText, err := s.DoFile(textPath)
-	if err != nil || len(resText) != 1 || resText[0].Int() != 42 {
+	if err != nil || len(resText) != 2 || resText[0].Int() != 2 || resText[1].Int() != 42 {
 		t.Fatalf("DoFile(text) failed: res=%v err=%v", resText, err)
+	}
+	if err := os.WriteFile(textPath, []byte("#1\n#2\nreturn 1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LoadFile(textPath); err == nil || !strings.Contains(err.Error(), ":2:") {
+		t.Fatalf("LoadFile(two '#' lines) expected line-2 error, got %v", err)
 	}
 	binPath := filepath.Join(dir, "script.luac")
 	if err := os.WriteFile(binPath, binBuf.Bytes(), 0o600); err != nil {
@@ -1643,6 +1653,13 @@ func TestStreamingPublicAPI(t *testing.T) {
 	resBin, err := s.DoFile(binPath)
 	if err != nil || len(resBin) != 1 || resBin[0].Int() != 42 {
 		t.Fatalf("DoFile(binary) failed: res=%v err=%v", resBin, err)
+	}
+	if err := os.WriteFile(binPath, append([]byte("\xef\xbb\xbf#!\r\n"), binBuf.Bytes()...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resBinHdr, err := s.DoFile(binPath, moelua.WithLoadMode("b"))
+	if err != nil || len(resBinHdr) != 1 || resBinHdr[0].Int() != 42 {
+		t.Fatalf("DoFile(BOM+shebang+binary) failed: res=%v err=%v", resBinHdr, err)
 	}
 }
 

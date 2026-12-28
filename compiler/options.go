@@ -39,14 +39,13 @@ type RecursionCounter interface {
 
 // Config configures compilation directly without per-call Option closure allocations.
 type Config struct {
-	CompatGlobal     bool
-	MaxRecursion     int
-	SkipFileHeader   bool
-	HasSkipHeaderOpt bool
-	CloneSource      bool
-	CheckMem         func(int64) error
-	CheckGC          func() error
-	Recursion        RecursionCounter
+	CompatGlobal   bool
+	MaxRecursion   int
+	SkipFileHeader bool
+	CloneSource    bool
+	CheckMem       func(int64) error
+	CheckGC        func() error
+	Recursion      RecursionCounter
 }
 
 // Option configures compilation behavior.
@@ -61,13 +60,11 @@ func CompatGlobal(enable bool) Option {
 }
 
 // SkipFileHeader controls whether leading UTF-8 BOM and initial '#' comment
-// lines are skipped. When not set, valid UTF-8 BOM and "#!" shebangs are
-// skipped automatically, and any initial '#' line is skipped when name starts
-// with '@' (matching luaL_loadfilex).
+// lines are skipped (matching PUC-Rio lauxlib.c:luaL_loadfilex). Defaults to
+// false so memory and string compilation matches luaL_loadbufferx / llex.c.
 func SkipFileHeader(enable bool) Option {
 	return func(c *Config) {
 		c.SkipFileHeader = enable
-		c.HasSkipHeaderOpt = true
 	}
 }
 

@@ -143,10 +143,12 @@ reloadFrame:
 				tv = s.getCrossThreadUpval(uv)
 			}
 			if OptimizeEnabled && tv.IsTable() {
-				t := s.asTable(tv)
-				if v, ok := icAt(ev.bp.ic, ev.bp.icSlots[pc-1]).getTabUpFast(s.arena, t); ok {
-					regs[a] = v
-					continue
+				if icSlots := ev.bp.icSlots; uint(pc-1) < uint(len(icSlots)) {
+					t := s.asTable(tv)
+					if v, ok := icAt(ev.bp.ic, icSlots[pc-1]).getTabUpFast(s.arena, t); ok {
+						regs[a] = v
+						continue
+					}
 				}
 			}
 			ev.frames[ev.ci].pc = pc
@@ -156,17 +158,19 @@ reloadFrame:
 		case bytecode.OP_GETFIELD:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			if OptimizeEnabled && rb.IsTable() {
-				t := s.asTable(rb)
-				ic := icAt(ev.bp.ic, ev.bp.icSlots[pc-1])
-				if ic.hitOwnSlot(t) {
-					if v := t.slotAt(s.arena, int(ic.slot)); !v.IsNil() || ic.noMeta {
+				if icSlots := ev.bp.icSlots; uint(pc-1) < uint(len(icSlots)) {
+					t := s.asTable(rb)
+					ic := icAt(ev.bp.ic, icSlots[pc-1])
+					if ic.hitOwnSlot(t) {
+						if v := t.slotAt(s.arena, int(ic.slot)); !v.IsNil() || ic.noMeta {
+							regs[a] = v
+							continue
+						}
+					}
+					if v, ok := ic.getFieldFast(s.arena, t, s.protoEpoch); ok {
 						regs[a] = v
 						continue
 					}
-				}
-				if v, ok := ic.getFieldFast(s.arena, t, s.protoEpoch); ok {
-					regs[a] = v
-					continue
 				}
 			}
 			ev.frames[ev.ci].pc = pc
@@ -176,23 +180,25 @@ reloadFrame:
 		case bytecode.OP_SETFIELD:
 			ra := regs[a]
 			if OptimizeEnabled && ra.IsTable() {
-				t := s.asTable(ra)
-				var val Value
-				if w.K() {
-					val = ev.consts[uint8(w>>bytecode.PosC)]
-				} else {
-					val = regs[uint8(w>>bytecode.PosC)]
-				}
-				ic := icAt(ev.bp.ic, ev.bp.icSlots[pc-1])
-				if ic.hitSetOwnSlot(t) {
-					if sp := t.slotPtr(s.arena, int(ic.slot)); !sp.IsNil() || ic.noMeta {
-						*sp = val
-						s.tableBarrier(t, val)
+				if icSlots := ev.bp.icSlots; uint(pc-1) < uint(len(icSlots)) {
+					t := s.asTable(ra)
+					var val Value
+					if w.K() {
+						val = ev.consts[uint8(w>>bytecode.PosC)]
+					} else {
+						val = regs[uint8(w>>bytecode.PosC)]
+					}
+					ic := icAt(ev.bp.ic, icSlots[pc-1])
+					if ic.hitSetOwnSlot(t) {
+						if sp := t.slotPtr(s.arena, int(ic.slot)); !sp.IsNil() || ic.noMeta {
+							*sp = val
+							s.tableBarrier(t, val)
+							continue
+						}
+					}
+					if ic.setFieldFast(s, t, val, s.protoEpoch) {
 						continue
 					}
-				}
-				if ic.setFieldFast(s, t, val, s.protoEpoch) {
-					continue
 				}
 			}
 			ev.frames[ev.ci].pc = pc
@@ -213,17 +219,19 @@ reloadFrame:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			regs[a+1] = rb
 			if OptimizeEnabled && rb.IsTable() {
-				t := s.asTable(rb)
-				ic := icAt(ev.bp.ic, ev.bp.icSlots[pc-1])
-				if ic.hitOwnSlot(t) {
-					if v := t.slotAt(s.arena, int(ic.slot)); !v.IsNil() || ic.noMeta {
+				if icSlots := ev.bp.icSlots; uint(pc-1) < uint(len(icSlots)) {
+					t := s.asTable(rb)
+					ic := icAt(ev.bp.ic, icSlots[pc-1])
+					if ic.hitOwnSlot(t) {
+						if v := t.slotAt(s.arena, int(ic.slot)); !v.IsNil() || ic.noMeta {
+							regs[a] = v
+							continue
+						}
+					}
+					if v, ok := ic.getFieldFast(s.arena, t, s.protoEpoch); ok {
 						regs[a] = v
 						continue
 					}
-				}
-				if v, ok := ic.getFieldFast(s.arena, t, s.protoEpoch); ok {
-					regs[a] = v
-					continue
 				}
 			}
 			ev.frames[ev.ci].pc = pc

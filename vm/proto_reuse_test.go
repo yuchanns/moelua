@@ -140,7 +140,7 @@ func TestProtoOwnershipSharedStringsAndShrink(t *testing.T) {
 	}
 	// 2. Shared Source survives parent GC while child lives; released only when child dies.
 	bigName := "=" + strings.Repeat("S", 64*1024)
-	clVal, err := s.loadChunkString("return function() return 1 end", bigName, "t", NilValue(), false, false, false)
+	clVal, err := s.loadChunkString("return function() return 1 end", bigName, "t", NilValue(), false, false)
 	if err != nil {
 		t.Fatal(err)
 	}

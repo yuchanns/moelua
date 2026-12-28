@@ -2771,6 +2771,8 @@ op_TAILCALL:
 	MOVQ	(DX)(AX*8), DI              // DI = *boundProto
 	CMPB	BP_ISVARARG(DI), $0
 	JNE	exit_cold
+	CMPQ	BP_ICSLOTS(DI), $0
+	JE	exit_cold
 	// Load current callFrame cf = &frames[curCI]
 	MOVQ	CTX_CI(R15), AX
 	IMULQ	$CF_SIZE, AX
@@ -2892,6 +2894,8 @@ op_CALL:
 	MOVQ	(DI)(DX*8), DI              // DI = *boundProto
 	CMPB	BP_ISVARARG(DI), $0
 	JNE	exit_cold
+	CMPQ	BP_ICSLOTS(DI), $0
+	JE	exit_cold
 	MOVQ	CTX_TH(R15), SI             // SI = *Thread
 	MOVQ	TH_NFRAME(SI), DX           // newCI = th.nframe
 	CMPQ	DX, TH_FRAMESCAP(SI)
@@ -3173,6 +3177,8 @@ ret_check_bp:
 	MOVQ	R10, CTX_CONSTS(R15)
 	MOVQ	CX, CTX_ICSLOTS(R15)
 	MOVQ	DX, CTX_IC(R15)
+	TESTQ	CX, CX
+	JE	exit_reload                 // fixed-buffer caller (no IC slots) -> Go fallback
 	JMP	ret_set_pc
 ret_same_bp:
 	MOVQ	CTX_INSNS(R15), R13

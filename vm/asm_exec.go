@@ -55,6 +55,15 @@ reloadFrame:
 	ev.ci = th.nframe - 1
 	ev.cl = s.frameClosure(cf)
 	if bp := s.boundProtoOf(ev.cl); bp != ev.bp {
+		if len(bp.icSlots) == 0 {
+			if s.closeSelfPending {
+				return errCoroCloseSelf
+			}
+			if s.intrFlag != nil || s.needsHookedRun(th) {
+				return s.runHooked(th, entryDepth)
+			}
+			return s.run(th, entryDepth)
+		}
 		ev.bp = bp
 		ev.consts = bp.consts
 		ev.insns = bp.insns

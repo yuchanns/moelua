@@ -332,22 +332,13 @@ func newLexState(name string, src string, cfg *Config, callDepth *int) *lexState
 	ls.initRecursion(cfg, callDepth)
 	ls.lookahead.tok = tkEOS
 
-	// Handle optional UTF-8 BOM and initial shebang / '#' comment line.
-	allowBOM := true
-	allowAnyHash := strings.HasPrefix(name, "@")
-	allowShebang := true
-	if cfg.HasSkipHeaderOpt {
-		allowBOM = cfg.SkipFileHeader
-		allowAnyHash = cfg.SkipFileHeader
-		allowShebang = cfg.SkipFileHeader
-	}
-
-	if allowBOM && strings.HasPrefix(ls.src, "\xef\xbb\xbf") {
-		ls.pos = 3
-	}
-	if ls.pos < len(ls.src) && ls.src[ls.pos] == '#' {
-		isShebang := ls.pos+1 < len(ls.src) && ls.src[ls.pos+1] == '!'
-		if allowAnyHash || (allowShebang && isShebang) {
+	// Handle optional UTF-8 BOM and initial '#' comment line ONLY when explicitly enabled
+	// for file loading (matching PUC-Rio lauxlib.c:luaL_loadfilex vs llex.c).
+	if cfg.SkipFileHeader {
+		if strings.HasPrefix(ls.src, "\xef\xbb\xbf") {
+			ls.pos = 3
+		}
+		if ls.pos < len(ls.src) && ls.src[ls.pos] == '#' {
 			for ls.pos < len(ls.src) && ls.src[ls.pos] != '\n' {
 				ls.pos++
 			}
@@ -394,39 +385,27 @@ func newLexStateReader(name string, r io.Reader, cfg *Config, callDepth *int) *l
 	ls.initRecursion(cfg, callDepth)
 	ls.lookahead.tok = tkEOS
 
-	allowBOM := true
-	allowAnyHash := strings.HasPrefix(name, "@")
-	allowShebang := true
-	if cfg.HasSkipHeaderOpt {
-		allowBOM = cfg.SkipFileHeader
-		allowAnyHash = cfg.SkipFileHeader
-		allowShebang = cfg.SkipFileHeader
-	}
-
-	if allowBOM {
-		ls.ensureStreamBytes(3)
-		if len(ls.src)-ls.pos >= 3 && ls.src[ls.pos] == 0xef && ls.src[ls.pos+1] == 0xbb && ls.src[ls.pos+2] == 0xbf {
-			ls.pos += 3
-		}
-	}
-	if allowAnyHash || allowShebang {
-		ls.ensureStreamBytes(2)
-		if ls.pos < len(ls.src) && ls.src[ls.pos] == '#' {
-			isShebang := ls.pos+1 < len(ls.src) && ls.src[ls.pos+1] == '!'
-			if allowAnyHash || (allowShebang && isShebang) {
+	ls.nextChar()
+	if cfg.SkipFileHeader {
+		// Match lauxlib.c:skipBOM + skipcomment: consume optional UTF-8 BOM byte-by-byte
+		// via nextChar; on an incomplete BOM (0xEF not followed by 0xBB 0xBF), keep
+		// ls.current == 0xEF so the lexer reports <\239>.
+		if ls.current == 0xef {
+			if ls.nextChar() == 0xbb && ls.nextChar() == 0xbf {
 				ls.nextChar()
-				for ls.current != eoz && ls.current != '\n' {
-					ls.nextChar()
-				}
-				if ls.current == eoz {
-					ls.linenumber++
-				}
-				return ls
+			} else {
+				ls.current = 0xef
+			}
+		}
+		if ls.current == '#' {
+			for ls.current != eoz && ls.current != '\n' {
+				ls.nextChar()
+			}
+			if ls.current == eoz {
+				ls.linenumber++
 			}
 		}
 	}
-
-	ls.nextChar()
 	return ls
 }
 
@@ -493,71 +472,6 @@ func (ls *lexState) copyTokenBytes(b []byte) string {
 	return string(b)
 }
 
-// ensureStreamBytes fills ls.src until at least need unread bytes are buffered or EOF is reached.
-func (ls *lexState) ensureStreamBytes(need int) {
-	if ls.rbuf == nil {
-		br := ls.r.(peekDiscarder)
-		if ls.pos > 0 {
-			_, _ = br.Discard(ls.pos)
-			ls.pos = 0
-			ls.src = ""
-		}
-		if len(ls.src) >= need || ls.reof {
-			return
-		}
-		b, err := br.Peek(need)
-		if len(b) > 0 {
-			ls.src = unsafe.String(unsafe.SliceData(b), len(b))
-			return
-		}
-		if err == nil || errors.Is(err, io.EOF) {
-			ls.reof = true
-			return
-		}
-		panic(compilePanic{err: err})
-	}
-	emptyReads := 0
-	for len(ls.src)-ls.pos < need && !ls.reof {
-		rlen := len(ls.src)
-		if ls.pos > 0 {
-			rlen = copy(ls.rbuf[:], ls.rbuf[ls.pos:rlen])
-			ls.pos = 0
-			ls.src = unsafe.String(&ls.rbuf[0], rlen)
-		}
-		if ls.pendingErr != nil {
-			if rlen > 0 {
-				return
-			}
-			err := ls.pendingErr
-			ls.pendingErr = nil
-			panic(compilePanic{err: err})
-		}
-		n, err := ls.r.Read(ls.rbuf[rlen:])
-		if n > 0 {
-			rlen += n
-			ls.src = unsafe.String(&ls.rbuf[0], rlen)
-			emptyReads = 0
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				ls.reof = true
-				return
-			}
-			if rlen-ls.pos > 0 {
-				ls.pendingErr = err
-				return
-			}
-			panic(compilePanic{err: err})
-		}
-		if n == 0 {
-			emptyReads++
-			if emptyReads >= 100 {
-				panic(compilePanic{err: io.ErrNoProgress})
-			}
-		}
-	}
-}
-
 func (ls *lexState) nextChar() int {
 	if ls.pos < len(ls.src) {
 		ls.current = int(ls.src[ls.pos])
@@ -575,28 +489,58 @@ func (ls *lexState) nextCharStream() int {
 	if ls.rbuf == nil {
 		br := ls.r.(peekDiscarder)
 		if ls.pos > 0 {
-			_, _ = br.Discard(ls.pos)
+			if _, err := br.Discard(ls.pos); err != nil {
+				panic(compilePanic{err: err})
+			}
 			ls.pos = 0
 			ls.src = ""
+		}
+		if ls.pendingErr != nil {
+			err := ls.pendingErr
+			ls.pendingErr = nil
+			panic(compilePanic{err: err})
 		}
 		if ls.reof {
 			ls.current = eoz
 			return eoz
 		}
 		avail := br.Buffered()
+		var (
+			chunk []byte
+			err   error
+		)
 		if avail == 0 {
-			b, err := br.Peek(1)
-			if len(b) == 0 {
-				if err == nil || errors.Is(err, io.EOF) {
-					ls.reof = true
-					ls.current = eoz
-					return eoz
+			chunk, err = br.Peek(1)
+			if len(chunk) > 0 {
+				if err != nil {
+					if errors.Is(err, io.EOF) {
+						ls.reof = true
+					} else {
+						ls.pendingErr = err
+					}
 				}
-				panic(compilePanic{err: err})
+				if avail = br.Buffered(); avail > len(chunk) {
+					chunk, err = br.Peek(avail)
+				}
 			}
-			avail = br.Buffered()
+		} else {
+			chunk, err = br.Peek(avail)
 		}
-		chunk, _ := br.Peek(avail)
+		if len(chunk) == 0 {
+			if err == nil || errors.Is(err, io.EOF) {
+				ls.reof = true
+				ls.current = eoz
+				return eoz
+			}
+			panic(compilePanic{err: err})
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				ls.reof = true
+			} else if ls.pendingErr == nil {
+				ls.pendingErr = err
+			}
+		}
 		ls.src = unsafe.String(unsafe.SliceData(chunk), len(chunk))
 		ls.pos = 1
 		ls.current = int(ls.src[0])
