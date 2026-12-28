@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -352,6 +353,9 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	nilState.Close()
 	nilState.SetOutput(nil)
 	nilState.SetErrorOutput(nil)
+	nilState.SetWarnings(true)
+	nilState.SetWarnFunc(func(string, bool) {})
+	nilState.Warning("ignored", false)
 	nilState.SetMemoryLimit(100)
 	nilState.CollectGarbage()
 	if err := nilState.AddFS(nil); !errors.Is(err, moelua.ErrStateClosed) {
@@ -427,6 +431,9 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	}
 	s.Close()
 	s.Close() // idempotent
+	s.SetWarnings(true)
+	s.SetWarnFunc(func(string, bool) { t.Fatalf("WarnFunc must not run after Close") })
+	s.Warning("ignored", false)
 	if h2, err := s.Pin(moelua.Int(1)); h2 != nil || !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("Pin on closed State = (%v, %v), want (nil, ErrStateClosed)", h2, err)
 	}
@@ -2518,6 +2525,215 @@ func TestConvCheckFormatAndPrintBilling(t *testing.T) {
 			} else if kind, ok := moelua.ErrorKindOf(err); !ok || kind != moelua.ErrorMemory {
 				t.Fatalf("print(%v) err = %v (kind=%v ok=%v), want ErrorMemory", val.Type(), err, kind, ok)
 			}
+		}
+	})
+}
+
+func TestWarning(t *testing.T) {
+	type frag struct {
+		msg    string
+		toCont bool
+	}
+
+	// 1. Go Warning / SetWarnings share the 3-state default handler with Lua warn(),
+	// including trailing-@on recovery from warnfoff, NUL truncation, and WithErrorOutput(nil).
+	t.Run("go_lua_shared_state_and_nil_output", func(t *testing.T) {
+		var buf bytes.Buffer
+		s := mustNewState(t, moelua.WithErrorOutput(&buf))
+		defer s.Close()
+
+		s.Warning("go:", true)
+		if _, err := s.DoString(`
+			warn("lua", "!")
+			warn("@off")
+			warn("@on", "YYY", "@on")
+			warn("back")
+			warn("@off\0tail")
+			warn("silenced_by_nul_off")
+			warn("\0@on")
+		`); err != nil {
+			t.Fatal(err)
+		}
+		s.Warning("still_off", false)
+		s.SetWarnings(true)
+		s.Warning("re", true)
+		s.Warning("enabled\x00drop", false)
+		s.SetWarnings(false)
+		s.Warning("off_again", false)
+		s.Warning("@on", false)
+		s.Warning("final", false)
+
+		want := "Lua warning: go:lua!\nLua warning: back\nLua warning: reenabled\nLua warning: final\n"
+		if got := buf.String(); got != want {
+			t.Fatalf("default warning output mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+
+		// WithWarnings(false) starts OFF; WithErrorOutput(nil) silences output while advancing state.
+		var buf2 bytes.Buffer
+		s2 := mustNewState(t, moelua.WithWarnings(false), moelua.WithErrorOutput(nil))
+		defer s2.Close()
+		s2.Warning("muted_off", false)
+		s2.Warning("@on", false)
+		s2.Warning("muted_partial", true)
+		s2.Warning("muted_end", false)
+		s2.SetErrorOutput(&buf2)
+		s2.Warning("visible_fresh", false)
+		if got := buf2.String(); got != "Lua warning: visible_fresh\n" {
+			t.Fatalf("nil errOut state transition mismatch: %q", got)
+		}
+	})
+
+	// 2. Custom WarnFunc receives raw fragments, supports mid-warning switching and SetWarnFunc(nil)
+	// restoration, isolates borrowed external strings, preserves __gc 5-fragment ordering and GC
+	// context, and stops cleanly on reentrant Close().
+	t.Run("custom_warn_func_and_gc_finalizer_errors", func(t *testing.T) {
+		var got, switched []frag
+		var s *moelua.State
+		s = mustNewState(t, moelua.WithWarnings(false), moelua.WithWarnFunc(func(msg string, toCont bool) {
+			got = append(got, frag{msg, toCont})
+			if msg == "switch" {
+				s.SetWarnFunc(func(m string, c bool) {
+					switched = append(switched, frag{m, c})
+				})
+			}
+		}))
+		defer s.Close()
+
+		if _, err := s.DoString(`
+			warn("@off")
+			warn("p1", 42, "p3")
+			assert(not pcall(warn, "never", {}))
+			warn("switch", "next", "last")
+		`); err != nil {
+			t.Fatal(err)
+		}
+		wantGot := []frag{
+			{"@off", false},
+			{"p1", true}, {"42", true}, {"p3", false},
+			{"switch", true},
+		}
+		wantSwitched := []frag{{"next", true}, {"last", false}}
+		if !slices.Equal(got, wantGot) || !slices.Equal(switched, wantSwitched) {
+			t.Fatalf("handler fragments mismatch: got=%v switched=%v", got, switched)
+		}
+
+		// SetWarnFunc(nil) restores default handler preserving WithWarnings(false).
+		var defBuf bytes.Buffer
+		s.SetErrorOutput(&defBuf)
+		s.SetWarnFunc(nil)
+		s.Warning("still_off_default", false)
+		s.SetWarnings(true)
+		s.Warning("default_restored", false)
+		if defBuf.String() != "Lua warning: default_restored\n" {
+			t.Fatalf("SetWarnFunc(nil) restore mismatch: %q", defBuf.String())
+		}
+
+		// __gc finalizer errors emit 5 fragments during GC and Close(), and external string
+		// fragments remain intact after backing mutation on release.
+		var gcFrags []frag
+		s.SetWarnFunc(func(msg string, toCont bool) {
+			gcFrags = append(gcFrags, frag{msg, toCont})
+		})
+		extVal, err := s.NewExternalString([]byte("ext-warn"), func(b []byte) { copy(b, "MUTATED!") })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetGlobal("EXT_W", extVal); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DoString(`
+			warn(EXT_W)
+			EXT_W = nil
+			do
+				local a = setmetatable({}, {__gc = function() error("gc_boom", 0) end})
+				local b = setmetatable({}, {__gc = function() error({}) end})
+				a, b = nil, nil
+			end
+			collectgarbage()
+			keep_close = setmetatable({}, {__gc = function() error("close_boom", 0) end})
+		`); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+
+		wantSeq := []frag{
+			{"ext-warn", false},
+			{"error in ", true}, {"__gc", true}, {" (", true}, {"error object is not a string", true}, {")", false},
+			{"error in ", true}, {"__gc", true}, {" (", true}, {"gc_boom", true}, {")", false},
+			{"error in ", true}, {"__gc", true}, {" (", true}, {"close_boom", true}, {")", false},
+		}
+		if !slices.Equal(gcFrags, wantSeq) {
+			t.Fatalf("__gc warning fragments mismatch:\ngot:  %v\nwant: %v", gcFrags, wantSeq)
+		}
+
+		// Reentrant Close() inside WarnFunc stops multi-arg warn() cleanly with ErrStateClosed.
+		var closeFrags []string
+		var sClose *moelua.State
+		sClose = mustNewState(t, moelua.WithWarnFunc(func(msg string, _ bool) {
+			closeFrags = append(closeFrags, msg)
+			sClose.Close()
+		}))
+		if _, err := sClose.DoString(`warn("stop", "never")`); !errors.Is(err, moelua.ErrStateClosed) {
+			t.Fatalf("reentrant Close in WarnFunc: err=%v, want ErrStateClosed", err)
+		}
+		if !slices.Equal(closeFrags, []string{"stop"}) {
+			t.Fatalf("reentrant Close emitted extra fragments: %v", closeFrags)
+		}
+	})
+
+	// 3. Template inherits normalized setup warnMode, drops setup WarnFunc, and isolates clones.
+	t.Run("template_clone_isolation", func(t *testing.T) {
+		var setupFrags []string
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
+			s.Warning("during_setup", false)
+			s.SetWarnings(false)
+			return nil
+		}, moelua.WithWarnFunc(func(msg string, _ bool) {
+			setupFrags = append(setupFrags, msg)
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(setupFrags, []string{"during_setup"}) {
+			t.Fatalf("setup WarnFunc mismatch: %v", setupFrags)
+		}
+
+		var b1, b2 bytes.Buffer
+		c1, err := tmpl.NewState(moelua.WithErrorOutput(&b1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c1.Close()
+		c2, err := tmpl.NewState(moelua.WithErrorOutput(&b2), moelua.WithWarnings(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c2.Close()
+
+		c1.Warning("off_in_c1", false)
+		c1.SetWarnings(true)
+		c1.Warning("on_in_c1", false)
+		c2.Warning("on_in_c2", false)
+		if len(setupFrags) != 1 || b1.String() != "Lua warning: on_in_c1\n" || b2.String() != "Lua warning: on_in_c2\n" {
+			t.Fatalf("clone isolation mismatch: setup=%v b1=%q b2=%q", setupFrags, b1.String(), b2.String())
+		}
+
+		tmplCont, err := moelua.NewTemplate(func(s *moelua.State) error {
+			s.Warning("unterminated", true)
+			return nil
+		}, moelua.WithErrorOutput(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var bCont bytes.Buffer
+		cCont, err := tmplCont.NewState(moelua.WithErrorOutput(&bCont))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cCont.Close()
+		cCont.Warning("clean_start", false)
+		if bCont.String() != "Lua warning: clean_start\n" {
+			t.Fatalf("template cont normalization mismatch: %q", bCont.String())
 		}
 	})
 }

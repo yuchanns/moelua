@@ -317,6 +317,13 @@ func (c *Collector) InFinalizer() bool { return c.finDepth > 0 }
 // IsClosing reports whether FreeAll has begun shutting down this Collector.
 func (c *Collector) IsClosing() bool { return c.closing }
 
+// ClearFinalizerGCStop clears the internal GCSTPGC bit after a __gc finalizer call returns
+// and before luaE_warnerror emits finalizer-error warnings (matching PUC-Rio lgc.c:987).
+// During State.Close teardown, c.closing remains true so GC control stays blocked.
+func (c *Collector) ClearFinalizerGCStop() {
+	c.gcStoppedByGC = false
+}
+
 // CollectorSnapshot captures the intrusive GC list heads of a quiescent Collector
 // (in GCSPause, ModeIncremental) so a cloned Arena snapshot can initialize its Collector
 // with zero pointer relocation or list reconstruction.
@@ -1495,11 +1502,25 @@ func (c *Collector) Step() {
 	c.stepModeLocked()
 }
 
-func (c *Collector) stepForcedLocked() bool {
+// runExplicitStep executes one explicit GC step with user-stop temporarily cleared
+// (matching PUC-Rio lapi.c:1203-1218: g->gcstp = 0; ...; g->gcstp = oldstp) and reports
+// whether GC work ran and ended a collection cycle in GCSPause.
+func (c *Collector) runExplicitStep() bool {
 	if c.debt < c.debtThresh {
 		return false
 	}
+	savedRunning := c.running
+	c.running = true
+	c.inGC = true
+	aborted := false
+	defer func() {
+		c.inGC = false
+		if !aborted {
+			c.running = savedRunning
+		}
+	}()
 	if c.stepModeLocked() {
+		aborted = true
 		return false
 	}
 	return c.state == GCSPause
@@ -1516,8 +1537,6 @@ func (c *Collector) StepBytes(stepBytes int64) (bool, error) {
 	if c.IsInternallyStopped() {
 		return false, ErrGCStopped
 	}
-	c.inGC = true
-	defer func() { c.inGC = false }()
 	if stepBytes <= 0 {
 		if c.debt < c.debtThresh {
 			c.debt = c.debtThresh
@@ -1527,7 +1546,7 @@ func (c *Collector) StepBytes(stepBytes int64) (bool, error) {
 	} else {
 		c.debt = math.MaxInt64
 	}
-	return c.stepForcedLocked(), nil
+	return c.runExplicitStep(), nil
 }
 
 // StepIfDue runs one explicit GC step (ignoring user stop while honoring internal stop)
@@ -1537,9 +1556,7 @@ func (c *Collector) StepIfDue() {
 	if !c.NeedsStep() {
 		return
 	}
-	c.inGC = true
-	defer func() { c.inGC = false }()
-	c.stepModeLocked()
+	c.runExplicitStep()
 }
 
 // Full executes a complete garbage collection cycle (matching luaC_fullgc) and reports

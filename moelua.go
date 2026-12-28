@@ -83,6 +83,11 @@ const (
 // yieldable coroutine suspends the coroutine with zero yielded values.
 type HostHookFunc func(s *State, event HookEvent, line int) error
 
+// WarnFunc receives Lua warning fragments emitted via warn(), State.Warning, or VM
+// finalizer errors (matching PUC-Rio lua_WarnFunction). When toCont is true, the warning
+// message continues in the next call.
+type WarnFunc = vm.WarnFunc
+
 // ErrorKind classifies Lua 5.5.1 errors (matching lua.h LUA_ERR* and lauxlib.h LUA_ERRFILE).
 type ErrorKind = vm.ErrorKind
 
@@ -202,15 +207,20 @@ type Option func(*stateConfig)
 type stateConfig struct {
 	out         io.Writer
 	errOut      io.Writer
-	memLimit    int64
 	memRes      MemoryResource
 	fsList      []fs.FS
 	preloads    []preloadSpec
-	hasLibs     bool
+	warnFn      WarnFunc
+	memLimit    int64
 	libs        LibMask
 	preloadLibs LibMask
+	hasLibs     bool
 	noEnv       bool
 	jit         bool
+	hasErrOut   bool
+	hasWarnings bool
+	warnings    bool
+	hasWarnFn   bool
 }
 
 // WithOutput redirects Lua print() output to w.
@@ -218,9 +228,34 @@ func WithOutput(w io.Writer) Option {
 	return func(c *stateConfig) { c.out = w }
 }
 
-// WithErrorOutput redirects Lua warn() output to w.
+// WithErrorOutput redirects default warning, debug.debug(), and child-process stderr output
+// to w. Passing nil silences default error output via io.Discard (without disabling a custom
+// WarnFunc); omitting this option keeps os.Stderr.
 func WithErrorOutput(w io.Writer) Option {
-	return func(c *stateConfig) { c.errOut = w }
+	return func(c *stateConfig) {
+		c.hasErrOut = true
+		c.errOut = w
+	}
+}
+
+// WithWarnings configures whether the default Lua warning handler starts enabled
+// (default true, matching PUC-Rio luaL_newstate).
+func WithWarnings(on bool) Option {
+	return func(c *stateConfig) {
+		c.hasWarnings = true
+		c.warnings = on
+	}
+}
+
+// WithWarnFunc installs a custom Lua warning callback on the constructed State (analogous
+// to PUC-Rio lua_setwarnf). When passed to NewTemplate, fn is active only during template
+// setup and is not retained by the resulting Template; pass WithWarnFunc to Template.NewState
+// to install a callback on cloned States.
+func WithWarnFunc(fn WarnFunc) Option {
+	return func(c *stateConfig) {
+		c.hasWarnFn = true
+		c.warnFn = fn
+	}
 }
 
 // WithMemoryLimit sets a per-State VM-accounted memory cap in bytes (<= 0 disables the cap).
@@ -324,13 +359,25 @@ func wrapVMState(raw *vm.State) *State {
 	return st
 }
 
-func applyStateConfig(st *State, cfg *stateConfig, loadMask LibMask, openLibsNow bool) error {
-	raw := st.vm
+func applyStateIOConfig(raw *vm.State, cfg *stateConfig) {
 	if cfg.out != nil {
 		raw.SetOutput(cfg.out)
 	}
-	if cfg.errOut != nil {
+	if cfg.hasErrOut {
 		raw.SetErrOutput(cfg.errOut)
+	}
+	if cfg.hasWarnings {
+		raw.SetWarnings(cfg.warnings)
+	}
+	if cfg.hasWarnFn {
+		raw.SetWarnFunc(cfg.warnFn)
+	}
+}
+
+func applyStateConfig(st *State, cfg *stateConfig, loadMask LibMask, openLibsNow bool) error {
+	raw := st.vm
+	if !openLibsNow {
+		applyStateIOConfig(raw, cfg)
 	}
 	if openLibsNow {
 		if cfg.hasLibs || cfg.preloadLibs != 0 {
@@ -368,30 +415,46 @@ func applyStateConfig(st *State, cfg *stateConfig, loadMask LibMask, openLibsNow
 	return nil
 }
 
+func applyOptions(opts []Option) *stateConfig {
+	if len(opts) == 0 {
+		return nil
+	}
+	cfg := new(stateConfig)
+	for _, opt := range opts {
+		if opt != nil {
+			opt(cfg)
+		}
+	}
+	return cfg
+}
+
 // New creates a new Lua 5.5.1 State cloned rapidly from a compacted stdlib template.
 // By default all standard libraries (LibAll) are opened; pass WithLibs to select a subset.
 // Any WithMemoryLimit cap is enforced across per-State clone allocations and option setup;
 // on failure any partially initialized State is closed before returning the error.
 func New(opts ...Option) (*State, error) {
-	var cfg stateConfig
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg := applyOptions(opts)
 	mask := LibAll
-	if cfg.hasLibs {
-		mask = cfg.libs
+	var noEnv bool
+	var memLimit int64
+	var memRes MemoryResource
+	if cfg != nil {
+		if cfg.hasLibs {
+			mask = cfg.libs
+		}
+		noEnv, memLimit, memRes = cfg.noEnv, cfg.memLimit, cfg.memRes
 	}
-	raw, err := vm.NewStateWithLibs(mask, cfg.noEnv, cfg.memLimit, cfg.memRes)
+	raw, err := vm.NewStateWithLibs(mask, noEnv, memLimit, memRes)
 	if err != nil {
 		return nil, err
 	}
 	st := &State{vm: raw}
 	bindState(raw, st)
-	if err := applyStateConfig(st, &cfg, mask, false); err != nil {
-		st.Close()
-		return nil, err
+	if cfg != nil {
+		if err := applyStateConfig(st, cfg, mask, false); err != nil {
+			st.Close()
+			return nil, err
+		}
 	}
 	return st, nil
 }
@@ -462,38 +525,45 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 
 // NewState creates an isolated Lua 5.5.1 State cloned rapidly from t.
 // Per-State runtime options (WithJIT, WithMemoryLimit, WithOutput, WithErrorOutput,
-// WithNoEnv, WithFS, WithPreloadLibs, WithPreload, and optional additional WithLibs) are
-// applied to the newly cloned State. WithMemoryLimit counts per-State private clone
-// allocations and option setup while excluding shared frozen Template data. On failure any
-// partially initialized State is closed before returning the error. Safe to call concurrently.
+// WithWarnings, WithWarnFunc, WithNoEnv, WithFS, WithPreloadLibs, WithPreload, and optional
+// additional WithLibs) are applied to the newly cloned State. WithMemoryLimit counts
+// per-State private clone allocations and option setup while excluding shared frozen Template
+// data. On failure any partially initialized State is closed before returning the error.
+// Safe to call concurrently.
 func (t *Template) NewState(opts ...Option) (*State, error) {
 	if t == nil || t.raw == nil {
 		return nil, fmt.Errorf("moelua: nil template")
 	}
-	var cfg stateConfig
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
+	cfg := applyOptions(opts)
+	var noEnv bool
+	var memLimit int64
+	var memRes MemoryResource
+	if cfg != nil {
+		noEnv, memLimit, memRes = cfg.noEnv, cfg.memLimit, cfg.memRes
 	}
-	raw, err := t.raw.CloneDetached(cfg.memLimit, cfg.memRes)
+	raw, err := t.raw.CloneDetached(memLimit, memRes)
 	if err != nil {
 		return nil, err
 	}
 	st := &State{vm: raw}
 	bindState(raw, st)
+	if cfg != nil {
+		applyStateIOConfig(raw, cfg)
+	}
 	// Bind before the environment step: a registry LUA_NOENV metamethod may call into Go.
-	if err := raw.InitCloneEnv(cfg.noEnv); err != nil {
+	if err := raw.InitCloneEnv(noEnv); err != nil {
 		st.Close()
 		return nil, err
 	}
-	var loadMask LibMask
-	if cfg.hasLibs {
-		loadMask = cfg.libs
-	}
-	if err := applyStateConfig(st, &cfg, loadMask, true); err != nil {
-		st.Close()
-		return nil, err
+	if cfg != nil {
+		var loadMask LibMask
+		if cfg.hasLibs {
+			loadMask = cfg.libs
+		}
+		if err := applyStateConfig(st, cfg, loadMask, true); err != nil {
+			st.Close()
+			return nil, err
+		}
 	}
 	return st, nil
 }
@@ -535,10 +605,39 @@ func (s *State) SetOutput(w io.Writer) {
 	}
 }
 
-// SetErrorOutput redirects warn() output.
+// SetErrorOutput redirects default warning, debug.debug(), and child-process stderr output.
+// Passing nil silences default error output via io.Discard (without disabling a custom WarnFunc).
 func (s *State) SetErrorOutput(w io.Writer) {
 	if s.ready() {
 		s.vm.SetErrOutput(w)
+	}
+}
+
+// SetWarnings enables or disables the default Lua warning handler (sharing the same on/off
+// state as Lua warn("@on") / warn("@off")).
+func (s *State) SetWarnings(on bool) {
+	if s.ready() {
+		s.vm.SetWarnings(on)
+	}
+}
+
+// SetWarnFunc installs a custom Lua warning callback (analogous to PUC-Rio lua_setwarnf).
+// When fn is non-nil, fn receives every (msg, toCont) fragment directly (including "@on"/
+// "@off" control messages) without invoking the default warning handler. Passing nil clears
+// the custom callback and restores the default warning handler (resetting any pending
+// continuation state while keeping the default @on/@off setting); to silence all warnings
+// regardless of "@on", install a no-op WarnFunc (SetErrorOutput(nil) silences only default output).
+func (s *State) SetWarnFunc(fn WarnFunc) {
+	if s.ready() {
+		s.vm.SetWarnFunc(fn)
+	}
+}
+
+// Warning emits a Lua warning fragment (matching PUC-Rio lua_warning). When toCont is true,
+// the message is continued by the next Warning / Lua warn() call.
+func (s *State) Warning(msg string, toCont bool) {
+	if s.ready() {
+		s.vm.Warning(msg, toCont)
 	}
 }
 

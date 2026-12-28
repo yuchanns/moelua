@@ -2959,11 +2959,26 @@ func nativeDebugGetHook(s *State, args []Value) ([]Value, error) {
 	return []Value{hookVal, maskVal, IntValue(int64(th.baseHookCount))}, nil
 }
 
+func (s *State) writeDebugErr(err error) bool {
+	msg := s.FormatError(err)
+	if s.IsClosed() || s.closeDeferred {
+		return false
+	}
+	_, _ = fmt.Fprintf(s.errOut, "%s\n", msg)
+	return true
+}
+
 // nativeDebugDebug implements Lua 5.5 debug.debug() interactive prompt (main.lua:284).
 func nativeDebugDebug(s *State, _ []Value) ([]Value, error) {
 	sc := bufio.NewScanner(os.Stdin)
 	for {
+		if s.IsClosed() || s.closeDeferred {
+			return nil, ErrStateClosed
+		}
 		_, _ = fmt.Fprint(s.errOut, "lua_debug> ")
+		if s.IsClosed() || s.closeDeferred {
+			return nil, ErrStateClosed
+		}
 		if !sc.Scan() {
 			return nil, nil
 		}
@@ -2972,12 +2987,21 @@ func nativeDebugDebug(s *State, _ []Value) ([]Value, error) {
 			return nil, nil
 		}
 		fn, err := s.LoadTextChunk([]byte(line), "=(debug command)")
+		if s.IsClosed() || s.closeDeferred {
+			return nil, ErrStateClosed
+		}
 		if err != nil {
-			_, _ = fmt.Fprintf(s.errOut, "%s\n", s.FormatError(err))
+			if !s.writeDebugErr(err) {
+				return nil, ErrStateClosed
+			}
 			continue
 		}
-		if _, err := s.Call(fn); err != nil {
-			_, _ = fmt.Fprintf(s.errOut, "%s\n", s.FormatError(err))
+		_, err = s.Call(fn)
+		if s.IsClosed() || s.closeDeferred {
+			return nil, ErrStateClosed
+		}
+		if err != nil && !s.writeDebugErr(err) {
+			return nil, ErrStateClosed
 		}
 	}
 }

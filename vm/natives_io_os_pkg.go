@@ -224,12 +224,37 @@ func (lf *luaFile) closeFile() error {
 	return err
 }
 
+// writeBufioOutput streams str into dst in chunks bounded by dst.Available() so
+// bufio.Writer.WriteString never flushes internally or forwards str to an underlying
+// io.StringWriter. When the buffer fills with more bytes remaining, it flushes explicitly
+// and aborts on write error, State.Close, or deferred close before reading the next slice.
+func (s *State) writeBufioOutput(dst *bufio.Writer, str string) bool {
+	for len(str) > 0 {
+		avail := dst.Available()
+		if avail == 0 {
+			if err := dst.Flush(); err != nil || s.IsClosed() || s.closeDeferred {
+				return false
+			}
+			avail = dst.Available()
+			if avail == 0 {
+				return false
+			}
+		}
+		chunk := min(len(str), avail)
+		if _, err := dst.WriteString(str[:chunk]); err != nil {
+			return false
+		}
+		str = str[chunk:]
+	}
+	return true
+}
+
 // writeLuaOutput writes str to w without exposing borrowed Arena or external string
 // backing memory to custom Go io.Writer / io.StringWriter implementations that may retain
 // strings across Lua GC, external release, or State.Close. Standard library terminal sinks
 // that copy synchronously or discard (*os.File, *bytes.Buffer, *strings.Builder, io.Discard)
 // avoid extra copies.
-func writeLuaOutput(w io.Writer, str string) {
+func (s *State) writeLuaOutput(w io.Writer, str string) {
 	if w == io.Discard {
 		return
 	}
@@ -245,18 +270,7 @@ func writeLuaOutput(w io.Writer, str string) {
 	case *strings.Builder:
 		_, _ = dst.WriteString(str)
 	case *bufio.Writer:
-		// bufio.Writer copies writes shorter than Size() into its internal byte buffer
-		// without forwarding str to an underlying io.StringWriter, keeping borrowed
-		// Arena/external string memory isolated from wrapped custom writers.
-		if limit := dst.Size() - 1; limit > 0 {
-			for len(str) > limit {
-				_, _ = dst.WriteString(str[:limit])
-				str = str[limit:]
-			}
-			_, _ = dst.WriteString(str)
-		} else {
-			_, _ = dst.WriteString(strings.Clone(str))
-		}
+		_ = s.writeBufioOutput(dst, str)
 	default:
 		if sw, ok := w.(io.StringWriter); ok {
 			_, _ = sw.WriteString(strings.Clone(str))
@@ -266,55 +280,211 @@ func writeLuaOutput(w io.Writer, str string) {
 	}
 }
 
-func (s *State) emitWarning(parts ...string) {
-	if !s.warnOn || s.errOut == nil {
-		return
-	}
-	_, _ = io.WriteString(s.errOut, "Lua warning: ")
-	for _, p := range parts {
-		writeLuaOutput(s.errOut, p)
-	}
-	_, _ = io.WriteString(s.errOut, "\n")
+func isWarnControl(msg, ctrl string) bool {
+	return len(msg) >= len(ctrl) && msg[:len(ctrl)] == ctrl && (len(msg) == len(ctrl) || msg[len(ctrl)] == 0)
 }
 
-func nativeWarn(s *State, args []Value) ([]Value, error) {
-	if _, err := s.checkStringArg(args, 0); err != nil {
-		return nil, err
+func (s *State) emitWarningFragment(msg string, toCont bool, borrowedVal Value, truncNUL bool) {
+	if s.IsClosed() || s.closeDeferred {
+		return
 	}
-	for i := 1; i < len(args); i++ {
-		if _, err := s.checkStringArg(args, i); err != nil {
-			return nil, err
+	if fn := s.warnFn; fn != nil {
+		if truncNUL {
+			msg = cStringPrefix(msg)
+		}
+		if !borrowedVal.IsNil() && len(msg) > 0 {
+			msg = strings.Clone(msg)
+		}
+		fn(msg, toCont)
+		return
+	}
+	var writePrefix bool
+	switch s.warnMode {
+	case warnStateOff:
+		if !toCont && isWarnControl(msg, "@on") {
+			s.warnMode = warnStateOn
+		}
+		return
+	case warnStateOn:
+		if !toCont && len(msg) > 0 && msg[0] == '@' {
+			if isWarnControl(msg, "@off") {
+				s.warnMode = warnStateOff
+			}
+			return
+		}
+		if toCont {
+			s.warnMode = warnStateCont
+		}
+		writePrefix = true
+	case warnStateCont:
+		if !toCont {
+			s.warnMode = warnStateOn
 		}
 	}
-	if len(args) == 1 {
-		if a0 := s.LiveArg(args, 0); a0.IsString() {
-			first := s.strVal(a0)
-			if strings.HasPrefix(first, "@") {
-				switch first {
-				case "@on":
-					s.warnOn = true
-				case "@off":
-					s.warnOn = false
-				}
-				return nil, nil
+	w := s.errOut
+	if w == io.Discard {
+		return
+	}
+	if truncNUL {
+		msg = cStringPrefix(msg)
+	}
+	dstBuf, isBuf := w.(*bufio.Writer)
+	if isBuf {
+		need := len(msg)
+		if writePrefix {
+			need += len("Lua warning: ")
+		}
+		if !toCont {
+			need++
+		}
+		if dstBuf.Available() < need {
+			var pin tempPin
+			if borrowedVal.IsGCObject() {
+				pin = s.pinTempValues(borrowedVal, NilValue(), NilValue())
+			}
+			ok := true
+			if writePrefix {
+				ok = s.writeBufioOutput(dstBuf, "Lua warning: ")
+			}
+			if ok {
+				ok = s.writeBufioOutput(dstBuf, msg)
+			}
+			if ok && !toCont {
+				_ = s.writeBufioOutput(dstBuf, "\n")
+			}
+			pin.unpin(s)
+			return
+		}
+	}
+	if isBuf || isTerminalPrintWriter(w) {
+		// Standard terminal sinks (*os.File, *bytes.Buffer, *strings.Builder) and *bufio.Writer
+		// with enough room for this fragment all implement io.StringWriter and copy synchronously
+		// without flushing or invoking host callbacks.
+		sw := w.(io.StringWriter)
+		if writePrefix {
+			_, _ = sw.WriteString("Lua warning: ")
+		}
+		_, _ = sw.WriteString(msg)
+		if !toCont {
+			_, _ = sw.WriteString("\n")
+		}
+		return
+	}
+	if sw, ok := w.(io.StringWriter); ok {
+		if !borrowedVal.IsNil() && len(msg) > 0 {
+			msg = strings.Clone(msg)
+		}
+		if writePrefix {
+			_, _ = sw.WriteString("Lua warning: ")
+			if s.IsClosed() || s.closeDeferred {
+				return
+			}
+		}
+		_, _ = sw.WriteString(msg)
+		if !toCont && !s.IsClosed() && !s.closeDeferred {
+			_, _ = sw.WriteString("\n")
+		}
+		return
+	}
+	var pin tempPin
+	if borrowedVal.IsGCObject() {
+		pin = s.pinTempValues(borrowedVal, NilValue(), NilValue())
+	}
+	if writePrefix {
+		_, _ = w.Write([]byte("Lua warning: "))
+		if s.IsClosed() || s.closeDeferred {
+			pin.unpin(s)
+			return
+		}
+	}
+	_, _ = w.Write([]byte(msg))
+	if !toCont && !s.IsClosed() && !s.closeDeferred {
+		_, _ = w.Write([]byte("\n"))
+	}
+	pin.unpin(s)
+}
+
+// warnError emits Lua 5.5.1's 5-fragment warning for an error during finalization
+// (matching PUC-Rio lstate.c:413-424 luaE_warnerror).
+func (s *State) warnError(where string, errVal Value) {
+	if s.IsClosed() || s.closeDeferred {
+		return
+	}
+	if s.warnFn == nil {
+		if s.warnMode == warnStateOff {
+			return
+		}
+		if s.errOut == io.Discard {
+			s.warnMode = warnStateOn
+			return
+		}
+	}
+	msg := "error object is not a string"
+	var msgVal Value
+	var pin tempPin
+	if errVal.IsString() {
+		msg = cStringPrefix(s.strVal(errVal))
+		if len(msg) > 0 {
+			msgVal = errVal
+			if s.warnFn != nil || !isTerminalPrintWriter(s.errOut) {
+				pin = s.pinTempValues(errVal, NilValue(), NilValue())
 			}
 		}
 	}
-	if !s.warnOn || s.errOut == nil {
+	s.emitWarningFragment("error in ", true, NilValue(), false)
+	s.emitWarningFragment(where, true, NilValue(), false)
+	s.emitWarningFragment(" (", true, NilValue(), false)
+	s.emitWarningFragment(msg, true, msgVal, false)
+	s.emitWarningFragment(")", false, NilValue(), false)
+	pin.unpin(s)
+}
+
+func nativeWarn(s *State, args []Value) ([]Value, error) {
+	if len(args) == 0 {
+		_, err := s.checkStringArg(args, 0)
+		return nil, err
+	}
+	reread := false
+	for i := range args {
+		if !reread && args[i].IsString() {
+			continue
+		}
+		res, err := s.checkStringArgRes(args, i)
+		if err != nil {
+			return nil, err
+		}
+		reread = reread || res.gcRan
+	}
+	last := len(args) - 1
+	if !reread && s.warnFn == nil && s.warnMode == warnStateOff {
+		if !s.IsClosed() && !s.closeDeferred && args[last].IsString() && isWarnControl(s.strVal(args[last]), "@on") {
+			s.warnMode = warnStateOn
+		}
 		return nil, nil
 	}
-	// Stream arguments directly to s.errOut without allocating a concatenated buffer
-	// (matches Lua 5.5 lbaselib.c:luaB_warn).
-	_, _ = io.WriteString(s.errOut, "Lua warning: ")
 	for i := range args {
-		a := s.LiveArg(args, i)
+		if s.IsClosed() || s.closeDeferred {
+			return nil, nil
+		}
+		a := s.nativeArgSlot(i, args[i])
+		if a.IsNumber() {
+			// Match lbaselib.c:53-54 (lua_tostring on each argument): if a prior fragment
+			// callback rewrote slot i to a number, coerce it in place, charge memory, and check GC.
+			res, err := s.coerceArgString(i, a, true, NilValue(), NilValue())
+			if err != nil {
+				return nil, err
+			}
+			if s.IsClosed() || s.closeDeferred {
+				return nil, nil
+			}
+			a = res.val
+		}
 		if a.IsString() {
-			writeLuaOutput(s.errOut, s.strVal(a))
+			s.emitWarningFragment(s.strVal(a), i < last, a, true)
 		} else {
-			_, _ = io.WriteString(s.errOut, s.FormatValue(a))
+			s.emitWarningFragment(s.FormatValue(a), i < last, NilValue(), false)
 		}
 	}
-	_, _ = io.WriteString(s.errOut, "\n")
 	return nil, nil
 }
 
@@ -2992,7 +3162,9 @@ func (s *State) inheritedStdStreams(cmd *exec.Cmd) {
 	} else {
 		cmd.Stdout = os.Stdout
 	}
-	if s.errOut != nil {
+	if s.errOut == io.Discard {
+		cmd.Stderr = nil
+	} else if s.errOut != nil {
 		cmd.Stderr = s.errOut
 	} else {
 		cmd.Stderr = os.Stderr

@@ -72,7 +72,7 @@ type Template struct {
 
 	shapes     shapeRegistry
 	twups      arena.ObjRef
-	warnOn     bool
+	warnMode   warnState
 	hasFullPkg bool
 
 	natives          nativeRegistry
@@ -358,6 +358,10 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		cloneProtoMeta = int64(len(protos))*boundProtoPtrBytes + int64(len(protos)-1)*protoFreeIDBytes
 	}
 	cloneInitMeta := b.arena.CloneSnapshotMetaBytes() + tmplGoRefs.CloneMetadataBytes() + cloneProtoMeta
+	warnMode := b.warnMode
+	if warnMode == warnStateCont {
+		warnMode = warnStateOn
+	}
 	tmpl := &Template{
 		natives:          natives,
 		lastUpvalTokenID: b.lastUpvalTokenID,
@@ -384,7 +388,7 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		freeProtoIDs:     slices.Clone(b.freeProtoIDs),
 		shapes:           b.shapes,
 		twups:            b.twups,
-		warnOn:           b.warnOn,
+		warnMode:         warnMode,
 		hasFullPkg:       b.hasFullPkg,
 	}
 	// Mark bootstrap State closed and detach transferred snapshot buffers so any
@@ -393,6 +397,8 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 	b.collector = nil
 	b.arena = nil
 	b.goRefs = nil
+	b.warnFn = nil
+	b.warnMode = warnStateOff
 	b.stdFiles = [3]*luaFile{}
 	runExtReleases(pendingExtReleases)
 	return tmpl, nil
@@ -501,7 +507,7 @@ func (tmpl *Template) CloneDetached(memLimit int64, memRes MemoryResource) (*Sta
 		},
 		shapes:     tmpl.shapes,
 		twups:      tmpl.twups,
-		warnOn:     tmpl.warnOn,
+		warnMode:   tmpl.warnMode,
 		hasFullPkg: tmpl.hasFullPkg,
 		out:        os.Stdout,
 		errOut:     os.Stderr,

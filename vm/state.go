@@ -277,6 +277,19 @@ func (u *Userdata) gcRefsSlice(a *arena.Arena) []Value {
 // CompileFunc compiles Lua 5.5 source text into a verified *bytecode.Proto.
 type CompileFunc func(name, src string) (*bytecode.Proto, error)
 
+// WarnFunc receives Lua warning fragments emitted via warn(), State.Warning, or VM
+// finalizer errors (matching PUC-Rio lua_WarnFunction). When toCont is true, the warning
+// message continues in the next call.
+type WarnFunc func(msg string, toCont bool)
+
+type warnState uint8
+
+const (
+	warnStateOn   warnState = iota // lauxlib.c:warnfon (default at State creation)
+	warnStateOff                   // lauxlib.c:warnfoff
+	warnStateCont                  // lauxlib.c:warnfcont
+)
+
 // Predefined Lua 5.5.1 registry indices (lua.h: LUA_RIDX_*).
 const (
 	ridxRef        = 1 // reserved for the reference mechanism
@@ -306,6 +319,7 @@ type State struct {
 	startTime time.Time
 
 	compilerFn CompileFunc
+	warnFn     WarnFunc
 
 	natives nativeRegistry
 
@@ -361,7 +375,7 @@ type State struct {
 	gcCheckArmed        bool // set by official luaC_checkGC object-creation/push entry points
 	preserveFramesInGC  bool
 	lastResumeErrStatus closeStatus
-	warnOn              bool
+	warnMode            warnState
 	protErrKind         ErrorKind
 	protErrCallDepth    bool
 	protoShrinkArmed    bool
@@ -669,6 +683,7 @@ func newBootstrapStateWithLibs(mask LibMask, memLimit int64, memRes MemoryResour
 		goRefs:         goRefs,
 		out:            os.Stdout,
 		errOut:         os.Stderr,
+		warnMode:       warnStateOn,
 		startTime:      time.Now(),
 		hasMemResource: memRes != nil,
 		allocGuarded:   memRes != nil,
@@ -1562,14 +1577,54 @@ func (s *State) SetCompiler(fn CompileFunc) {
 // SetOutput redirects print() output (useful for differential testing and benchmarks).
 func (s *State) SetOutput(w io.Writer) { s.out = w }
 
-// SetErrOutput redirects warn() output.
-func (s *State) SetErrOutput(w io.Writer) { s.errOut = w }
+// SetErrOutput redirects default warning, debug.debug(), and child-process stderr output.
+// Passing nil silences default error output via io.Discard (without disabling a custom WarnFunc).
+func (s *State) SetErrOutput(w io.Writer) {
+	if s.IsClosed() || s.closeDeferred {
+		return
+	}
+	if w == nil {
+		w = io.Discard
+	}
+	s.errOut = w
+}
 
-// SetWarnings enables or disables Lua warning emission (equivalent to warn("@on") / lua -W).
-func (s *State) SetWarnings(on bool) { s.warnOn = on }
+// SetWarnings enables or disables the default Lua warning handler (sharing the same on/off
+// state as Lua warn("@on") / warn("@off")).
+func (s *State) SetWarnings(on bool) {
+	if s.IsClosed() || s.closeDeferred {
+		return
+	}
+	if on {
+		if s.warnMode != warnStateCont {
+			s.warnMode = warnStateOn
+		}
+	} else {
+		s.warnMode = warnStateOff
+	}
+}
 
-// EmitWarning emits a Lua warning if warnings are currently enabled (matching lua_warning).
-func (s *State) EmitWarning(msg string) { s.emitWarning(msg) }
+// SetWarnFunc installs a custom Lua warning callback (analogous to PUC-Rio lua_setwarnf).
+// When fn is non-nil, fn receives every (msg, toCont) fragment directly (including "@on"/
+// "@off" control messages) without invoking the default warning handler. Passing nil clears
+// the custom callback and restores the default warning handler (resetting any pending
+// continuation state while keeping the default @on/@off setting); to silence all warnings
+// regardless of "@on", install a no-op WarnFunc (SetErrOutput(nil) silences only default output).
+func (s *State) SetWarnFunc(fn WarnFunc) {
+	if s.IsClosed() || s.closeDeferred {
+		return
+	}
+	if s.warnMode == warnStateCont {
+		s.warnMode = warnStateOn
+	}
+	s.warnFn = fn
+}
+
+// Warning emits a Lua warning fragment (matching PUC-Rio lua_warning). When toCont is true,
+// the message is continued by the next Warning / Lua warn() call.
+func (s *State) Warning(msg string, toCont bool) {
+	s.emitWarningFragment(msg, toCont, NilValue(), true)
+}
 
 // SetInterruptFlag attaches the CLI SIGINT flag to interpreter and JIT execution.
 func (s *State) SetInterruptFlag(flag *atomic.Bool) { s.intrFlag = flag }

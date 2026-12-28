@@ -187,7 +187,7 @@ func nativePrint(s *State, args []Value) ([]Value, error) {
 				if i > 0 {
 					_, _ = io.WriteString(w, "\t")
 				}
-				writeLuaOutput(w, str)
+				s.writeLuaOutput(w, str)
 			}
 			continue
 		}
@@ -197,17 +197,24 @@ func nativePrint(s *State, args []Value) ([]Value, error) {
 		}
 		if i > 0 {
 			if isBuf {
-				_ = bufW.WriteByte('\t')
+				_ = s.writeBufioOutput(bufW, "\t")
 			} else {
 				_, _ = io.WriteString(w, "\t")
 			}
+			if s.IsClosed() || s.closeDeferred {
+				pin.unpin(s)
+				return nil, ErrStateClosed
+			}
 		}
-		writeLuaOutput(w, str)
+		s.writeLuaOutput(w, str)
 		pin.unpin(s)
+		if s.IsClosed() || s.closeDeferred {
+			return nil, ErrStateClosed
+		}
 		mayHaveRunLua = true
 	}
 	if isBuf {
-		_ = bufW.WriteByte('\n')
+		_ = s.writeBufioOutput(bufW, "\n")
 	} else if w != io.Discard {
 		_, _ = io.WriteString(w, "\n")
 	}
