@@ -1099,7 +1099,11 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	// Traceback on active State (inside Go callback) and on a suspended coroutine Thread.
 	var activeTB string
 	if err := s.RegisterFunc1("capture_tb", func(cur *State, _ []Value) (Value, error) {
-		activeTB = cur.Traceback(nil, "from-go", 0)
+		var err error
+		activeTB, err = cur.Traceback(nil, "from-go", 0)
+		if err != nil {
+			return Nil(), err
+		}
 		tracebackValue, err := cur.NewString(activeTB)
 		if err != nil {
 			return Nil(), err
@@ -1139,21 +1143,24 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	if err != nil || !yielded {
 		t.Fatalf("Resume = (yielded=%v, err=%v)", yielded, err)
 	}
-	coTB := s.Traceback(th, "coro-paused", 0)
-	if !strings.Contains(coTB, "coro-paused\nstack traceback:") || !strings.Contains(coTB, "leaf") || !strings.Contains(coTB, "branch") {
-		t.Fatalf("unexpected coroutine Traceback:\n%s", coTB)
+	coTB, err := s.Traceback(th, "coro-paused", 0)
+	if err != nil || !strings.Contains(coTB, "coro-paused\nstack traceback:") || !strings.Contains(coTB, "leaf") || !strings.Contains(coTB, "branch") {
+		t.Fatalf("unexpected coroutine Traceback (err=%v):\n%s", err, coTB)
 	}
 
 	// Cross-State Thread rejected cleanly; closed State helpers return nil/empty/ErrStateClosed.
 	other := mustNew(t, WithLibs(LibSafe))
 	defer other.Close()
-	if got := other.Traceback(th, "wrong-state", 0); got != "" {
-		t.Fatalf("cross-state Traceback = %q, want empty", got)
+	if got, err := other.Traceback(th, "wrong-state", 0); err == nil || got != "" {
+		t.Fatalf("cross-state Traceback = (%q, %v), want empty + error", got, err)
 	}
 	closed := mustNew(t, WithLibs(LibNone))
 	closed.Close()
-	if closed.Globals() != nil || closed.Registry() != nil || closed.Traceback(nil, "x", 0) != "" || !closed.GetMetafield(Nil(), "__index").IsNil() {
+	if closed.Globals() != nil || closed.Registry() != nil || !closed.GetMetafield(Nil(), "__index").IsNil() {
 		t.Fatalf("closed State aux helpers must return zero values")
+	}
+	if got, err := closed.Traceback(nil, "x", 0); !errors.Is(err, ErrStateClosed) || got != "" {
+		t.Fatalf("closed State Traceback = (%q, %v), want ErrStateClosed", got, err)
 	}
 	if _, _, err := closed.CallMeta(Nil(), "__index"); !errors.Is(err, ErrStateClosed) {
 		t.Fatalf("CallMeta on closed State = %v, want ErrStateClosed", err)

@@ -456,7 +456,9 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 			s.popResumeCallerArgs(parent, mode)
 			// Per PUC-Rio ldo.c:927-934: resuming a coroutine suspended inside a line/count
 			// hook discards resume arguments, clears atCurrentPC/isHooked, and resumes execution
-			// at the interrupted instruction without re-firing its hook.
+			// at the interrupted instruction with CIST_HOOKYIELD (cf.hookYielded) handling
+			// count decrement and hook suppression in checkInstructionHookImpl.
+			co.hookYielded = false
 			if co.nframe > 0 {
 				cf := &co.framesSlice(s.arena)[co.nframe-1]
 				cf.atCurrentPC = false
@@ -464,9 +466,6 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 			}
 			co.ftransfer = 0
 			co.ntransfer = 0
-			if !s.needsHookedRun(co) {
-				co.hookYielded = false
-			}
 			goto runCoro
 		}
 		// Resuming from a real suspended frameNative (coroutine.yield): fire HookReturn
@@ -475,41 +474,49 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 		cf := &co.framesSlice(s.arena)[co.nframe-1]
 		dst := cf.funcIdx
 		nres := cf.nresults
-		if co.hookMask&HookMaskRet != 0 && !co.inHook && !co.suppressHook {
-			var herr error
-			if serr := s.ensureStackWithRoots(co, dst+1+len(args), NilValue(), args); serr != nil {
-				s.popResumeCallerArgs(parent, mode)
-				herr = serr
-			} else {
-				st := co.stackSlice(s.arena)
-				if len(args) > 0 {
-					copy(st[dst+1:dst+1+len(args)], args)
+		if co.hookMask == 0 {
+			co.popNativeFrameClean(s)
+		} else {
+			if co.hookMask&HookMaskRet != 0 && !co.inHook && !co.suppressHook {
+				var herr error
+				if serr := s.ensureStackWithRoots(co, dst+1+len(args), NilValue(), args); serr != nil {
+					s.popResumeCallerArgs(parent, mode)
+					herr = serr
+				} else {
+					st := co.stackSlice(s.arena)
+					if len(args) > 0 {
+						copy(st[dst+1:dst+1+len(args)], args)
+					}
+					s.popResumeCallerArgs(parent, mode)
+					co.top = dst + 1 + len(args)
+					co.noteStack(co.top)
+					herr = s.fireHookTransfer(co, HookReturn, -1, co.top, 1, len(args))
+					if herr == nil && len(args) > 0 {
+						st = co.stackSlice(s.arena)
+						updated := make([]Value, len(args))
+						copy(updated, st[dst+1:dst+1+len(args)])
+						args = updated
+					}
 				}
-				s.popResumeCallerArgs(parent, mode)
-				co.top = dst + 1 + len(args)
-				co.noteStack(co.top)
-				herr = s.fireHookTransfer(co, HookReturn, -1, co.top, 1, len(args))
-				st = co.stackSlice(s.arena)
-				if herr == nil && len(args) > 0 {
-					updated := make([]Value, len(args))
-					copy(updated, st[dst+1:dst+1+len(args)])
-					args = updated
-				}
-			}
-			if herr != nil {
-				if errors.Is(herr, errCoroCloseSelf) {
-					goto closeSelf
-				}
-				if !s.handleError(co, 0, herr) {
-					if s.closeSelfPending {
+				if herr != nil {
+					if s.collector == nil {
+						return false, nil, ErrStateClosed
+					}
+					if errors.Is(herr, errCoroCloseSelf) {
 						goto closeSelf
 					}
-					return s.failResume(co, herr, mode)
+					if !s.handleError(co, 0, herr) {
+						if s.closeSelfPending {
+							goto closeSelf
+						}
+						return s.failResume(co, herr, mode)
+					}
+					goto runCoro
 				}
-				goto runCoro
 			}
+			co.popNativeFrameClean(s)
+			s.syncCallerOldPCSlow(co)
 		}
-		co.popNativeFrameClean(s)
 		if nres == 0 && len(args) == 0 {
 			co.top = dst
 		} else if err := co.placeResults(s, dst, args, nres); err != nil {
@@ -928,8 +935,12 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				defaultFrameCap * int(unsafe.Sizeof(callFrame{})),
 				int(unsafe.Sizeof(arenaNative1{})),
 			}
+			goRefsNeed := 1
+			if parent := s.cur(); parent != nil && parent.hostHookRef != arena.NullGoHandle {
+				goRefsNeed = 2
+			}
 			var err error
-			tx, err = s.beginReplaceTx(sizes[:], nil, 0, 0, 1, fn, NilValue(), NilValue(), nil)
+			tx, err = s.beginReplaceTx(sizes[:], nil, 0, 0, goRefsNeed, fn, NilValue(), NilValue(), nil)
 			if err != nil {
 				return nil, err
 			}
@@ -946,6 +957,7 @@ func nativeCoroWrap(s *State, args []Value) ([]Value, error) {
 				tx.Release(&s.mem)
 				return []Value{val}, nil
 			}
+			s.clearHostHook(co)
 		}
 		if s.retryMemResourceTx(attempt, &tx, fn, NilValue(), NilValue(), nil) {
 			continue

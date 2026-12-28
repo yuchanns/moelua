@@ -214,30 +214,33 @@ func nativePrint(s *State, args []Value) ([]Value, error) {
 	return nil, nil
 }
 
-// shrinkNativeFrameTop mirrors lua_settop(L, keep) on the active frameNative,
-// clearing slots above cf.base+keep so dead-coroutine inspection and GC see the
-// exact Lua 5.5 stack boundary.
-func (s *State) shrinkNativeFrameTop(keep int) error {
+// setNativeFrameTop mirrors lua_settop(L, n) on the active frameNative,
+// clearing truncated slots or nil-padding upward while preserving stack headroom
+// and updating the high-water mark so dead-coroutine inspection, return hooks,
+// and GC observe the exact Lua 5.5 stack boundary.
+func (s *State) setNativeFrameTop(n int) error {
 	th := s.cur()
 	if th == nil || th.nframe == 0 {
 		return nil
 	}
-	frames := th.framesSlice(s.arena)
-	cf := &frames[th.nframe-1]
+	cf := &th.framesSlice(s.arena)[th.nframe-1]
 	if cf.kind != frameNative {
 		return nil
 	}
-	newTop := cf.base + keep
+	newTop := cf.base + n
 	if err := th.ensureStack(s, newTop+4); err != nil {
 		return err
 	}
 	st := th.stackSlice(s.arena)
 	if th.top > newTop {
-		fillNil(st[newTop:min(th.top, len(st))])
+		if end := min(th.top, len(st)); newTop < end {
+			fillNil(st[newTop:end])
+		}
 	} else if th.top < newTop {
 		fillNil(st[th.top:newTop])
 	}
 	th.top = newTop
+	th.noteStack(newTop)
 	return nil
 }
 
@@ -322,7 +325,7 @@ func nativeError(s *State, args []Value) ([]Value, error) {
 	if len(args) > 0 {
 		msgVal = args[0]
 	}
-	if err := s.shrinkNativeFrameTop(1); err != nil {
+	if err := s.setNativeFrameTop(1); err != nil {
 		return nil, err
 	}
 	if th := s.cur(); th != nil && th.nframe > 0 {

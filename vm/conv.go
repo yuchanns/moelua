@@ -355,51 +355,78 @@ type nativeArgErr struct {
 	hasLookup  bool
 }
 
-func (s *State) finishLuaError(msg string, target errTarget, d nativeArgErr) error {
-	if d.hasMeta && d.metaVal.IsGCObject() {
-		// Root d.metaVal across joinStrings (which checks MemoryLimit and may trigger
-		// emergency GC) before pushing it onto the active native frame.
-		metaPin := s.pinTempValues(d.metaVal, NilValue(), NilValue())
-		defer metaPin.unpin(s)
+// pushNativeArgErrSlots pushes pending mt.__name (metaVal) and detailSlot onto the
+// active frameNative stack (matching lauxlib.c:197-208 luaL_typeerror -> lua_pushfstring),
+// clearing hasMeta/hasDetail so finishLuaError does not push them a second time.
+// When checkGC is true and detailSlot was pushed, runs luaC_checkGC immediately before
+// global function name lookup (matching lapi.c:598-605).
+func (s *State) pushNativeArgErrSlots(th *Thread, d *nativeArgErr, extraSlots int, extraRoot Value, checkGC bool) error {
+	pushedDetail := false
+	need := th.top + extraSlots + 4
+	rootVal := NilValue()
+	if d.hasMeta {
+		need++
+		rootVal = d.metaVal
 	}
-	where := s.errorWhere(1)
-	fullMsg := msg
-	if where != "" {
-		var jerr error
-		fullMsg, jerr = s.joinStrings(where, msg)
-		if jerr != nil {
-			return jerr
+	if d.hasDetail {
+		need++
+	}
+	if err := th.ensureStackWithRoots2(s, need, rootVal, extraRoot, nil); err != nil {
+		return err
+	}
+	if d.hasMeta {
+		th.stackSlice(s.arena)[th.top] = d.metaVal
+		th.top++
+		d.hasMeta = false
+	}
+	if d.hasDetail {
+		var pinMark int
+		if s.allocCanFail() && !extraRoot.IsNil() {
+			pinMark = s.PinTempMark()
+			if err := s.PinTemp(extraRoot); err != nil {
+				s.UnpinTemp(pinMark)
+				return err
+			}
+		}
+		ls, err := s.InternKey(d.detailSlot)
+		if s.allocCanFail() && !extraRoot.IsNil() {
+			s.UnpinTemp(pinMark)
+		}
+		if err != nil {
+			return err
+		}
+		th.stackSlice(s.arena)[th.top] = StringValue(ls)
+		th.top++
+		d.hasDetail = false
+		pushedDetail = true
+	}
+	th.noteStack(th.top)
+	if checkGC && pushedDetail {
+		if gerr := s.gcCheckAtCur(); gerr != nil {
+			return gerr
 		}
 	}
+	return nil
+}
+
+func (s *State) finishLuaError(msg string, target errTarget, d nativeArgErr) error {
+	where := s.errorWhere(1)
 	th := s.cur()
 	isNativeTop := target == errPushFrame && th != nil && th.nframe > 0 && th.framesSlice(s.arena)[th.nframe-1].kind != frameLua
 	if isNativeTop {
-		extraSlots := 1
-		rootVal := NilValue()
-		if d.hasMeta {
-			extraSlots++
-			rootVal = d.metaVal
-		}
-		if d.hasDetail {
-			extraSlots++
-		}
+		// Match PUC-Rio lauxlib.c:220-246 (luaL_error -> luaL_where -> lua_pushvfstring
+		// -> lua_concat(L, 2) -> lua_error): expose any pending arg-error slots, push
+		// where + GC check, push msg + GC check, then concatenate via real lua_concat.
+		extraSlots := 2
 		if d.hasLookup {
 			extraSlots++
 		}
-		if err := s.ensureStackWithRoots(th, th.top+extraSlots+4, rootVal, nil); err != nil {
-			return err
-		}
-		if d.hasMeta {
-			th.stackSlice(s.arena)[th.top] = d.metaVal
-			th.top++
-		}
-		if d.hasDetail {
-			ls, err := s.InternKey(d.detailSlot)
-			if err != nil {
+		if d.hasMeta || d.hasDetail {
+			if err := s.pushNativeArgErrSlots(th, &d, extraSlots, NilValue(), false); err != nil {
 				return err
 			}
-			th.stackSlice(s.arena)[th.top] = StringValue(ls)
-			th.top++
+		} else if err := th.ensureStack(s, th.top+extraSlots); err != nil {
+			return err
 		}
 		if d.hasLookup {
 			ls, err := s.InternKey(d.lookupSlot)
@@ -409,22 +436,54 @@ func (s *State) finishLuaError(msg string, target errTarget, d nativeArgErr) err
 			th.stackSlice(s.arena)[th.top] = StringValue(ls)
 			th.top++
 		}
-		ls, err := s.InternKey(fullMsg)
+		whereSlot := th.top
+		wls, err := s.InternKey(where)
 		if err != nil {
 			return err
 		}
-		errVal := StringValue(ls)
-		th.stackSlice(s.arena)[th.top] = errVal
-		th.top++
+		th.stackSlice(s.arena)[whereSlot] = StringValue(wls)
+		th.top = whereSlot + 1
 		th.noteStack(th.top)
 		if gerr := s.gcCheckAtCur(); gerr != nil {
 			return gerr
 		}
+		mls, err := s.InternKey(msg)
+		if err != nil {
+			return err
+		}
+		msgVal := StringValue(mls)
+		if err := th.ensureStackWithRoots(s, whereSlot+2, msgVal, nil); err != nil {
+			return err
+		}
+		th.stackSlice(s.arena)[whereSlot+1] = msgVal
+		th.top = whereSlot + 2
+		th.noteStack(th.top)
+		if gerr := s.gcCheckAtCur(); gerr != nil {
+			return gerr
+		}
+		if cerr := s.concatRangeOnStack(th, whereSlot, 2); cerr != nil {
+			return cerr
+		}
+		errVal := th.stackSlice(s.arena)[whereSlot]
 		kind := ErrorRuntime
 		if s.isMemErrString(errVal) {
 			kind = ErrorMemory
 		}
-		return &LuaError{Val: errVal, msg: fullMsg, hasMsg: true, kind: kind, onStack: true}
+		return &LuaError{Val: errVal, kind: kind, onStack: true}
+	}
+	if d.hasMeta && d.metaVal.IsGCObject() {
+		// Root d.metaVal across joinStrings (which checks MemoryLimit and may trigger
+		// emergency GC) before returning the host error.
+		metaPin := s.pinTempValues(d.metaVal, NilValue(), NilValue())
+		defer metaPin.unpin(s)
+	}
+	fullMsg := msg
+	if where != "" {
+		var jerr error
+		fullMsg, jerr = s.joinStrings(where, msg)
+		if jerr != nil {
+			return jerr
+		}
 	}
 	ls, err := s.InternKey(fullMsg)
 	if err != nil {
@@ -501,16 +560,31 @@ func (s *State) argErr(argNum int, detail string, target errTarget, errData nati
 	idx := th.nframe - 1
 	cf := &frames[idx]
 	isNativeTop := cf.kind != frameLua
-	extra := int(cf.extraArgs)
 	frameTarget := errReturnOnly
 	if target == errPushFrame && isNativeTop {
 		frameTarget = errPushFrame
 	}
+	if frameTarget == errPushFrame && (errData.hasMeta || errData.hasDetail) {
+		// Match lauxlib.c:197-208 + lapi.c:598-605 (luaL_typeerror -> lua_pushfstring ->
+		// luaL_argerror): expose mt.__name and detail string and run luaC_checkGC BEFORE
+		// entering any luaL_argerror branch (named, method bad-self, or global lookup).
+		if err := s.pushNativeArgErrSlots(th, &errData, 0, cf.nativeFn, true); err != nil {
+			return err
+		}
+		if th.nframe == 0 {
+			return s.finishLuaError(fmt.Sprintf("bad argument #%d (%s)", argNum, detail), target, nativeArgErr{})
+		}
+		frames = th.framesSlice(s.arena)
+		idx = th.nframe - 1
+		cf = &frames[idx]
+		isNativeTop = cf.kind != frameLua
+	}
+	extra := int(cf.extraArgs)
 	name := ""
 	hasName := false
 	n, nw := s.funcNameFromCall(th, idx)
 	if nw != "" {
-		name = cStringPrefix(n)
+		name = n
 		hasName = true
 	}
 	argword := "argument"
@@ -528,9 +602,13 @@ func (s *State) argErr(argNum int, detail string, target errTarget, errData nati
 	}
 	if !hasName {
 		if isNativeTop {
-			if gn, ok := s.findGlobalFuncName(cf.nativeFn); ok {
-				name = cStringPrefix(gn)
-				errData.lookupSlot = gn
+			gnRes, err := s.findGlobalFuncName(cf.nativeFn, target == errReturnOnly, false)
+			if err != nil {
+				return err
+			}
+			if gnRes.found {
+				name = cStringPrefix(gnRes.name)
+				errData.lookupSlot = gnRes.name
 				errData.hasLookup = true
 			} else {
 				name = "?"

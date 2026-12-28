@@ -521,7 +521,11 @@ func (s *State) AsNative(v Value) *NativeFunc {
 }
 
 func (s *State) AsThread(v Value) *Thread {
-	if !v.IsThread() {
+	if s == nil || s.arena == nil || !v.IsThread() {
+		return nil
+	}
+	ref := v.Ref()
+	if ref == arena.NullRef || !s.arena.IsLive(ref) || s.arena.Header(ref).Kind != gcKindThread {
 		return nil
 	}
 	return s.asThread(v)
@@ -1581,8 +1585,10 @@ func (s *State) canFastAsyncInterrupt() bool {
 }
 
 // needsHookedRun reports whether execution must use runHooked instead of runFast.
+// While hooks are suppressed (inHook/suppressHook), only HookMaskCount still needs
+// per-instruction tracing to decrement hookCount (matching ldebug.c:947-955 & ldo.c:444).
 func (s *State) needsHookedRun(th *Thread) bool {
-	if th.hookMask != 0 && !th.inHook && !th.suppressHook {
+	if th.hookMask != 0 && ((!th.inHook && !th.suppressHook) || th.hookMask&HookMaskCount != 0) {
 		return true
 	}
 	return s.intrFlag != nil && !s.canFastAsyncInterrupt()
@@ -3501,6 +3507,13 @@ func (u Unprotected) ToStringValue(v Value) (string, error) { return u.s.toStrin
 func (u Unprotected) CallToStringMeta(v Value) (Value, bool, error) {
 	res, _, ok, err := u.s.callToStringMetaSlot(v, -1)
 	return res, ok, err
+}
+
+// Traceback builds a Lua 5.5.1 stack traceback using a real luaL_Buffer on the active
+// native frame without wrapping registry lookups in a host boundary (matching
+// luaL_traceback called from a C message handler in lua.c:152).
+func (u Unprotected) Traceback(th *Thread, msg string, hasMsg bool, level int) (Value, error) {
+	return u.s.tracebackValue(th, msg, hasMsg, level)
 }
 
 type hostBoundary struct {

@@ -138,6 +138,7 @@ type callFrame struct {
 	isHooked    bool // true while a debug hook is inspecting this frame (CIST_HOOKED)
 	isFinalizer bool // true when frame is currently running a __gc finalizer (CIST_FIN -> lgc.c:983)
 	atCurrentPC bool // true during line/count hook before instruction executes (db.lua:696)
+	hookYielded bool // CIST_HOOKYIELD: true after hook yield until resumed instruction clears it (uses 1B pad)
 	closeRetSrc int
 	closeRetN   int
 	oldPC       int // per-frame last traced PC (-1 = fresh frame)
@@ -279,7 +280,11 @@ func (s *State) newThreadWithRoot(stackCap, frameCap int, root Value) (*Thread, 
 	sizes[1] = stackBytesForSlots(stackCap)
 	sizes[2] = frameCap * int(unsafe.Sizeof(callFrame{}))
 	for attempt := 0; ; attempt++ {
-		tx, err := s.beginReplaceTxWithRoots(sizes[:], nil, 0, 0, root, NilValue(), NilValue())
+		goRefsNeed := 0
+		if parent := s.cur(); parent != nil && parent.hostHookRef != arena.NullGoHandle {
+			goRefsNeed = 1
+		}
+		tx, err := s.beginReplaceTx(sizes[:], nil, 0, 0, goRefsNeed, root, NilValue(), NilValue(), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -325,6 +330,24 @@ func (s *State) newThreadInTx(tx *arena.ReserveTx, stackCap, frameCap int) (*Thr
 	}
 	th.framesRef = fref
 	th.framesCap = frameCap
+	// Match PUC-Rio lstate.c:291-294 (lua_newthread): inherit parent thread's hook
+	// state, allocating an independent GoRefs handle when parent holds a host hook
+	// so parent and child replace/clear/GC hooks independently.
+	if parent := s.cur(); parent != nil {
+		if parent.hostHookRef != arena.NullGoHandle {
+			if raw, ok := s.goRefs.Get(parent.hostHookRef); ok {
+				h, herr := s.goRefs.AllocInTx(tx, raw)
+				if herr != nil {
+					return nil, s.memError()
+				}
+				th.hostHookRef = h
+			}
+		}
+		th.hook = parent.hook
+		th.hookMask = parent.hookMask
+		th.baseHookCount = parent.baseHookCount
+		th.hookCount = parent.baseHookCount
+	}
 	return th, nil
 }
 
@@ -1032,14 +1055,6 @@ func (th *Thread) closeUpvals(s *State, level int) {
 		}
 		closeUpvalObj(s, uv, val)
 	}
-}
-
-func (th *Thread) localSlotValue(s *State, slot int) Value {
-	return th.stackSlice(s.arena)[slot]
-}
-
-func (th *Thread) setLocalSlotValue(s *State, slot int, val Value) {
-	th.stackSlice(s.arena)[slot] = val
 }
 
 // errNonClosableValue is returned internally by markTBC when a non-falsy value lacks __close.

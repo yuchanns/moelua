@@ -412,7 +412,11 @@ func TestCallProtectedAndMessageHandler(t *testing.T) {
 	}
 	defer failPin.Release()
 	_, err = s.CallProtectedWithHandler(failPin.Value(), func(s *moelua.State, v moelua.Value) (moelua.Value, error) {
-		return s.NewString(s.Traceback(nil, s.FormatValue(v), 1))
+		tb, tbErr := s.Traceback(nil, s.FormatValue(v), 1)
+		if tbErr != nil {
+			return moelua.Nil(), tbErr
+		}
+		return s.NewString(tb)
 	})
 	if err == nil || !strings.Contains(err.Error(), "kaboom") || !strings.Contains(err.Error(), "deep_fail") {
 		t.Fatalf("expected live traceback containing deep_fail, got: %v", err)
