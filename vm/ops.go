@@ -89,10 +89,13 @@ func (s *State) callUnprotected3(fn, a, b, c Value) error {
 }
 
 func (s *State) call1Meta2(fn, a, b Value) (Value, error) {
-	mark := s.PinTempMark()
-	if err := s.PinTemp(fn, a, b); err != nil {
-		s.UnpinTemp(mark)
-		return NilValue(), err
+	mark, ok := s.tryPinCallOperands(a, b)
+	if !ok {
+		var err error
+		mark, err = s.pinCallOperandsSlow(fn, NilValue(), a, b, NilValue())
+		if err != nil {
+			return NilValue(), err
+		}
 	}
 	res, err := s.call1Unprotected2(fn, a, b)
 	s.UnpinTemp(mark)
@@ -388,31 +391,38 @@ func (s *State) tableGetInt(obj Value, idx int64) (Value, error) {
 // finishGet implements PUC-Rio lvm.c:luaV_finishget for non-yieldable host and stdlib reads.
 // Callers must already have checked the raw fast path when obj.IsTable().
 func (s *State) finishGet(obj, key Value) (Value, error) {
+	v, _, err := s.finishGetStep(obj, key, false)
+	return v, err
+}
+
+func (s *State) finishGetStep(obj, key Value, rootedObj bool) (Value, bool, error) {
 	step := s.walkIndexChain(obj, key)
 	switch step.kind {
 	case indexResolved:
-		return step.val, nil
+		return step.val, false, nil
 	case indexCallTM:
-		// Keep original receiver, forwarding target, and key rooted across the metamethod call
-		// (matching PUC-Rio lapi.c:707-742 where the caller's stack slot remains live).
-		mark := s.PinTempMark()
-		var err error
-		if step.fnObj != obj {
-			err = s.PinTemp(step.fnTM, obj, step.fnObj, key)
-		} else {
-			err = s.PinTemp(step.fnTM, obj, key)
+		if rootedObj {
+			res, cerr := s.call1Unprotected2(step.fnTM, step.fnObj, key)
+			return res, true, cerr
 		}
-		if err != nil {
-			s.UnpinTemp(mark)
-			return NilValue(), err
+		// Keep caller operands rooted across the metamethod call (matching PUC-Rio
+		// lapi.c:707-742) without extending the lifetime of weak forwarding targets
+		// (step.fnObj) or step.fnTM past frame entry.
+		mark, ok := s.tryPinCallOperands(obj, key)
+		if !ok {
+			var err error
+			mark, err = s.pinCallOperandsSlow(step.fnTM, step.fnObj, obj, key, NilValue())
+			if err != nil {
+				return NilValue(), false, err
+			}
 		}
 		res, cerr := s.call1Unprotected2(step.fnTM, step.fnObj, key)
 		s.UnpinTemp(mark)
-		return res, cerr
+		return res, true, cerr
 	case indexTypeErr:
-		return NilValue(), s.nativeRunError(s.cur(), fmt.Sprintf("attempt to index a %s value", s.vmObjTypeName(step.errObj)))
+		return NilValue(), false, s.nativeRunError(s.cur(), fmt.Sprintf("attempt to index a %s value", s.vmObjTypeName(step.errObj)))
 	default:
-		return NilValue(), s.nativeRunError(s.cur(), "'__index' chain too long; possible loop")
+		return NilValue(), false, s.nativeRunError(s.cur(), "'__index' chain too long; possible loop")
 	}
 }
 
@@ -519,6 +529,14 @@ func (s *State) tableSetField(obj Value, key string, val Value) error {
 	return s.tableSetStr(obj, ls, val)
 }
 
+type setRootMode uint8
+
+const (
+	setRootHost   setRootMode = iota // pin caller operands (obj, key, val) across Lua __newindex
+	setRootFrame                     // obj and val already live in active frameNative slots (sort popSet, insert final write)
+	setRootExpose                    // obj lives in active frameNative; expose val at exposeTh.top across __newindex / errors
+)
+
 func (s *State) tableSetInt(obj Value, idx int64, val Value) error {
 	if obj.IsTable() {
 		t := s.asTable(obj)
@@ -535,48 +553,112 @@ func (s *State) tableSetInt(obj Value, idx int64, val Value) error {
 // finishSet implements PUC-Rio lvm.c:luaV_finishset for non-yieldable host and stdlib writes.
 // Callers must already have attempted an existing-key update when obj.IsTable().
 func (s *State) finishSet(obj, key, val Value) error {
+	_, err := s.finishSetStep(obj, key, val, nil, setRootHost)
+	return err
+}
+
+// finishSetStep executes finishSet and reports whether a Lua __newindex metamethod
+// was invoked. Operand rooting follows mode: setRootHost pins caller operands via
+// tryPinCallOperands / pinCallOperandsSlow; setRootFrame relies on existing frameNative
+// slots; setRootExpose exposes val at exposeTh.top across Lua __newindex calls and
+// before type/loop errors (matching PUC-Rio lapi.c:908-923 lua_seti), popping only
+// on clean return.
+func (s *State) finishSetStep(obj, key, val Value, exposeTh *Thread, mode setRootMode) (bool, error) {
 	step := s.walkNewIndexChain(obj, key, val, NilValue())
 	switch step.kind {
 	case newIndexDone:
-		return s.ConsumeMemErr()
+		return false, s.ConsumeMemErr()
 	case newIndexRawSet:
+		if !s.allocCanFail() && key.IsInt() {
+			step.target.RawSetInt(s, key.Int(), val)
+			return false, s.ConsumeMemErr()
+		}
 		// Anchor target table (possibly fetched from a weak metatable, lvm.c:328-346) plus
 		// original receiver, key, and val across RawSet / emergency GC.
 		targetVal := TableValue(step.target)
 		if targetVal == obj {
-			return s.rawSetPinned(obj, step.target, key, val)
+			return false, s.rawSetPinned(obj, step.target, key, val)
 		}
 		mark := s.PinTempMark()
 		if err := s.PinTemp(obj, targetVal, key, val); err != nil {
 			s.UnpinTemp(mark)
-			return err
+			return false, err
 		}
 		err := step.target.RawSet(s, key, val)
 		s.UnpinTemp(mark)
 		if err != nil {
 			_ = s.ConsumeMemErr()
-			return err
+			return false, err
 		}
-		return s.ConsumeMemErr()
+		return false, s.ConsumeMemErr()
 	case newIndexCallTM:
-		mark := s.PinTempMark()
-		var err error
-		if step.fnObj != obj {
-			err = s.PinTemp(step.fnTM, obj, step.fnObj, key, val)
-		} else {
-			err = s.PinTemp(step.fnTM, obj, key, val)
-		}
-		if err != nil {
+		switch mode {
+		case setRootFrame:
+			return true, s.callUnprotected3(step.fnTM, step.fnObj, key, val)
+		case setRootExpose:
+			var slot int
+			if exposeTh.top < exposeTh.stackLen {
+				slot = exposeTh.top
+				exposeTh.stackSlice(s.arena)[slot] = val
+				exposeTh.top = slot + 1
+				exposeTh.noteStack(slot + 1)
+			} else {
+				// Protect transient dispatch targets and operands across stack growth
+				// inside pushNativeSlot, then release before entering the Lua callback
+				// so active Lua references govern their lifetime (lvm.c:356-360).
+				mark := s.PinTempMark()
+				if err := s.PinTemp(step.fnTM, step.fnObj, key, val); err != nil {
+					s.UnpinTemp(mark)
+					return true, err
+				}
+				var err error
+				slot, err = pushNativeSlot(s, exposeTh, val, NilValue())
+				s.UnpinTemp(mark)
+				if err != nil {
+					return true, err
+				}
+			}
+			cerr := s.callUnprotected3(step.fnTM, step.fnObj, key, val)
+			if cerr == nil {
+				popNativeSlot(s, exposeTh, slot, val)
+			}
+			return true, cerr
+		default:
+			mark, ok := s.tryPinCallOperands(obj, key)
+			if ok && val.IsGCObject() {
+				if int(s.tempRoots.len) < len(s.tempRoots.inline) {
+					s.tempRoots.inline[s.tempRoots.len] = val.Ref()
+					s.tempRoots.len++
+				} else {
+					s.tempRoots.len = int32(mark)
+					ok = false
+				}
+			}
+			if !ok {
+				var err error
+				mark, err = s.pinCallOperandsSlow(step.fnTM, step.fnObj, obj, key, val)
+				if err != nil {
+					return true, err
+				}
+			}
+			cerr := s.callUnprotected3(step.fnTM, step.fnObj, key, val)
 			s.UnpinTemp(mark)
-			return err
+			return true, cerr
 		}
-		cerr := s.callUnprotected3(step.fnTM, step.fnObj, key, val)
-		s.UnpinTemp(mark)
-		return cerr
 	case newIndexTypeErr:
-		return s.nativeRunError(s.cur(), fmt.Sprintf("attempt to index a %s value", s.vmObjTypeName(step.errObj)))
+		if mode == setRootExpose {
+			if _, err := pushNativeSlot(s, exposeTh, val, step.errObj); err != nil {
+				return true, err
+			}
+		}
+		return false, s.nativeRunError(s.cur(), fmt.Sprintf("attempt to index a %s value", s.vmObjTypeName(step.errObj)))
 	default:
-		return s.nativeRunError(s.cur(), "'__newindex' chain too long; possible loop")
+		if mode == setRootExpose {
+			if _, err := pushNativeSlot(s, exposeTh, val, NilValue()); err != nil {
+				return true, err
+			}
+		}
+		return false, s.nativeRunError(s.cur(), "'__newindex' chain too long; possible loop")
 	}
 }
 
@@ -681,7 +763,7 @@ func (s *State) arith(op ArithOp, a, b Value) (Value, error) {
 
 // --- Comparison: lua_compare / luaV_equalobj / luaV_lessthan / luaV_lessequal ---
 
-func (s *State) equalValues(a, b Value) (bool, error) {
+func (s *State) equalValuesMode(a, b Value, rooted bool) (bool, error) {
 	if s.RawEqual(a, b) {
 		return true, nil
 	}
@@ -691,7 +773,15 @@ func (s *State) equalValues(a, b Value) (bool, error) {
 			tm = s.getTMByObj(b, TMEq)
 		}
 		if !tm.IsNil() {
-			res, err := s.call1Meta2(tm, a, b)
+			var (
+				res Value
+				err error
+			)
+			if rooted {
+				res, err = s.call1Unprotected2(tm, a, b)
+			} else {
+				res, err = s.call1Meta2(tm, a, b)
+			}
 			if err != nil {
 				return false, err
 			}
@@ -701,8 +791,12 @@ func (s *State) equalValues(a, b Value) (bool, error) {
 	return false, nil
 }
 
-// callOrderTM mirrors PUC-Rio ltm.c:luaT_callorderTM (no __le -> __lt fallback in Lua 5.5).
-func (s *State) callOrderTM(a, b Value, event TM) (bool, error) {
+func (s *State) equalValues(a, b Value) (bool, error) {
+	return s.equalValuesMode(a, b, false)
+}
+
+// callOrderTMMode mirrors PUC-Rio ltm.c:luaT_callorderTM (no __le -> __lt fallback in Lua 5.5).
+func (s *State) callOrderTMMode(a, b Value, event TM, rooted bool) (bool, error) {
 	tm := s.getTMByObj(a, event)
 	if tm.IsNil() {
 		tm = s.getTMByObj(b, event)
@@ -710,14 +804,26 @@ func (s *State) callOrderTM(a, b Value, event TM) (bool, error) {
 	if tm.IsNil() {
 		return false, s.compareError(a, b)
 	}
-	res, err := s.call1Meta2(tm, a, b)
+	var (
+		res Value
+		err error
+	)
+	if rooted {
+		res, err = s.call1Unprotected2(tm, a, b)
+	} else {
+		res, err = s.call1Meta2(tm, a, b)
+	}
 	if err != nil {
 		return false, err
 	}
 	return !res.IsFalsy(), nil
 }
 
-func (s *State) lessThan(a, b Value) (bool, error) {
+func (s *State) callOrderTM(a, b Value, event TM) (bool, error) {
+	return s.callOrderTMMode(a, b, event, false)
+}
+
+func (s *State) lessThanMode(a, b Value, rooted bool) (bool, error) {
 	if a.IsString() && b.IsString() {
 		return s.strVal(a) < s.strVal(b), nil
 	}
@@ -733,7 +839,11 @@ func (s *State) lessThan(a, b Value) (bool, error) {
 	if a.IsFloat() && b.IsInt() {
 		return LTFloatInt(a.Float(), b.Int()), nil
 	}
-	return s.callOrderTM(a, b, TMLt)
+	return s.callOrderTMMode(a, b, TMLt, rooted)
+}
+
+func (s *State) lessThan(a, b Value) (bool, error) {
+	return s.lessThanMode(a, b, false)
 }
 
 func (s *State) lessEqual(a, b Value) (bool, error) {
@@ -985,7 +1095,7 @@ func (s *State) concat(vals []Value) (Value, error) {
 
 // --- Length: lua_len / luaV_objlen and luaL_len ---
 
-func (s *State) objLen(v Value) (Value, error) {
+func (s *State) objLenMode(v Value, rooted bool) (Value, error) {
 	if v.IsString() {
 		return IntValue(int64(s.asString(v).Len)), nil
 	}
@@ -995,26 +1105,50 @@ func (s *State) objLen(v Value) (Value, error) {
 			return IntValue(t.Len(s)), nil
 		}
 		if tm := s.getTM(t.Metatable(s), TMLen); !tm.IsNil() {
+			if rooted {
+				return s.call1Unprotected2(tm, v, v)
+			}
 			return s.call1Meta2(tm, v, v)
 		}
 		return IntValue(t.Len(s)), nil
 	}
 	if tm := s.getTMByObj(v, TMLen); !tm.IsNil() {
+		if rooted {
+			return s.call1Unprotected2(tm, v, v)
+		}
 		return s.call1Meta2(tm, v, v)
 	}
 	return NilValue(), fmt.Errorf("attempt to get length of a %s value", s.vmObjTypeName(v))
 }
 
-func (s *State) tableLen(v Value) (int64, error) {
-	res, err := s.objLen(v)
+func (s *State) objLen(v Value) (Value, error) {
+	return s.objLenMode(v, false)
+}
+
+func (s *State) tableLenMode(v Value, rooted bool) (int64, error) {
+	if v.IsTable() {
+		if t := s.asTable(v); !t.hasMeta() {
+			return t.Len(s), nil
+		}
+	}
+	res, err := s.objLenMode(v, rooted)
 	if err != nil {
 		return 0, err
 	}
 	n, ok := s.ToInteger(res)
 	if !ok {
+		if rooted {
+			if _, err := pushNativeSlot(s, s.cur(), res, NilValue()); err != nil {
+				return 0, err
+			}
+		}
 		return 0, fmt.Errorf("object length is not an integer")
 	}
 	return n, nil
+}
+
+func (s *State) tableLen(v Value) (int64, error) {
+	return s.tableLenMode(v, false)
 }
 
 // --- Public host-boundary value operations on *State ---
