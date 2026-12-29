@@ -187,7 +187,7 @@ func (c *Config) compile(name string, src string, r io.Reader) (proto *bytecode.
 			return ls.checkMem(ls.memUsed + extra)
 		}
 	}
-	if verr := bytecode.VerifyWithLimit(p, verifyMem); verr != nil {
+	if verr := bytecode.Verify(p, verifyMem); verr != nil {
 		return nil, verr
 	}
 	return p, nil

@@ -186,7 +186,7 @@ func TestEmbeddingAPIMemErrUnpinnedSweep(t *testing.T) {
 			_, _ = s.NewString("str_sweep")
 			_, _ = s.NewFunc("fn_sweep", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) { return nil, nil })
 			_, _ = s.NewFunc1("fn1_sweep", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) { return moelua.Nil(), nil })
-			_, _ = s.NewUserdata(delta)
+			_, _ = s.NewUserdata(delta, 0)
 			mt, _, _ := s.NewMetatable("mt_sweep")
 			if mt != nil {
 				_, _ = s.NewUserdataWithMeta("payload", mt)

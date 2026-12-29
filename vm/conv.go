@@ -649,7 +649,7 @@ func (s *State) checkTypeSlot(slot argSlot, argNum int, typ Type, target errTarg
 
 func (s *State) checkNumValMode(v Value, argNum int, target errTarget, box *luaBufBox) (float64, error) {
 	if v.IsNumber() {
-		return v.NumFloat(), nil
+		return v.numFloat(), nil
 	}
 	if f, ok := s.coerceNumber(v).ToFloat(); ok {
 		return f, nil

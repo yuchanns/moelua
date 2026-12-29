@@ -14,13 +14,13 @@ import (
 func TestLua55SemanticParityRegressions(t *testing.T) {
 	nonExist := filepath.Join(t.TempDir(), "does_not_exist.lua")
 
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 	str1, err := s.Intern(nonExist)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("NONEXIST_PATH", StringValue(str1))
+	MustNoErr(t, s.SetGlobalMM("NONEXIST_PATH", StringValue(str1)))
 	cl, err := s.LoadChunk([]byte(`
 		-- 1. OS/IO error messages strip Go verb prefix (no doubled "cannot open open ...").
 		do
@@ -62,7 +62,7 @@ func TestLua55SemanticParityRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parity regressions failed: %v", err)
 	}
-	if len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+	if len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 		t.Fatalf("unexpected res: %v", res)
 	}
 
@@ -74,13 +74,13 @@ func TestLua55SemanticParityRegressions(t *testing.T) {
 // NewUserdata(data, nUValues) initializes every user value slot to Lua nil
 // across both default (intnil) and moeluafloatnil build modes.
 func TestNewUserdataInitializesUValuesToNil(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 	u, err := s.NewUserdata(nil, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("UD", u)
+	MustNoErr(t, s.SetGlobalMM("UD", u))
 	cl, err := s.LoadChunk([]byte(`
 		local v1, ok1 = debug.getuservalue(UD, 1)
 		local v2, ok2 = debug.getuservalue(UD, 2)
@@ -103,7 +103,7 @@ func TestNewUserdataInitializesUValuesToNil(t *testing.T) {
 // coroutine whose __close runs collectgarbage(), live locals on the calling coroutine's
 // stack are NOT prematurely finalized or collected.
 func TestCloseAllSyncRootsCallingCoroutine(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(`
 		PREMATURE_GC = false
@@ -142,7 +142,7 @@ func TestCloseAllSyncRootsCallingCoroutine(t *testing.T) {
 	if err != nil || yielded {
 		t.Fatalf("Resume failed: yielded=%v out=%v err=%v", yielded, out, err)
 	}
-	if len(out) != 1 || !out[0].IsString() || s.AsString(out[0]).Str() != "still-alive" {
+	if len(out) != 1 || !out[0].IsString() || s.StringData(s.AsString(out[0])) != "still-alive" {
 		t.Fatalf("unexpected coroutine result: %v", out)
 	}
 }
@@ -150,7 +150,7 @@ func TestCloseAllSyncRootsCallingCoroutine(t *testing.T) {
 // TestNumericConcatRespectsMemLimit verifies PR #4 Round 39 P2:
 // numeric operands in OP_CONCAT fast path are included in the memory-limit check.
 func TestNumericConcatRespectsMemLimit(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(`
 		local n = 9223372036854775807
@@ -189,7 +189,7 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 	}
 
 	t.Run("io_popen_oom", func(t *testing.T) {
-		s := NewState()
+		s := NewTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`return io.popen(%q, "r")`, sleepCmd)), "=popen_oom")
 		if err != nil {
@@ -208,7 +208,7 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 	})
 
 	t.Run("registerFileUD_kills_started_child_before_wait", func(t *testing.T) {
-		s := NewState()
+		s := NewTestState()
 		defer s.Close()
 		cmd := shellCommand(sleepCmd)
 		pr, pw, err := os.Pipe()
@@ -244,9 +244,9 @@ func TestIOPopenOOMDoesNotWaitOnLongChild(t *testing.T) {
 // string.format("%p", x) formats encoded light userdata (debug.upvalueid tokens and
 // NULL light userdata) using their logical pointer identity rather than the tag sentinel.
 func TestFormatPLightUserdataLogicalIdentity(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
-	s.SetGlobal("NULL_LUD", LightUDValue(nil))
+	MustNoErr(t, s.SetGlobalMM("NULL_LUD", LightUD(0)))
 	cl, err := s.LoadChunk([]byte(`
 		local g1 = string.gmatch("a", "a")
 		local g2 = string.gmatch("b", "b")

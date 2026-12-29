@@ -885,7 +885,7 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 	if _, m, _, err := s.HostHook(); err != nil || m != moelua.HookMaskLine {
 		t.Fatalf("existing Lua hook lost after failed SetHostHook: mask=%v err=%v", m, err)
 	}
-	s.Raw().SetMetatable(s.Raw().Registry(), nil)
+	mustOK(t, s.Registry().SetMetatable(nil))
 	mustOK(t, s.SetHostHook(nil, 0, 0))
 
 	// 11. Coroutine host-hook inheritance across NewThread, create, and wrap with independent slots.

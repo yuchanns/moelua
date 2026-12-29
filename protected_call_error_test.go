@@ -11,6 +11,7 @@ import (
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/moelua/compiler"
+	"github.com/yuchanns/moelua/vm"
 )
 
 func prefixHandler(prefix string) moelua.MessageHandler {
@@ -43,10 +44,10 @@ func TestErrorKindClassification(t *testing.T) {
 	assertErrorKind(t, "Compile syntax", err, moelua.ErrorSyntax)
 	_, err = moelua.LoadChunk([]byte("\x1bLuaBAD"))
 	assertErrorKind(t, "LoadChunk corrupt binary", err, moelua.ErrorSyntax)
-	_, err = s.Raw().LoadTextChunk([]byte("\x1bLua"), "=bin")
-	assertErrorKind(t, "LoadTextChunk binary mode", err, moelua.ErrorSyntax)
+	_, err = s.Raw().LoadChunk([]byte("\x1bLua"), "=bin", vm.LoadOptions{HasMode: true, Mode: "t"})
+	assertErrorKind(t, "LoadChunk binary mode", err, moelua.ErrorSyntax)
 	if !strings.Contains(err.Error(), "binary chunk") {
-		t.Fatalf("LoadTextChunk binary mode err = %v, want mode mismatch", err)
+		t.Fatalf("LoadChunk binary mode err = %v, want mode mismatch", err)
 	}
 
 	// ErrorFile: missing file, streaming I/O errors (both *bufio.Reader and plain io.Reader),
@@ -249,7 +250,7 @@ func TestLuaValueErrorsAndPropagation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tblPin.Release()
-	ud, err := s.NewUserdata("payload")
+	ud, err := s.NewUserdata("payload", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

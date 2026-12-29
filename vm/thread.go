@@ -514,13 +514,6 @@ func (th *Thread) setUncaughtErr(s *State, err error) {
 	s.uncaughtErrThread = th.self
 }
 
-func (th *Thread) caller(s *State) *Thread {
-	if th.callerRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Thread](s.arena, th.callerRef)
-}
-
 func (th *Thread) noteStack(end int) {
 	if end > th.highStack {
 		th.highStack = end
@@ -941,13 +934,6 @@ func (th *Thread) finishNativeArgsSlow(s *State, res []Value) []Value {
 	}
 	th.freeDeferredStacks(a)
 	return res
-}
-
-// window returns a *[256]Value view rooted at th.stack[base].
-//
-//go:nocheckptr
-func (th *Thread) window(a *arena.Arena, base int) *[256]Value {
-	return (*[256]Value)(unsafe.Add(a.PtrFast(th.stackRef), base*int(unsafe.Sizeof(Value{}))))
 }
 
 // windowIn returns a *[256]Value view rooted at stack[base] without dereferencing Arena.
@@ -1598,9 +1584,4 @@ func (th *Thread) deadError(s *State) (closeStatus, Value) {
 		}
 	}
 	return th.errStatus, th.errObj
-}
-
-func (th *Thread) FormatStatusError(s *State) error {
-	_, ev := th.deadError(s)
-	return fmt.Errorf("%s", s.FormatValue(ev))
 }

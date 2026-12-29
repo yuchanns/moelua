@@ -14,12 +14,8 @@ import "fmt"
 //
 // Binary chunks remain trusted host/application input; Verify provides panic-freedom
 // defense in depth rather than a security sandbox boundary.
-func Verify(p *Proto) error {
-	return VerifyWithLimit(p, nil)
-}
-
-// VerifyWithLimit validates a Proto tree with an optional memory budget check.
-func VerifyWithLimit(p *Proto, checkMem func(int64) error) error {
+// When checkMem != nil, checkMem(totalBytes) is invoked before growing verification scratch buffers.
+func Verify(p *Proto, checkMem func(int64) error) error {
 	var memUsed int64
 	return verifyProto(p, checkMem, &memUsed)
 }

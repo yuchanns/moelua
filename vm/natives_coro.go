@@ -19,23 +19,20 @@ var stdCoroFuncs = [...]NativeFunc{
 	{Name: "close", Fn: nativeCoroClose},
 }
 
-func (s *State) initCoroLib() *Table {
+func (s *State) initCoroLib() (*Table, error) {
 	coro, err := s.NewTable(0, 10)
 	if err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	if err := s.PinTemp(TableValue(coro)); err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
-	s.registerStaticFuncs(coro, stdCoroFuncs[:])
-	if s.memExceeded {
-		return nil
+	if err := s.registerStaticFuncs(coro, stdCoroFuncs[:]); err != nil {
+		return nil, err
 	}
-	return coro
+	return coro, nil
 }
 
 func (s *State) newThreadWithFn(fn Value) (*Thread, error) {
@@ -198,7 +195,7 @@ func (s *State) restoreResumedParent(co, parent *Thread, parentStatus ThreadStat
 
 func (s *State) resumeFailVal(val Value, mode resumeMode) (bool, []Value, error) {
 	if mode.prependOK() {
-		return false, []Value{FalseValue(), val}, nil
+		return false, []Value{BoolValue(false), val}, nil
 	}
 	return false, []Value{val}, nil
 }
@@ -228,7 +225,7 @@ func packResumeOK(src []Value, mode resumeMode) []Value {
 		return out
 	}
 	out := make([]Value, 1+len(src))
-	out[0] = TrueValue()
+	out[0] = BoolValue(true)
 	copy(out[1:], src)
 	return out
 }
@@ -999,10 +996,10 @@ func nativeCoroClose(s *State, args []Value) ([]Value, error) {
 			return nil, errCoroCloseSelf
 		}
 		if closeRes.hasErr() {
-			return []Value{FalseValue(), closeRes.errVal}, nil
+			return []Value{BoolValue(false), closeRes.errVal}, nil
 		}
-		return []Value{TrueValue()}, nil
+		return []Value{BoolValue(true)}, nil
 	default:
-		return []Value{TrueValue()}, nil
+		return []Value{BoolValue(true)}, nil
 	}
 }

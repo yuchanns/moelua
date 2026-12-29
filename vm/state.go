@@ -130,14 +130,14 @@ func (u *Upvalue) tokenID(s *State) uint64 {
 	return u.id
 }
 
-func (u *Upvalue) Get(s *State) Value {
+func (u *Upvalue) get(s *State) Value {
 	if u.ownerRef != arena.NullRef {
 		return arena.AsSmall[Thread](s.arena, u.ownerRef).stackSlice(s.arena)[u.stackIdx]
 	}
 	return u.closed
 }
 
-func (u *Upvalue) Set(s *State, v Value) {
+func (u *Upvalue) set(s *State, v Value) {
 	if u.ownerRef != arena.NullRef {
 		arena.AsSmall[Thread](s.arena, u.ownerRef).stackSlice(s.arena)[u.stackIdx] = v
 		return
@@ -520,20 +520,6 @@ func (s *State) AsTable(v Value) *Table {
 	return s.asTable(v)
 }
 
-func (s *State) AsClosure(v Value) *Closure {
-	if !v.IsClosure() {
-		return nil
-	}
-	return s.asClosure(v)
-}
-
-func (s *State) AsNative(v Value) *NativeFunc {
-	if !v.IsNative() {
-		return nil
-	}
-	return s.asNative(v)
-}
-
 func (s *State) AsThread(v Value) *Thread {
 	if s == nil || s.arena == nil || !v.IsThread() {
 		return nil
@@ -601,24 +587,6 @@ func (s *State) Host[T any]() (T, bool) {
 	}
 	v, ok := s.host.(T)
 	return v, ok
-}
-
-// NewState creates a new Lua 5.5.1 State cloned rapidly from the frozen full-stdlib template.
-func NewState() *State {
-	s, err := cloneFromStdTemplate(LibAll, false, 0, nil)
-	if err != nil {
-		panic(err)
-	}
-	return s
-}
-
-// NewStateNoEnv creates a new Lua 5.5.1 State ignoring LUA_PATH/LUA_CPATH environment variables (CLI -E).
-func NewStateNoEnv() *State {
-	s, err := cloneFromStdTemplate(LibAll, true, 0, nil)
-	if err != nil {
-		panic(err)
-	}
-	return s
 }
 
 // NewStateWithLibs creates a new Lua 5.5.1 State with only the standard libraries selected by mask,
@@ -725,31 +693,28 @@ func newBootstrapStateWithLibs(mask LibMask, memLimit int64, memRes MemoryResour
 	s.mainThreadRef = th.self
 	s.curRef = th.self
 
-	env := s.NewDictTable(64)
+	env := s.newDictTable(64)
 	if env == nil {
-		_ = s.ConsumeMemErr()
+		_ = s.consumeMemErr()
 		s.Close()
 		return nil, newOutOfMemoryError()
 	}
-	reg := s.NewDictTable(16)
+	reg := s.newDictTable(16)
 	if reg == nil {
-		_ = s.ConsumeMemErr()
+		_ = s.consumeMemErr()
 		s.Close()
 		return nil, newOutOfMemoryError()
 	}
 	s.registryRef = reg.self
-	reg.RawSetInt(s, ridxRef, FalseValue())
-	if err := s.ConsumeMemErr(); err != nil {
+	if err := reg.RawSetInt(s, ridxRef, BoolValue(false)); err != nil {
 		s.Close()
 		return nil, newOutOfMemoryError()
 	}
-	reg.RawSetInt(s, ridxGlobals, TableValue(env))
-	if err := s.ConsumeMemErr(); err != nil {
+	if err := reg.RawSetInt(s, ridxGlobals, TableValue(env)); err != nil {
 		s.Close()
 		return nil, newOutOfMemoryError()
 	}
-	reg.RawSetInt(s, ridxMainThread, ThreadValue(th))
-	if err := s.ConsumeMemErr(); err != nil {
+	if err := reg.RawSetInt(s, ridxMainThread, ThreadValue(th)); err != nil {
 		s.Close()
 		return nil, newOutOfMemoryError()
 	}
@@ -760,7 +725,7 @@ func newBootstrapStateWithLibs(mask LibMask, memLimit int64, memRes MemoryResour
 		// objects; template snapshots require a paused, all-white heap, so keep automatic
 		// steps off while the bootstrap libraries are opened.
 		_ = s.collector.Stop()
-		err := s.OpenLibs(mask)
+		err := s.OpenSelectedLibs(mask, 0)
 		_ = s.collector.Restart()
 		if err != nil {
 			s.Close()
@@ -1517,8 +1482,8 @@ func isErrErr(err error) bool {
 	return ok && le.kind == ErrorHandler
 }
 
-// ConsumeMemErr reports a deferred allocation error or a pending coroutine close.
-func (s *State) ConsumeMemErr() error {
+// consumeMemErr reports a deferred allocation error or a pending coroutine close.
+func (s *State) consumeMemErr() error {
 	if !s.memExceeded && !s.closeSelfPending {
 		return nil
 	}
@@ -1722,7 +1687,7 @@ func (s *State) SetUserdataData(u *Userdata, data any) error {
 			return nil
 		}
 	}
-	h, err := s.allocGoRefWithRoot(data, UserdataValue(u))
+	h, err := s.allocGoRefWithRoot(data, userdataValue(u))
 	if err != nil {
 		return err
 	}
@@ -1761,8 +1726,8 @@ func (s *State) SetUserdataUValue(u *Userdata, idx int, v Value) bool {
 	return true
 }
 
-// SetUserdataGCRefs stores internal GC-traced Lua values on userdata u (e.g. io.lines file ref).
-func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
+// setUserdataGCRefs stores internal GC-traced Lua values on userdata u (e.g. io.lines file ref).
+func (s *State) setUserdataGCRefs(u *Userdata, refs []Value) error {
 	if u == nil {
 		return nil
 	}
@@ -1774,7 +1739,7 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 		}
 		return nil
 	}
-	ref, err := s.reallocArenaWithRootSlice(u.gcRefsRef, 0, len(refs)*int(unsafe.Sizeof(Value{})), false, UserdataValue(u), NilValue(), NilValue(), refs)
+	ref, err := s.reallocArenaWithRootSlice(u.gcRefsRef, 0, len(refs)*int(unsafe.Sizeof(Value{})), false, userdataValue(u), NilValue(), NilValue(), refs)
 	if err != nil {
 		return err
 	}
@@ -1784,7 +1749,7 @@ func (s *State) SetUserdataGCRefs(u *Userdata, refs []Value) error {
 
 func (s *State) setUserdataGCRefsInTx(tx *arena.ReserveTx, u *Userdata, refs []Value) error {
 	if u == nil || len(refs) == 0 {
-		return s.SetUserdataGCRefs(u, refs)
+		return s.setUserdataGCRefs(u, refs)
 	}
 	ref, err := s.arena.AllocInTx(tx, len(refs)*int(unsafe.Sizeof(Value{})), false)
 	if err != nil {
@@ -1838,7 +1803,7 @@ func (s *State) staticNative(nf *NativeFunc) (Value, error) {
 			return val, nil
 		}
 	}
-	if err := s.ConsumeMemErr(); err != nil {
+	if err := s.consumeMemErr(); err != nil {
 		return NilValue(), err
 	}
 	return NilValue(), s.memError()
@@ -1885,7 +1850,7 @@ func (s *State) currentHostArenaNative() *ArenaNative {
 		return nil
 	}
 	fn := s.currentNativeVal()
-	if !fn.IsDynNative() {
+	if !fn.isDynNative() {
 		return nil
 	}
 	an := s.asArenaNative(fn)
@@ -2133,29 +2098,6 @@ func (s *State) LookupString(str string) (*LuaString, bool) {
 		return s.intern.lookupExistingShort(str)
 	}
 	return newTransientLongString(str), true
-}
-
-// SetGlobal installs a global variable in the current global environment table.
-func (s *State) SetGlobal(name string, v Value) {
-	if env := s.GlobalEnv(); env != nil {
-		if err := s.rawSetStrVal(env, name, v); err != nil {
-			s.memExceeded = true
-		}
-	}
-}
-
-// GetGlobal retrieves a global variable from the current global environment table
-// without interning unseen short names.
-func (s *State) GetGlobal(name string) Value {
-	env := s.GlobalEnv()
-	if env == nil {
-		return NilValue()
-	}
-	ls, ok := s.LookupString(name)
-	if !ok {
-		return NilValue()
-	}
-	return env.RawGetStr(s, ls)
 }
 
 const (
@@ -2847,9 +2789,9 @@ func (s *State) bindProtoWithCache(p *bytecode.Proto, owned bool, ownedPlan *own
 			case bytecode.ConstNil:
 				consts[i] = NilValue()
 			case bytecode.ConstFalse:
-				consts[i] = FalseValue()
+				consts[i] = BoolValue(false)
 			case bytecode.ConstTrue:
-				consts[i] = TrueValue()
+				consts[i] = BoolValue(true)
 			case bytecode.ConstInt:
 				consts[i] = IntValue(c.Int)
 			case bytecode.ConstFloat:
@@ -3595,19 +3537,6 @@ func (s *State) loadProtoOnce(p *bytecode.Proto, owned bool, env Value, hasEnv b
 	return cl, gcTried, nil
 }
 
-// UndumpAndLoad decodes, verifies, and loads a Lua 5.5.1 binary chunk.
-func (s *State) UndumpAndLoad(chunk []byte) (*Closure, error) {
-	chunkName := ""
-	if len(chunk) > 0 && chunk[0] == 0x1b {
-		chunkName = "\x1b"
-	}
-	p, err := s.undumpBytes(chunk, chunkName, false)
-	if err != nil {
-		return nil, err
-	}
-	return s.LoadOwned(p)
-}
-
 // Unprotected exposes metamethod-invoking host operations that propagate Lua errors
 // directly to an enclosing CallProtected boundary without prematurely closing <close>
 // variables (matching PUC-Rio lua_getglobal, lua_setglobal, lua_len, luaL_tolstring, and
@@ -3942,7 +3871,7 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 	if isXP {
 		stack[base] = msgh
 	} else {
-		stack[base] = TrueValue()
+		stack[base] = BoolValue(true)
 	}
 	stack[base+1] = fn
 	copy(stack[base+2:base+2+len(args)], args)
@@ -4738,7 +4667,7 @@ func (s *State) getMetatableOf(v Value) *Table {
 		}
 		return arena.AsSmall[Table](s.arena, s.stringMetaRef)
 	default:
-		ref := s.typeMetaRefs[v.TypeTag()]
+		ref := s.typeMetaRefs[int(v.Type())]
 		if ref == arena.NullRef {
 			return nil
 		}
@@ -4759,39 +4688,37 @@ func (s *State) attachUserdataMeta(u *Userdata, mt *Table) {
 	s.registerFinalizable(u.self, mt)
 }
 
-func (s *State) setMetatableOf(v Value, mt *Table) {
-	var mtRef arena.ObjRef
-	if mt != nil {
-		mtRef = mt.self
-	}
-	switch {
-	case v.IsTable():
-		s.SetMetatable(s.asTable(v), mt)
-	case v.IsUserdata():
-		s.attachUserdataMeta(s.asUserdata(v), mt)
-		s.protoEpoch++
-	case v.IsString():
-		s.stringMetaRef = mtRef
-		s.typeMetaRefs[4] = mtRef
-		if mt != nil {
-			mt.markProto(s)
-		}
-		s.protoEpoch++
-	default:
-		s.typeMetaRefs[v.TypeTag()] = mtRef
-		if mt != nil {
-			mt.markProto(s)
-		}
-		s.protoEpoch++
-	}
-}
-
 // GetMetatableOf returns the metatable of v (table, userdata, string, or type metatable), or nil.
 func (s *State) GetMetatableOf(v Value) *Table { return s.getMetatableOf(v) }
 
 // SetMetatableOf sets the metatable of v (table, userdata, string, or type metatable)
 // and updates finalizer/prototype tracking. Passing nil clears the metatable.
-func (s *State) SetMetatableOf(v Value, mt *Table) { s.setMetatableOf(v, mt) }
+// Returns an error if s is closed or shape/metatable allocation fails.
+func (s *State) SetMetatableOf(v Value, mt *Table) error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	switch {
+	case v.IsTable():
+		s.setMetatable(s.asTable(v), mt)
+	case v.IsUserdata():
+		s.attachUserdataMeta(s.asUserdata(v), mt)
+		s.protoEpoch++
+	default:
+		var mtRef arena.ObjRef
+		if mt != nil {
+			mtRef = mt.self
+			mt.markProto(s)
+		}
+		if v.IsString() {
+			s.setStringMetaRef(mtRef)
+		} else {
+			s.typeMetaRefs[int(v.Type())] = mtRef
+		}
+		s.protoEpoch++
+	}
+	return s.consumeMemErr()
+}
 
 // TableLen evaluates the Lua length operation `#v` (honoring `__len` metamethods)
 // and converts the result to an integer (matching PUC-Rio `luaL_len`).
@@ -4981,7 +4908,7 @@ func (s *State) newUserdataInTx(tx *arena.ReserveTx, data any, nUValues int) (Va
 		u.nUValues = uint32(nUValues)
 	}
 	s.armGCCheck()
-	return UserdataValue(u), nil
+	return userdataValue(u), nil
 }
 
 func (s *State) setGlobalMM(name string, val Value) error {

@@ -79,7 +79,7 @@ func TestStateNativeMathIndices(t *testing.T) {
 			for _, s := range states {
 				defer s.Close()
 			}
-			if err := states[1].OpenLibs(LibMath); err != nil {
+			if err := states[1].OpenSelectedLibs(LibMath, 0); err != nil {
 				t.Fatal(err)
 			}
 			if states[0].natives.sqrtIdx == states[1].natives.sqrtIdx {
@@ -124,26 +124,26 @@ func TestNativeRegistryCopyOnWrite(t *testing.T) {
 			var runErr error
 			switch i % 4 {
 			case 0:
-				if err := s.OpenLibs(LibMath | LibUTF8); err != nil {
+				if err := s.OpenSelectedLibs(LibMath|LibUTF8, 0); err != nil {
 					errCh <- err
 					return
 				}
 				_, runErr = identityRun(s, `local n = 0; for _, cp in utf8.codes("hi") do n = n + cp end; assert(math.sqrt(81) == 9 and n == 209)`)
 			case 1:
-				if err := s.OpenLibs(LibUTF8); err != nil {
+				if err := s.OpenSelectedLibs(LibUTF8, 0); err != nil {
 					errCh <- err
 					return
 				}
 				_, runErr = identityRun(s, `local n = 0; for _, cp in utf8.codes("ab") do n = n + cp end; assert(n == 195)`)
 			case 2:
-				if err := s.OpenLibs(LibTable); err != nil {
+				if err := s.OpenSelectedLibs(LibTable, 0); err != nil {
 					errCh <- err
 					return
 				}
 				_, runErr = identityRun(s, `assert(table.concat({"x", "y"}) == "xy")`)
 			default:
-				tv := s.GetGlobal("type")
-				if got, nerr := s.NewNative(s.AsNative(tv)); nerr != nil || got != tv {
+				tv := GetGlobalRaw(s, "type")
+				if got, nerr := s.NewNative(s.asNative(tv)); nerr != nil || got != tv {
 					errCh <- fmt.Errorf("NewNative(type) = (%v, %v), want %v", got, nerr, tv)
 					return
 				}

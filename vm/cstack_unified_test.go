@@ -10,7 +10,7 @@ import (
 )
 
 func TestUnifiedCStackBudget(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 
 	deepMod := "return " + strings.Repeat("(", 120) + "42" + strings.Repeat(")", 120)
@@ -38,7 +38,7 @@ func TestUnifiedCStackBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetGlobal(name, StringValue(ps))
+		MustNoErr(t, s.SetGlobalMM(name, StringValue(ps)))
 	}
 
 	src := `
@@ -244,7 +244,7 @@ return "ok"
 		t.Fatal(err)
 	}
 	res, err := s.Call(cl)
-	if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+	if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 		t.Fatalf("res=%v err=%v", res, err)
 	}
 	if s.nCcalls != 0 || s.mainThread().nny != 1 {
@@ -268,7 +268,7 @@ return "ok"
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("arm_hook", armHook)
+	MustNoErr(t, s.SetGlobalMM("arm_hook", armHook))
 	clHook, err := s.LoadChunk([]byte(`
 		local function at(k)
 			if k == 0 then arm_hook(); (function() end)(); return end

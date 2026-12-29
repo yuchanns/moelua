@@ -36,9 +36,9 @@ func newGCGraph(t *testing.T, width int, old bool) gcGraph {
 	g := gcGraph{state: s, children: make([]*Table, width)}
 	for i := range g.children {
 		child := table(1)
-		child.RawSetInt(s, 1, TableValue(root))
+		MustNoErr(t, child.RawSetInt(s, 1, TableValue(root)))
 		g.children[i] = child
-		root.RawSetInt(s, int64(i+1), TableValue(child))
+		MustNoErr(t, root.RawSetInt(s, int64(i+1), TableValue(child)))
 	}
 	if old {
 		if _, err := s.SetGCParam(GCParamMinorMajor, 0); err != nil {
@@ -49,7 +49,7 @@ func newGCGraph(t *testing.T, width int, old bool) gcGraph {
 		}
 		g.value = TableValue(table(0))
 	}
-	if err := s.ConsumeMemErr(); err != nil {
+	if err := s.consumeMemErr(); err != nil {
 		t.Fatal(err)
 	}
 	s.SetMemoryLimit(s.MemoryUsage())
@@ -80,7 +80,9 @@ func TestGCWorkAtLimit(t *testing.T) {
 					}
 				case "BarrierBack":
 					for _, child := range g.children {
-						child.RawSetInt(g.state, 1, g.value)
+						if err := child.RawSetInt(g.state, 1, g.value); err != nil {
+							runErr = err
+						}
 					}
 				}
 				g = &fresh
@@ -92,7 +94,7 @@ func TestGCWorkAtLimit(t *testing.T) {
 				t.Fatalf("%s failed: %v", name, runErr)
 			}
 			s := fresh.state
-			if err := s.ConsumeMemErr(); err != nil {
+			if err := s.consumeMemErr(); err != nil {
 				t.Fatal(err)
 			}
 			if name == "BarrierBack" {
@@ -175,7 +177,7 @@ func TestCloseMarkedUpvalue(t *testing.T) {
 		if !s.IsLive(uv.closed) || child.hdr.Age() != want {
 			t.Fatalf("expected a live captured table of age %d", want)
 		}
-		uv.Set(s, TableValue(child))
+		uv.set(s, TableValue(child))
 		if child.hdr.Age() != want {
 			t.Fatalf("reassignment changed table age from %d to %d", want, child.hdr.Age())
 		}

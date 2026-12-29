@@ -889,8 +889,7 @@ func (s *State) rawSetStrVal(t *Table, key string, val Value) error {
 	if err != nil {
 		return err
 	}
-	t.RawSetStr(s, k, val)
-	return s.ConsumeMemErr()
+	return t.RawSetStr(s, k, val)
 }
 
 // rawSetStrStr interns key and val and stores key -> val on t, pinning t and
@@ -925,6 +924,5 @@ func (s *State) rawSetStrStr(t *Table, key, val string) error {
 	if err != nil {
 		return err
 	}
-	t.RawSetStr(s, k, StringValue(v))
-	return s.ConsumeMemErr()
+	return t.RawSetStr(s, k, StringValue(v))
 }

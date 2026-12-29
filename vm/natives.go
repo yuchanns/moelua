@@ -18,29 +18,25 @@ import (
 	"github.com/yuchanns/moelua/internal/luastdlib"
 )
 
-func (s *State) registerStaticFunc(tbl *Table, nf *NativeFunc) {
-	if s.memExceeded {
-		return
-	}
-	val := s.allocStaticNative(nf)
-	if val.IsNil() {
-		return
+func (s *State) registerStaticFunc(tbl *Table, nf *NativeFunc) error {
+	val, err := s.staticNative(nf)
+	if err != nil {
+		return err
 	}
 	str1, err := s.InternKey(nf.Name)
 	if err != nil {
-		s.memExceeded = true
-		return
+		return err
 	}
-	tbl.RawSetStr(s, str1, val)
+	return tbl.RawSetStr(s, str1, val)
 }
 
-func (s *State) registerStaticFuncs(tbl *Table, funcs []NativeFunc) {
+func (s *State) registerStaticFuncs(tbl *Table, funcs []NativeFunc) error {
 	for i := range funcs {
-		if s.memExceeded {
-			return
+		if err := s.registerStaticFunc(tbl, &funcs[i]); err != nil {
+			return err
 		}
-		s.registerStaticFunc(tbl, &funcs[i])
 	}
+	return nil
 }
 
 func (s *State) setStaticFunc(obj Value, nf *NativeFunc) error {
@@ -119,12 +115,6 @@ var stdStringMetaFuncs = [...]NativeFunc{
 	{Name: "__div", Fn: makeStringArith(ArithDiv, "div")},
 	{Name: "__idiv", Fn: makeStringArith(ArithIDiv, "idiv")},
 	{Name: "__unm", Fn: makeStringArith(ArithUnm, "unm")},
-}
-
-// initStringArithMetamethods installs Lua 5.4/5.5 string-to-number arithmetic metamethods
-// on the string metatable (stateless so they are safe in the frozen stdlib template).
-func (s *State) initStringArithMetamethods(mt *Table) {
-	s.registerStaticFuncs(mt, stdStringMetaFuncs[:])
 }
 
 func isTerminalPrintWriter(w io.Writer) bool {
@@ -546,15 +536,15 @@ func nativeSetMetatable(s *State, args []Value) ([]Value, error) {
 		}
 	}
 	if args[1].IsNil() {
-		s.SetMetatable(t, nil)
-		if err := s.ConsumeMemErr(); err != nil {
+		s.setMetatable(t, nil)
+		if err := s.consumeMemErr(); err != nil {
 			return nil, err
 		}
 		s.setNativeRetSlot(0)
 		return []Value{tblVal}, nil
 	}
-	s.SetMetatable(t, s.asTable(args[1]))
-	if err := s.ConsumeMemErr(); err != nil {
+	s.setMetatable(t, s.asTable(args[1]))
+	if err := s.consumeMemErr(); err != nil {
 		return nil, err
 	}
 	s.setNativeRetSlot(0)
@@ -644,7 +634,7 @@ func nativeMathFloor(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	fl := math.Floor(f)
-	if i, ok := FloatToIntExact(fl); ok {
+	if i, ok := floatToIntExact(fl); ok {
 		return []Value{IntValue(i)}, nil
 	}
 	return []Value{FloatValue(fl)}, nil
@@ -659,7 +649,7 @@ func nativeMathCeil(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	cl := math.Ceil(f)
-	if i, ok := FloatToIntExact(cl); ok {
+	if i, ok := floatToIntExact(cl); ok {
 		return []Value{IntValue(i)}, nil
 	}
 	return []Value{FloatValue(cl)}, nil
@@ -757,7 +747,7 @@ func nativeMathLog(s *State, args []Value) ([]Value, error) {
 }
 
 func nativeMathFmod(s *State, args []Value) ([]Value, error) {
-	if len(args) >= 2 && BothInt(args[0], args[1]) {
+	if len(args) >= 2 && bothInt(args[0], args[1]) {
 		b := args[1].Int()
 		if b == 0 {
 			return nil, s.badArgErr(2, "zero")
@@ -793,7 +783,7 @@ func nativeMathModf(s *State, args []Value) ([]Value, error) {
 	if f == ip {
 		fp = 0
 	}
-	if i, ok := FloatToIntExact(ip); ok {
+	if i, ok := floatToIntExact(ip); ok {
 		return []Value{IntValue(i), FloatValue(fp)}, nil
 	}
 	return []Value{FloatValue(ip), FloatValue(fp)}, nil
@@ -1160,7 +1150,7 @@ func (sv *nativeStackView) setDstInt(key int64, val Value) error {
 		sv.dstTab = t
 	}
 	if t.trySetExistingInt(sv.s, key, val) {
-		return sv.s.ConsumeMemErr()
+		return sv.s.consumeMemErr()
 	}
 	if !t.hasMeta() {
 		return sv.s.rawSetIntPinned(sv.dstVal, t, key, val)
@@ -1263,8 +1253,7 @@ func nativeTableInsert(s *State, args []Value) ([]Value, error) {
 		t := s.asTable(args[0])
 		e := t.Len(s) + 1
 		if len(args) == 2 {
-			t.RawSetInt(s, e, args[1])
-			if err := s.ConsumeMemErr(); err != nil {
+			if err := t.RawSetInt(s, e, args[1]); err != nil {
 				return nil, err
 			}
 			s.setNativeRetSlot(1)
@@ -1278,13 +1267,11 @@ func nativeTableInsert(s *State, args []Value) ([]Value, error) {
 			return nil, s.badArgErr(2, "position out of bounds")
 		}
 		for i := e; i > pos; i-- {
-			t.RawSetInt(s, i, t.RawGetInt(s, i-1))
-			if err := s.ConsumeMemErr(); err != nil {
+			if err := t.RawSetInt(s, i, t.RawGetInt(s, i-1)); err != nil {
 				return nil, err
 			}
 		}
-		t.RawSetInt(s, pos, args[2])
-		if err := s.ConsumeMemErr(); err != nil {
+		if err := t.RawSetInt(s, pos, args[2]); err != nil {
 			return nil, err
 		}
 		s.setNativeRetSlot(2)
@@ -1356,13 +1343,11 @@ func nativeTableRemove(s *State, args []Value) ([]Value, error) {
 		}
 		res := t.RawGetInt(s, pos)
 		for ; pos < size; pos++ {
-			t.RawSetInt(s, pos, t.RawGetInt(s, pos+1))
-			if err := s.ConsumeMemErr(); err != nil {
+			if err := t.RawSetInt(s, pos, t.RawGetInt(s, pos+1)); err != nil {
 				return nil, err
 			}
 		}
-		t.RawSetInt(s, pos, NilValue())
-		if err := s.ConsumeMemErr(); err != nil {
+		if err := t.RawSetInt(s, pos, NilValue()); err != nil {
 			return nil, err
 		}
 		return []Value{res}, nil
@@ -1893,8 +1878,7 @@ func nativeTableMove(s *State, args []Value) ([]Value, error) {
 				start, end, step = n-1, -1, -1
 			}
 			for i := start; i != end; i += step {
-				dstT.RawSetInt(s, tpos+i, srcT.RawGetInt(s, f+i))
-				if err := s.ConsumeMemErr(); err != nil {
+				if err := dstT.RawSetInt(s, tpos+i, srcT.RawGetInt(s, f+i)); err != nil {
 					return nil, err
 				}
 			}
@@ -1938,8 +1922,7 @@ func nativeTablePack(s *State, args []Value) ([]Value, error) {
 		return nil, err
 	}
 	for i, a := range args {
-		t.RawSetInt(s, int64(i+1), a)
-		if err := s.ConsumeMemErr(); err != nil {
+		if err := t.RawSetInt(s, int64(i+1), a); err != nil {
 			return nil, err
 		}
 	}
@@ -2129,7 +2112,7 @@ func (sr *tableSorter) popSet(idx int) error {
 			}
 		}
 		if t.trySetExistingInt(sr.s, int64(idx), val) {
-			if err := sr.s.ConsumeMemErr(); err != nil {
+			if err := sr.s.consumeMemErr(); err != nil {
 				return err
 			}
 			sr.th.top = top - 1

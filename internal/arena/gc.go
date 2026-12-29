@@ -258,9 +258,6 @@ func NewCollector(a *Arena, cb Callbacks) *Collector {
 	}
 }
 
-// Arena returns the underlying noscan Arena managed by this Collector.
-func (c *Collector) Arena() *Arena { return c.arena }
-
 // State returns the current incremental GC state.
 func (c *Collector) State() GCState { return c.state }
 

@@ -47,7 +47,7 @@ func BenchmarkMultiVMGoGCScan(b *testing.B) {
 			var totalAlloc int64
 			var totalLiveObjs int64
 			for i := range numVMs {
-				s := vm.NewState()
+				s := newBenchState(b)
 				cl, err := s.Load(setupProto)
 				if err != nil {
 					b.Fatal(err)
@@ -94,7 +94,7 @@ func BenchmarkMultiVMGoGCScan(b *testing.B) {
 func BenchmarkIdleVMFootprint1000(b *testing.B) {
 	const numVMs = 1000
 	// Ensure template is initialized outside measurement delta.
-	warm := vm.NewState()
+	warm := newBenchState(b)
 	warm.Close()
 
 	runtime.GC()
@@ -105,7 +105,7 @@ func BenchmarkIdleVMFootprint1000(b *testing.B) {
 	var totalBacking int64
 	var totalAlloc int64
 	for i := range numVMs {
-		s := vm.NewState()
+		s := newBenchState(b)
 		st := s.ArenaStats()
 		totalBacking += st.BackingBytes
 		totalAlloc += st.AllocBytes
@@ -181,7 +181,7 @@ func BenchmarkMultiVMServiceFootprint1000(b *testing.B) {
 		return dispatch("ping", 1)
 	`
 
-	warm := vm.NewState()
+	warm := newBenchState(b)
 	warm.Close()
 
 	runtime.GC()
@@ -193,7 +193,7 @@ func BenchmarkMultiVMServiceFootprint1000(b *testing.B) {
 	var totalAlloc int64
 	var totalLiveObjs int64
 	for i := range numVMs {
-		s := vm.NewState()
+		s := newBenchState(b)
 		cl, err := s.LoadChunk([]byte(serviceSrc), "=service.lua")
 		if err != nil {
 			b.Fatal(err)
