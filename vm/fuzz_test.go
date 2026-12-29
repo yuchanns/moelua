@@ -10,15 +10,23 @@ import (
 )
 
 func newFuzzState() (*vm.State, error) {
-	s := vm.NewStateNoEnv()
+	s, err := vm.NewStateWithLibs(vm.LibAll, true, 0, nil)
+	if err != nil {
+		return nil, err
+	}
 	s.SetOutput(io.Discard)
 	s.SetErrOutput(io.Discard)
 	// Restrict OS/IO/filesystem side effects across globals, package.loaded, and package.searchers.
-	s.SetGlobal("io", vm.NilValue())
-	s.SetGlobal("os", vm.NilValue())
-	s.SetGlobal("dofile", vm.NilValue())
-	s.SetGlobal("loadfile", vm.NilValue())
-	if pkgVal := s.GetGlobal("package"); pkgVal.IsTable() {
+	for _, g := range []string{"io", "os", "dofile", "loadfile"} {
+		if err := s.SetGlobalMM(g, vm.NilValue()); err != nil {
+			s.Close()
+			return nil, err
+		}
+	}
+	if pkgVal, err := s.GetGlobalMM("package"); err != nil {
+		s.Close()
+		return nil, err
+	} else if pkgVal.IsTable() {
 		pkg := s.AsTable(pkgVal)
 		str1, err := s.Intern("loaded")
 		if err != nil {
@@ -30,12 +38,16 @@ func newFuzzState() (*vm.State, error) {
 			if err != nil {
 				return nil, err
 			}
-			loaded.RawSetStr(s, str2, vm.NilValue())
+			if err := loaded.RawSetStr(s, str2, vm.NilValue()); err != nil {
+				return nil, err
+			}
 			str3, err := s.Intern("os")
 			if err != nil {
 				return nil, err
 			}
-			loaded.RawSetStr(s, str3, vm.NilValue())
+			if err := loaded.RawSetStr(s, str3, vm.NilValue()); err != nil {
+				return nil, err
+			}
 		}
 		str4, err := s.Intern("searchers")
 		if err != nil {
@@ -44,8 +56,12 @@ func newFuzzState() (*vm.State, error) {
 		if searchersVal := pkg.RawGetStr(s, str4); searchersVal.IsTable() {
 			// Keep only searcher_preload (slot 1); drop filesystem/C searchers.
 			searchers := s.AsTable(searchersVal)
-			searchers.RawSetInt(s, 2, vm.NilValue())
-			searchers.RawSetInt(s, 3, vm.NilValue())
+			if err := searchers.RawSetInt(s, 2, vm.NilValue()); err != nil {
+				return nil, err
+			}
+			if err := searchers.RawSetInt(s, 3, vm.NilValue()); err != nil {
+				return nil, err
+			}
 		}
 	}
 	s.SetMemoryLimit(2 * 1024 * 1024)
@@ -92,7 +108,7 @@ func FuzzBytecode(f *testing.F) {
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		p, err := bytecode.Undump(data)
+		p, err := bytecode.Undump(data, nil)
 		if err != nil {
 			return
 		}
@@ -124,7 +140,7 @@ func FuzzRun(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if err := bytecode.Verify(p); err != nil {
+		if err := bytecode.Verify(p, nil); err != nil {
 			t.Fatalf("compiler emitted invalid bytecode for %q: %v", src, err)
 		}
 		s, err := newFuzzState()
@@ -203,7 +219,7 @@ func FuzzStructuredProto(f *testing.F) {
 			Consts:       consts,
 			Upvalues:     []bytecode.UpvalDesc{{Name: "_ENV", InStack: 1, Idx: 0}},
 		}
-		if err := bytecode.Verify(p); err != nil {
+		if err := bytecode.Verify(p, nil); err != nil {
 			return
 		}
 		s, err := newFuzzState()

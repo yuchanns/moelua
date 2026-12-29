@@ -28,7 +28,7 @@ func runTableTestLua(t *testing.T, s *State, name, src string) []Value {
 // memory under sliding windows, sparse keys, peak deletion, and weak-table shrink.
 func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	t.Run("brent_relocation", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 
 		tbl, err := s.NewTable(0, 0)
@@ -42,7 +42,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 			k    Value
 			want int
 		}{
-			{FalseValue(), 0}, {TrueValue(), 1},
+			{BoolValue(false), 0}, {BoolValue(true), 1},
 			{FloatValue(math.Inf(1)), 0}, {FloatValue(math.Inf(-1)), 0},
 		} {
 			if got := s.mainPosition(h, tc.k); got != tc.want {
@@ -71,7 +71,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	})
 
 	t.Run("ltable_dims_and_dictgen", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 
 		checkDims := func(label string, tb *Table, wantArr uint32, wantHash int) {
@@ -179,7 +179,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.asUpvalue(s.asClosure(envFn).upvalsSlice(s.arena)[0]).Set(s, TableValue(mv))
+		s.asUpvalue(s.asClosure(envFn).upvalsSlice(s.arena)[0]).set(s, TableValue(mv))
 		for range 2 {
 			if out, err := s.Call(envFn); err != nil || len(out) != 2 || out[0] != IntValue(11) || out[1] != IntValue(22) {
 				t.Fatalf("warm icEnvSlot failed: out=%v err=%v", out, err)
@@ -273,12 +273,16 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 			t.Fatalf("exact-fit stats mismatch: %+v", st)
 		}
 		for i := int64(1); i <= nseq; i++ {
-			tbl.RawSetInt(s, i, IntValue(i*10))
+			if err := tbl.RawSetInt(s, i, IntValue(i*10)); err != nil {
+				t.Fatalf("in-place seq write failed: %v", err)
+			}
 		}
 		for i := int64(1); i <= nrec; i++ {
-			tbl.RawSetInt(s, -i, IntValue(i))
+			if err := tbl.RawSetInt(s, -i, IntValue(i)); err != nil {
+				t.Fatalf("in-place hash write failed: %v", err)
+			}
 		}
-		if err := s.ConsumeMemErr(); err != nil || s.MemoryUsage() != base+need {
+		if err := s.consumeMemErr(); err != nil || s.MemoryUsage() != base+need {
 			t.Fatalf("in-place writes failed or allocated: err=%v used=%d/%d", err, s.MemoryUsage(), base+need)
 		}
 		s.SetMemoryLimit(0)
@@ -299,8 +303,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 		gBase := s.MemoryUsage()
 		al, am, fl, fm, _ := s.arena.ReplaceCost([]int{8 * int(unsafe.Sizeof(hashNode{}))}, []arena.ObjRef{oldNodes})
 		s.SetMemoryLimit(gBase + (al + am) - (fl + fm) - 1)
-		ht.RawSetInt(s, -5, IntValue(5))
-		if err := s.ConsumeMemErr(); err == nil || h.nodesRef != oldNodes || s.MemoryUsage() != gBase || ht.RawGetInt(s, -4) != IntValue(4) {
+		if err := ht.RawSetInt(s, -5, IntValue(5)); err == nil || h.nodesRef != oldNodes || s.MemoryUsage() != gBase || ht.RawGetInt(s, -4) != IntValue(4) {
 			t.Fatalf("hash grow OOM rollback failed: err=%v nodes=%v/%v used=%d/%d", err, h.nodesRef, oldNodes, s.MemoryUsage(), gBase)
 		}
 		s.SetMemoryLimit(0)
@@ -321,15 +324,14 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 		s.CollectFull()
 		sBase := s.MemoryUsage()
 		s.SetMemoryLimit(sBase + 1)
-		stbl.RawSetInt(s, 100, IntValue(100))
-		if err := s.ConsumeMemErr(); err == nil || stbl.arrRef != oldArr || stbl.hasHash() || s.MemoryUsage() != sBase || stbl.RawGetInt(s, 7) != IntValue(7) {
+		if err := stbl.RawSetInt(s, 100, IntValue(100)); err == nil || stbl.arrRef != oldArr || stbl.hasHash() || s.MemoryUsage() != sBase || stbl.RawGetInt(s, 7) != IntValue(7) {
 			t.Fatalf("shrink-to-hash OOM rollback failed: err=%v arr=%v/%v hasHash=%v used=%d/%d", err, stbl.arrRef, oldArr, stbl.hasHash(), s.MemoryUsage(), sBase)
 		}
 	})
 
 	t.Run("dead_key_inplace_bits", func(t *testing.T) {
 		for _, gen := range []bool{false, true} {
-			s := NewState()
+			s := newTestState()
 			if gen {
 				if _, err := s.SetGCMode(GCGenerational); err != nil {
 					t.Fatal(err)
@@ -355,7 +357,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 			nodes := arena.AsSmall[tableHash](s.arena, tbl.storageRef).nodesSlice(s.arena)
 			dead := 0
 			for i := range nodes {
-				if nodes[i].key.IsDeadKey() {
+				if nodes[i].key.tag == tagDeadKey {
 					dead++
 					if nodes[i].key.bits != k1Val.bits && nodes[i].key.bits != k2Val.bits {
 						t.Fatalf("gen=%v: dead key lost ObjRef bits: %x", gen, nodes[i].key.bits)
@@ -435,7 +437,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 		`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := NewState()
+			s := newTestState()
 			defer s.Close()
 			if tc.limit > 0 {
 				s.SetMemoryLimit(tc.limit)
@@ -453,7 +455,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 	}
 
 	t.Run("shape_plus_array_and_demote", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		runTableTestLua(t, s, "shape_plus_array", `
 			local t = { x = 10, y = 20 }
@@ -472,7 +474,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 			{"int", "i"}, {"float", "i + 0.5"}, {"bool", "(i % 2 == 0)"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				s := NewState()
+				s := newTestState()
 				defer s.Close()
 				s.CollectFull()
 				headroom := int64(48 * 1024)
@@ -501,7 +503,7 @@ func TestTableRehashOccupancyAndShrinking(t *testing.T) {
 
 func benchTableLua(b *testing.B, name, src string) {
 	b.Helper()
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(src), "="+name)
 	if err != nil {

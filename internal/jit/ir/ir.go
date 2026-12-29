@@ -25,7 +25,6 @@ const (
 	TShapeObj        // guarded (*Table, slotsBase) matching a known ShapeRef
 )
 
-func (t Type) IsNumeric() bool { return t == TInt || t == TFloat }
 func (t Type) IsArray() bool {
 	return t == TArrInt || t == TArrFloat || t == TArrBool || t == TArrGeneric
 }

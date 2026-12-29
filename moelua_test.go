@@ -382,7 +382,7 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	if v, err := nilState.NewString("x"); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("String on nil state: %v, %v", v, err)
 	}
-	if v, err := nilState.NewUserdata(1); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
+	if v, err := nilState.NewUserdata(1, 0); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("NewUserdata on nil state: %v, %v", v, err)
 	}
 	if v, err := nilState.NewTable(0, 0); v != nil || !errors.Is(err, moelua.ErrStateClosed) {
@@ -640,7 +640,7 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	}
 	nilUD, err := s.NewUserdataWithMeta(nil, mt)
 	mustOK(t, err)
-	noMetaNilUD, err := s.NewUserdata(nil)
+	noMetaNilUD, err := s.NewUserdata(nil, 0)
 	mustOK(t, err)
 	typedNilUD, err := s.NewUserdataWithMeta((*counter)(nil), mt)
 	mustOK(t, err)
@@ -771,13 +771,13 @@ func TestUserdataUVLightTokenAndGC(t *testing.T) {
 		s := mustNewState(t)
 		defer s.Close()
 
-		u0, err := s.NewUserdataUV("zero", 0)
+		u0, err := s.NewUserdata("zero", 0)
 		mustOK(t, err)
 		if _, ok := s.GetUserValue(u0, 1); ok || s.SetUserValue(u0, 1, moelua.Int(1)) {
 			t.Fatal("0-uvalue userdata must reject index 1")
 		}
 
-		u, err := s.NewUserdataUV("multi", 3)
+		u, err := s.NewUserdata("multi", 3)
 		mustOK(t, err)
 		mustOK(t, s.SetGlobal("U", u))
 		for _, bad := range []int{-1, 0, 4} {
@@ -887,7 +887,7 @@ func TestUserdataUVLightTokenAndGC(t *testing.T) {
 			_, err := s.SetGCMode(tc.mode)
 			mustOK(t, err)
 
-			cur, err := s.NewUserdataUV("root", 1)
+			cur, err := s.NewUserdata("root", 1)
 			mustOK(t, err)
 			mustOK(t, s.SetGlobal("CHAIN", cur))
 			leaf, err := s.NewTable(0, 1)
@@ -913,7 +913,7 @@ func TestUserdataUVLightTokenAndGC(t *testing.T) {
 			mustOK(t, s.SetMetatable(cur, mt))
 
 			for range 4 {
-				next, err := s.NewUserdataUV(nil, 1)
+				next, err := s.NewUserdata(nil, 1)
 				mustOK(t, err)
 				if !s.SetUserValue(next, 1, cur) {
 					t.Fatal("SetUserValue(chain) failed")
@@ -935,9 +935,9 @@ func TestUserdataUVLightTokenAndGC(t *testing.T) {
 				const slots = 8192
 				res.failSizeOnce = slots * 16
 				res.failSizeHits = 0
-				uv, err := s.NewUserdataUV("retry-ok", slots)
+				uv, err := s.NewUserdata("retry-ok", slots)
 				if err != nil || !s.SetUserValue(uv, slots, moelua.Int(88)) {
-					t.Fatalf("1x deny NewUserdataUV retry failed: err=%v", err)
+					t.Fatalf("1x deny NewUserdata retry failed: err=%v", err)
 				}
 				if got, ok := s.GetUserValue(uv, slots); !ok || got.Int() != 88 {
 					t.Fatalf("1x deny last slot = (%v, %v), want (88, true)", got, ok)
@@ -947,8 +947,8 @@ func TestUserdataUVLightTokenAndGC(t *testing.T) {
 				before := s.MemoryStats()
 				res.failSizeOnce = 0
 				res.failAfter = res.attempts + 1
-				if v, err := s.NewUserdataUV("deny-2x", slots); err == nil || !v.IsNil() {
-					t.Fatalf("2x deny NewUserdataUV unexpectedly succeeded: v=%v err=%v", v, err)
+				if v, err := s.NewUserdata("deny-2x", slots); err == nil || !v.IsNil() {
+					t.Fatalf("2x deny NewUserdata unexpectedly succeeded: v=%v err=%v", v, err)
 				}
 				after := s.MemoryStats()
 				res.failAfter = 0
@@ -963,7 +963,7 @@ func TestUserdataUVLightTokenAndGC(t *testing.T) {
 	// 3. Template cloning isolates multi-uvalue userdata & light userdata across concurrent clones.
 	t.Run("template_concurrent_clones", func(t *testing.T) {
 		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
-			u, err := s.NewUserdataUV("shared-immutable", 2)
+			u, err := s.NewUserdata("shared-immutable", 2)
 			if err != nil {
 				return err
 			}

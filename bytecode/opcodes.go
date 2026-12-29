@@ -163,13 +163,10 @@ const (
 
 func (i Instruction) Op() OpCode { return OpCode(i & 0x7f) }
 func (i Instruction) A() int     { return int((i >> PosA) & 0xff) }
-func (i Instruction) A8() uint8  { return uint8(i >> PosA) }
 func (i Instruction) B() int     { return int((i >> PosB) & 0xff) }
-func (i Instruction) B8() uint8  { return uint8(i >> PosB) }
 func (i Instruction) SB() int    { return int((i>>PosB)&0xff) - OffsetSC }
 func (i Instruction) VB() int    { return int((i >> PosvB) & 0x3f) }
 func (i Instruction) C() int     { return int((i >> PosC) & 0xff) }
-func (i Instruction) C8() uint8  { return uint8(i >> PosC) }
 func (i Instruction) SC() int    { return int((i>>PosC)&0xff) - OffsetSC }
 func (i Instruction) VC() int    { return int((i >> PosvC) & 0x3ff) }
 func (i Instruction) K() bool    { return (i & (1 << PosK)) != 0 }

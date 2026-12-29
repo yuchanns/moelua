@@ -57,7 +57,7 @@ func TestTemplateProtoReuse(t *testing.T) {
 			return err
 		}
 		live = b.protoIdx
-		s.SetGlobal("keep", ClosureValue(b))
+		_ = s.SetGlobalMM("keep", ClosureValue(b))
 		return nil
 	})
 	if err != nil {
@@ -74,7 +74,7 @@ func TestTemplateProtoReuse(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cl.protoIdx != free || s.asClosure(s.GetGlobal("keep")).protoIdx != live {
+			if cl.protoIdx != free || s.asClosure(getGlobalRaw(s, "keep")).protoIdx != live {
 				t.Fatal("reused the wrong prototype slot")
 			}
 			s.CollectFull()
@@ -92,7 +92,7 @@ func TestProtoOwnershipSharedStringsAndShrink(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 1. Borrowed Load & Template.Clone bill only boundProtoStructBytes; 2 idle GCs reclaim s.protos.
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	s.CollectFull()
 	baseExtra := s.extraMemBytes
@@ -124,7 +124,7 @@ func TestProtoOwnershipSharedStringsAndShrink(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		bs.SetGlobal("f", ClosureValue(cl))
+		_ = bs.SetGlobalMM("f", ClosureValue(cl))
 		return nil
 	})
 	if err != nil {
@@ -173,12 +173,12 @@ func TestProtoOwnershipSharedStringsAndShrink(t *testing.T) {
 	}
 	s.CollectFull()
 	s.SetMemoryLimit(s.MemoryUsage() + 384*1024)
-	if _, err := s.UndumpAndLoad(bin); err != nil {
-		t.Fatalf("UndumpAndLoad shared 64KiB const rejected under 384KiB headroom: %v", err)
+	if _, err := s.LoadChunk(bin, "\x1b", LoadOptions{HasMode: true, Mode: "b"}); err != nil {
+		t.Fatalf("LoadChunk(mode=b) shared 64KiB const rejected under 384KiB headroom: %v", err)
 	}
 	s.SetMemoryLimit(0)
 	s.CollectFull()
 	if s.extraMemBytes != baseExtra {
-		t.Fatalf("UndumpAndLoad extraMem leaked: %d != %d", s.extraMemBytes, baseExtra)
+		t.Fatalf("LoadChunk(mode=b) extraMem leaked: %d != %d", s.extraMemBytes, baseExtra)
 	}
 }

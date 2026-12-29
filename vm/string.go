@@ -63,11 +63,9 @@ type externalString struct {
 
 const externalStringGoBytes = int64(unsafe.Sizeof(externalString{}))
 
-// Str returns a zero-copy string view of ls's inline Arena payload bytes.
-// Valid while ls remains live in its owning State's Arena; host callers retaining
-// a Go string beyond Lua GC or State.Close must copy via strings.Clone.
-// For external strings (ls.IsExternal() == true), use (*State).StringData(ls) instead.
-func (ls *LuaString) Str() string {
+// inlineStr returns a zero-copy string view of ls's inline Arena payload bytes.
+// Callers must ensure ls is not an external string; for general strings use (*State).StringData.
+func (ls *LuaString) inlineStr() string {
 	if ls == nil || ls.Len == 0 || ls.hdr.Flags&strFlagExternal != 0 {
 		return ""
 	}
@@ -546,7 +544,7 @@ func (si *stringInterner) FreezeBootstrap(liveLongs []arena.ObjRef) (*arena.Aren
 	for ref := si.bootAll; ref != arena.NullRef; {
 		ls := arena.AsFast[LuaString](si.bootArena, ref)
 		if ls.IsShort() {
-			str := ls.Str()
+			str := ls.inlineStr()
 			n := len(str)
 			sb := unsafe.Slice(unsafe.StringData(str), n)
 			var fh uint64
@@ -565,7 +563,7 @@ func (si *stringInterner) FreezeBootstrap(liveLongs []arena.ObjRef) (*arena.Aren
 			// Only >40 B frozen long strings are pre-hashed with the template seed and
 			// indexed in longBuckets; detached <=40 B external strings remain unhashed
 			// so clones resolve them against each clone's short-string table / seed.
-			ls.Hash = luaSHash(ls.Str(), si.seed)
+			ls.Hash = luaSHash(ls.inlineStr(), si.seed)
 			ls.hdr.Flags &^= strFlagUnhashed
 		}
 		ref = ls.hdr.Next
@@ -576,12 +574,12 @@ func (si *stringInterner) FreezeBootstrap(liveLongs []arena.ObjRef) (*arena.Aren
 		mask := uint64(longCap - 1)
 		for _, lref := range liveLongs {
 			ls := arena.AsFast[LuaString](si.bootArena, lref)
-			str := ls.Str()
+			str := ls.inlineStr()
 			idx := maphash.String(ft.longSeed, str) & mask
 			dup := false
 			for cur := longBuckets[idx]; cur != arena.NullRef; {
 				other := arena.AsFast[LuaString](si.bootArena, cur)
-				if other.Len == ls.Len && other.Str() == str {
+				if other.Len == ls.Len && other.inlineStr() == str {
 					dup = true
 					break
 				}
@@ -734,7 +732,7 @@ func (ft *frozenStringTable) findLong(a *arena.Arena, s string) *LuaString {
 	idx := uint(maphash.String(ft.longSeed, s)) & uint(len(ft.longBuckets)-1)
 	for ref := ft.longBuckets[idx]; ref != arena.NullRef; {
 		ls := arena.AsFast[LuaString](a, ref)
-		if ls.Len == uint64(len(s)) && ls.Str() == s {
+		if ls.Len == uint64(len(s)) && ls.inlineStr() == s {
 			return ls
 		}
 		ref = ls.HNext

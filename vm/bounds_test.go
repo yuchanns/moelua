@@ -71,7 +71,7 @@ func TestPR01StringAndTableBounds(t *testing.T) {
 
 func TestPR01NoArtificial1GiBCapAndOverflowSafety(t *testing.T) {
 	// Unlimited State accepts checkMem > 1 GiB (no artificial 1 GiB cap).
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	if err := s.checkMem((1 << 30) + 64); err != nil {
 		t.Fatalf("unlimited checkMem(>1GiB) unexpectedly failed: %v", err)
@@ -125,13 +125,13 @@ func TestPR01NoArtificial1GiBCapAndOverflowSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := s.Call(cl)
-	if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+	if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 		t.Fatalf("Call failed: res=%v err=%v", res, err)
 	}
 }
 
 func TestArrayHighWaterAtMaxSize(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	tbl, err := s.NewTable(0, 0)
 	if err != nil {
@@ -149,7 +149,7 @@ func TestArrayHighWaterAtMaxSize(t *testing.T) {
 }
 
 func TestFullHashProbeTerminates(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	tbl, err := s.NewTable(0, 0)
 	if err != nil {
@@ -205,7 +205,7 @@ func TestFullHashProbeTerminates(t *testing.T) {
 }
 
 func TestUserdataValueCountBounds(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	for _, n := range []int{-1, math.MaxInt16, 65535, 65536, math.MaxInt} {
 		if _, err := s.NewUserdata(nil, n); err == nil {
@@ -225,7 +225,7 @@ func TestUserdataValueCountBounds(t *testing.T) {
 }
 
 func TestStringRepIntegerOverflow(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(`
 		local function too_large(value, count, separator)

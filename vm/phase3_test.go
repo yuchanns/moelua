@@ -22,7 +22,7 @@ import (
 )
 
 func TestArrBoolLifecycleAndPromotion(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -85,13 +85,13 @@ func TestArrBoolLifecycleAndPromotion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Call: %v", err)
 	}
-	if len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+	if len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 		t.Fatalf("unexpected res: %v", res)
 	}
 }
 
 func TestFastNativeFuncSemantics(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	native1, err := s.NewNative(&NativeFunc{
@@ -106,7 +106,7 @@ func TestFastNativeFuncSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("fast_add", native1)
+	s.SetGlobalMM("fast_add", native1)
 
 	cl, err := s.LoadChunk([]byte(`
 		-- Fixed 1 result (c == 2)
@@ -162,13 +162,13 @@ func TestFastNativeFuncSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Call: %v", err)
 	}
-	if len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+	if len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 		t.Fatalf("unexpected res: %v", res)
 	}
 }
 
 func TestIntrinsicMultretAndMixedArith(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -201,13 +201,13 @@ func TestIntrinsicMultretAndMixedArith(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Call: %v", err)
 	}
-	if len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+	if len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 		t.Fatalf("unexpected res: %v", res)
 	}
 }
 
 func TestCoroutineStackShrinkWithOpenUpvalues(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -259,9 +259,9 @@ func TestCoroutineStackShrinkWithOpenUpvalues(t *testing.T) {
 	}
 
 	// Anchor co/getter/setter as globals so GC keeps them alive while shrinking co's stack!
-	s.SetGlobal("_co", res[0])
-	s.SetGlobal("_getter", getter)
-	s.SetGlobal("_setter", setter)
+	s.SetGlobalMM("_co", res[0])
+	s.SetGlobalMM("_getter", getter)
+	s.SetGlobalMM("_setter", setter)
 	s.CollectFull()
 
 	afterLen := co.stackLen
@@ -286,13 +286,13 @@ func TestCoroutineStackShrinkWithOpenUpvalues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Call verify: %v", err)
 	}
-	if len(out) != 1 || s.AsString(out[0]).Str() != "shrunk-ok" {
+	if len(out) != 1 || s.StringData(s.AsString(out[0])) != "shrunk-ok" {
 		t.Fatalf("unexpected verify res: %v", out)
 	}
 }
 
 func TestTableHashArrayMigration(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -334,7 +334,7 @@ func TestTableHashArrayMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Call: %v", err)
 	}
-	if len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+	if len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 		t.Fatalf("unexpected res: %v", res)
 	}
 }
@@ -342,7 +342,7 @@ func TestTableHashArrayMigration(t *testing.T) {
 func TestCodexReviewVMRegressions(t *testing.T) {
 	// 3. Unbiased wide-range math.random(math.mininteger, 1 << 62).
 	t.Run("math_random_unbiased_wide_range", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			math.randomseed(1, 2)
@@ -367,7 +367,7 @@ func TestCodexReviewVMRegressions(t *testing.T) {
 
 	// 4. Return hook error propagation across OP_RETURN0, OP_RETURN1, and native returns.
 	t.Run("return_hook_error_propagation", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function f1() return 42 end
@@ -388,14 +388,14 @@ func TestCodexReviewVMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 5. coroutine.create(coroutine.yield) preserves resume args as return values.
 	t.Run("coroutine_create_yield_entry", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local co = coroutine.create(coroutine.yield)
@@ -409,7 +409,7 @@ func TestCodexReviewVMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -420,14 +420,14 @@ func TestCodexReviewVMRegressions(t *testing.T) {
 		if err := os.WriteFile(tmp, []byte(strings.Repeat("x", 512*1024)), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetMemoryLimit(256 * 1024)
 		str1, err := s.Intern(tmp)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetGlobal("BIG_PATH", StringValue(str1))
+		s.SetGlobalMM("BIG_PATH", StringValue(str1))
 		cl, err := s.LoadChunk([]byte(`
 			local f = assert(io.open(BIG_PATH, "rb"))
 			local ok1, e1 = pcall(function() return f:read(400000) end)
@@ -444,7 +444,7 @@ func TestCodexReviewVMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -454,7 +454,7 @@ func TestCodexReviewVMRegressions(t *testing.T) {
 func TestCodexReviewRound2VMRegressions(t *testing.T) {
 	// 4. pcall and xpcall fire call hooks for protected Lua callees and catch call-hook errors.
 	t.Run("pcall_xpcall_call_hook", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function f() return 42 end
@@ -487,14 +487,14 @@ func TestCodexReviewRound2VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 5. ipairs reads raw table entries before consulting __index metatable.
 	t.Run("ipairs_metatable_raw_first", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local t1 = setmetatable({10, 20}, {})
@@ -514,14 +514,14 @@ func TestCodexReviewRound2VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 6. GC clearing weak-value prototype entries invalidates icProtoVal inline caches.
 	t.Run("weak_value_proto_ic_invalidation", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local p = setmetatable({}, {__mode = "v"})
@@ -539,7 +539,7 @@ func TestCodexReviewRound2VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -548,7 +548,7 @@ func TestCodexReviewRound2VMRegressions(t *testing.T) {
 func TestCodexReviewRound3VMRegressions(t *testing.T) {
 	// 3. Cached metatable shapes (metaRoots & metaTrans) do not retain unreachable metatables.
 	t.Run("weak_metatable_shapes_reclaimed", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		mt1, err := s.NewTable(0, 1)
 		if err != nil {
@@ -568,7 +568,7 @@ func TestCodexReviewRound3VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetMetatable(t1, mt1)
+		s.setMetatable(t1, mt1)
 
 		mt2, err := s.NewTable(0, 1)
 		if err != nil {
@@ -593,7 +593,7 @@ func TestCodexReviewRound3VMRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		t2.RawSetStr(s, str6, IntValue(1))
-		s.SetMetatable(t2, mt2)
+		s.setMetatable(t2, mt2)
 		_ = t1
 		_ = t2
 
@@ -611,7 +611,7 @@ func TestCodexReviewRound3VMRegressions(t *testing.T) {
 
 	// 4. Appending to specialized arrays (int/float/bool) via OP_SETTABLE honors __newindex.
 	t.Run("array_append_honors_newindex", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			for _, tc in ipairs({
@@ -637,7 +637,7 @@ func TestCodexReviewRound3VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -645,7 +645,7 @@ func TestCodexReviewRound3VMRegressions(t *testing.T) {
 	// 7. Failed seek on a non-seekable buffered pipe preserves unread buffered bytes.
 	if runtime.GOOS != "windows" {
 		t.Run("file_seek_failure_preserves_buffer", func(t *testing.T) {
-			s := NewState()
+			s := newTestState()
 			defer s.Close()
 			cl, err := s.LoadChunk([]byte(`
 				local f = assert(io.popen("printf abcdef", "r"))
@@ -660,7 +660,7 @@ func TestCodexReviewRound3VMRegressions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+			if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 				t.Fatalf("Call failed: res=%v err=%v", res, err)
 			}
 		})
@@ -670,7 +670,7 @@ func TestCodexReviewRound3VMRegressions(t *testing.T) {
 func TestCodexReviewRound4VMRegressions(t *testing.T) {
 	// 4. Ordinary shape transitions do not strongly root transient shapes across Arena GC.
 	t.Run("weak_shape_transitions_reclaimed", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		parent, err := s.NewTable(0, 2)
 		if err != nil {
@@ -681,7 +681,7 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		parent.RawSetStr(s, str11, IntValue(1))
-		s.SetGlobal("parent_keep", TableValue(parent))
+		s.SetGlobalMM("parent_keep", TableValue(parent))
 		var rootChildRef, nestedChildRef arena.ObjRef
 		var rootChildID, nestedChildID uint64
 		for i := range 20 {
@@ -740,7 +740,7 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 	// integral float keys (normalized to integer on insert) raise "invalid key to 'next'",
 	// while genuine integer keys and non-integral/out-of-int64 floats succeed.
 	t.Run("next_integral_float_hash_key", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local t = { [-1] = "a", [-2] = "b", [1.5] = "half", [1e20] = "big" }
@@ -771,14 +771,14 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 6. debug.getlocal/setlocal guard MinInt64 overflow and restrict negative indices to PF_VAHID.
 	t.Run("debug_local_mininteger_and_vatab", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function testMinInt(...)
@@ -824,14 +824,14 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 7. Yielding through native metamethods (coroutine.yield) and callable-table metamethods.
 	t.Run("yieldable_native_and_callable_table_metamethods", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			-- Native coroutine.yield as __add, __lt, __concat, and __close
@@ -904,14 +904,14 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 8. GC marks cf.closeErr on suspended coroutines while unwinding TBC __close.
 	t.Run("gc_marks_closeErr_while_suspended", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local wv = setmetatable({}, { __mode = "v" })
@@ -938,7 +938,7 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -946,7 +946,7 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 	// 9. os.execute/io.popen inherit State stdio streams and pipe:close() returns exit status tuple.
 	if runtime.GOOS != "windows" {
 		t.Run("os_execute_and_io_popen_stdio_and_close_status", func(t *testing.T) {
-			s := NewState()
+			s := newTestState()
 			defer s.Close()
 			var outBuf bytes.Buffer
 			s.SetOutput(&outBuf)
@@ -974,7 +974,7 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+			if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 				t.Fatalf("Call failed: res=%v err=%v", res, err)
 			}
 			if got := outBuf.String(); got != "exec_ok|pipe_write" {
@@ -987,7 +987,7 @@ func TestCodexReviewRound4VMRegressions(t *testing.T) {
 func TestCodexReviewRound5VMRegressions(t *testing.T) {
 	// 1. load(reader) bounds cumulative input buffers against State memory limits.
 	t.Run("load_reader_memory_limit", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetMemoryLimit(65536)
 		var peakMem int64
@@ -1003,7 +1003,7 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetGlobal("recordMem", native2)
+		s.SetGlobalMM("recordMem", native2)
 		cl, err := s.LoadChunk([]byte(`
 			local payload = string.rep("a", 1024)
 			local n = 0
@@ -1023,7 +1023,7 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 		if peakMem < 16384 {
@@ -1049,7 +1049,7 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 
 		origStdin := os.Stdin
 		os.Stdin = pr
-		s := NewState()
+		s := newTestState()
 		os.Stdin = origStdin
 		defer s.Close()
 
@@ -1065,14 +1065,14 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Call failed: %v", err)
 		}
-		if len(res) != 2 || s.AsString(res[0]).Str() != "X" || res[1].Int() != 42 {
+		if len(res) != 2 || s.StringData(s.AsString(res[0])) != "X" || res[1].Int() != 42 {
 			t.Fatalf("expected ('X', 42), got %v", res)
 		}
 	})
 
 	// 3. table.unpack roots accumulated results on the thread stack across __index GC cycles.
 	t.Run("table_unpack_roots_results_across_index_gc", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function runCase()
@@ -1100,7 +1100,7 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -1115,7 +1115,7 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 		time.Local = ny
 		defer func() { time.Local = origLocal }()
 
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local cases = {
@@ -1146,7 +1146,7 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -1155,7 +1155,7 @@ func TestCodexReviewRound5VMRegressions(t *testing.T) {
 func TestCodexReviewRound6VMRegressions(t *testing.T) {
 	// 2. table.sort roots in-flight elements across __index, comparator, and __newindex GC cycles.
 	t.Run("table_sort_roots_elements_across_callbacks", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local store = { { v = 30 }, { v = 10 }, { v = 20 } }
@@ -1185,14 +1185,14 @@ func TestCodexReviewRound6VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 3. Optimized ipairs fast path nil-fills extra loop variables beyond (i, v) on every iteration.
 	t.Run("ipairs_fast_path_nil_fills_extra_vars", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local seen = {}
@@ -1209,14 +1209,14 @@ func TestCodexReviewRound6VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 4. Discarded file handles are reclaimed and closed deterministically by Arena GC.
 	t.Run("discarded_file_handles_reclaimed_on_gc", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			for i = 1, 200 do
@@ -1227,7 +1227,7 @@ func TestCodexReviewRound6VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 		s.CollectFull()
@@ -1254,7 +1254,7 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 			{"float", 3500, "1.5"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				s := NewState()
+				s := newTestState()
 				defer s.Close()
 				// Provide 48 KiB headroom above baseline so specialized arrInt/arrFloat (32 KiB)
 				// fits cleanly while promoting to arrGeneric (64 KiB) hits the memory limit.
@@ -1270,7 +1270,7 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+				if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 					t.Fatalf("Call failed: res=%v err=%v", res, err)
 				}
 			})
@@ -1279,7 +1279,7 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 
 	// 2. table.remove roots the removed value across subsequent __index/__newindex GC cycles.
 	t.Run("table_remove_roots_removed_value", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local fin = 0
@@ -1306,14 +1306,14 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 3. Numeric file:read(n) bounds huge counts unconditionally without panicking Go's makeslice.
 	t.Run("file_read_maxinteger_no_panic", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local f = assert(io.tmpfile())
@@ -1338,11 +1338,11 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 
-		s2 := NewState()
+		s2 := newTestState()
 		defer s2.Close()
 		s2.SetMemoryLimit(65536)
 		cl2, err := s2.LoadChunk([]byte(`
@@ -1355,14 +1355,14 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s2.Call(cl2); err != nil || len(res) != 1 || s2.AsString(res[0]).Str() != "ok" {
+		if res, err := s2.Call(cl2); err != nil || len(res) != 1 || s2.StringData(s2.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 4. Native call hooks that grow th.stack and mutate arguments via debug.setlocal take effect.
 	t.Run("native_call_hook_refreshes_args_after_stack_growth", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function grow(n)
@@ -1386,14 +1386,14 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 5. xpcall on callable-table targets reuses recursive message-handler dispatch.
 	t.Run("xpcall_callable_table_reuses_recursive_msgh", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local callable = setmetatable({}, {
@@ -1414,7 +1414,7 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -1423,7 +1423,7 @@ func TestCodexReviewRound7VMRegressions(t *testing.T) {
 func TestCodexReviewRound8VMRegressions(t *testing.T) {
 	// 1. table.create accounts for actual power-of-two hash backing capacity before allocating.
 	t.Run("table_create_actual_hash_capacity_memlimit", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetMemoryLimit(65536)
 		cl, err := s.LoadChunk([]byte(`
@@ -1435,12 +1435,12 @@ func TestCodexReviewRound8VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 
 		// Also verify huge nrec hits explicit memory limit cleanly with "not enough memory".
-		s2 := NewState()
+		s2 := newTestState()
 		defer s2.Close()
 		s2.SetMemoryLimit(1 << 30)
 		cl2, err := s2.LoadChunk([]byte(`
@@ -1451,14 +1451,14 @@ func TestCodexReviewRound8VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s2.Call(cl2); err != nil || len(res) != 1 || s2.AsString(res[0]).Str() != "ok" {
+		if res, err := s2.Call(cl2); err != nil || len(res) != 1 || s2.StringData(s2.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 2. Native return hooks advance th.top past all return values so hook frames do not clobber results.
 	t.Run("native_return_hook_preserves_multi_returns", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local seen = 0
@@ -1473,14 +1473,14 @@ func TestCodexReviewRound8VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 3. pcall and xpcall on callable tables (including chained __call) remain yieldable.
 	t.Run("yieldable_pcall_and_xpcall_callable_table", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local inner = setmetatable({ tag = "in" }, {
@@ -1512,14 +1512,14 @@ func TestCodexReviewRound8VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 4. require roots searcher loader data (extra) across loader execution so GC does not finalize it early.
 	t.Run("require_roots_searcher_loader_data", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local fin = 0
@@ -1540,14 +1540,14 @@ func TestCodexReviewRound8VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 5. string.pack rejects unsupported argument types when consumed without rejecting unused trailing args.
 	t.Run("string_pack_rejects_invalid_types_only_when_consumed", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			for _, tc in ipairs({
@@ -1568,14 +1568,14 @@ func TestCodexReviewRound8VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 6. table.move uses metamethod-aware equality (__eq) when deciding copy direction and propagates errors.
 	t.Run("table_move_honors_eq_metamethod", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local backing = {1, 2, 3}
@@ -1603,7 +1603,7 @@ func TestCodexReviewRound8VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -1615,7 +1615,7 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 		if !OptimizeEnabled {
 			t.Skip("shape demotion applies only when OptimizeEnabled")
 		}
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetMemoryLimit(196608)
 		cl, err := s.LoadChunk([]byte(`
@@ -1641,14 +1641,14 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 2. GC recounts retained array backing capacity (arrCap) rather than logical length.
 	t.Run("gc_recounts_array_backing_capacity", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetMemoryLimit(65536)
 		cl, err := s.LoadChunk([]byte(`
@@ -1670,14 +1670,14 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 4. Standard-library numeric arguments coerce numeric strings while keeping strict contexts distinct.
 	t.Run("stdlib_coerces_numeric_strings", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			assert(math.sqrt("9") == 3.0)
@@ -1702,14 +1702,14 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 5. os.clock returns process CPU time rather than elapsed wall-clock sleep time.
 	t.Run("os_clock_measures_cpu_not_wall_sleep", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		native3, err := s.NewNative(&NativeFunc{
 			Name: "hostSleep",
@@ -1721,7 +1721,7 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetGlobal("hostSleep", native3)
+		s.SetGlobalMM("hostSleep", native3)
 		cl, err := s.LoadChunk([]byte(`
 			local t0 = os.clock()
 			hostSleep()
@@ -1732,14 +1732,14 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 6. I/O failure helpers preserve the underlying OS errno (e.g. ENOENT).
 	t.Run("io_fail_preserves_os_errno", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		missing := filepath.Join(t.TempDir(), "does-not-exist", "file.txt")
 		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`
@@ -1766,7 +1766,7 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 
 	// 7. Native tail calls dispatch call/return debug hooks and support debug.setlocal on arguments.
 	t.Run("native_tailcall_dispatches_debug_hooks", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local events = {}
@@ -1789,7 +1789,7 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -1798,7 +1798,7 @@ func TestCodexReviewRound9VMRegressions(t *testing.T) {
 func TestCodexReviewRound10VMRegressions(t *testing.T) {
 	// 2. Live file setvbuf buffers are included in GC memory recounting.
 	t.Run("file_setvbuf_recounted_by_gc", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local kept = {}
@@ -1835,14 +1835,14 @@ func TestCodexReviewRound10VMRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.SetMemoryLimit(98304)
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 3. Immediate comparisons resolve metamethods from both operands in logical order (luaT_callorderiTM).
 	t.Run("immediate_comparisons_both_operands_and_precedence", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local calls = {}
@@ -1900,14 +1900,14 @@ func TestCodexReviewRound10VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 4. os.tmpname keeps the reserved file on POSIX systems until removed by caller.
 	t.Run("os_tmpname_reserves_posix_file", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local name = os.tmpname()
@@ -1921,7 +1921,7 @@ func TestCodexReviewRound10VMRegressions(t *testing.T) {
 		if err != nil || len(res) != 1 {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
-		name := s.AsString(res[0]).Str()
+		name := s.StringData(s.AsString(res[0]))
 		defer os.Remove(name)
 		if runtime.GOOS != "windows" {
 			if _, err := os.Stat(name); err != nil {
@@ -1932,7 +1932,7 @@ func TestCodexReviewRound10VMRegressions(t *testing.T) {
 
 	// 5. file:write failures return the 4th result containing total written bytes.
 	t.Run("file_write_failure_returns_byte_count", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		roPath := filepath.Join(t.TempDir(), "readonly.txt")
 		if err := os.WriteFile(roPath, []byte("hello"), 0o600); err != nil {
@@ -1977,7 +1977,7 @@ func TestCodexReviewRound10VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -1986,7 +1986,7 @@ func TestCodexReviewRound10VMRegressions(t *testing.T) {
 func TestCodexReviewRound11VMRegressions(t *testing.T) {
 	// 2. require roots the original package.searchers table across searcher callbacks.
 	t.Run("require_roots_searchers_table_across_callbacks", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local finalized = false
@@ -2016,14 +2016,14 @@ func TestCodexReviewRound11VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 3. pcall and xpcall dispatch call/return debug hooks for native targets.
 	t.Run("protected_call_dispatches_native_debug_hooks", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local events = {}
@@ -2053,16 +2053,16 @@ func TestCodexReviewRound11VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 4. math.randomseed() with no args generates fresh seeds and new States start with varying RNG seeds.
 	t.Run("randomseed_no_args_and_fresh_states_vary", func(t *testing.T) {
-		s1 := NewState()
+		s1 := newTestState()
 		defer s1.Close()
-		s2 := NewState()
+		s2 := newTestState()
 		defer s2.Close()
 
 		cl1, err := s1.LoadChunk([]byte(`
@@ -2107,17 +2107,18 @@ func TestCodexReviewRound11VMRegressions(t *testing.T) {
 		}
 	})
 
-	// 5. LightUDValue(nil) preserves LUA_TLIGHTUSERDATA type, equality, formatting, and nil round-trip.
+	// 5. LightUD(0) preserves LUA_TLIGHTUSERDATA type, equality, formatting, and zero-token round-trip.
 	t.Run("null_light_userdata_preserves_type", func(t *testing.T) {
-		p := LightUDValue(nil)
-		if !p.IsLightUD() || p.IsNumber() || p.IsNil() || p.AsLightUD() != nil {
-			t.Fatalf("LightUDValue(nil) broken: IsLightUD=%v IsNumber=%v IsNil=%v AsLightUD=%v",
-				p.IsLightUD(), p.IsNumber(), p.IsNil(), p.AsLightUD())
+		p := LightUD(0)
+		tok, ok := p.LightUDToken()
+		if !p.IsLightUD() || p.IsNumber() || p.IsNil() || !ok || tok != 0 {
+			t.Fatalf("LightUD(0) broken: IsLightUD=%v IsNumber=%v IsNil=%v token=(%d,%v)",
+				p.IsLightUD(), p.IsNumber(), p.IsNil(), tok, ok)
 		}
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
-		s.SetGlobal("null_p1", p)
-		s.SetGlobal("null_p2", LightUDValue(nil))
+		s.SetGlobalMM("null_p1", p)
+		s.SetGlobalMM("null_p2", LightUD(0))
 		cl, err := s.LoadChunk([]byte(`
 			local upv = 1
 			local fn = function() return upv end
@@ -2138,7 +2139,7 @@ func TestCodexReviewRound11VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -2147,7 +2148,7 @@ func TestCodexReviewRound11VMRegressions(t *testing.T) {
 func TestCodexReviewRound12VMRegressions(t *testing.T) {
 	// 3. os.time honors __index when reading date fields and __newindex when writing normalized fields back.
 	t.Run("os_time_honors_index_and_newindex", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local writes = {}
@@ -2170,14 +2171,14 @@ func TestCodexReviewRound12VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 5. os.date supports standard C89/C99 conversion specifiers including %I, %p, %U, %W.
 	t.Run("os_date_supports_c89_and_c99_specifiers", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local fmt = "!%Y-%m-%d %I:%M:%S %p %U %W %C %D %e %F %g %G %V %r %R %T %u"
@@ -2192,16 +2193,16 @@ func TestCodexReviewRound12VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 7. Primitive tostring formatting ignores __name when __tostring is absent.
 	t.Run("primitive_tostring_ignores_metatable_name", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
-		s.SetGlobal("null_ptr", LightUDValue(nil))
+		s.SetGlobalMM("null_ptr", LightUD(0))
 		cl, err := s.LoadChunk([]byte(`
 			debug.setmetatable(0, { __name = "MyNum" })
 			debug.setmetatable(true, { __name = "MyBool" })
@@ -2235,7 +2236,7 @@ func TestCodexReviewRound12VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -2244,7 +2245,7 @@ func TestCodexReviewRound12VMRegressions(t *testing.T) {
 func TestCodexReviewRound13VMRegressions(t *testing.T) {
 	// 3. string.dump enforces the state's memory limit before and after serialization.
 	t.Run("string_dump_enforces_memlimit", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function sample(x) return x + 1 end
@@ -2279,14 +2280,14 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 		s.CollectFull()
 		base := s.MemoryUsage()
 		s.SetMemoryLimit(base + 131072)
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 4. Native metamethods (__len, __call, __concat, __close) dispatch call/return debug hooks.
 	t.Run("native_metamethods_dispatch_debug_hooks", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local events = {}
@@ -2342,7 +2343,7 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -2352,7 +2353,7 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("opening a directory for reading is POSIX-specific")
 		}
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		dir := t.TempDir()
 		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`
@@ -2374,14 +2375,14 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 6. table.remove clears pos even when pos == #t + 1 (or pos == #t == 0) with custom __len / proxy tables.
 	t.Run("table_remove_clears_boundary_position", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local t = setmetatable({ 42 }, { __len = function() return 0 end })
@@ -2406,14 +2407,14 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 7. string.len coerces numeric arguments while keeping invalid types rejected.
 	t.Run("string_len_coerces_numbers", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			assert(string.len(12345) == 5)
@@ -2431,14 +2432,14 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 8. io.popen validates mode before starting the subprocess.
 	t.Run("io_popen_validates_mode_before_starting", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		marker := filepath.Join(t.TempDir(), "should_not_exist.txt")
 		var cmdStr string
@@ -2464,7 +2465,7 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
@@ -2476,7 +2477,7 @@ func TestCodexReviewRound13VMRegressions(t *testing.T) {
 func TestCodexReviewRound14VMRegressions(t *testing.T) {
 	// 2. string.format enforces memory limits incrementally before growing large output buffers.
 	t.Run("string_format_enforces_memlimit_during_formatting", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local chunk = string.rep("a", 16384)
@@ -2500,7 +2501,7 @@ func TestCodexReviewRound14VMRegressions(t *testing.T) {
 		s.SetMemoryLimit(131072)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 		runtime.ReadMemStats(&after)
@@ -2512,7 +2513,7 @@ func TestCodexReviewRound14VMRegressions(t *testing.T) {
 
 	// 3. Numeric for loops decide integer vs float mode before coercing string init/step operands.
 	t.Run("numeric_for_selects_integer_loop_before_string_coercion", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local got = {}
@@ -2529,7 +2530,7 @@ func TestCodexReviewRound14VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -2539,7 +2540,7 @@ func TestCodexReviewRound14VMRegressions(t *testing.T) {
 func TestCodexReviewRound15VMRegressions(t *testing.T) {
 	// 2. State.Call roots native callee and arguments even when debug hooks are disabled.
 	t.Run("state_call_roots_native_args_without_hooks", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local t = setmetatable({ live = true }, {
@@ -2589,7 +2590,7 @@ func TestCodexReviewRound15VMRegressions(t *testing.T) {
 
 	// 4. dofile preserves yieldability across normal call, tail call, pcall, and xpcall.
 	t.Run("dofile_yieldable_across_tailcall_and_protected_calls", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		p := filepath.Join(t.TempDir(), "yield_dofile.lua")
 		if err := os.WriteFile(p, []byte(`local v = coroutine.yield("paused"); return "done:" .. tostring(v)`), 0o600); err != nil {
@@ -2626,14 +2627,14 @@ func TestCodexReviewRound15VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 6. debug.getinfo(0, ...) populates func, nups, nparams, isvararg, istailcall (active and suspended).
 	t.Run("debug_getinfo_level0_populates_all_fields", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local info = debug.getinfo(0, "futSlnr")
@@ -2654,14 +2655,14 @@ func TestCodexReviewRound15VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 7. tableSetInt and tableSetStr follow non-function __newindex values as indexing targets.
 	t.Run("table_set_follows_non_function_newindex_targets", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local backing = {}
@@ -2684,7 +2685,7 @@ func TestCodexReviewRound15VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 	})
@@ -2728,26 +2729,27 @@ func TestStreamingLoadAndDump(t *testing.T) {
 			t.Fatal(err)
 		}
 		var streamed bytes.Buffer
-		if err := bytecode.DumpTo(&streamed, p, false); err != nil {
+		if err := bytecode.DumpTo(&streamed, p, false, nil); err != nil {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(wantBytes, streamed.Bytes()) {
 			t.Fatalf("DumpTo mismatch: got %d bytes, want %d bytes", streamed.Len(), len(wantBytes))
 		}
-		strDump, err := bytecode.DumpString(p, true)
-		if err != nil {
+		var sb strings.Builder
+		if err := bytecode.DumpTo(&sb, p, true, nil); err != nil {
 			t.Fatal(err)
 		}
+		strDump := sb.String()
 		wantStrip, err := bytecode.Dump(p, true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if strDump != string(wantStrip) {
-			t.Fatalf("DumpString(strip=true) mismatch")
+			t.Fatalf("DumpTo(strip=true) mismatch")
 		}
 
 		// Stream back through a 7-byte reader and re-dump to verify exact Proto fidelity.
-		p2, err := bytecode.UndumpReader(&tinyChunkReader{data: wantBytes, step: 7})
+		p2, err := bytecode.UndumpReader(&tinyChunkReader{data: wantBytes, step: 7}, nil)
 		if err != nil {
 			t.Fatalf("UndumpReader failed: %v", err)
 		}
@@ -2766,7 +2768,7 @@ func TestStreamingLoadAndDump(t *testing.T) {
 		corrupt := append([]byte(nil), wantBytes[:46]...)
 		// Append varint encoding of 1<<28 (268,435,456 instructions = 1 GiB) + 1 byte align-to-4 pad.
 		corrupt = append(corrupt, 0x81, 0x80, 0x80, 0x80, 0x00, 0x00)
-		if _, err := bytecode.UndumpReader(bytes.NewReader(corrupt)); err == nil || !strings.Contains(err.Error(), "truncated chunk reading 268435456 instructions") {
+		if _, err := bytecode.UndumpReader(bytes.NewReader(corrupt), nil); err == nil || !strings.Contains(err.Error(), "truncated chunk reading 268435456 instructions") {
 			t.Fatalf("expected truncated instruction stream error on huge ncode, got %v", err)
 		}
 	})
@@ -2811,7 +2813,7 @@ func TestStreamingLoadAndDump(t *testing.T) {
 	// 3. load(reader) streams lazily (early stop on mode mismatch / syntax error, low memory on large comment stream)
 	// and loadfile streams text and binary files with BOM/shebang headers.
 	t.Run("vm_streaming_load_and_loadfile", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 
 		// Early stop on mode mismatch & syntax error:
@@ -2848,13 +2850,13 @@ func TestStreamingLoadAndDump(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
 
 		// Streaming 1.5 MiB of Lua comments + code via load(reader) under a 131 KiB memory limit succeeds
 		// (would immediately OOM if load(reader) buffered the entire source before compiling!).
-		sMem := NewState()
+		sMem := newTestState()
 		defer sMem.Close()
 		clMem, err := sMem.LoadChunk([]byte(`
 			local comment = "-- " .. string.rep("x", 3000) .. "\n"
@@ -2898,7 +2900,7 @@ func TestStreamingLoadAndDump(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(clFile); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(clFile); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("loadfile binary shebang failed: res=%v err=%v", res, err)
 		}
 		if runtime.GOOS != "windows" {
@@ -2910,7 +2912,7 @@ func TestStreamingLoadAndDump(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if res, err := s.Call(clDir); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+			if res, err := s.Call(clDir); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 				t.Fatalf("loadfile dir check failed: res=%v err=%v", res, err)
 			}
 		}
@@ -2920,7 +2922,7 @@ func TestStreamingLoadAndDump(t *testing.T) {
 func TestCodexReviewRound16VMRegressions(t *testing.T) {
 	// 1. os.date enforces memLimit while building output and accounts for the interned result.
 	t.Run("os_date_memory_budget_and_accounting", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 
@@ -2948,12 +2950,12 @@ func TestCodexReviewRound16VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl1); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl1); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("os.date retain OOM failed: res=%v err=%v", res, err)
 		}
 
 		// Also verify a single oversized format string fails before materializing the full output.
-		s2 := NewState()
+		s2 := newTestState()
 		defer s2.Close()
 		cl2, err := s2.LoadChunk([]byte(`
 			local fmt = string.rep("%c", 50000)
@@ -2966,14 +2968,14 @@ func TestCodexReviewRound16VMRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		s2.SetMemoryLimit(262144)
-		if res, err := s2.Call(cl2); err != nil || len(res) != 1 || s2.AsString(res[0]).Str() != "ok" {
+		if res, err := s2.Call(cl2); err != nil || len(res) != 1 || s2.StringData(s2.AsString(res[0])) != "ok" {
 			t.Fatalf("os.date single OOM failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 2. utf8.codepoint enforces memLimit before allocating codepoint slices.
 	t.Run("utf8_codepoint_prealloc_budget", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local a, b, c = utf8.codepoint("A\xc3\xa9!", 1, 4)
@@ -2996,7 +2998,7 @@ func TestCodexReviewRound16VMRegressions(t *testing.T) {
 		runtime.ReadMemStats(&before)
 		res, err := s.Call(cl)
 		runtime.ReadMemStats(&after)
-		if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("utf8.codepoint OOM failed: res=%v err=%v", res, err)
 		}
 		// Previously allocated ~1.16 MB before failing; zero-alloc pass 1 must stay far below 256 KiB.
@@ -3007,7 +3009,7 @@ func TestCodexReviewRound16VMRegressions(t *testing.T) {
 
 	// 4. Native closures expose their actual captured upvalues through debug.getupvalue / setupvalue / upvalueid.
 	t.Run("native_closure_upvalues_exposed", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local it = string.gmatch("abc", ".")
@@ -3051,14 +3053,14 @@ func TestCodexReviewRound16VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("native closure upvalues failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 5. io.popen flushes buffered open output streams before spawning the child process.
 	t.Run("io_popen_flushes_buffered_output", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		fname := filepath.Join(t.TempDir(), "buffered.txt")
 		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`
@@ -3078,14 +3080,14 @@ func TestCodexReviewRound16VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("io.popen flush failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 6. os.difftime validates integer timestamps and preserves precision above 2^53 without overflow.
 	t.Run("os_difftime_integer_precision_and_validation", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			assert(os.difftime(9007199254740993, 9007199254740992) == 1.0)
@@ -3112,7 +3114,7 @@ func TestCodexReviewRound16VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("os.difftime precision failed: res=%v err=%v", res, err)
 		}
 	})
@@ -3127,7 +3129,7 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		if err := os.WriteFile(path, bytes.Repeat([]byte("A"), 512*1024), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`
 			local f = assert(io.open(%q, "rb"))
@@ -3147,14 +3149,14 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.SetMemoryLimit(131072)
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("multi-format file:read rooting failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 2. string.unpack checks memLimit before allocating unpacked result slices.
 	t.Run("string_unpack_bounds_alloc_before_decoding", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local x, y, nxt = string.unpack("<I2c3", string.pack("<I2c3", 42, "xyz"))
@@ -3176,7 +3178,7 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		runtime.ReadMemStats(&before)
 		res, err := s.Call(cl)
 		runtime.ReadMemStats(&after)
-		if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("string.unpack OOM failed: res=%v err=%v", res, err)
 		}
 		// Previously allocated ~6.7 MB before failing; zero-alloc pass 1 must stay well under 512 KiB.
@@ -3188,7 +3190,7 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 	// 5. warn streams directly without building unbounded intermediate strings.
 	t.Run("warn_streams_without_intermediate_allocation", func(t *testing.T) {
 		var buf bytes.Buffer
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetErrOutput(&buf)
 		clFmt, err := s.LoadChunk([]byte(`
@@ -3204,7 +3206,7 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(clFmt); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(clFmt); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("warn formatting failed: res=%v err=%v", res, err)
 		}
 		if got := buf.String(); got != "Lua warning: init_on\nLua warning: hello 123!\n" {
@@ -3212,14 +3214,14 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		}
 
 		// Calling warn with 200 copies of a 256 KiB string (~50 MiB total) must not allocate a 50 MiB buffer.
-		s2 := NewState()
+		s2 := newTestState()
 		defer s2.Close()
 		s2.SetErrOutput(io.Discard)
 		str15, err := s2.Intern(strings.Repeat("x", 256*1024))
 		if err != nil {
 			t.Fatal(err)
 		}
-		s2.SetGlobal("big", StringValue(str15))
+		s2.SetGlobalMM("big", StringValue(str15))
 		clBig, err := s2.LoadChunk([]byte(`
 			local args = {}
 			for i = 1, 200 do args[i] = big end
@@ -3234,7 +3236,7 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 		runtime.ReadMemStats(&before)
 		res, err := s2.Call(clBig)
 		runtime.ReadMemStats(&after)
-		if err != nil || len(res) != 1 || s2.AsString(res[0]).Str() != "ok" {
+		if err != nil || len(res) != 1 || s2.StringData(s2.AsString(res[0])) != "ok" {
 			t.Fatalf("warn big failed: res=%v err=%v", res, err)
 		}
 		if delta := after.TotalAlloc - before.TotalAlloc; delta > 2*1024*1024 {
@@ -3246,7 +3248,7 @@ func TestCodexReviewRound17VMRegressions(t *testing.T) {
 func TestCodexReviewRound18VMRegressions(t *testing.T) {
 	// 1. Obsolete Table.inlineSlots are cleared when growing record slots or demoting to dict.
 	t.Run("table_inline_slots_cleared_on_growth_and_demotion", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local kept = {}
@@ -3273,7 +3275,7 @@ func TestCodexReviewRound18VMRegressions(t *testing.T) {
 		if res, err := s.Call(cl); err != nil || len(res) != 1 || res[0].Int() != 61 {
 			t.Fatalf("Call failed: res=%v err=%v", res, err)
 		}
-		keptVal := s.GetGlobal("_kept_inline_tables")
+		keptVal := getGlobalRaw(s, "_kept_inline_tables")
 		if !keptVal.IsTable() {
 			t.Fatalf("expected kept table")
 		}
@@ -3292,7 +3294,7 @@ func TestCodexReviewRound18VMRegressions(t *testing.T) {
 
 	// 2. Converted captures are rooted across subsequent captureToValue allocations in match/find/gmatch/gsub.
 	t.Run("string_captures_rooted_across_allocation_checks", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local subj = string.rep("x", 32768) .. ";"
@@ -3326,14 +3328,14 @@ func TestCodexReviewRound18VMRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.SetMemoryLimit(131072)
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("capture rooting OOM failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 3. coroutine.close() inside an xpcall message handler propagates immediately and runs once.
 	t.Run("xpcall_handler_coro_close_self_terminates_cleanly", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local calls = 0
@@ -3367,7 +3369,7 @@ func TestCodexReviewRound18VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("xpcall self-close failed: res=%v err=%v", res, err)
 		}
 	})
@@ -3375,7 +3377,7 @@ func TestCodexReviewRound18VMRegressions(t *testing.T) {
 	// 4. Surviving strings in weak-value, weak-key, and all-weak tables are counted in liveBytes.
 	t.Run("weak_tables_account_for_surviving_strings", func(t *testing.T) {
 		for _, mode := range []string{"v", "k", "kv"} {
-			s := NewState()
+			s := newTestState()
 			defer s.Close()
 			s.SetMemoryLimit(131072)
 			cl, err := s.LoadChunk([]byte(fmt.Sprintf(`
@@ -3401,13 +3403,13 @@ func TestCodexReviewRound18VMRegressions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+			if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 				t.Fatalf("weak table __mode=%s string accounting failed: res=%v err=%v", mode, res, err)
 			}
 		}
 
 		// Verify dead collectable keys/values in all-weak tables are still cleared and do NOT pin strings.
-		s2 := NewState()
+		s2 := newTestState()
 		defer s2.Close()
 		s2.SetMemoryLimit(131072)
 		cl2, err := s2.LoadChunk([]byte(`
@@ -3422,7 +3424,7 @@ func TestCodexReviewRound18VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s2.Call(cl2); err != nil || len(res) != 1 || s2.AsString(res[0]).Str() != "ok" {
+		if res, err := s2.Call(cl2); err != nil || len(res) != 1 || s2.StringData(s2.AsString(res[0])) != "ok" {
 			t.Fatalf("weak kv dead keys check failed: res=%v err=%v", res, err)
 		}
 	})
@@ -3438,7 +3440,7 @@ func TestCodexReviewRound19VMRegressions(t *testing.T) {
 			)},
 			"huge.lua": {Data: []byte(`return "` + strings.Repeat("a", 2*1024*1024) + `"`)},
 		}
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		if err := s.AddFS(fsys); err != nil {
 			t.Fatal(err)
@@ -3453,7 +3455,7 @@ func TestCodexReviewRound19VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(clOK); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(clOK); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("AddFS small/streaming comment modules failed: res=%v err=%v", res, err)
 		}
 
@@ -3471,7 +3473,7 @@ func TestCodexReviewRound19VMRegressions(t *testing.T) {
 		runtime.ReadMemStats(&before)
 		res, err := s.Call(clHuge)
 		runtime.ReadMemStats(&after)
-		if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("AddFS huge module OOM check failed: res=%v err=%v", res, err)
 		}
 		// Previously allocated ~2.1 MB via fs.ReadFile; streaming must stay far below 512 KiB.
@@ -3482,7 +3484,7 @@ func TestCodexReviewRound19VMRegressions(t *testing.T) {
 
 	// 2. Internally retained package table stays rooted when global package and package.loaded.package are cleared.
 	t.Run("package_table_traced_when_globals_cleared", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local finalized = false
@@ -3508,7 +3510,7 @@ func TestCodexReviewRound19VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("package GC root check failed: res=%v err=%v", res, err)
 		}
 	})
@@ -3516,7 +3518,7 @@ func TestCodexReviewRound19VMRegressions(t *testing.T) {
 	// 3. Emergency GC clears unreachable weak-table objects even when collectgarbage("stop") is active,
 	//    and keeps pending-finalizer objects accounted so weak tables cannot bypass memLimit.
 	t.Run("emergency_gc_handles_weak_tables_when_stopped", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 		cl, err := s.LoadChunk([]byte(`
@@ -3533,12 +3535,12 @@ func TestCodexReviewRound19VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("emergency weak clear failed: res=%v err=%v", res, err)
 		}
 
 		// With pending __gc finalizers (which cannot run during emergency GC), liveBytes must still count them.
-		s2 := NewState()
+		s2 := newTestState()
 		defer s2.Close()
 		s2.SetMemoryLimit(131072)
 		cl2, err := s2.LoadChunk([]byte(`
@@ -3557,14 +3559,14 @@ func TestCodexReviewRound19VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s2.Call(cl2); err != nil || len(res) != 1 || s2.AsString(res[0]).Str() != "ok" {
+		if res, err := s2.Call(cl2); err != nil || len(res) != 1 || s2.StringData(s2.AsString(res[0])) != "ok" {
 			t.Fatalf("emergency weak pending-__gc accounting failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 4. Catchable errors in resumed coroutine return hooks unwind through enclosing pcall/xpcall.
 	t.Run("coroutine_resumed_return_hook_unwinds_through_pcall_and_xpcall", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local co1 = coroutine.create(function()
@@ -3615,7 +3617,7 @@ func TestCodexReviewRound19VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("coroutine resumed return-hook unwind failed: res=%v err=%v", res, err)
 		}
 	})
@@ -3635,7 +3637,7 @@ func TestCodexReviewRound20VMRegressions(t *testing.T) {
 		}
 
 		// Via State.LoadChunk([]byte)
-		s1 := NewState()
+		s1 := newTestState()
 		defer s1.Close()
 		s1.SetMemoryLimit(131072)
 		runtime.GC()
@@ -3651,13 +3653,13 @@ func TestCodexReviewRound20VMRegressions(t *testing.T) {
 		}
 
 		// Via Lua load(binaryString, ..., "b")
-		s2 := NewState()
+		s2 := newTestState()
 		defer s2.Close()
 		str16, err := s2.Intern(string(binBytes))
 		if err != nil {
 			t.Fatal(err)
 		}
-		s2.SetGlobal("bin", StringValue(str16))
+		s2.SetGlobalMM("bin", StringValue(str16))
 		cl, err := s2.LoadChunk([]byte(`
 			local fn, err = load(bin, "=bigconst_str", "b")
 			assert(fn == nil and string.find(tostring(err), "not enough memory", 1, true),
@@ -3673,7 +3675,7 @@ func TestCodexReviewRound20VMRegressions(t *testing.T) {
 		runtime.ReadMemStats(&b2)
 		res, err := s2.Call(cl)
 		runtime.ReadMemStats(&a2)
-		if err != nil || len(res) != 1 || s2.AsString(res[0]).Str() != "ok" {
+		if err != nil || len(res) != 1 || s2.StringData(s2.AsString(res[0])) != "ok" {
 			t.Fatalf("load(binStr) OOM check failed: res=%v err=%v", res, err)
 		}
 		if delta := a2.TotalAlloc - b2.TotalAlloc; delta > 524288 {
@@ -3683,7 +3685,7 @@ func TestCodexReviewRound20VMRegressions(t *testing.T) {
 
 	// 3. coroutine.close() inside synchronous __close during native-callback unwind terminates the coroutine cleanly.
 	t.Run("sync_close_coro_close_self_terminates_cleanly", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local log = {}
@@ -3714,14 +3716,14 @@ func TestCodexReviewRound20VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("sync close self-close failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 4. Nested synchronous pcall/xpcall (including tailcalls and yields) complete outer protected frames properly.
 	t.Run("nested_pcall_and_xpcall_complete_outer_frames", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local a, b, c = pcall(pcall, type, 1)
@@ -3752,7 +3754,7 @@ func TestCodexReviewRound20VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("nested pcall/xpcall failed: res=%v err=%v", res, err)
 		}
 	})
@@ -3762,7 +3764,7 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 	// coroutine.close() inside load readers, Lua debug hooks (including inside pcall),
 	// __gc finalizers, and coroutine.create(coroutine.close) terminates the coroutine cleanly.
 	t.Run("self_close_through_load_reader_debug_hook_gc_and_native_coro", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			-- (a) load() reader calling coroutine.close() on first chunk
@@ -3835,14 +3837,14 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("self-close paths failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 4. Failed SetMetatable shape allocation leaves t.meta and t.shape unchanged and caches consistent.
 	t.Run("setmetatable_shape_allocation_failure_keeps_cache_consistent", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 
 		clSetup, err := s.LoadChunk([]byte(`
@@ -3900,7 +3902,7 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r, err := s.Call(clCheckConsistent); err != nil || len(r) != 1 || s.AsString(r[0]).Str() != "ok" {
+			if r, err := s.Call(clCheckConsistent); err != nil || len(r) != 1 || s.StringData(s.AsString(r[0])) != "ok" {
 				t.Fatalf("cache consistency check failed: res=%v err=%v", r, err)
 			}
 		}
@@ -3941,7 +3943,7 @@ func TestCodexReviewRound22VMRegressions(t *testing.T) {
 func TestCodexReviewRound23VMRegressions(t *testing.T) {
 	// 1. package.searchpath and AddFS searcher enforce memLimit before expanding '?' templates.
 	t.Run("package_searchpath_and_searchfs_enforce_memory_budget", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		if err := s.AddFS(fstest.MapFS{"other.lua": &fstest.MapFile{Data: []byte("return 1")}}); err != nil {
 			t.Fatal(err)
@@ -3966,14 +3968,14 @@ func TestCodexReviewRound23VMRegressions(t *testing.T) {
 		}
 		s.SetMemoryLimit(131072)
 		res, err := s.Call(cl)
-		if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("searchpath memory budget check failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 2. Caught error() strings with prepended source locations and debug.traceback() respect memLimit.
 	t.Run("error_location_and_traceback_account_for_memory_budget", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local big = string.rep("E", 32768)
@@ -4015,14 +4017,14 @@ func TestCodexReviewRound23VMRegressions(t *testing.T) {
 		}
 		s.SetMemoryLimit(163840)
 		res, err := s.Call(cl)
-		if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("error/traceback memory budget check failed: res=%v err=%v", res, err)
 		}
 	})
 
 	// 3. debug.getinfo(2, 'l').currentline inside line hooks honors cf.atCurrentPC.
 	t.Run("hook_currentline_honors_at_current_pc", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local mismatches = {}
@@ -4049,7 +4051,7 @@ func TestCodexReviewRound23VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("hook currentline check failed: res=%v err=%v", res, err)
 		}
 	})
@@ -4057,7 +4059,7 @@ func TestCodexReviewRound23VMRegressions(t *testing.T) {
 	// 4. debug.getinfo(2, 'f').func returns the active pcall/xpcall function from the frame
 	// even if global pcall/xpcall is removed or overwritten.
 	t.Run("protected_call_frame_retains_callee_identity", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local savedP, savedXP = pcall, xpcall
@@ -4107,7 +4109,7 @@ func TestCodexReviewRound23VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("protected call frame identity check failed: res=%v err=%v", res, err)
 		}
 	})
@@ -4115,7 +4117,7 @@ func TestCodexReviewRound23VMRegressions(t *testing.T) {
 
 func TestCodexReviewRound24VMRegressions(t *testing.T) {
 	t.Run("streamed_local_names_charge_compile_budget", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local piece = string.rep("n", 4096)
@@ -4142,7 +4144,7 @@ func TestCodexReviewRound24VMRegressions(t *testing.T) {
 		runtime.ReadMemStats(&before)
 		res, err := s.Call(cl)
 		runtime.ReadMemStats(&after)
-		if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 		if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
@@ -4153,7 +4155,7 @@ func TestCodexReviewRound24VMRegressions(t *testing.T) {
 
 func TestAuditAndRound25VMRegressions(t *testing.T) {
 	t.Run("p0_forloop_setlocal_type_safety", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function corrupt(bad)
@@ -4185,13 +4187,13 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
 
 	t.Run("p0_xpcall_wrap_cstack_overflow", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function f() return coroutine.wrap(f)() end
@@ -4202,13 +4204,13 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
 
 	t.Run("p0_coro_close_normal_and_no_reentry", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local co
@@ -4239,7 +4241,7 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
@@ -4250,7 +4252,7 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 			MaxStackSize: 2,
 			Code:         []bytecode.Instruction{bytecode.Instruction(bytecode.OP_VARARGPREP), bytecode.Instruction(bytecode.OP_RETURN0)},
 		}
-		if err := bytecode.Verify(badFlags); err == nil {
+		if err := bytecode.Verify(badFlags, nil); err == nil {
 			t.Fatal("expected conflicting vararg flags to be rejected")
 		}
 		badUnknownFlag := &bytecode.Proto{
@@ -4258,7 +4260,7 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 			MaxStackSize: 2,
 			Code:         []bytecode.Instruction{bytecode.Instruction(bytecode.OP_RETURN0)},
 		}
-		if err := bytecode.Verify(badUnknownFlag); err == nil {
+		if err := bytecode.Verify(badUnknownFlag, nil); err == nil {
 			t.Fatal("expected unknown proto flag bits to be rejected")
 		}
 		badNegAbs := &bytecode.Proto{
@@ -4267,7 +4269,7 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 			LineInfo:     []int8{0},
 			AbsLineInfo:  []bytecode.AbsLineInfo{{PC: -5, Line: 1}},
 		}
-		if err := bytecode.Verify(badNegAbs); err == nil {
+		if err := bytecode.Verify(badNegAbs, nil); err == nil {
 			t.Fatal("expected negative AbsLineInfo.PC to be rejected")
 		}
 		badNonMonoAbs := &bytecode.Proto{
@@ -4276,7 +4278,7 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 			LineInfo:     []int8{0, 0},
 			AbsLineInfo:  []bytecode.AbsLineInfo{{PC: 1, Line: 1}, {PC: 1, Line: 2}},
 		}
-		if err := bytecode.Verify(badNonMonoAbs); err == nil {
+		if err := bytecode.Verify(badNonMonoAbs, nil); err == nil {
 			t.Fatal("expected non-monotonic AbsLineInfo.PC to be rejected")
 		}
 		badLineLen := &bytecode.Proto{
@@ -4284,13 +4286,13 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 			Code:         []bytecode.Instruction{bytecode.Instruction(bytecode.OP_RETURN0)},
 			LineInfo:     []int8{0, 0},
 		}
-		if err := bytecode.Verify(badLineLen); err == nil {
+		if err := bytecode.Verify(badLineLen, nil); err == nil {
 			t.Fatal("expected mismatched LineInfo length to be rejected")
 		}
 	})
 
 	t.Run("codex25_emergency_gc_closes_orphaned_upvals", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function make()
@@ -4315,11 +4317,11 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		coRef := res[0].Ref()
 		fn := res[1]
 		res = nil
-		s.SetGlobal("kept_fn", fn)
+		s.SetGlobalMM("kept_fn", fn)
 		s.collectEmergency()
 		// Verify open upvalue was closed and captured value survived.
 		got, err := s.Call(fn)
-		if err != nil || len(got) != 1 || s.AsString(got[0]).Str() != "captured-value" {
+		if err != nil || len(got) != 1 || s.StringData(s.AsString(got[0])) != "captured-value" {
 			t.Fatalf("captured value corrupted: got=%v err=%v", got, err)
 		}
 		if s.arena.IsLive(coRef) {
@@ -4328,7 +4330,7 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 	})
 
 	t.Run("codex25_table_create_gc_pacing", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local finalized = 0
@@ -4342,13 +4344,13 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
 
 	t.Run("hash_update_and_delete_mid_pairs_stability", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local t = {}
@@ -4379,13 +4381,13 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
 
 	t.Run("math_log_tostring_native_frames_and_tailcall_hooks", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			assert(math.log(1000, 10) == 3.0)
@@ -4428,13 +4430,13 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
 
 	t.Run("debug_hooks_iterators_and_unpack_caps", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			-- debug.gethook returns 1 value when no hook is set
@@ -4470,20 +4472,20 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
 
 	t.Run("load_searchpath_gc_params_and_stdlib_edge_parity", func(t *testing.T) {
 		var warnBuf bytes.Buffer
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetErrOutput(&warnBuf)
 		s.SetWarnings(true)
 
 		// internExpandedPath replaces only first ;; and preserves leading/trailing ;
-		if got, err := s.internExpandedPath(";a;;b;;c;", "DEF"); err != nil || got.Str() != ";a;DEF;b;;c;" {
+		if got, err := s.internExpandedPath(";a;;b;;c;", "DEF"); err != nil || s.StringData(got) != ";a;DEF;b;;c;" {
 			t.Fatalf("internExpandedPath got (%v, %v)", got, err)
 		}
 
@@ -4576,7 +4578,7 @@ func TestAuditAndRound25VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 		if !strings.Contains(warnBuf.String(), "error in __gc (attempt to call a number value") {
@@ -4593,7 +4595,7 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 				name = "hooked"
 			}
 			t.Run(name, func(t *testing.T) {
-				s := NewState()
+				s := newTestState()
 				defer s.Close()
 				var finalized bool
 				gcFn, err := s.NewNative(&NativeFunc{
@@ -4615,7 +4617,7 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 					t.Fatal(err)
 				}
 				mt.RawSetStr(s, str54, gcFn)
-				s.SetGlobal("fin_mt", TableValue(mt))
+				s.SetGlobalMM("fin_mt", TableValue(mt))
 
 				if withHook {
 					cl, err := s.LoadChunk([]byte(`debug.sethook(function() end, "cr")`), "=hook_setup")
@@ -4642,8 +4644,12 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 						if err != nil {
 							return nil, err
 						}
-						tbl.RawSetStr(st, str55, StringValue(str56))
-						st.SetMetatableOf(TableValue(tbl), mt)
+						if err := tbl.RawSetStr(st, str55, StringValue(str56)); err != nil {
+							return nil, err
+						}
+						if err := st.SetMetatableOf(TableValue(tbl), mt); err != nil {
+							return nil, err
+						}
 						big, err := st.Intern(strings.Repeat("x", 128*1024))
 						if err != nil {
 							return nil, err
@@ -4661,7 +4667,7 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 				if finalized {
 					t.Fatalf("returned table's __gc ran prematurely before State.Call returned")
 				}
-				if len(res) != 2 || !res[0].IsTable() || !res[1].IsString() || len(s.AsString(res[1]).Str()) != 128*1024 {
+				if len(res) != 2 || !res[0].IsTable() || !res[1].IsString() || len(s.StringData(s.AsString(res[1]))) != 128*1024 {
 					t.Fatalf("unexpected native return values: %v", res)
 				}
 				// Now drop references and verify __gc runs on explicit GC.
@@ -4675,7 +4681,7 @@ func TestCodexReviewRound26VMRegressions(t *testing.T) {
 	})
 
 	t.Run("count_hook_frame_growth_clears_at_current_pc", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 local function recurse(n)
@@ -4724,13 +4730,13 @@ return "ok"
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
 
 	t.Run("file_and_table_finalizer_lifo_order", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		var closeOrder []string
 		native5, err := s.NewNative(&NativeFunc{
 			Name: "record_close",
@@ -4742,7 +4748,7 @@ return "ok"
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetGlobal("record_close", native5)
+		s.SetGlobalMM("record_close", native5)
 		cl, err := s.LoadChunk([]byte(`
 			local log = {}
 			local mt = debug.getmetatable(io.stdout)
@@ -4772,7 +4778,7 @@ return "ok"
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 		closeOrder = nil
@@ -4787,7 +4793,7 @@ return "ok"
 	})
 
 	t.Run("tailcall_yielding_native_preserves_frame_and_return_hooks", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function f()
@@ -4851,7 +4857,7 @@ return "ok"
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
@@ -4859,7 +4865,7 @@ return "ok"
 
 func TestCodexReviewRound27VMRegressions(t *testing.T) {
 	t.Run("coallocated_stdlib_tables_release_payloads_on_gc", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 
@@ -4876,7 +4882,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetGlobal("watch_str", native6)
+		s.SetGlobalMM("watch_str", native6)
 
 		cl, err := s.LoadChunk([]byte(`
 			local rep, char = string.rep, string.char
@@ -4904,7 +4910,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 		if len(watched) != 7 {
@@ -4922,7 +4928,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 	})
 
 	t.Run("custom_file_gc_survives_go_gc_before_vm_collect", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 
 		native7, err := s.NewNative(&NativeFunc{
@@ -4937,7 +4943,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetGlobal("force_go_gc", native7)
+		s.SetGlobalMM("force_go_gc", native7)
 
 		cl, err := s.LoadChunk([]byte(`
 			local count = 0
@@ -4962,13 +4968,13 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
 
 	t.Run("upvalueid_does_not_root_captured_objects", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 
@@ -4985,8 +4991,8 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetGlobal("watch_str", native8)
-		s.SetGlobal("null_lud", LightUDValue(nil))
+		s.SetGlobalMM("watch_str", native8)
+		s.SetGlobalMM("null_lud", LightUD(0))
 
 		cl, err := s.LoadChunk([]byte(`
 			local ids = {}
@@ -5044,7 +5050,7 @@ func TestCodexReviewRound27VMRegressions(t *testing.T) {
 
 func TestCodexReviewRound28VMRegressions(t *testing.T) {
 	t.Run("gmatch_userdata_accounts_retained_strings_under_memlimit", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 
@@ -5074,7 +5080,7 @@ func TestCodexReviewRound28VMRegressions(t *testing.T) {
 	})
 
 	t.Run("tbc_close_arity_matches_lua55", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 
 		cl, err := s.LoadChunk([]byte(`
@@ -5111,7 +5117,7 @@ func TestCodexReviewRound28VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
@@ -5119,7 +5125,7 @@ func TestCodexReviewRound28VMRegressions(t *testing.T) {
 
 func TestCodexReviewRound29VMRegressions(t *testing.T) {
 	t.Run("hook_error_respects_native_call_boundary", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function cb()
@@ -5135,20 +5141,20 @@ func TestCodexReviewRound29VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
 
 	t.Run("native_results_aliasing_args_survive_state_call", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		str64, err := s.intern.Intern("x")
 		if err != nil {
 			t.Fatal(err)
 		}
 		x := StringValue(str64)
-		res, err := s.Call(s.GetGlobal("assert"), TrueValue(), x)
+		res, err := s.Call(getGlobalRaw(s, "assert"), BoolValue(true), x)
 		if err != nil || len(res) != 2 || !res[0].IsTrue() || res[1] != x {
 			t.Fatalf("assert: res=%v err=%v", res, err)
 		}
@@ -5157,7 +5163,7 @@ func TestCodexReviewRound29VMRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		b := StringValue(str65)
-		res, err = s.Call(s.GetGlobal("select"), IntValue(2), x, b)
+		res, err = s.Call(getGlobalRaw(s, "select"), IntValue(2), x, b)
 		if err != nil || len(res) != 1 || res[0] != b {
 			t.Fatalf("select: res=%v err=%v", res, err)
 		}
@@ -5169,7 +5175,7 @@ func TestCodexReviewRound29VMRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+		if res, err := s.Call(cl); err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 			t.Fatalf("res=%v err=%v", res, err)
 		}
 	})
@@ -5177,7 +5183,7 @@ func TestCodexReviewRound29VMRegressions(t *testing.T) {
 
 func TestCodexReviewRound30VMRegressions(t *testing.T) {
 	t.Run("gmatch_state_comes_from_live_upvalue", func(t *testing.T) {
-		s := NewStateNoEnv()
+		s := newTestStateNoEnv()
 		defer s.Close()
 		s.SetMemoryLimit(131072)
 		cl, err := s.LoadChunk([]byte(`
@@ -5208,7 +5214,7 @@ func TestCodexReviewRound30VMRegressions(t *testing.T) {
 
 func TestCodexReviewRound32VMRegressions(t *testing.T) {
 	t.Run("close_clears_pinned_refs", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		var id PinRef
 		var wp weak.Pointer[byte]
 		func() {
@@ -5244,7 +5250,7 @@ func TestCodexReviewRound32VMRegressions(t *testing.T) {
 func TestCodexReviewRound34VMRegressions(t *testing.T) {
 	run := func(t *testing.T, src string) []Value {
 		t.Helper()
-		s := NewState()
+		s := newTestState()
 		t.Cleanup(s.Close)
 		cl, err := s.LoadChunk([]byte(src), "=round34")
 		if err != nil {

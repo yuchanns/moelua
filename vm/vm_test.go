@@ -15,7 +15,7 @@ import (
 
 func runVMChunk(t *testing.T, src string) string {
 	t.Helper()
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 	var buf bytes.Buffer
 	s.SetOutput(&buf)
@@ -33,7 +33,7 @@ func runVMChunk(t *testing.T, src string) string {
 // drops its strong reference via a tombstone so Arena GC reclaims the deleted key graph
 // without waiting for rehash, while preserving active pairs()/next() traversal while live.
 func TestDeletedCollectableHashKeyReclaimed(t *testing.T) {
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 
 	var canary vm.Value
@@ -79,7 +79,7 @@ func TestDeletedCollectableHashKeyReclaimed(t *testing.T) {
 func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 	runCase := func(t *testing.T, viaLua bool) {
 		t.Helper()
-		s := vm.NewState()
+		s := newTestState()
 		defer s.Close()
 
 		// Set up a weak-value table W and hold 512 KiB of droppable garbage G
@@ -109,25 +109,27 @@ func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wTbl := s.AsTable(s.GetGlobal("W"))
+		wTbl := s.AsTable(getGlobalRaw(s, "W"))
 		cb, err := s.NewNative(&vm.NativeFunc{
 			Name: "make_many",
 			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
 				// Release 512 KiB garbage + canary so emergency GC during stack growth succeeds
 				// and clears W.c.
-				st.SetGlobal("G", vm.NilValue())
-				st.SetGlobal("C", vm.NilValue())
+				if err := st.SetGlobalMM("G", vm.NilValue()); err != nil {
+					return nil, err
+				}
+				if err := st.SetGlobalMM("C", vm.NilValue()); err != nil {
+					return nil, err
+				}
 				// Allocate a fresh table reachable only via the returned slice and weak W.k.
 				tbl, err := st.NewTable(8, 0)
 				if err != nil {
 					return nil, err
 				}
-				tbl.RawSetInt(st, 1, vm.IntValue(42))
-				if err := st.ConsumeMemErr(); err != nil {
+				if err := tbl.RawSetInt(st, 1, vm.IntValue(42)); err != nil {
 					return nil, err
 				}
-				wTbl.RawSetStr(st, kStr, vm.TableValue(tbl))
-				if err := st.ConsumeMemErr(); err != nil {
+				if err := wTbl.RawSetStr(st, kStr, vm.TableValue(tbl)); err != nil {
 					return nil, err
 				}
 				// Push GC debt past 64 KiB threshold without tripping baseMem+96 KiB yet,
@@ -145,7 +147,7 @@ func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetGlobal("make_many", cb)
+		_ = s.SetGlobalMM("make_many", cb)
 
 		// Tight memory limit: 70 KiB debt allocation fits, but growing th.stack for 5000
 		// results (>= 64 KiB) exceeds baseMem+96 KiB and forces emergency GC while res is
@@ -256,7 +258,7 @@ print(b)
 func TestDeadCoroutineClearsStackAndFrames(t *testing.T) {
 	runReclaimCheck := func(t *testing.T, src string) {
 		t.Helper()
-		s := vm.NewState()
+		s := newTestState()
 		defer s.Close()
 
 		var canary vm.Value
@@ -371,7 +373,7 @@ func TestDeadCoroutineClearsStackAndFrames(t *testing.T) {
 // suspended coroutines and dead sibling open upvalues while keeping escaped closures live.
 func TestUnreachableSuspendedCoroutineReclaimed(t *testing.T) {
 	t.Run("reclaim_suspended_coro_keep_closure_live", func(t *testing.T) {
-		s := vm.NewState()
+		s := newTestState()
 		defer s.Close()
 
 		var canary vm.Value
@@ -421,7 +423,7 @@ func TestUnreachableSuspendedCoroutineReclaimed(t *testing.T) {
 	})
 
 	t.Run("escaped_higher_upval_does_not_retain_sibling_upval", func(t *testing.T) {
-		s := vm.NewState()
+		s := newTestState()
 		defer s.Close()
 
 		var canary vm.Value
@@ -479,7 +481,7 @@ func TestDebugGetInfoRootsInfoTableAcrossActivelinesMemLimit(t *testing.T) {
 	}
 	b.WriteString("  return x\nend\nBIGFN = big\n")
 
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 	setup, err := s.LoadChunk([]byte(b.String()), "=bigfn")
 	if err != nil {
@@ -505,7 +507,7 @@ func TestDebugGetInfoRootsInfoTableAcrossActivelinesMemLimit(t *testing.T) {
 	// Sweep tight headrooms around the info+activelines allocation size: if debug.getinfo succeeds,
 	// its retained RES table MUST fit within limit after a full collection.
 	for _, headroom := range []int64{1024, 2048, 3000, 4096, 6144, 8192} {
-		s.SetGlobal("RES", vm.NilValue())
+		_ = s.SetGlobalMM("RES", vm.NilValue())
 		s.SetMemoryLimit(64 << 20)
 		s.CollectFull()
 		baseMem = s.MemoryUsage()
@@ -702,7 +704,7 @@ print("table_checktab_ok")
 // runs before frame unwinding and <close> finalizers, sees the live failing traceback frames,
 // and an inner Go State.Call(pcall, ...) does not leak to an enclosing xpcall handler.
 func TestGoCallXPCallRunsHandlerBeforeUnwindAndClose(t *testing.T) {
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 
 	setup, err := s.LoadChunk([]byte(`
@@ -734,9 +736,9 @@ end
 		t.Fatal(err)
 	}
 
-	xp := s.GetGlobal("xpcall")
-	fn := s.GetGlobal("FAILING")
-	msgh := s.GetGlobal("MSGH")
+	xp := getGlobalRaw(s, "xpcall")
+	fn := getGlobalRaw(s, "FAILING")
+	msgh := getGlobalRaw(s, "MSGH")
 
 	res, err := s.Call(xp, fn, msgh)
 	if err != nil {
@@ -748,17 +750,17 @@ end
 	if !res[1].IsFalse() {
 		t.Fatalf("message handler ran after <close>: got HANDLER_SAW_CLOSED=%v, want false", res[1])
 	}
-	if !s.GetGlobal("CLOSED").IsTrue() {
+	if !getGlobalRaw(s, "CLOSED").IsTrue() {
 		t.Fatalf("<close> handler did not run after message handler")
 	}
-	trace := s.FormatValue(s.GetGlobal("HANDLER_TRACE"))
+	trace := s.FormatValue(getGlobalRaw(s, "HANDLER_TRACE"))
 	if !strings.Contains(trace, "INNER_HELPER") || !strings.Contains(trace, "go_xpcall_test:") || !strings.Contains(trace, "in function 'xpcall'") {
 		t.Fatalf("traceback from State.Call(xpcall) lost live failing frames: %s", trace)
 	}
 
 	// Verify hook-enabled State.Call(xpcall) does not duplicate call/return hooks or break ordering.
-	s.SetGlobal("CLOSED", vm.FalseValue())
-	s.SetGlobal("HANDLER_SAW_CLOSED", vm.NilValue())
+	_ = s.SetGlobalMM("CLOSED", vm.BoolValue(false))
+	_ = s.SetGlobalMM("HANDLER_SAW_CLOSED", vm.NilValue())
 	hookSetup, err := s.LoadChunk([]byte(`
 HOOK_EVENTS = {}
 debug.sethook(function(ev)
@@ -802,13 +804,13 @@ assert(callXP == 1 and retXP == 1, "expected 1 call/return hook for xpcall, got 
 	native1, err := s.NewNative(&vm.NativeFunc{
 		Name: "go_call_pcall",
 		Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
-			return st.Call(st.GetGlobal("pcall"), st.GetGlobal("FAILING"))
+			return st.Call(getGlobalRaw(st, "pcall"), getGlobalRaw(st, "FAILING"))
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("GO_CALL_PCALL", native1)
+	_ = s.SetGlobalMM("GO_CALL_PCALL", native1)
 	native2, err := s.NewNative(&vm.NativeFunc{
 		Name: "outer_msgh",
 		Fn: func(_ *vm.State, args []vm.Value) ([]vm.Value, error) {
@@ -819,7 +821,7 @@ assert(callXP == 1 and retXP == 1, "expected 1 call/return hook for xpcall, got 
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("OUTER_MSGH", native2)
+	_ = s.SetGlobalMM("OUTER_MSGH", native2)
 	checkInner, err := s.LoadChunk([]byte(`
 local ok, innerOk, innerErr = xpcall(GO_CALL_PCALL, OUTER_MSGH)
 assert(ok == true and innerOk == false and string.find(innerErr, "boom_go_xpcall", 1, true))
@@ -887,7 +889,7 @@ print("reg_loaded_ok")
 func TestInlineCacheDoesNotPinObjects(t *testing.T) {
 	runReclaim := func(t *testing.T, src string) {
 		t.Helper()
-		s := vm.NewState()
+		s := newTestState()
 		defer s.Close()
 		var canary vm.Value
 		func() {
@@ -1056,7 +1058,7 @@ collectgarbage("collect")
 
 return w.oldLoaded == nil, w.oldPreload == nil, w.mod == nil, w.pre == nil, #finalized
 `
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 
 	// Also retain a Go weak reference to a host payload stored in original package.loaded
@@ -1157,7 +1159,7 @@ return w.oldLoaded == nil, w.oldPreload == nil, w.mod == nil, w.pre == nil, #fin
 func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 	makeState := func(t *testing.T) (*vm.State, vm.Value) {
 		t.Helper()
-		s := vm.NewState()
+		s := newTestState()
 		cl, err := s.LoadChunk([]byte(`
 			local function grow(n)
 				if n == 0 then return 0 end
@@ -1185,7 +1187,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetGlobal("echo_grow", echoGrow)
+		_ = s.SetGlobalMM("echo_grow", echoGrow)
 		return s, echoGrow
 	}
 
@@ -1204,7 +1206,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 			t.Fatalf("expected 2 results, got %d", len(res))
 		}
 		got, ok := res[0].ToInt()
-		if !ok || got != 42 || !res[1].IsString() || s.AsString(res[1]).Str() != "ok" {
+		if !ok || got != 42 || !res[1].IsString() || s.StringData(s.AsString(res[1])) != "ok" {
 			t.Fatalf("aliased native results corrupted: got (%v, %v)", res[0], res[1])
 		}
 	})
@@ -1228,7 +1230,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, ok := res[0].ToInt()
-		if len(res) != 2 || !ok || got != 42 || !res[1].IsString() || s.AsString(res[1]).Str() != "ok" {
+		if len(res) != 2 || !ok || got != 42 || !res[1].IsString() || s.StringData(s.AsString(res[1])) != "ok" {
 			t.Fatalf("hooked aliased native results corrupted: got %v", res)
 		}
 	})
@@ -1252,7 +1254,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.SetGlobal("outer_echo", outer)
+		_ = s.SetGlobalMM("outer_echo", outer)
 		cl, err := s.LoadChunk([]byte(`
 			local a, b = echo_grow(42, "lua")
 			assert(a == 42 and b == "lua", "callSlow corrupted: " .. tostring(a) .. "," .. tostring(b))
@@ -1293,7 +1295,7 @@ local ok2, v2 = coroutine.resume(co, p, "b", { marker = 99 })
 assert(ok2 and v2 == 7, "coroutine(dofile) failed on extra args")
 print("dofile_ok")
 `
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 	var buf bytes.Buffer
 	s.SetOutput(&buf)
@@ -1313,9 +1315,9 @@ print("dofile_ok")
 	}
 
 	// Direct State.Call(dofile, path, "b", {marker=99})
-	s2 := vm.NewState()
+	s2 := newTestState()
 	defer s2.Close()
-	s2.SetGlobal("marker", vm.IntValue(7))
+	_ = s2.SetGlobalMM("marker", vm.IntValue(7))
 	envTbl, err := s2.NewTable(0, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -1325,7 +1327,7 @@ print("dofile_ok")
 		t.Fatal(err)
 	}
 	envTbl.RawSetStr(s2, str51, vm.IntValue(99))
-	dofileFn := s2.GetGlobal("dofile")
+	dofileFn := getGlobalRaw(s2, "dofile")
 	str52, err := s2.Intern(path)
 	if err != nil {
 		t.Fatal(err)
@@ -1373,7 +1375,7 @@ assert(rw:seek("set", 0))
 assert(rw:read("a") == "aZcdef")
 assert(rw:close())
 `
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(script), "=flush_sync")
 	if err != nil {
@@ -1408,7 +1410,7 @@ assert(p:close())
 
 func TestColdOpcodeCallbackSwitchesToHookedDispatch(t *testing.T) {
 	t.Run("pure_lua_cold_metamethod_installs_count_hook", func(t *testing.T) {
-		s := vm.NewState()
+		s := newTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local hits = 0
@@ -1447,7 +1449,7 @@ func TestColdOpcodeCallbackSwitchesToHookedDispatch(t *testing.T) {
 
 func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 	t.Run("fresh_state_baseline_enforced_immediately", func(t *testing.T) {
-		s := vm.NewState()
+		s := newTestState()
 		defer s.Close()
 		const limit = int64(65536)
 		s.SetMemoryLimit(limit)
@@ -1455,7 +1457,7 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 		if initial <= 4096 {
 			t.Fatalf("expected SetMemoryLimit to recount stdlib baseline (>4096), got %d", initial)
 		}
-		strTbl := s.AsTable(s.GetGlobal("string"))
+		strTbl := s.AsTable(getGlobalRaw(s, "string"))
 		str62, err := s.Intern("rep")
 		if err != nil {
 			t.Fatal(err)
@@ -1467,7 +1469,7 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 		}
 		res, err := s.Call(repFn, vm.StringValue(str63), vm.IntValue(49152))
 		if err == nil {
-			s.SetGlobal("PIN", res[0])
+			_ = s.SetGlobalMM("PIN", res[0])
 			s.CollectFull()
 			if used := s.MemoryUsage(); used > limit {
 				t.Fatalf("string.rep('x', 49152) succeeded under limit=%d but pinned live usage is %d", limit, used)
@@ -1478,7 +1480,7 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 	})
 
 	t.Run("preloaded_data_accounted_on_enable", func(t *testing.T) {
-		s := vm.NewState()
+		s := newTestState()
 		defer s.Close()
 		setup, err := s.LoadChunk([]byte(`
 			PRELOAD = {}
@@ -1503,7 +1505,7 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 		// Enable a tight limit directly from unlimited state without calling CollectFull first.
 		tight := baseline + 16*1024
 		s.SetMemoryLimit(tight)
-		strTbl := s.AsTable(s.GetGlobal("string"))
+		strTbl := s.AsTable(getGlobalRaw(s, "string"))
 		str64, err := s.Intern("rep")
 		if err != nil {
 			t.Fatal(err)
@@ -1523,7 +1525,7 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 func TestShapeTransitionRootsNewShapeAcrossSlotGrowthMemLimit(t *testing.T) {
 	runCase := func(t *testing.T, viaRawSet bool) {
 		for _, headroom := range []int64{64, 128, 160, 200, 256, 320, 400, 512} {
-			s := vm.NewState()
+			s := newTestState()
 			defer s.Close()
 			setup, err := s.LoadChunk([]byte(`
 				t = {a = 1, b = 2}
@@ -1543,15 +1545,14 @@ func TestShapeTransitionRootsNewShapeAcrossSlotGrowthMemLimit(t *testing.T) {
 
 			var opErr error
 			if viaRawSet {
-				tbl := s.AsTable(s.GetGlobal("t"))
+				tbl := s.AsTable(getGlobalRaw(s, "t"))
 				k, err := s.Intern("c")
 				if err != nil {
 					t.Fatal(err)
 				}
-				tbl.RawSetStr(s, k, vm.IntValue(42))
-				opErr = s.ConsumeMemErr()
+				opErr = tbl.RawSetStr(s, k, vm.IntValue(42))
 			} else {
-				addFn := s.GetGlobal("add")
+				addFn := getGlobalRaw(s, "add")
 				_, opErr = s.Call(addFn)
 			}
 			if opErr == nil {
@@ -1568,7 +1569,7 @@ func TestShapeTransitionRootsNewShapeAcrossSlotGrowthMemLimit(t *testing.T) {
 }
 
 func TestXPCallBypassesMessageHandlerOnAllocationError(t *testing.T) {
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(`
 		local direct_called = false
@@ -1635,7 +1636,7 @@ func TestXPCallBypassesMessageHandlerOnAllocationError(t *testing.T) {
 }
 
 func TestNumericForNaNStepAndBoundsParity(t *testing.T) {
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(`
 		local function run(code)
@@ -1681,16 +1682,16 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var s *vm.State
 			if noEnv {
-				s = vm.NewStateNoEnv()
+				s = newTestStateNoEnv()
 			} else {
-				s = vm.NewState()
+				s = newTestState()
 			}
 			defer s.Close()
 			str87, err := s.Intern(tmpFile)
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.SetGlobal("TMP_CHUNK_FILE", vm.StringValue(str87))
+			_ = s.SetGlobalMM("TMP_CHUNK_FILE", vm.StringValue(str87))
 
 			cl, err := s.LoadChunk([]byte(`
 				local reg = debug.getregistry()
@@ -1754,7 +1755,7 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 			if s.GlobalEnv() != alt {
 				t.Fatalf("GlobalEnv() did not reflect updated registry[2]")
 			}
-			if got := s.GetGlobal("marker"); !got.IsInt() || got.Int() != 123 {
+			if got := getGlobalRaw(s, "marker"); !got.IsInt() || got.Int() != 123 {
 				t.Fatalf("GetGlobal(marker) = %v, want 123", got)
 			}
 			if got, err := s.GetGlobalMM("marker"); err != nil || !got.IsInt() || got.Int() != 123 {
@@ -1773,7 +1774,7 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 }
 
 func TestOPClosureStoresBeforeFinalizerGrowsStack(t *testing.T) {
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -1818,7 +1819,7 @@ func TestOPClosureStoresBeforeFinalizerGrowsStack(t *testing.T) {
 }
 
 func TestConcatAndStringOpsAccountMemoryOnce(t *testing.T) {
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 	s.SetMemoryLimit(64 * 1024 * 1024)
 
@@ -1849,7 +1850,7 @@ func TestConcatAndStringOpsAccountMemoryOnce(t *testing.T) {
 	}
 	after := s.MemoryUsage()
 	delta := after - before
-	if len(res) != 1 || len(s.AsString(res[0]).Str()) != 100 {
+	if len(res) != 1 || len(s.StringData(s.AsString(res[0]))) != 100 {
 		t.Fatalf("unexpected concat result: %v", res)
 	}
 	// 100-byte string header + payload should be accounted once (~148B-176B), never double-counted (~296B+).

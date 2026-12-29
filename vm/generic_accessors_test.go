@@ -98,7 +98,7 @@ func enterSweepAllGC(t *testing.T, s *State) {
 	// Allocate one table ahead of the target on allgc (matching gc.lua:591).
 	a, err := s.NewTable(0, 0)
 	mustNoErr(t, err)
-	s.SetGlobal("A", TableValue(a))
+	mustNoErr(t, s.SetGlobalMM("A", TableValue(a)))
 	for range 10000 {
 		if s.collector.State() == arena.GCSSwpAllGC {
 			return
@@ -124,7 +124,7 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 
 		uVal, err := s.NewUserdata("gen", 1)
 		mustNoErr(t, err)
-		s.SetGlobal("U", uVal)
+		mustNoErr(t, s.SetGlobalMM("U", uVal))
 		mustNoErr(t, s.CollectFull())
 		u := s.asUserdata(uVal)
 		if u.hdr.Age() != arena.AgeOld || !u.hdr.IsBlack() {
@@ -134,7 +134,7 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 		// Storing an old/black value must leave U at AgeOld (lgc.h:luaC_barrierback).
 		oldTbl, err := s.NewTable(0, 1)
 		mustNoErr(t, err)
-		s.SetGlobal("OLD_T", TableValue(oldTbl))
+		mustNoErr(t, s.SetGlobalMM("OLD_T", TableValue(oldTbl)))
 		mustNoErr(t, s.CollectFull())
 		if !s.SetUserdataUValue(u, 0, TableValue(oldTbl)) || u.hdr.Age() != arena.AgeOld || !u.hdr.IsBlack() {
 			t.Fatalf("storing black value mutated U: age=%d black=%v", u.hdr.Age(), u.hdr.IsBlack())
@@ -143,7 +143,7 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 		// Storing a new/white table turns U gray/AgeTouched1 while keeping table AgeNew/white.
 		newTbl, err := s.NewTable(1, 0)
 		mustNoErr(t, err)
-		newTbl.RawSetInt(s, 1, IntValue(234))
+		mustNoErr(t, newTbl.RawSetInt(s, 1, IntValue(234)))
 		if !s.SetUserdataUValue(u, 0, TableValue(newTbl)) {
 			t.Fatal("SetUserdataUValue(newTbl) failed")
 		}
@@ -177,12 +177,12 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 		defer s.Close()
 		uVal, err := s.NewUserdata(nil, 1)
 		mustNoErr(t, err)
-		s.SetGlobal("U", uVal)
+		mustNoErr(t, s.SetGlobalMM("U", uVal))
 		enterSweepAllGC(t, s)
 		u := s.asUserdata(uVal)
 		x, err := s.NewTable(1, 0)
 		mustNoErr(t, err)
-		x.RawSetInt(s, 1, IntValue(99))
+		mustNoErr(t, x.RawSetInt(s, 1, IntValue(99)))
 		if !u.hdr.IsBlack() || !x.hdr.IsWhite() {
 			t.Fatalf("unexpected pre-barrier colors: U.black=%v x.white=%v", u.hdr.IsBlack(), x.hdr.IsWhite())
 		}
@@ -205,7 +205,7 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 		mustNoErr(t, err)
 		uVal, err := s.NewUserdata(nil, 0)
 		mustNoErr(t, err)
-		s.SetGlobal("U0", uVal)
+		mustNoErr(t, s.SetGlobalMM("U0", uVal))
 		mustNoErr(t, s.CollectFull())
 
 		mt, err := s.NewTable(0, 2)
@@ -219,8 +219,8 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 			},
 		})
 		mustNoErr(t, err)
-		mt.RawSetStr(s, s.intern.tms[TMGC], finFn)
-		s.SetMetatableOf(uVal, mt)
+		mustNoErr(t, mt.RawSetStr(s, s.intern.tms[TMGC], finFn))
+		mustNoErr(t, s.SetMetatableOf(uVal, mt))
 		if mt.hdr.Age() != arena.AgeOld0 {
 			t.Fatalf("expected forward barrier to promote white mt to AgeOld0, got age=%d", mt.hdr.Age())
 		}
@@ -229,7 +229,7 @@ func TestUserdataWriteBarrierAndGC(t *testing.T) {
 		if s.GetMetatableOf(uVal) != mt {
 			t.Fatal("metatable lost after minor GC")
 		}
-		s.SetGlobal("U0", NilValue())
+		mustNoErr(t, s.SetGlobalMM("U0", NilValue()))
 		mustNoErr(t, s.CollectFull())
 		if !finRan {
 			t.Fatal("expected __gc finalizer on 0-uvalue userdata to run")
@@ -264,7 +264,7 @@ func TestNativeUpvalueWriteBarrier(t *testing.T) {
 		mustNoErr(t, err)
 		fn, err := newSetter(s)
 		mustNoErr(t, err)
-		s.SetGlobal("FN", fn)
+		mustNoErr(t, s.SetGlobalMM("FN", fn))
 		mustNoErr(t, s.CollectFull())
 		an := s.asArenaNative(fn)
 		if an.hdr.Age() != arena.AgeOld || !an.hdr.IsBlack() {
@@ -293,7 +293,7 @@ func TestNativeUpvalueWriteBarrier(t *testing.T) {
 		defer s.Close()
 		fn, err := newSetter(s)
 		mustNoErr(t, err)
-		s.SetGlobal("FN", fn)
+		mustNoErr(t, s.SetGlobalMM("FN", fn))
 		enterSweepAllGC(t, s)
 		an := s.asArenaNative(fn)
 		tbl, err := s.NewTable(1, 0)

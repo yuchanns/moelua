@@ -30,7 +30,7 @@ func runMemLimitLua(t *testing.T, s *State, name, src string) []Value {
 // TestMemLimitFindOrCreateUpvalAndOPClosure verifies that open-upvalue creation
 // enforces SetMemoryLimit via checkMem -> collectEmergency().
 func TestMemLimitFindOrCreateUpvalAndOPClosure(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	s.CollectFull()
 	s.SetMemoryLimit(s.MemoryUsage() + 96*1024)
@@ -75,7 +75,7 @@ func TestMemLimitFindOrCreateUpvalAndOPClosure(t *testing.T) {
 // replaced GC error tables remain rooted without creating pinnedRefs.
 func TestMemLimitOPTBCAndSyncCloseAtFullLimit(t *testing.T) {
 	bindLimitHelpers := func(st *State) {
-		st.SetGlobal("tighten", st.allocStaticNative(&NativeFunc{
+		_ = st.SetGlobalMM("tighten", st.allocStaticNative(&NativeFunc{
 			Name: "tighten",
 			Fn: func(s *State, _ []Value) ([]Value, error) {
 				s.CollectFull()
@@ -83,7 +83,7 @@ func TestMemLimitOPTBCAndSyncCloseAtFullLimit(t *testing.T) {
 				return nil, nil
 			},
 		}))
-		st.SetGlobal("relax", st.allocStaticNative(&NativeFunc{
+		_ = st.SetGlobalMM("relax", st.allocStaticNative(&NativeFunc{
 			Name: "relax",
 			Fn: func(s *State, _ []Value) ([]Value, error) {
 				s.SetMemoryLimit(0)
@@ -92,7 +92,7 @@ func TestMemLimitOPTBCAndSyncCloseAtFullLimit(t *testing.T) {
 		}))
 	}
 
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	bindLimitHelpers(s)
 
@@ -156,7 +156,7 @@ func TestMemLimitOPTBCAndSyncCloseAtFullLimit(t *testing.T) {
 // and State.SetUserdataGCRefs enforce SetMemoryLimit via checkMem.
 func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 	t.Run("native_upvalID", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.CollectFull()
 
@@ -189,7 +189,7 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 	})
 
 	t.Run("userdata_gc_refs_atomic_oom", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.CollectFull()
 
@@ -205,16 +205,16 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 		ud := s.asUserdata(udVal)
 
 		initial := []Value{IntValue(1), IntValue(2)}
-		if err := s.SetUserdataGCRefs(ud, initial); err != nil {
-			t.Fatalf("initial SetUserdataGCRefs: %v", err)
+		if err := s.setUserdataGCRefs(ud, initial); err != nil {
+			t.Fatalf("initial setUserdataGCRefs: %v", err)
 		}
 
 		// Attempting to replace with a large ref slice over limit must fail atomically,
 		// keeping the old gcRefsRef intact.
 		big := make([]Value, 2048)
 		s.SetMemoryLimit(s.MemoryUsage() + 256)
-		if err := s.SetUserdataGCRefs(ud, big); !isMemError(err) {
-			t.Fatalf("expected memory error from SetUserdataGCRefs, got %v", err)
+		if err := s.setUserdataGCRefs(ud, big); !isMemError(err) {
+			t.Fatalf("expected memory error from setUserdataGCRefs, got %v", err)
 		}
 		if ud.nGCRefs != 2 || ud.gcRefsRef == 0 {
 			t.Fatalf("SetUserdataGCRefs corrupted previous refs on OOM: nGCRefs=%d ref=%v", ud.nGCRefs, ud.gcRefsRef)
@@ -228,7 +228,7 @@ func TestMemLimitNativeUpvalIDAndUserdataGCRefs(t *testing.T) {
 // and no panic/NullRef fallback on Arena failure.
 func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 	t.Run("buckets_accounted_and_shrunk_on_normal_gc", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.CollectFull()
 		runMemLimitLua(t, s, "emergency_fin_setup", `
@@ -252,7 +252,7 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 		if got := int64(len(s.intern.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0))); got != grownBuckets {
 			t.Fatalf("emergency GC resized string buckets: got %d, want unchanged %d", got, grownBuckets)
 		}
-		if s.GetGlobal("finRan").IsTrue() {
+		if getGlobalRaw(s, "finRan").IsTrue() {
 			t.Fatalf("emergency GC unexpectedly invoked __gc finalizer")
 		}
 
@@ -261,7 +261,7 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 		if got := int64(len(s.intern.buckets)) * int64(unsafe.Sizeof(arena.ObjRef(0))); got != grownBuckets/2 {
 			t.Fatalf("normal GC did not halve string buckets: got %d, want %d", got, grownBuckets/2)
 		}
-		if !s.GetGlobal("finRan").IsTrue() {
+		if !getGlobalRaw(s, "finRan").IsTrue() {
 			t.Fatalf("normal CollectFull did not drain deferred __gc finalizer")
 		}
 		// CollectFull #2 sweeps the finalized table/metatable/closure from cycle #1 and halves buckets again;
@@ -282,7 +282,7 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 	})
 
 	t.Run("io_fail_honors_memlimit", func(t *testing.T) {
-		s := NewState()
+		s := newTestState()
 		defer s.Close()
 		s.CollectFull()
 		s.SetMemoryLimit(s.MemoryUsage() + 32*1024)
@@ -308,7 +308,7 @@ func TestMemLimitStringBucketsAndNoPanic(t *testing.T) {
 // errored, and closed coroutines immediately shrink stackRef and free framesRef
 // (aligned with luaE_resetthread -> luaD_reallocstack).
 func TestDeadCoroStackReclaimedImmediatelyAndUnderEmergencyGC(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	s.CollectFull()
 	baseline := s.MemoryUsage()
@@ -356,7 +356,7 @@ func TestDeadCoroStackReclaimedImmediatelyAndUnderEmergencyGC(t *testing.T) {
 // immediate skip, first trigger without creating pinnedRefs, nested spills past
 // inline tempRootsBuf, retry success/failure, exit shrink, and post-exit root release.
 func TestEmergencyRootPinNoRefTable(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	for _, imm := range []Value{NilValue(), BoolValue(true), IntValue(42), FloatValue(3.14)} {
 		if err := s.PinTemp(imm); err != nil {
@@ -486,9 +486,9 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 	}
 
 	// 4. Static builtin NewNative returns original static reference without allocating even under 1B limit.
-	static := s.GetGlobal("type")
+	static := getGlobalRaw(s, "type")
 	s.SetMemoryLimit(1)
-	if got, err := s.NewNative(s.AsNative(static)); err != nil || got != static {
+	if got, err := s.NewNative(s.asNative(static)); err != nil || got != static {
 		t.Fatalf("NewNative(static) under 1B limit = (%v, %v), want (%v, nil)", got, err, static)
 	}
 	if got, err := s.NewNative(&NativeFunc{Name: "dyn", Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}); !got.IsNil() || !isMemError(err) {
@@ -501,7 +501,7 @@ func TestEmergencyRootPinNoRefTable(t *testing.T) {
 // exact-fit vs 1B-short rollback, free-credit, and 4-category MemoryStats
 // across slab/large long strings (including largeSpans growth) and table array Realloc.
 func TestStateAllocLedgerLongStringsAndStats(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	s.CollectFull()
 
@@ -581,13 +581,11 @@ func TestStateAllocLedgerLongStringsAndStats(t *testing.T) {
 		t.Fatal("ReallocCost table growth failed")
 	}
 	s.SetMemoryLimit(base + liveD + metaD - 1)
-	tbl.RawSetInt(s, 9, IntValue(90))
-	if err := s.ConsumeMemErr(); !isMemError(err) || tbl.arrRef != oldRef || tbl.arrLen != 8 || s.MemoryUsage() != base {
+	if err := tbl.RawSetInt(s, 9, IntValue(90)); !isMemError(err) || tbl.arrRef != oldRef || tbl.arrLen != 8 || s.MemoryUsage() != base {
 		t.Fatalf("1B-short table Realloc corrupted state: err=%v ref=%v used=%d", err, tbl.arrRef, s.MemoryUsage())
 	}
 	s.SetMemoryLimit(base + liveD + metaD)
-	tbl.RawSetInt(s, 9, IntValue(90))
-	if err := s.ConsumeMemErr(); err != nil || tbl.RawGetInt(s, 9).Int() != 90 || s.MemoryUsage() != base+liveD+metaD {
+	if err := tbl.RawSetInt(s, 9, IntValue(90)); err != nil || tbl.RawGetInt(s, 9).Int() != 90 || s.MemoryUsage() != base+liveD+metaD {
 		t.Fatalf("exact-fit table Realloc failed: err=%v v9=%v used=%d", err, tbl.RawGetInt(s, 9), s.MemoryUsage())
 	}
 	checkStats("final")
@@ -1043,7 +1041,7 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 		{"tostring_mm_num", `A = setmetatable({}, {__tostring = function() return 12345 end})`, "return tostring(A)", ""},
 	}
 	for _, tc := range limitCases {
-		fs := NewStateNoEnv()
+		fs := newTestStateNoEnv()
 		if tc.setup != "" {
 			cl, err := fs.LoadChunk([]byte(tc.setup), "=setup")
 			if err != nil {
@@ -1074,7 +1072,7 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 				fs.Close()
 				t.Fatalf("%s at zero headroom: err=%v, want memError", tc.name, cerr)
 			}
-		} else if cerr != nil || len(res) != 1 || !res[0].IsString() || fs.asString(res[0]).Str() != tc.want {
+		} else if cerr != nil || len(res) != 1 || !res[0].IsString() || fs.StringData(fs.asString(res[0])) != tc.want {
 			fs.Close()
 			t.Fatalf("%s at zero headroom: res=%v err=%v, want %q", tc.name, res, cerr, tc.want)
 		}
@@ -1094,7 +1092,7 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 		{-176, true},
 		{-128, false},
 	} {
-		us := NewStateNoEnv()
+		us := newTestStateNoEnv()
 		clSetup, err := us.LoadChunk([]byte(`
 			local unpack, sub, rep = string.unpack, string.sub, string.rep
 			local buf = "alpha_dyn_short_str_one\0beta_dyn_short_str_two\0" .. rep("P", 20)
@@ -1112,12 +1110,12 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 			t.Fatal(err)
 		}
 		us.CollectFull()
-		if _, err := us.Call(us.GetGlobal("PREP")); err != nil {
+		if _, err := us.Call(getGlobalRaw(us, "PREP")); err != nil {
 			us.Close()
 			t.Fatal(err)
 		}
 		us.SetMemoryLimit(us.MemoryUsage() + tc.slack)
-		ures, uerr := us.Call(us.GetGlobal("RUN"))
+		ures, uerr := us.Call(getGlobalRaw(us, "RUN"))
 		us.SetMemoryLimit(0)
 		if tc.wantOOM {
 			if !isMemError(uerr) {
@@ -1127,8 +1125,8 @@ func TestStringInternHashResizeAndOOM(t *testing.T) {
 		} else {
 			if uerr != nil || len(ures) != 3 || !ures[0].IsString() || !ures[1].IsString() || !ures[2].IsInt() ||
 				!us.arena.IsLive(ures[0].Ref()) || !us.arena.IsLive(ures[1].Ref()) ||
-				us.asString(ures[0]).Str() != "alpha_dyn_short_str_one" ||
-				us.asString(ures[1]).Str() != "beta_dyn_short_str_two" ||
+				us.StringData(us.asString(ures[0])) != "alpha_dyn_short_str_one" ||
+				us.StringData(us.asString(ures[1])) != "beta_dyn_short_str_two" ||
 				ures[2].Int() != 48 {
 				us.Close()
 				t.Fatalf("unpack slack=%d: unexpected res=%v err=%v", tc.slack, ures, uerr)

@@ -29,18 +29,18 @@ func auditDoString(t *testing.T, s *State, src string) []Value {
 }
 
 func auditGlobal(s *State, name string) Value {
-	return s.GetGlobal(name)
+	return getGlobalRaw(s, name)
 }
 
 func auditSetGlobal(s *State, name string, v Value) {
-	s.SetGlobal(name, v)
+	_ = s.SetGlobalMM(name, v)
 }
 
 func TestAuditP0_JIT_OpGuardShape_GCInvalidation(t *testing.T) {
 	if !JITSupported() {
 		t.Skip("JIT not supported")
 	}
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	s.SetJITEnabled(true)
 
@@ -149,7 +149,7 @@ func TestAuditP0_JIT_InlinedCallee_GCInvalidation(t *testing.T) {
 	if !JITSupported() {
 		t.Skip("JIT not supported")
 	}
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	s.SetJITEnabled(true)
 
@@ -247,9 +247,9 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 			return err
 		}
 		// Verify bootstrap transient long lookup hashes with bootstrap State seed.
-		tbl := s.asTable(s.GetGlobal("TBL"))
+		tbl := s.asTable(getGlobalRaw(s, "TBL"))
 		tLong, ok := s.LookupString(strings.Repeat("A", 50))
-		bLong := s.asString(s.GetGlobal("K1"))
+		bLong := s.asString(getGlobalRaw(s, "K1"))
 		if tbl == nil || !ok || bLong == nil || s.hashStr(tLong) != s.hashStr(bLong) || tbl.RawGetStr(s, tLong).Int() != 1 {
 			return fmt.Errorf("bootstrap transient long lookup/hash mismatch: ok=%v", ok)
 		}
@@ -284,7 +284,7 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 		k2 := auditGlobal(s, "K2")
 		for _, key := range []Value{k1, k2} {
 			ls := s.asString(key)
-			if ls.hdr.Flags&strFlagUnhashed != 0 || ls.Hash != luaSHash(ls.Str(), bootSeed) {
+			if ls.hdr.Flags&strFlagUnhashed != 0 || ls.Hash != luaSHash(s.StringData(ls), bootSeed) {
 				t.Fatal("frozen long string hash was not computed before cloning")
 			}
 		}
@@ -354,7 +354,7 @@ func TestAuditP0_FrozenLongString_RawEqual_Table_And_JIT_EQ(t *testing.T) {
 }
 
 func TestUnpackMinIntegerPosition(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	res := auditDoString(t, s, `return string.unpack("b", "abc", math.mininteger)`)
@@ -368,7 +368,7 @@ func TestAuditP1_ThreadStackAndFramesShrink(t *testing.T) {
 		if useJIT && !JITSupported() {
 			continue
 		}
-		s := NewState()
+		s := newTestState()
 		s.SetJITEnabled(useJIT)
 
 		res := auditDoString(t, s, `
@@ -423,7 +423,7 @@ func TestAuditP1_ThreadStackAndFramesShrink(t *testing.T) {
 }
 
 func TestAuditP1_CollectGarbageStepSemantics(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	// 1. Generational step(0) after full collect must return false (matching C Lua 5.5.1).
@@ -474,7 +474,7 @@ func TestAuditP1_CollectGarbageStepSemantics(t *testing.T) {
 }
 
 func TestAuditP1_TableSortInPlaceAndRandomizedPivot(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	// 1. General sort path must NOT allocate O(n) stack slots (must remain O(1) stack slots).
@@ -512,7 +512,7 @@ func TestAuditP1_TableSortInPlaceAndRandomizedPivot(t *testing.T) {
 }
 
 func TestAuditP1_StdlibIOAndPackageParity(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	tmpDir := t.TempDir()
@@ -614,7 +614,7 @@ func TestAuditP1_StdlibIOAndPackageParity(t *testing.T) {
 }
 
 func TestAuditP1_DebugAndCoroutineParity(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	auditDoString(t, s, `
@@ -718,7 +718,7 @@ func TestAuditP1_DebugAndCoroutineParity(t *testing.T) {
 	}
 
 	// 7. coroutine.wrap preserves isMemErr (bypasses outer xpcall message handler without where prefix)
-	s2 := NewState()
+	s2 := newTestState()
 	defer s2.Close()
 	s2.SetMemoryLimit(s2.MemoryUsage() + 256*1024)
 	rMem := auditDoString(t, s2, `
@@ -745,7 +745,7 @@ func TestAuditP1_DebugAndCoroutineParity(t *testing.T) {
 }
 
 func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	// 1. OP_TAILCALL native error keeps C frame visible to xpcall handler, and return hook exposes ftransfer/ntransfer
@@ -851,13 +851,13 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 	if err := bytecode.Verify(&bytecode.Proto{
 		MaxStackSize: 2,
 		Code:         []bytecode.Instruction{mkNT(25, false), mkAx(0), ret0},
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("Verify rejected valid OP_NEWTABLE vB=25: %v", err)
 	}
 	if err := bytecode.Verify(&bytecode.Proto{
 		MaxStackSize: 2,
 		Code:         []bytecode.Instruction{mkNT(0, true), mkAx(1 << 20), ret0},
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("Verify rejected valid OP_NEWTABLE Ax=1<<20: %v", err)
 	}
 	// Mismatched TFORCALL/TFORLOOP A register must be rejected
@@ -866,7 +866,7 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 	if err := bytecode.Verify(&bytecode.Proto{
 		MaxStackSize: 10,
 		Code:         []bytecode.Instruction{tforCall, tforLoopMismatch, ret0},
-	}); err == nil {
+	}, nil); err == nil {
 		t.Fatalf("Verify accepted mismatched TFORCALL A=0 / TFORLOOP A=1")
 	}
 	// Backward jump landing on OP_VARARGPREP at pc=0 must be rejected
@@ -876,7 +876,7 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 		MaxStackSize: 2,
 		Flag:         bytecode.PFVarargHidden,
 		Code:         []bytecode.Instruction{varargPrep, jmpTo0, ret0},
-	}); err == nil {
+	}, nil); err == nil {
 		t.Fatalf("Verify accepted JMP targeting OP_VARARGPREP at pc=0")
 	}
 
@@ -928,7 +928,7 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bytecode.Dump(#45): %v", err)
 	}
-	rt45, err := bytecode.Undump(raw45)
+	rt45, err := bytecode.Undump(raw45, nil)
 	if err != nil {
 		t.Fatalf("bytecode.Undump(#45): %v", err)
 	}
@@ -1013,7 +1013,7 @@ func TestAuditP1_VM_Hooks_And_Verifier(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dump ext45: %v", err)
 	}
-	extRT, err := bytecode.Undump(extRaw)
+	extRT, err := bytecode.Undump(extRaw, nil)
 	if err != nil {
 		t.Fatalf("undump ext45: %v", err)
 	}

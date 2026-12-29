@@ -301,9 +301,7 @@ func errorKindFromCloseStatus(st closeStatus) ErrorKind {
 	}
 }
 
-func NilValue() Value   { return Value{tag: tagNil} }
-func FalseValue() Value { return Value{tag: tagFalse} }
-func TrueValue() Value  { return Value{tag: tagTrue} }
+func NilValue() Value { return Value{tag: tagNil} }
 func BoolValue(b bool) Value {
 	if b {
 		return Value{tag: tagTrue}
@@ -342,7 +340,7 @@ func ThreadValue(th *Thread) Value {
 	return Value{bits: uint64(th.self), tag: tagThread}
 }
 
-func UserdataValue(u *Userdata) Value {
+func userdataValue(u *Userdata) Value {
 	if u == nil {
 		return NilValue()
 	}
@@ -356,13 +354,6 @@ func tableRefValue(ref arena.ObjRef) Value {
 	return Value{bits: uint64(ref), tag: tagTable}
 }
 
-func closureRefValue(ref arena.ObjRef) Value {
-	if ref == arena.NullRef {
-		return NilValue()
-	}
-	return Value{bits: uint64(ref), tag: tagClosure}
-}
-
 func threadRefValue(ref arena.ObjRef) Value {
 	if ref == arena.NullRef {
 		return NilValue()
@@ -370,38 +361,16 @@ func threadRefValue(ref arena.ObjRef) Value {
 	return Value{bits: uint64(ref), tag: tagThread}
 }
 
-func userdataRefValue(ref arena.ObjRef) Value {
-	if ref == arena.NullRef {
-		return NilValue()
-	}
-	return Value{bits: uint64(ref), tag: tagUserdata}
-}
-
-func stringRefValue(ref arena.ObjRef, frozen bool) Value {
-	if ref == arena.NullRef {
-		return NilValue()
-	}
-	if frozen {
-		return Value{bits: uint64(ref), tag: tagFrozenString}
-	}
-	return Value{bits: uint64(ref), tag: tagString}
-}
-
-func LightUDValue(p unsafe.Pointer) Value {
-	return LightUD(uint64(uintptr(p)))
-}
-
 // LightUD constructs a non-owning light userdata Value identified by an opaque uint64 token
 // (analogous to PUC-Rio lua_pushlightuserdata without storing Go pointers in noscan Values).
-// Uses tagLightUD so LightUD(0) equals LightUDValue(nil) and never collides with internal
-// debug.upvalueid tokens (tagTokenLightUD).
+// Uses tagLightUD so host tokens never collide with internal debug.upvalueid tokens (tagTokenLightUD).
 func LightUD(token uint64) Value {
 	return Value{bits: token, tag: tagLightUD}
 }
 
-// LightUDTokenValue constructs an internal non-owning light userdata identified by an opaque
-// uint64 token without pinning any Go heap pointer (used by debug.upvalueid).
-func LightUDTokenValue(id uint64) Value {
+// lightUDTokenValue constructs an internal non-owning light userdata identified by an opaque
+// uint64 token without pinning any Go heap pointer (used by debug.upvalueid and GC).
+func lightUDTokenValue(id uint64) Value {
 	return Value{bits: id, tag: tagTokenLightUD}
 }
 
@@ -419,27 +388,29 @@ func (v Value) IsFalsy() bool {
 func (v Value) ToBool() bool { return !v.IsFalsy() }
 
 // Type returns v's Lua 5.5.1 basic type tag (matching lua_type).
-func (v Value) Type() Type { return Type(v.TypeTag()) }
+func (v Value) Type() Type {
+	if v.tag < uint64(len(valTypes)) {
+		return valTypes[v.tag]
+	}
+	return TypeUserdata
+}
 
 // IsNumber reports whether v is an int64 or float64 in 1 CMP.
 func (v Value) IsNumber() bool {
 	return v.tag <= 1
 }
 
-func (v Value) IsString() bool       { return v.tag-tagFrozenString <= 1 }
-func (v Value) IsFrozenString() bool { return v.tag == tagFrozenString }
-func (v Value) IsTable() bool        { return v.tag == tagTable }
-func (v Value) IsClosure() bool      { return v.tag == tagClosure }
-func (v Value) IsStaticNative() bool { return v.tag == tagStaticNative }
-func (v Value) IsDynNative() bool    { return v.tag == tagNative }
-func (v Value) IsNative() bool       { return v.tag == tagStaticNative || v.tag == tagNative }
-func (v Value) IsThread() bool       { return v.tag == tagThread }
-func (v Value) IsUserdata() bool     { return v.tag == tagUserdata }
-func (v Value) IsLightUD() bool      { return v.tag-tagLightUD <= 1 }
+func (v Value) IsString() bool    { return v.tag-tagFrozenString <= 1 }
+func (v Value) IsTable() bool     { return v.tag == tagTable }
+func (v Value) IsClosure() bool   { return v.tag == tagClosure }
+func (v Value) isDynNative() bool { return v.tag == tagNative }
+func (v Value) IsNative() bool    { return v.tag == tagStaticNative || v.tag == tagNative }
+func (v Value) IsThread() bool    { return v.tag == tagThread }
+func (v Value) IsUserdata() bool  { return v.tag == tagUserdata }
+func (v Value) IsLightUD() bool   { return v.tag-tagLightUD <= 1 }
 func (v Value) IsFunction() bool {
 	return v.tag == tagClosure || v.tag == tagStaticNative || v.tag == tagNative
 }
-func (v Value) IsDeadKey() bool { return v.tag == tagDeadKey }
 
 // IsGCObject reports whether v holds a per-State Arena ObjRef managed by State.collector
 // (dynamic String, Closure, DynNative, Table, Userdata, or Thread).
@@ -456,20 +427,9 @@ func (v Value) staticNativeIdx() uint32 {
 	return uint32(v.bits)
 }
 
-// AsLightUD returns nil for null/token light userdata.
-// Non-nil light userdata identity addresses are exposed via LightUDAddr.
-func (v Value) AsLightUD() unsafe.Pointer {
-	return nil
-}
-
-// LightUDAddr returns the opaque pointer address or token ID of a light userdata Value.
-func (v Value) LightUDAddr() uintptr {
-	return uintptr(v.bits)
-}
-
 // LightUDToken returns the opaque uint64 token of a host light userdata Value
-// constructed by LightUD / LightUDValue and true, or (0, false) for non-light-userdata
-// values and internal debug.upvalueid tokens (so LightUD(tok) == v holds iff ok is true).
+// constructed by LightUD and true, or (0, false) for non-light-userdata values
+// and internal debug.upvalueid tokens (so LightUD(tok) == v holds iff ok is true).
 func (v Value) LightUDToken() (uint64, bool) {
 	if v.tag != tagLightUD {
 		return 0, false
@@ -481,12 +441,12 @@ func (v Value) formatLightUDAddr() string {
 	return fmt.Sprintf("0x%x", v.bits)
 }
 
-func (v *Value) SetNil() {
+func (v *Value) setNil() {
 	v.bits = 0
 	v.tag = tagNil
 }
 
-func (v *Value) SetBool(b bool) {
+func (v *Value) setBool(b bool) {
 	v.bits = 0
 	if b {
 		v.tag = tagTrue
@@ -506,8 +466,8 @@ func (v Value) ToFloat() (float64, bool) {
 	return 0, false
 }
 
-// NumFloat returns v as float64 when v.IsNumber() is already known to be true.
-func (v Value) NumFloat() float64 {
+// numFloat returns v as float64 when v.IsNumber() is already known to be true.
+func (v Value) numFloat() float64 {
 	if v.IsFloat() {
 		return v.Float()
 	}
@@ -520,7 +480,7 @@ func (v Value) ToInt() (int64, bool) {
 		return v.Int(), true
 	}
 	if v.IsFloat() {
-		return FloatToIntExact(v.Float())
+		return floatToIntExact(v.Float())
 	}
 	return 0, false
 }
@@ -547,63 +507,33 @@ func (s *State) coerceNumber(v Value) Value {
 	return v
 }
 
-var valTypeTags = [16]int{
-	0:               3, // LUA_TNUMBER (Int/Float)
-	1:               3, // LUA_TNUMBER (Float/Int)
-	tagNil:          0, // LUA_TNIL
-	tagFalse:        1, // LUA_TBOOLEAN
-	tagTrue:         1, // LUA_TBOOLEAN
-	tagLightUD:      2, // LUA_TLIGHTUSERDATA
-	tagTokenLightUD: 2, // LUA_TLIGHTUSERDATA
-	tagStaticNative: 6, // LUA_TFUNCTION
-	tagFrozenString: 4, // LUA_TSTRING
-	tagString:       4, // LUA_TSTRING
-	tagClosure:      6, // LUA_TFUNCTION
-	tagNative:       6, // LUA_TFUNCTION
-	tagTable:        5, // LUA_TTABLE
-	tagUserdata:     7, // LUA_TUSERDATA
-	tagThread:       8, // LUA_TTHREAD
-	tagDeadKey:      0,
-}
-
-// TypeTag returns the Lua 5.5 numeric type tag (0..8 matching lua.h LUA_T*).
-func (v Value) TypeTag() int {
-	if v.tag < uint64(len(valTypeTags)) {
-		return valTypeTags[v.tag]
-	}
-	return 7
-}
-
-var valTypeNames = [16]string{
-	0:               "number",
-	1:               "number",
-	tagNil:          "nil",
-	tagFalse:        "boolean",
-	tagTrue:         "boolean",
-	tagLightUD:      "userdata",
-	tagTokenLightUD: "userdata",
-	tagStaticNative: "function",
-	tagFrozenString: "string",
-	tagString:       "string",
-	tagClosure:      "function",
-	tagNative:       "function",
-	tagTable:        "table",
-	tagUserdata:     "userdata",
-	tagThread:       "thread",
-	tagDeadKey:      "nil",
+var valTypes = [16]Type{
+	0:               TypeNumber,
+	1:               TypeNumber,
+	tagNil:          TypeNil,
+	tagFalse:        TypeBoolean,
+	tagTrue:         TypeBoolean,
+	tagLightUD:      TypeLightUserdata,
+	tagTokenLightUD: TypeLightUserdata,
+	tagStaticNative: TypeFunction,
+	tagFrozenString: TypeString,
+	tagString:       TypeString,
+	tagClosure:      TypeFunction,
+	tagNative:       TypeFunction,
+	tagTable:        TypeTable,
+	tagUserdata:     TypeUserdata,
+	tagThread:       TypeThread,
+	tagDeadKey:      TypeNil,
 }
 
 // TypeName returns the Lua 5.5 type(v) string.
 func (v Value) TypeName() string {
-	if v.tag < uint64(len(valTypeNames)) {
-		return valTypeNames[v.tag]
-	}
-	return "userdata"
+	return luaTypeNames[v.Type()]
 }
 
-// RawEqualScalar compares two Values without dereferencing Arena long strings.
-// For dynamic long strings, use (*State).RawEqual.
-func RawEqual(a, b Value) bool {
+// rawEqualScalar compares two non-string-pair Values without dereferencing Arena long strings.
+// For general rawequal including long strings, use (*State).RawEqual.
+func rawEqualScalar(a, b Value) bool {
 	if a.tag == b.tag {
 		if a.IsFloat() {
 			return a.Float() == b.Float()
@@ -661,8 +591,8 @@ const (
 	maxIntPlusOne = 9223372036854775808.0  // +2^63, exact in float64 (1 past MaxInt64)
 )
 
-// FloatToIntExact converts f to int64 iff f has an exact integer value in [MinInt64, MaxInt64].
-func FloatToIntExact(f float64) (int64, bool) {
+// floatToIntExact converts f to int64 iff f has an exact integer value in [MinInt64, MaxInt64].
+func floatToIntExact(f float64) (int64, bool) {
 	if math.IsNaN(f) || f < minIntAsFloat || f >= maxIntPlusOne {
 		return 0, false
 	}
@@ -673,8 +603,8 @@ func FloatToIntExact(f float64) (int64, bool) {
 	return int64(fl), true
 }
 
-// FloatToIntFloor converts math.Floor(f) to int64 if in range.
-func FloatToIntFloor(f float64) (int64, bool) {
+// floatToIntFloor converts math.Floor(f) to int64 if in range.
+func floatToIntFloor(f float64) (int64, bool) {
 	fl := math.Floor(f)
 	if math.IsNaN(fl) || fl < minIntAsFloat || fl >= maxIntPlusOne {
 		return 0, false
@@ -682,8 +612,8 @@ func FloatToIntFloor(f float64) (int64, bool) {
 	return int64(fl), true
 }
 
-// FloatToIntCeil converts math.Ceil(f) to int64 if in range.
-func FloatToIntCeil(f float64) (int64, bool) {
+// floatToIntCeil converts math.Ceil(f) to int64 if in range.
+func floatToIntCeil(f float64) (int64, bool) {
 	cl := math.Ceil(f)
 	if math.IsNaN(cl) || cl < minIntAsFloat || cl >= maxIntPlusOne {
 		return 0, false
@@ -692,12 +622,12 @@ func FloatToIntCeil(f float64) (int64, bool) {
 }
 
 func eqIntFloat(i int64, f float64) bool {
-	fi, ok := FloatToIntExact(f)
+	fi, ok := floatToIntExact(f)
 	return ok && i == fi
 }
 
-// LTIntFloat implements exact Lua 5.5 LTintfloat (lvm.c) without precision loss for 64-bit ints.
-func LTIntFloat(i int64, f float64) bool {
+// ltIntFloat implements exact Lua 5.5 LTintfloat (lvm.c) without precision loss for 64-bit ints.
+func ltIntFloat(i int64, f float64) bool {
 	if math.IsNaN(f) {
 		return false
 	}
@@ -718,8 +648,8 @@ func LTIntFloat(i int64, f float64) bool {
 	return f > fl
 }
 
-// LEIntFloat implements exact Lua 5.5 LEintfloat (lvm.c).
-func LEIntFloat(i int64, f float64) bool {
+// leIntFloat implements exact Lua 5.5 LEintfloat (lvm.c).
+func leIntFloat(i int64, f float64) bool {
 	if math.IsNaN(f) {
 		return false
 	}
@@ -734,8 +664,8 @@ func LEIntFloat(i int64, f float64) bool {
 	return i <= fi
 }
 
-// LTFloatInt implements exact Lua 5.5 LTfloatint (lvm.c): f < i.
-func LTFloatInt(f float64, i int64) bool {
+// ltFloatInt implements exact Lua 5.5 LTfloatint (lvm.c): f < i.
+func ltFloatInt(f float64, i int64) bool {
 	if math.IsNaN(f) {
 		return false
 	}
@@ -752,8 +682,8 @@ func LTFloatInt(f float64, i int64) bool {
 	return int64(cl) < i || (int64(cl) == i && f < cl)
 }
 
-// LEFloatInt implements exact Lua 5.5 LEfloatint (lvm.c): f <= i.
-func LEFloatInt(f float64, i int64) bool {
+// leFloatInt implements exact Lua 5.5 LEfloatint (lvm.c): f <= i.
+func leFloatInt(f float64, i int64) bool {
 	if math.IsNaN(f) {
 		return false
 	}
@@ -770,8 +700,8 @@ func LEFloatInt(f float64, i int64) bool {
 	return int64(cl) <= i
 }
 
-// IntDiv implements Lua 5.5 floor integer division (//) with explicit div-by-zero check.
-func IntDiv(m, n int64) (int64, error) {
+// intDiv implements Lua 5.5 floor integer division (//) with explicit div-by-zero check.
+func intDiv(m, n int64) (int64, error) {
 	if n == 0 {
 		return 0, fmt.Errorf("attempt to divide by zero")
 	}
@@ -785,8 +715,8 @@ func IntDiv(m, n int64) (int64, error) {
 	return q, nil
 }
 
-// IntMod implements Lua 5.5 floor integer modulo (%) with explicit mod-by-zero check.
-func IntMod(m, n int64) (int64, error) {
+// intMod implements Lua 5.5 floor integer modulo (%) with explicit mod-by-zero check.
+func intMod(m, n int64) (int64, error) {
 	if n == 0 {
 		return 0, fmt.Errorf("attempt to perform 'n%%0'")
 	}
@@ -800,8 +730,8 @@ func IntMod(m, n int64) (int64, error) {
 	return r, nil
 }
 
-// FloatMod implements Lua 5.5 float modulo: a - floor(a/b)*b.
-func FloatMod(a, b float64) float64 {
+// floatMod implements Lua 5.5 float modulo: a - floor(a/b)*b.
+func floatMod(a, b float64) float64 {
 	m := math.Mod(a, b)
 	if m != 0 && (m > 0) != (b > 0) {
 		m += b
@@ -809,8 +739,8 @@ func FloatMod(a, b float64) float64 {
 	return m
 }
 
-// ShiftLeft implements Lua 5.5 bitwise left shift (handles negative and >=64 counts safely).
-func ShiftLeft(x, y int64) int64 {
+// shiftLeft implements Lua 5.5 bitwise left shift (handles negative and >=64 counts safely).
+func shiftLeft(x, y int64) int64 {
 	if y < 0 {
 		if y <= -64 {
 			return 0
@@ -823,8 +753,8 @@ func ShiftLeft(x, y int64) int64 {
 	return int64(uint64(x) << uint(y))
 }
 
-// ShiftRight implements Lua 5.5 bitwise logical right shift.
-func ShiftRight(x, y int64) int64 {
+// shiftRight implements Lua 5.5 bitwise logical right shift.
+func shiftRight(x, y int64) int64 {
 	if y < 0 {
 		if y <= -64 {
 			return 0

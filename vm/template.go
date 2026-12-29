@@ -146,7 +146,7 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		if b.IsClosed() {
 			return nil, ErrStateClosed
 		}
-		if err := b.ConsumeMemErr(); err != nil {
+		if err := b.consumeMemErr(); err != nil {
 			b.Close()
 			return nil, newOutOfMemoryError()
 		}
@@ -602,10 +602,10 @@ func (s *State) SetNoEnv() error {
 		if key, ok := s.LookupString("LUA_NOENV"); ok && !reg.RawGetStr(s, key).IsFalsy() {
 			return nil
 		}
-		return s.rawSetStrVal(reg, "LUA_NOENV", TrueValue())
+		return s.rawSetStrVal(reg, "LUA_NOENV", BoolValue(true))
 	}
 	b := s.enterHostBoundary()
-	if err := s.tableSetField(TableValue(reg), "LUA_NOENV", TrueValue()); err != nil {
+	if err := s.tableSetField(TableValue(reg), "LUA_NOENV", BoolValue(true)); err != nil {
 		return b.fail(s, err)
 	}
 	b.restore()
@@ -943,17 +943,17 @@ func (s *State) applyPackageEnvValues(pkg *Table, pinPkg bool, rawPath string, h
 				return err
 			}
 		}
-		pkg.RawSetStr(s, env.pathKey, StringValue(env.pathVal))
-		if err := s.ConsumeMemErr(); err != nil {
+		pkg.rawSetStr(s, env.pathKey, StringValue(env.pathVal))
+		if err := s.consumeMemErr(); err != nil {
 			return err
 		}
 	}
 	if env.cpathKey != nil {
-		pkg.RawSetStr(s, env.cpathKey, StringValue(env.cpathVal))
-		if err := s.ConsumeMemErr(); err != nil {
+		pkg.rawSetStr(s, env.cpathKey, StringValue(env.cpathVal))
+		if err := s.consumeMemErr(); err != nil {
 			if env.pathKey != nil {
-				pkg.RawSetStr(s, env.pathKey, prevPath)
-				_ = s.ConsumeMemErr()
+				pkg.rawSetStr(s, env.pathKey, prevPath)
+				_ = s.consumeMemErr()
 			}
 			return err
 		}

@@ -43,14 +43,14 @@ func FuzzCompileIdentity(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if verr := bytecode.Verify(p); verr != nil {
+		if verr := bytecode.Verify(p, nil); verr != nil {
 			t.Fatalf("compiled proto failed Verify: %v\nsrc:\n%s", verr, src)
 		}
 		dumped, err := bytecode.Dump(p, false)
 		if err != nil {
 			t.Fatalf("Dump failed: %v", err)
 		}
-		p2, err := bytecode.Undump(dumped)
+		p2, err := bytecode.Undump(dumped, nil)
 		if err != nil {
 			t.Fatalf("Undump round-trip failed: %v", err)
 		}

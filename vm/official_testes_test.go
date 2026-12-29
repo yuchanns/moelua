@@ -59,7 +59,7 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, opts officialTes
 		t.Fatalf("compile %s: %v", file, err)
 	}
 
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 	if opts.jit {
 		s.SetJITEnabled(true)
@@ -80,15 +80,15 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, opts officialTes
 	// matrix suites (Generational/JIT/Hooked) and constructs.lua (level=4 covers 0 extra
 	// compiler blocks over level=3 while taking >100s under -race), and _port only on
 	// attrib.lua/files.lua.
-	s.SetGlobal("_U", vm.TrueValue())
+	_ = s.SetGlobalMM("_U", vm.BoolValue(true))
 	if opts.soft || opts.hookCount > 0 || file == "constructs.lua" {
-		s.SetGlobal("_soft", vm.TrueValue())
+		_ = s.SetGlobalMM("_soft", vm.BoolValue(true))
 	}
 	if file == "attrib.lua" || file == "files.lua" {
-		s.SetGlobal("_port", vm.TrueValue())
+		_ = s.SetGlobalMM("_port", vm.BoolValue(true))
 	}
-	s.SetGlobal("_nomsg", vm.TrueValue())
-	pkg := s.AsTable(s.GetGlobal("package"))
+	_ = s.SetGlobalMM("_nomsg", vm.BoolValue(true))
+	pkg := s.AsTable(getGlobalRaw(s, "package"))
 	str1, err := s.Intern("path")
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, opts officialTes
 	if err != nil {
 		t.Fatal(err)
 	}
-	pkg.RawSetStr(s, str1, vm.StringValue(str2))
+	_ = pkg.RawSetStr(s, str1, vm.StringValue(str2))
 
 	cl, err := s.Load(proto)
 	if err != nil {
@@ -109,7 +109,7 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, opts officialTes
 		}
 	}()
 	// Run via a tiny Lua xpcall wrapper (non-tailcall!) so frameXPCall catches errors while full Lua stack is live!
-	s.SetGlobal("__moelua_test_chunk", vm.ClosureValue(cl))
+	_ = s.SetGlobalMM("__moelua_test_chunk", vm.ClosureValue(cl))
 	harness := `local ok, err = xpcall(__moelua_test_chunk, debug.traceback); return ok, err`
 	if opts.hookCount > 0 {
 		harness = fmt.Sprintf(`debug.sethook(function() end, "", %d); local ok, err = xpcall(__moelua_test_chunk, debug.traceback); debug.sethook(); return ok, err`, opts.hookCount)
