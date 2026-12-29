@@ -13,7 +13,7 @@ import (
 )
 
 func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	dir := t.TempDir()
 	mustIntern := func(st *State, str string) Value {
@@ -56,7 +56,7 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("rdr", rdr)
+	s.SetGlobalMM("rdr", rdr)
 	res := runMemLimitLua(t, s, "load_rdr", `local f = assert(load(rdr)); return f()`)
 	if len(res) != 1 || res[0].Int() != 12*1024 || observedTemp == 0 || s.MemoryStats().Temporary != 0 {
 		t.Fatalf("load(rdr) = %v observedTemp=%d endTemp=%d", res, observedTemp, s.MemoryStats().Temporary)
@@ -71,16 +71,16 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("bigf", ClosureValue(bigCl))
+	s.SetGlobalMM("bigf", ClosureValue(bigCl))
 	dataPath := filepath.Join(dir, "data.txt")
 	if err := os.WriteFile(dataPath, []byte(strings.Repeat("a", 80*1024)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("path", mustIntern(s, dataPath))
+	s.SetGlobalMM("path", mustIntern(s, dataPath))
 	dumpFn := runMemLimitLua(t, s, "mkdump", `return function() return pcall(string.dump, bigf) end`)[0]
-	s.SetGlobal("dumpFn", dumpFn)
+	s.SetGlobalMM("dumpFn", dumpFn)
 	readFn := runMemLimitLua(t, s, "mkread", `return function() local f = assert(io.open(path, "r")); local ok, e = pcall(function() return f:read("a") end); f:close(); return ok, e end`)[0]
-	s.SetGlobal("readFn", readFn)
+	s.SetGlobalMM("readFn", readFn)
 	s.CollectFull()
 	for _, tc := range []struct {
 		name string
@@ -103,9 +103,9 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 	if err := os.WriteFile(keepPath, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("keep_path", mustIntern(s, keepPath))
+	s.SetGlobalMM("keep_path", mustIntern(s, keepPath))
 	openFn := runMemLimitLua(t, s, "mkopen", `return function() return io.open(keep_path, "w") end`)[0]
-	s.SetGlobal("openFn", openFn)
+	s.SetGlobalMM("openFn", openFn)
 	s.CollectFull()
 	s.SetMemoryLimit(s.MemoryUsage())
 	if _, err := s.Call1(openFn); !isMemError(err) {
@@ -126,17 +126,17 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 	if s.extraMemBytes < baseExtra+4096 {
 		t.Fatalf("open io.popen under-billed: extra=%d base=%d", s.extraMemBytes, baseExtra)
 	}
-	s.SetGlobal("ph", ph)
+	s.SetGlobalMM("ph", ph)
 	runMemLimitLua(t, s, "pclose", `assert(ph:close())`)
 	s.CollectFull()
 	if lf, ok := s.asLuaFile(ph); !ok || lf != closedLuaFile || s.extraMemBytes != baseExtra {
 		t.Fatalf("closed io.popen retained payload/extraMem: lf=%p extra=%d want=%d", lf, s.extraMemBytes, baseExtra)
 	}
-	s.SetGlobal("ph", NilValue())
+	s.SetGlobalMM("ph", NilValue())
 
 	orderPath := filepath.Join(dir, "order.txt")
-	os2 := NewState()
-	os2.SetGlobal("order_path", mustIntern(os2, orderPath))
+	os2 := newTestState()
+	os2.SetGlobalMM("order_path", mustIntern(os2, orderPath))
 	runMemLimitLua(t, os2, "close_order", `
 		local f = assert(io.open(order_path, "w")); assert(f:setvbuf("full", 4096)); assert(f:write("persist")); _G.owner = f
 		_G.witness = setmetatable({}, {__gc = function()
@@ -150,7 +150,7 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 	}
 
 	stripPath := filepath.Join(dir, "strip.txt")
-	s.SetGlobal("strip_path", mustIntern(s, stripPath))
+	s.SetGlobalMM("strip_path", mustIntern(s, stripPath))
 	runMemLimitLua(t, s, "strip_gc", `local f = assert(io.open(strip_path, "w")); f:write("flushed-on-sweep"); debug.getmetatable(f).__gc = nil`)
 	fi := s.openFiles[len(s.openFiles)-1]
 	s.CollectFull()
@@ -164,25 +164,25 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 
 	// 4. Shared gmatch/lines descriptors; SetCompiler, DumpToWithLimit, ReadStdinLine, and 0-headroom CallProtected1 stay budgeted.
 	gmFn := runMemLimitLua(t, s, "mkgm", `return function() return string.gmatch("a b c", "%w+") end`)[0]
-	s.SetGlobal("gmFn", gmFn)
+	s.SetGlobalMM("gmFn", gmFn)
 	linesFn := runMemLimitLua(t, s, "mklines", `return function() return io.stdin:lines() end`)[0]
-	s.SetGlobal("linesFn", linesFn)
+	s.SetGlobalMM("linesFn", linesFn)
 	errFn := runMemLimitLua(t, s, "mkerr", `return function() error(17, 0) end`)[0]
-	s.SetGlobal("errFn", errFn)
+	s.SetGlobalMM("errFn", errFn)
 	s.CollectFull()
 	baseExtra = s.extraMemBytes
 	g1 := mustCall1(s, gmFn)
-	s.SetGlobal("g1", g1)
+	s.SetGlobalMM("g1", g1)
 	g2 := mustCall1(s, gmFn)
-	s.SetGlobal("g2", g2)
-	if s.AsNative(g1) != s.AsNative(g2) || s.extraMemBytes != baseExtra+2*gmatchStateBytes {
-		t.Fatalf("gmatch descriptor/extraMem: same=%v extra=%d want=%d", s.AsNative(g1) == s.AsNative(g2), s.extraMemBytes, baseExtra+2*gmatchStateBytes)
+	s.SetGlobalMM("g2", g2)
+	if s.asNative(g1) != s.asNative(g2) || s.extraMemBytes != baseExtra+2*gmatchStateBytes {
+		t.Fatalf("gmatch descriptor/extraMem: same=%v extra=%d want=%d", s.asNative(g1) == s.asNative(g2), s.extraMemBytes, baseExtra+2*gmatchStateBytes)
 	}
-	if s.AsNative(mustCall1(s, linesFn)) != s.AsNative(mustCall1(s, linesFn)) {
+	if s.asNative(mustCall1(s, linesFn)) != s.asNative(mustCall1(s, linesFn)) {
 		t.Fatal("io.lines allocated distinct NativeFunc descriptors")
 	}
-	s.SetGlobal("g1", NilValue())
-	s.SetGlobal("g2", NilValue())
+	s.SetGlobalMM("g1", NilValue())
+	s.SetGlobalMM("g2", NilValue())
 	s.CollectFull()
 	if s.extraMemBytes != baseExtra {
 		t.Fatalf("gmatch extraMem leaked: %d != %d", s.extraMemBytes, baseExtra)
@@ -195,9 +195,9 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 		t.Fatalf("CallProtected1 at 0 headroom: err=%v used=%d limit=%d", cerr, s.MemoryUsage(), limit)
 	}
 
-	s.SetGlobal("big_src", mustIntern(s, "--"+strings.Repeat("c", 64*1024)))
+	s.SetGlobalMM("big_src", mustIntern(s, "--"+strings.Repeat("c", 64*1024)))
 	loadCustom := runMemLimitLua(t, s, "mkcustom", `return function() return load(big_src) end`)[0]
-	s.SetGlobal("loadCustom", loadCustom)
+	s.SetGlobalMM("loadCustom", loadCustom)
 	calledCustom := false
 	s.SetCompiler(func(name, src string) (*bytecode.Proto, error) {
 		calledCustom = true
@@ -219,7 +219,7 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 		_, _ = pw.WriteString(strings.Repeat("x", 16*1024) + "\n")
 		_ = pw.Close()
 	}()
-	rs := NewState()
+	rs := newTestState()
 	if lf, ok := rs.stdinFile(); ok {
 		lf.f = pr
 	}
@@ -237,9 +237,9 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 		t.Fatal(err)
 	}
 	var dumpBuf bytes.Buffer
-	if err := bytecode.DumpToWithLimit(&dumpBuf, fp, true, func(n int64) error {
+	if err := bytecode.DumpTo(&dumpBuf, fp, true, func(n int64) error {
 		if n > 4096 {
-			t.Fatalf("DumpToWithLimit scratch=%d > 4096", n)
+			t.Fatalf("DumpTo scratch=%d > 4096", n)
 		}
 		return nil
 	}); err != nil {
@@ -248,13 +248,13 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 
 	// 5. JIT Tier-2 skips under tight budget before Publish, upgrades when unlimited, and shrinks on idle GC.
 	if JITSupported() {
-		js := NewState()
+		js := newTestState()
 		defer js.Close()
 		js.SetJITEnabled(true)
 		if js.JITEnabled() {
 			const jitLoopSrc = `local t = {x = 1}; return function() local u = t; local n = 0; for i = 1, 20000 do n = n + u.x end; return n end`
 			loopFn := runMemLimitLua(t, js, "jit_loop", jitLoopSrc)[0]
-			js.SetGlobal("loopFn", loopFn)
+			js.SetGlobalMM("loopFn", loopFn)
 			idx := js.asClosure(loopFn).protoIdx
 			js.CollectFull()
 			tight := js.MemoryUsage() + 16*jitSlotBytes + jitFuncStructBytes
@@ -269,7 +269,7 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 			}
 			js.SetMemoryLimit(0)
 			loopFn2 := runMemLimitLua(t, js, "jit_loop2", jitLoopSrc)[0]
-			js.SetGlobal("loopFn2", loopFn2)
+			js.SetGlobalMM("loopFn2", loopFn2)
 			idx2 := js.asClosure(loopFn2).protoIdx
 			for range 3 {
 				if v := mustCall1(js, loopFn2); v.Int() != 20000 {
@@ -279,8 +279,8 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 			if jf2 := js.jit.funcs[idx2]; jf2 == nil || jf2.tier != 2 {
 				t.Fatalf("expected Tier-2 upgrade without budget cap: jf2=%+v", jf2)
 			}
-			js.SetGlobal("loopFn", NilValue())
-			js.SetGlobal("loopFn2", NilValue())
+			js.SetGlobalMM("loopFn", NilValue())
+			js.SetGlobalMM("loopFn2", NilValue())
 			js.CollectFull()
 			js.CollectFull()
 			if js.jitMetaBytes() != jitStateHeaderBytes {

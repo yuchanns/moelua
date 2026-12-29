@@ -139,7 +139,7 @@ func (s *State) gcMarkLeaf(c *arena.Collector, ref arena.ObjRef) bool {
 //go:noinline
 func (s *State) gcMarkLeafSlow(c *arena.Collector, ref arena.ObjRef, kind uint8) bool {
 	if kind == gcKindUpvalue {
-		s.markValue(c, arena.AsSmall[Upvalue](s.arena, ref).Get(s))
+		s.markValue(c, arena.AsSmall[Upvalue](s.arena, ref).get(s))
 		return true
 	}
 	if kind == gcKindUserdata {
@@ -1231,7 +1231,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 		mt = t.Metatable(s)
 	case gcKindUserdata:
 		u := arena.AsSmall[Userdata](s.arena, ref)
-		obj = UserdataValue(u)
+		obj = userdataValue(u)
 		mt = s.UserdataMeta(u)
 	default:
 		return false
@@ -1955,7 +1955,7 @@ func (s *State) getBufBoxMetaWithMeta(reg *Table, keyLS *LuaString) (*Table, boo
 	// overwrite first so a rawset performed inside __index is updated in place
 	// without pushing [mt, mt, key] or invoking __newindex.
 	if _, ok := reg.trySetExistingStr(s, keyLS, mtVal); ok {
-		if merr := s.ConsumeMemErr(); merr != nil {
+		if merr := s.consumeMemErr(); merr != nil {
 			return nil, true, merr
 		}
 		return mt, true, nil
@@ -2069,7 +2069,7 @@ func (b *luaBufBox) ensureSlotSlow(s *State, r1, r2 Value) error {
 			}
 			// Match lauxlib.c:679 (luaL_buffinit -> lua_pushlightuserdata(L, B)):
 			// place a non-escaping light userdata token in the buffer slot while unboxed.
-			st[b.slot+int(b.extraSlots)] = LightUDTokenValue((uint64(th.nframe) << 32) | uint64(b.slot+1))
+			st[b.slot+int(b.extraSlots)] = lightUDTokenValue((uint64(th.nframe) << 32) | uint64(b.slot+1))
 			th.top = b.slot + need
 			th.noteStack(th.top)
 			b.hasSlot = true
@@ -2408,7 +2408,7 @@ func (b *luaBufBox) growMin(s *State, newCap, minNeed, curLen int, r1, r2 Value)
 				u = arena.AsSmall[Userdata](s.arena, ref)
 				u.self = ref
 				u.hdr.Flags |= udFlagInternal | udFlagBufBox
-				udVal = UserdataValue(u)
+				udVal = userdataValue(u)
 				b.udRef = ref
 			} else if !s.hasMemResource {
 				pin = s.pinTempValues(r1, r2, NilValue())
@@ -2500,7 +2500,7 @@ func (b *luaBufBox) growMin(s *State, newCap, minNeed, curLen int, r1, r2 Value)
 			if mt != nil {
 				s.attachUserdataMeta(u, mt)
 			}
-			err = s.ConsumeMemErr()
+			err = s.consumeMemErr()
 			pin.unpin(s)
 			if err != nil {
 				if !addValOnStack {

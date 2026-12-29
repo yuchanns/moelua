@@ -8,7 +8,7 @@ import (
 )
 
 func TestDeferredStackFreesScopedPerThread(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	var (
@@ -158,7 +158,7 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 	}})
 	s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "nested_outer", Fn: func(s *State, args []Value) ([]Value, error) {
 		th := s.cur()
-		res, err := s.Call(s.GetGlobal("nested_inner"), IntValue(11), IntValue(42))
+		res, err := s.Call(getGlobalRaw(s, "nested_inner"), IntValue(11), IntValue(42))
 		if err != nil {
 			return nil, err
 		}
@@ -260,7 +260,7 @@ func TestOpenUpvalTwupsZeroAllocAndResurrection(t *testing.T) {
 			t.Fatalf("runs=%d allocs=%v", runs, n)
 		}
 	}
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	runMemLimitLua(t, s, "twups_resurrect", `local saved, get, set
 		local co = coroutine.create(function() local v={1}; get,set=function() return v end,function(x) v=x end; coroutine.yield() end)
@@ -272,7 +272,7 @@ func TestOpenUpvalTwupsZeroAllocAndResurrection(t *testing.T) {
 }
 
 func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	fn, err := s.LoadChunk([]byte(`return 1`), "=tiny_coro")
@@ -346,7 +346,7 @@ func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
 }
 
 func TestDeadCoroutineReleasesAuxiliaryArenaBuffers(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -435,7 +435,7 @@ func TestDeadCoroutineReleasesAuxiliaryArenaBuffers(t *testing.T) {
 // across gaps exceeding 65535 stack slots and confirms active-thread stack shrinking
 // preserves live TBC deltas while reclaiming oversized stack memory.
 func TestInStackTBCDeltaChainDummyNodesAndShrink(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	th := s.mainThread()
@@ -489,7 +489,7 @@ func TestInStackTBCDeltaChainDummyNodesAndShrink(t *testing.T) {
 }
 
 func TestCheckStackGrowAndOverflow(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	th := s.mainThread()

@@ -8,7 +8,7 @@ import (
 )
 
 func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	// Build tables across small (<=8) and indexed (>8 up to maxShapeProps=64) shapes,
@@ -50,7 +50,7 @@ func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
 			if nk.IsInt() {
 				gotInt = append(gotInt, nk.Int())
 			} else if nk.IsString() {
-				ks := s.AsString(nk).Str()
+				ks := s.StringData(s.AsString(nk))
 				gotStr = append(gotStr, ks)
 				wantVal, ok := wantVals[ks]
 				if !ok || nv.Int() != wantVal {
@@ -85,7 +85,7 @@ func TestTableNextShapeOrderDeletionAndMixedPhases(t *testing.T) {
 				break
 			}
 			if nk.IsString() {
-				ks := s.AsString(nk).Str()
+				ks := s.StringData(s.AsString(nk))
 				if seen[ks] {
 					t.Fatalf("nProps=%d duplicate key %q during deletion", nProps, ks)
 				}
@@ -114,7 +114,7 @@ func TestTableNextShapeZeroAllocs(t *testing.T) {
 	if !OptimizeEnabled {
 		t.Skip("shape tables disabled under moeluafaithful build tag")
 	}
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	tbl, err := s.NewTable(0, 32)
@@ -169,7 +169,7 @@ func TestShapeDeletionDemotionReclaimAndCloneIsolation(t *testing.T) {
 	// 1. Sparse full-capacity deletion demotes to a compact dict on new-key write and reclaims
 	// external slots in both interpreter/ASM and JIT modes.
 	for _, useJIT := range []bool{false, true} {
-		s := NewState()
+		s := newTestState()
 		if useJIT {
 			s.SetJITEnabled(true)
 			if !s.JITEnabled() {
@@ -195,7 +195,7 @@ func TestShapeDeletionDemotionReclaimAndCloneIsolation(t *testing.T) {
 
 	// 2. Under-capacity table (slotsLen < slotsCap) reuses cached shape transition with 0B allocation
 	// even with deleted slots; full-capacity demotion OOM preserves original Shape and live entries.
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	k0, k1, k2, k4 := mustInternTest(t, s, "d0"), mustInternTest(t, s, "d1"), mustInternTest(t, s, "d2"), mustInternTest(t, s, "d4")
 	warm := mustTableTest(t, s, 0, 4)
@@ -206,14 +206,13 @@ func TestShapeDeletionDemotionReclaimAndCloneIsolation(t *testing.T) {
 	tbl.RawSetStr(s, k0, IntValue(1))
 	tbl.RawSetStr(s, k1, IntValue(2))
 	tbl.RawSetStr(s, k0, NilValue())
-	s.SetGlobal("KEEP_WARM", TableValue(warm))
-	s.SetGlobal("KEEP_DEMOTE_OOM", TableValue(tbl))
-	s.SetGlobal("KEEP_DEMOTE_KEY", StringValue(k4))
+	_ = s.SetGlobalMM("KEEP_WARM", TableValue(warm))
+	_ = s.SetGlobalMM("KEEP_DEMOTE_OOM", TableValue(tbl))
+	_ = s.SetGlobalMM("KEEP_DEMOTE_KEY", StringValue(k4))
 	s.CollectFull()
 	usageBefore := s.MemoryUsage()
 	s.SetMemoryLimit(usageBefore)
-	tbl.RawSetStr(s, k2, IntValue(3))
-	if err := s.ConsumeMemErr(); err != nil {
+	if err := tbl.RawSetStr(s, k2, IntValue(3)); err != nil {
 		s.SetMemoryLimit(0)
 		t.Fatalf("under-capacity cached transition allocated unexpectedly: %v", err)
 	}
@@ -228,11 +227,10 @@ func TestShapeDeletionDemotionReclaimAndCloneIsolation(t *testing.T) {
 	tbl.RawSetStr(s, k1, NilValue())
 	tbl.RawSetStr(s, k2, NilValue())
 	origShape := tbl.shapeRef
-	s.SetGlobal("KEEP_WARM", NilValue())
+	_ = s.SetGlobalMM("KEEP_WARM", NilValue())
 	s.CollectFull()
 	s.SetMemoryLimit(s.MemoryUsage() + 1)
-	tbl.RawSetStr(s, k4, IntValue(5))
-	oomErr := s.ConsumeMemErr()
+	oomErr := tbl.RawSetStr(s, k4, IntValue(5))
 	s.SetMemoryLimit(0)
 	if oomErr == nil {
 		t.Fatalf("expected OOM when demoting full 4-slot shape to dict under tight limit")
@@ -274,7 +272,7 @@ func seedShapeCloneTemplate(b *State) error {
 func BenchmarkTableNextShape(b *testing.B) {
 	for _, nProps := range []int{8, 32} {
 		b.Run(fmt.Sprintf("props_%d", nProps), func(b *testing.B) {
-			s := NewState()
+			s := newTestState()
 			defer s.Close()
 
 			tbl, err := s.NewTable(0, nProps)

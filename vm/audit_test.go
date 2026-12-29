@@ -18,7 +18,7 @@ func runLuaSnippet(t *testing.T, src string) {
 	if err != nil {
 		t.Fatalf("compile failed: %v", err)
 	}
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 	var out bytes.Buffer
 	s.SetOutput(&out)
@@ -57,7 +57,7 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0, false),
 		},
 	}
-	if err := bytecode.Verify(p1); err == nil {
+	if err := bytecode.Verify(p1, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_LFALSESKIP at len-2")
 	}
 
@@ -69,7 +69,7 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkSJ(bytecode.OP_JMP, -1),
 		},
 	}
-	if err := bytecode.Verify(p2); err == nil {
+	if err := bytecode.Verify(p2, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_EQ+OP_JMP at len-2..len-1")
 	}
 
@@ -84,7 +84,7 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0, false),
 		},
 	}
-	if err := bytecode.Verify(p3); err == nil {
+	if err := bytecode.Verify(p3, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_LFALSESKIP landing on OP_EXTRAARG")
 	}
 
@@ -97,7 +97,7 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0, false),
 		},
 	}
-	if err := bytecode.Verify(p4); err == nil {
+	if err := bytecode.Verify(p4, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_TFORCALL register overflow")
 	}
 
@@ -110,7 +110,7 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0, false),
 		},
 	}
-	if err := bytecode.Verify(p5); err == nil {
+	if err := bytecode.Verify(p5, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_MMBIN with C=TM_INDEX")
 	}
 
@@ -122,7 +122,7 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0, false),
 		},
 	}
-	if err := bytecode.Verify(p6); err == nil {
+	if err := bytecode.Verify(p6, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_VARARGPREP on non-vararg proto")
 	}
 
@@ -141,14 +141,14 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 		cur.Protos = []*bytecode.Proto{child}
 		cur = child
 	}
-	if err := bytecode.Verify(root); err != nil {
+	if err := bytecode.Verify(root, nil); err != nil {
 		t.Fatalf("Verify rejected 210-deep nested proto: %v", err)
 	}
 	dumped, err := bytecode.Dump(root, false)
 	if err != nil {
 		t.Fatalf("dump deep proto: %v", err)
 	}
-	if _, err := bytecode.Undump(dumped); err != nil {
+	if _, err := bytecode.Undump(dumped, nil); err != nil {
 		t.Fatalf("Undump rejected 210-deep nested proto: %v", err)
 	}
 }
@@ -223,7 +223,7 @@ func TestAuditFileHandleGCAndFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := vm.NewState()
+	s := newTestState()
 	cl, err := s.Load(p)
 	if err != nil {
 		t.Fatal(err)

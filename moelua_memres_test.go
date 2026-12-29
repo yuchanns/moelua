@@ -317,7 +317,8 @@ func TestMemoryResource(t *testing.T) {
 		resFin.assertClean(t)
 
 		// 5. Full-budget SetMemoryResource refuses metadata overflow; SetCompiler keeps Temporary accounted.
-		vs := vm.NewState()
+		vs, err := vm.NewStateWithLibs(vm.LibAll, false, 0, nil)
+		mustOK(t, err)
 		_ = vs.CollectFull()
 		vs.SetMemoryLimit(vs.MemoryStats().Budget())
 		if _, err := vs.SetMemoryResource(newTestMemResource("deny", 0)); err == nil || vs.MemoryResource() != nil || vs.MemoryStats().Budget() > vs.MemoryLimit() {

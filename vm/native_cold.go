@@ -113,11 +113,11 @@ func (s *State) stepAsmCold(th *Thread, ev *frameEnv, ipc int, w bytecode.Instru
 		if rb.IsTable() {
 			t := s.asTable(rb)
 			if !t.hasMeta() {
-				regs[a].SetInt(t.Len(s))
+				regs[a].setInt(t.Len(s))
 				return pc, false, false, nil
 			}
 		} else if rb.IsString() {
-			regs[a].SetInt(int64(s.asString(rb).Len))
+			regs[a].setInt(int64(s.asString(rb).Len))
 			return pc, false, false, nil
 		}
 		goto cold

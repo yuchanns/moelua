@@ -6,14 +6,14 @@ import (
 )
 
 func TestExternalStringVMInvariants(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 	if err := s.CollectFull(); err != nil {
 		t.Fatal(err)
 	}
 	baseExtra := s.extraMemBytes
 
-	// 1. External strings use gcKindLongStr, report IsExternal(), keep Str() empty while
+	// 1. External strings use gcKindLongStr, report IsExternal(), keep inlineStr() empty while
 	// StringData exposes bytes, and match hashStr across frozen template & dynamic strings.
 	for _, sample := range []string{"", "tostring", "__mode", strings.Repeat("c", 40), strings.Repeat("d", 41)} {
 		reg, err := s.InternKey(sample)
@@ -24,8 +24,8 @@ func TestExternalStringVMInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ext.IsShort() || !ext.IsExternal() || s.StringData(ext) != sample || ext.Str() != "" {
-			t.Fatalf("len=%d: short=%v ext=%v data=%q str=%q", len(sample), ext.IsShort(), ext.IsExternal(), s.StringData(ext), ext.Str())
+		if ext.IsShort() || !ext.IsExternal() || s.StringData(ext) != sample || ext.inlineStr() != "" {
+			t.Fatalf("len=%d: short=%v ext=%v data=%q str=%q", len(sample), ext.IsShort(), ext.IsExternal(), s.StringData(ext), ext.inlineStr())
 		}
 		if got, want := s.hashStr(ext), s.hashStr(reg); got != want {
 			t.Fatalf("len=%d: hashStr(ext)=%#x != hashStr(reg)=%#x", len(sample), got, want)
@@ -64,7 +64,9 @@ func TestExternalStringVMInvariants(t *testing.T) {
 	if _, ok := s.LookupString(absentKey); ok {
 		t.Fatalf("looking up absent short external key interned %q", absentKey)
 	}
-	tbl.RawSetStr(s, extAbsent, NilValue())
+	if err := tbl.RawSetStr(s, extAbsent, NilValue()); err != nil {
+		t.Fatal(err)
+	}
 	if ls, ok := s.LookupString(absentKey); !ok || !ls.IsShort() || ls.IsExternal() {
 		t.Fatalf("writing nil to absent short external key did not intern %q (ok=%v)", absentKey, ok)
 	}
@@ -75,7 +77,9 @@ func TestExternalStringVMInvariants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbl.RawSetStr(s, extShort, IntValue(7))
+	if err := tbl.RawSetStr(s, extShort, IntValue(7)); err != nil {
+		t.Fatal(err)
+	}
 	if k1, v1, err := tbl.Next(s, NilValue()); err != nil || !k1.IsString() || v1.Int() != 7 || !s.AsString(k1).IsShort() || s.AsString(k1).IsExternal() {
 		t.Fatalf("short key normalization failed: k=%v v=%v err=%v", k1, v1, err)
 	}
@@ -87,7 +91,9 @@ func TestExternalStringVMInvariants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbl2.RawSetStr(s, extLong, IntValue(9))
+	if err := tbl2.RawSetStr(s, extLong, IntValue(9)); err != nil {
+		t.Fatal(err)
+	}
 	if k2, v2, err := tbl2.Next(s, NilValue()); err != nil || !k2.IsString() || v2.Int() != 9 || s.AsString(k2).IsShort() || !s.AsString(k2).IsExternal() {
 		t.Fatalf("long key preservation failed: k=%v v=%v err=%v", k2, v2, err)
 	}

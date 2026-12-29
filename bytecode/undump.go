@@ -51,15 +51,10 @@ type loader struct {
 	scratch  [64]byte
 }
 
-// Undump parses a PUC-Rio Lua 5.5.1 binary chunk (as produced by luac 5.5.1 or string.dump)
-// and verifies it before returning an immutable Proto tree.
-func Undump(data []byte) (*Proto, error) {
-	return undumpWithLoader(&loader{data: data})
-}
-
-// UndumpWithLimit parses and verifies a PUC-Rio Lua 5.5.1 binary chunk from data,
-// invoking checkMem(totalBytes) before allocating decoded Proto buffers when checkMem != nil.
-func UndumpWithLimit(data []byte, checkMem func(int64) error) (*Proto, error) {
+// Undump parses and verifies a PUC-Rio Lua 5.5.1 binary chunk (as produced by luac 5.5.1
+// or string.dump), invoking checkMem(totalBytes) before allocating decoded Proto buffers
+// when checkMem != nil.
+func Undump(data []byte, checkMem func(int64) error) (*Proto, error) {
 	return undumpWithLoader(&loader{data: data, checkMem: checkMem})
 }
 
@@ -68,25 +63,15 @@ func UndumpWithLimit(data []byte, checkMem func(int64) error) (*Proto, error) {
 // little-endian hosts), and long string payloads (> 40 bytes) alias data directly without
 // copying, while short strings (<= 40 bytes) are copied per lundump.c:163-174; data must
 // remain immutable for the lifetime of the returned Proto and any closures/values bound to it.
-func UndumpFixed(data []byte) (*Proto, error) {
-	return undumpWithLoader(&loader{data: data, fixed: true})
-}
-
-// UndumpFixedWithLimit is like UndumpFixed, invoking checkMem(totalBytes) before allocating
-// non-fixed Proto metadata buffers when checkMem != nil.
-func UndumpFixedWithLimit(data []byte, checkMem func(int64) error) (*Proto, error) {
+// When checkMem != nil, checkMem(totalBytes) is invoked before allocating non-fixed Proto metadata.
+func UndumpFixed(data []byte, checkMem func(int64) error) (*Proto, error) {
 	return undumpWithLoader(&loader{data: data, fixed: true, checkMem: checkMem})
 }
 
 // UndumpReader streams and verifies a PUC-Rio Lua 5.5.1 binary chunk from r without
-// materializing the entire input buffer in memory first.
-func UndumpReader(r io.Reader) (*Proto, error) {
-	return UndumpReaderWithLimit(r, nil)
-}
-
-// UndumpReaderWithLimit streams and verifies a PUC-Rio Lua 5.5.1 binary chunk from r,
-// invoking checkMem(totalBytes) before growing decoded Proto buffers when checkMem != nil.
-func UndumpReaderWithLimit(r io.Reader, checkMem func(int64) error) (*Proto, error) {
+// materializing the entire input buffer in memory first, invoking checkMem(totalBytes)
+// before growing decoded Proto buffers when checkMem != nil.
+func UndumpReader(r io.Reader, checkMem func(int64) error) (*Proto, error) {
 	if r == nil {
 		return nil, fmt.Errorf("undump: nil reader")
 	}
@@ -141,7 +126,7 @@ func undumpWithLoader(l *loader) (*Proto, error) {
 	if int(nup) != len(p.Upvalues) {
 		return nil, formatErrf("corrupted chunk", "root upvalue count mismatch (%d != %d)", nup, len(p.Upvalues))
 	}
-	if err := VerifyWithLimit(p, func(extra int64) error {
+	if err := Verify(p, func(extra int64) error {
 		if l.checkMem == nil {
 			return nil
 		}

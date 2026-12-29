@@ -14,7 +14,7 @@ import (
 )
 
 func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
-	s := vm.NewState()
+	s := newTestState()
 
 	// Freshly cloned State holds stdlib tables/shapes/mainThread in its per-State Arena,
 	// with zero dynamic short strings and zero large spans.
@@ -28,9 +28,9 @@ func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !frozen.IsShort() || !frozen.IsFixed() || frozen.Str() != "tostring" {
+	if !frozen.IsShort() || !frozen.IsFixed() || s.StringData(frozen) != "tostring" {
 		t.Fatalf("expected frozen stdlib string, got short=%v fixed=%v str=%q",
-			frozen.IsShort(), frozen.IsFixed(), frozen.Str())
+			frozen.IsShort(), frozen.IsFixed(), s.StringData(frozen))
 	}
 	if st := s.ArenaStats(); st.LiveObjects != st0.LiveObjects || st.AllocBytes != st0.AllocBytes {
 		t.Fatalf("frozen stdlib lookup unexpectedly allocated in per-State Arena: before=%+v after=%+v", st0, st)
@@ -45,7 +45,7 @@ func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a != b || !a.IsShort() || a.IsFixed() || a.Str() != "arena_short_key_1" {
+	if a != b || !a.IsShort() || a.IsFixed() || s.StringData(a) != "arena_short_key_1" {
 		t.Fatalf("short string interning mismatch: a=%p b=%p short=%v fixed=%v", a, b, a.IsShort(), a.IsFixed())
 	}
 
@@ -97,7 +97,7 @@ func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := s.Call(cl)
-	if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ephem_key_40000" {
+	if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ephem_key_40000" {
 		t.Fatalf("auto-pace loop failed: res=%v err=%v", res, err)
 	}
 	if st := s.ArenaStats(); st.AllocBytes > 1024*1024 {
@@ -112,7 +112,7 @@ func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
 }
 
 func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -230,7 +230,7 @@ func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
 }
 
 func TestFormatErrorClonesArenaStrings(t *testing.T) {
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 
 	// 1. Direct string error object (20-byte dynamic Arena short string).
@@ -289,7 +289,7 @@ func TestFormatErrorClonesArenaStrings(t *testing.T) {
 }
 
 func TestArenaStringAutoPaceInNativeCallLoops(t *testing.T) {
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 
 	var peakDirect, peakPCall, peakGMatch int64
@@ -317,7 +317,7 @@ func TestArenaStringAutoPaceInNativeCallLoops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("sample_arena", native1)
+	_ = s.SetGlobalMM("sample_arena", native1)
 
 	// 1. Tight loop allocating strings via string.rep (no OP_CONCAT).
 	cl, err := s.LoadChunk([]byte(`
@@ -375,18 +375,18 @@ func TestIOOpenClonesArenaFilename(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 	str3, err := s.Intern(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("test_dir", vm.StringValue(str3))
+	_ = s.SetGlobalMM("test_dir", vm.StringValue(str3))
 	str4, err := s.Intern(string(filepath.Separator))
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("test_sep", vm.StringValue(str4))
+	_ = s.SetGlobalMM("test_sep", vm.StringValue(str4))
 
 	cl, err := s.LoadChunk([]byte(`
 		local p = test_dir .. test_sep .. "arena_open_test.txt"

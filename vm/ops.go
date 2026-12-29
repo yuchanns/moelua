@@ -110,41 +110,37 @@ func (s *State) rawSetPinned(obj Value, t *Table, key, val Value) error {
 	}
 	err := t.RawSet(s, key, val)
 	s.UnpinTemp(mark)
-	if err != nil {
-		_ = s.ConsumeMemErr()
-		return err
-	}
-	return s.ConsumeMemErr()
+	return err
 }
 
 func (s *State) rawSetStrPinned(obj Value, t *Table, key *LuaString, val Value) error {
 	if !s.allocCanFail() {
-		t.RawSetStr(s, key, val)
-		return s.ConsumeMemErr()
+		t.rawSetStr(s, key, val)
+		return s.consumeMemErr()
 	}
 	mark := s.PinTempMark()
 	if err := s.PinTemp(obj, StringValue(key), val); err != nil {
 		s.UnpinTemp(mark)
 		return err
 	}
-	t.RawSetStr(s, key, val)
+	t.rawSetStr(s, key, val)
 	s.UnpinTemp(mark)
-	return s.ConsumeMemErr()
+	return s.consumeMemErr()
 }
 
 func (s *State) rawSetIntPinned(obj Value, t *Table, idx int64, val Value) error {
 	if !s.allocCanFail() {
-		t.RawSetInt(s, idx, val)
-		return s.ConsumeMemErr()
+		t.rawSetInt(s, idx, val)
+		return s.consumeMemErr()
 	}
 	mark := s.PinTempMark()
 	if err := s.PinTemp(obj, val); err != nil {
 		s.UnpinTemp(mark)
 		return err
 	}
-	t.RawSetInt(s, idx, val)
+	t.rawSetInt(s, idx, val)
 	s.UnpinTemp(mark)
-	return s.ConsumeMemErr()
+	return s.consumeMemErr()
 }
 
 // --- Shared metamethod chain walkers (used by host/stdlib and yieldable VM opcodes) ---
@@ -200,7 +196,7 @@ func (s *State) walkIndexChain(obj, key Value) indexStep {
 type newIndexKind uint8
 
 const (
-	newIndexDone    newIndexKind = iota // existing slot updated in place (caller checks ConsumeMemErr)
+	newIndexDone    newIndexKind = iota // existing slot updated in place (caller checks consumeMemErr)
 	newIndexRawSet                      // insert absent key into target table (no __newindex)
 	newIndexCallTM                      // invoke fnTM(fnObj, key, val)
 	newIndexTypeErr                     // errObj is a non-table lacking __newindex (errAt0 iff loop == 0)
@@ -252,7 +248,7 @@ func (s *State) walkNewIndexChain(obj, key, val, firstTM Value) newIndexStep {
 				if key.IsInt() {
 					idx, ok = key.Int(), true
 				} else {
-					idx, ok = FloatToIntExact(key.Float())
+					idx, ok = floatToIntExact(key.Float())
 				}
 				if ok && idx >= 1 && uint64(idx-1) < uint64(t.arrLen) {
 					return newIndexStep{target: t, kind: newIndexRawSet}
@@ -432,7 +428,7 @@ func (s *State) tableSet(obj, key, val Value) error {
 	if obj.IsTable() {
 		t := s.asTable(obj)
 		if t.trySetExisting(s, key, val) {
-			return s.ConsumeMemErr()
+			return s.consumeMemErr()
 		}
 		if !t.hasMeta() {
 			return s.rawSetPinned(obj, t, key, val)
@@ -541,7 +537,7 @@ func (s *State) tableSetInt(obj Value, idx int64, val Value) error {
 	if obj.IsTable() {
 		t := s.asTable(obj)
 		if t.trySetExistingInt(s, idx, val) {
-			return s.ConsumeMemErr()
+			return s.consumeMemErr()
 		}
 		if !t.hasMeta() {
 			return s.rawSetIntPinned(obj, t, idx, val)
@@ -567,11 +563,11 @@ func (s *State) finishSetStep(obj, key, val Value, exposeTh *Thread, mode setRoo
 	step := s.walkNewIndexChain(obj, key, val, NilValue())
 	switch step.kind {
 	case newIndexDone:
-		return false, s.ConsumeMemErr()
+		return false, s.consumeMemErr()
 	case newIndexRawSet:
 		if !s.allocCanFail() && key.IsInt() {
-			step.target.RawSetInt(s, key.Int(), val)
-			return false, s.ConsumeMemErr()
+			step.target.rawSetInt(s, key.Int(), val)
+			return false, s.consumeMemErr()
 		}
 		// Anchor target table (possibly fetched from a weak metatable, lvm.c:328-346) plus
 		// original receiver, key, and val across RawSet / emergency GC.
@@ -586,11 +582,7 @@ func (s *State) finishSetStep(obj, key, val Value, exposeTh *Thread, mode setRoo
 		}
 		err := step.target.RawSet(s, key, val)
 		s.UnpinTemp(mark)
-		if err != nil {
-			_ = s.ConsumeMemErr()
-			return false, err
-		}
-		return false, s.ConsumeMemErr()
+		return false, err
 	case newIndexCallTM:
 		switch mode {
 		case setRootFrame:
@@ -683,9 +675,9 @@ func rawArith(op ArithOp, a, b Value) (Value, bool, error) {
 		case ArithBXor:
 			return IntValue(i1 ^ i2), true, nil
 		case ArithShl:
-			return IntValue(ShiftLeft(i1, i2)), true, nil
+			return IntValue(shiftLeft(i1, i2)), true, nil
 		case ArithShr:
-			return IntValue(ShiftRight(i1, i2)), true, nil
+			return IntValue(shiftRight(i1, i2)), true, nil
 		default: // ArithBNot
 			return IntValue(^i1), true, nil
 		}
@@ -700,7 +692,7 @@ func rawArith(op ArithOp, a, b Value) (Value, bool, error) {
 		}
 		return FloatValue(math.Pow(f1, f2)), true, nil
 	default:
-		if BothInt(a, b) {
+		if bothInt(a, b) {
 			i1, i2 := a.Int(), b.Int()
 			switch op {
 			case ArithAdd:
@@ -710,17 +702,17 @@ func rawArith(op ArithOp, a, b Value) (Value, bool, error) {
 			case ArithMul:
 				return IntValue(i1 * i2), true, nil
 			case ArithMod:
-				r, err := IntMod(i1, i2)
+				r, err := intMod(i1, i2)
 				return IntValue(r), true, err
 			case ArithIDiv:
-				r, err := IntDiv(i1, i2)
+				r, err := intDiv(i1, i2)
 				return IntValue(r), true, err
 			default: // ArithUnm
 				return IntValue(-i1), true, nil
 			}
 		}
 		if a.IsNumber() && b.IsNumber() {
-			f1, f2 := a.NumFloat(), b.NumFloat()
+			f1, f2 := a.numFloat(), b.numFloat()
 			switch op {
 			case ArithAdd:
 				return FloatValue(f1 + f2), true, nil
@@ -729,7 +721,7 @@ func rawArith(op ArithOp, a, b Value) (Value, bool, error) {
 			case ArithMul:
 				return FloatValue(f1 * f2), true, nil
 			case ArithMod:
-				return FloatValue(FloatMod(f1, f2)), true, nil
+				return FloatValue(floatMod(f1, f2)), true, nil
 			case ArithIDiv:
 				return FloatValue(math.Floor(f1 / f2)), true, nil
 			default: // ArithUnm
@@ -827,17 +819,17 @@ func (s *State) lessThanMode(a, b Value, rooted bool) (bool, error) {
 	if a.IsString() && b.IsString() {
 		return s.strVal(a) < s.strVal(b), nil
 	}
-	if BothInt(a, b) {
+	if bothInt(a, b) {
 		return a.Int() < b.Int(), nil
 	}
-	if BothFloat(a, b) {
+	if bothFloat(a, b) {
 		return a.Float() < b.Float(), nil
 	}
 	if a.IsInt() && b.IsFloat() {
-		return LTIntFloat(a.Int(), b.Float()), nil
+		return ltIntFloat(a.Int(), b.Float()), nil
 	}
 	if a.IsFloat() && b.IsInt() {
-		return LTFloatInt(a.Float(), b.Int()), nil
+		return ltFloatInt(a.Float(), b.Int()), nil
 	}
 	return s.callOrderTMMode(a, b, TMLt, rooted)
 }
@@ -850,17 +842,17 @@ func (s *State) lessEqual(a, b Value) (bool, error) {
 	if a.IsString() && b.IsString() {
 		return s.strVal(a) <= s.strVal(b), nil
 	}
-	if BothInt(a, b) {
+	if bothInt(a, b) {
 		return a.Int() <= b.Int(), nil
 	}
-	if BothFloat(a, b) {
+	if bothFloat(a, b) {
 		return a.Float() <= b.Float(), nil
 	}
 	if a.IsInt() && b.IsFloat() {
-		return LEIntFloat(a.Int(), b.Float()), nil
+		return leIntFloat(a.Int(), b.Float()), nil
 	}
 	if a.IsFloat() && b.IsInt() {
-		return LEFloatInt(a.Float(), b.Int()), nil
+		return leFloatInt(a.Float(), b.Int()), nil
 	}
 	return s.callOrderTM(a, b, TMLe)
 }

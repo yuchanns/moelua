@@ -64,7 +64,7 @@ func TestPhase4NoscanArenaStructZeroPointers(t *testing.T) {
 // via State.goRefs (Userdata payloads and dynamic NativeFunc closures) are released cleanly
 // when Lua's Arena GC sweeps them and reclaimed by Go's GC.
 func TestPhase4GoRefsUserdataAndDynamicNativeReclamation(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	baseRefs := s.ArenaStats().GoRefsLive
@@ -79,7 +79,7 @@ func TestPhase4GoRefsUserdataAndDynamicNativeReclamation(t *testing.T) {
 			t.Fatal(err)
 		}
 		udCanary = udVal
-		s.SetGlobal("HOST_UD", udVal)
+		s.SetGlobalMM("HOST_UD", udVal)
 
 		fnBuf := make([]byte, 32*1024)
 		wpFn = weak.Make(&fnBuf[0])
@@ -94,7 +94,7 @@ func TestPhase4GoRefsUserdataAndDynamicNativeReclamation(t *testing.T) {
 			t.Fatal(err)
 		}
 		fnCanary = fnVal
-		s.SetGlobal("HOST_FN", fnVal)
+		s.SetGlobalMM("HOST_FN", fnVal)
 
 		res, err := s.Call(fnVal)
 		if err != nil || len(res) != 1 || res[0].Int() != 32*1024 {
@@ -105,8 +105,8 @@ func TestPhase4GoRefsUserdataAndDynamicNativeReclamation(t *testing.T) {
 		}
 	}()
 
-	s.SetGlobal("HOST_UD", NilValue())
-	s.SetGlobal("HOST_FN", NilValue())
+	s.SetGlobalMM("HOST_UD", NilValue())
+	s.SetGlobalMM("HOST_FN", NilValue())
 	s.CollectFull()
 
 	if s.IsLive(udCanary) {
@@ -138,7 +138,7 @@ func TestPhase4GoRefsUserdataAndDynamicNativeReclamation(t *testing.T) {
 // stale monomorphic and polymorphic inline-cache entries before dead Shapes are swept and
 // their Arena slots reused for unrelated new Shapes.
 func TestPhase4InlineCacheSweepAndShapeReuse(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -173,7 +173,7 @@ func TestPhase4InlineCacheSweepAndShapeReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := s.Call(cl)
-	if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+	if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 		t.Fatalf("IC sweep & shape reuse failed: res=%v err=%v", res, err)
 	}
 }
@@ -189,7 +189,7 @@ func TestPhase4CloneSnapshotStateIsolation(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			s := NewState()
+			s := newTestState()
 			defer s.Close()
 
 			script := fmt.Sprintf(`
@@ -228,7 +228,7 @@ func TestPhase4CloneSnapshotStateIsolation(t *testing.T) {
 				return
 			}
 			res, err := s.Call(cl)
-			if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ok" {
+			if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ok" {
 				errs <- fmt.Errorf("worker %d call: res=%v err=%v", id, res, err)
 				return
 			}
@@ -247,7 +247,7 @@ func TestPhase4HighDensityMultiVMGoGCIsolation(t *testing.T) {
 	const numVMs = 128
 	states := make([]*State, numVMs)
 	for i := range numVMs {
-		s := NewState()
+		s := newTestState()
 		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`
 			STATE = {}
 			for j = 1, 50 do
@@ -278,7 +278,7 @@ func TestPhase4HighDensityMultiVMGoGCIsolation(t *testing.T) {
 		wg.Add(1)
 		go func(id int, st *State) {
 			defer wg.Done()
-			v, err := st.Call1(st.GetGlobal("SUM"))
+			v, err := st.Call1(getGlobalRaw(st, "SUM"))
 			want := int64(50*id + 50*51/2)
 			if err != nil || !v.IsInt() || v.Int() != want {
 				errs <- fmt.Errorf("vm %d SUM = (%v, %v), want %d", id, v, err, want)
@@ -301,10 +301,10 @@ func TestPhase4HighDensityMultiVMGoGCIsolation(t *testing.T) {
 		}
 	}
 	// Ensure strings import is used in a sanity assertion on frozen stdlib strings.
-	sCheck := NewState()
+	sCheck := newTestState()
 	defer sCheck.Close()
-	if !strings.HasPrefix(sCheck.FormatValue(sCheck.GetGlobal("_VERSION")), "Lua 5.5") {
-		t.Fatalf("unexpected _VERSION: %s", sCheck.FormatValue(sCheck.GetGlobal("_VERSION")))
+	if !strings.HasPrefix(sCheck.FormatValue(getGlobalRaw(sCheck, "_VERSION")), "Lua 5.5") {
+		t.Fatalf("unexpected _VERSION: %s", sCheck.FormatValue(getGlobalRaw(sCheck, "_VERSION")))
 	}
 }
 
@@ -330,7 +330,7 @@ func TestPhase4ShapeTransitionHashReuseAndWeakReclaim(t *testing.T) {
 	if !OptimizeEnabled {
 		t.Skip("shapes disabled under moeluafaithful")
 	}
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	// 1. > 1024 transitions on rootSh promote to tableHash and reuse exact Shapes (zero orphans).
@@ -339,7 +339,7 @@ func TestPhase4ShapeTransitionHashReuseAndWeakReclaim(t *testing.T) {
 	}
 	const n = 1500
 	holder := mustTableTest(t, s, n, 0)
-	s.SetGlobal("HOLDER", TableValue(holder))
+	s.SetGlobalMM("HOLDER", TableValue(holder))
 	for i := range n {
 		tbl := mustTableTest(t, s, 0, 0)
 		tbl.RawSetStr(s, mustInternTest(t, s, fmt.Sprintf("k%d", i)), IntValue(int64(i+1)))
@@ -368,9 +368,9 @@ func TestPhase4ShapeTransitionHashReuseAndWeakReclaim(t *testing.T) {
 	parent := mustTableTest(t, s, 0, 1)
 	kBase := mustInternTest(t, s, "oom_base")
 	parent.RawSetStr(s, kBase, IntValue(1))
-	s.SetGlobal("OOM_PARENT", TableValue(parent))
+	s.SetGlobalMM("OOM_PARENT", TableValue(parent))
 	kids := mustTableTest(t, s, 8, 0)
-	s.SetGlobal("SPILL_KIDS", TableValue(kids))
+	s.SetGlobalMM("SPILL_KIDS", TableValue(kids))
 	for i := range 4 {
 		c := mustTableTest(t, s, 0, 2)
 		c.RawSetStr(s, kBase, IntValue(1))
@@ -378,7 +378,7 @@ func TestPhase4ShapeTransitionHashReuseAndWeakReclaim(t *testing.T) {
 		kids.RawSetInt(s, int64(i+1), TableValue(c))
 	}
 	kFresh := mustInternTest(t, s, "spill_4_oom")
-	s.SetGlobal("OOM_KEY", StringValue(kFresh))
+	s.SetGlobalMM("OOM_KEY", StringValue(kFresh))
 	if err := s.RestartGC(); err != nil {
 		t.Fatal(err)
 	}
@@ -386,8 +386,7 @@ func TestPhase4ShapeTransitionHashReuseAndWeakReclaim(t *testing.T) {
 
 	origRef, origNextID := parent.shapeRef, s.shapes.nextID
 	s.SetMemoryLimit(s.MemoryUsage() + 80)
-	parent.RawSetStr(s, kFresh, IntValue(8))
-	oomErr := s.ConsumeMemErr()
+	oomErr := parent.RawSetStr(s, kFresh, IntValue(8))
 	s.SetMemoryLimit(0)
 	if oomErr == nil {
 		t.Fatalf("expected OOM on shape write under +80B limit")
@@ -402,8 +401,8 @@ func TestPhase4ShapeTransitionHashReuseAndWeakReclaim(t *testing.T) {
 	// 3. Drop rootSh's 1500 tables -> rootSh transition hash shrinks; promote parent to 8 kids,
 	// then prune to 2 (demotes inline) and to 0 (unlinks from transHead).
 	origRootTransSize := arena.AsSmall[tableHash](s.arena, rootSh.transRef).size()
-	s.SetGlobal("HOLDER", NilValue())
-	s.SetGlobal("OOM_KEY", NilValue())
+	s.SetGlobalMM("HOLDER", NilValue())
+	s.SetGlobalMM("OOM_KEY", NilValue())
 	for i := 4; i < 8; i++ {
 		c := mustTableTest(t, s, 0, 2)
 		c.RawSetStr(s, kBase, IntValue(1))
@@ -422,7 +421,7 @@ func TestPhase4ShapeTransitionHashReuseAndWeakReclaim(t *testing.T) {
 		t.Fatalf("expected parentSh to demote inline with 2 survivors, got transRef=%d nTrans=%d tracked=%v",
 			parentSh.transRef, parentSh.nTrans(), parentSh.isTracked())
 	}
-	s.SetGlobal("SPILL_KIDS", NilValue())
+	s.SetGlobalMM("SPILL_KIDS", NilValue())
 	s.CollectFull()
 	if rootSh.transRef != arena.NullRef {
 		if shrunk := arena.AsSmall[tableHash](s.arena, rootSh.transRef).size(); shrunk >= origRootTransSize {
@@ -439,7 +438,7 @@ func TestPhase4LoadChunkICMemoryPreflightAccountsArenaRounding(t *testing.T) {
 	if !OptimizeEnabled {
 		t.Skip("IC tables are only allocated when OptimizeEnabled is true")
 	}
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	var sb strings.Builder
@@ -509,15 +508,15 @@ func TestPhase4LoadChunkICMemoryPreflightAccountsArenaRounding(t *testing.T) {
 }
 
 func TestPhase4FreshStateCompactedFootprint(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	st := s.ArenaStats()
 	if st.BackingBytes <= 0 || st.BackingBytes > 64*1024 {
-		t.Fatalf("fresh NewState() Arena BackingBytes = %d, want (0, 65536] (compacted snapshot)", st.BackingBytes)
+		t.Fatalf("fresh newTestState() Arena BackingBytes = %d, want (0, 65536] (compacted snapshot)", st.BackingBytes)
 	}
 	if st.AllocBytes > st.BackingBytes {
-		t.Fatalf("fresh NewState() AllocBytes=%d > BackingBytes=%d", st.AllocBytes, st.BackingBytes)
+		t.Fatalf("fresh newTestState() AllocBytes=%d > BackingBytes=%d", st.AllocBytes, st.BackingBytes)
 	}
 
 	// Verify frozen string arena is also compacted and shared read-only.
@@ -550,7 +549,7 @@ func TestPhase4FreshStateCompactedFootprint(t *testing.T) {
 }
 
 func TestPhase4CollectFullReleasesSparePageAndTrimsRamps(t *testing.T) {
-	s := NewState()
+	s := newTestState()
 	defer s.Close()
 
 	// Create enough short-lived tables to ramp the 64B class up to full 64 KiB pages,

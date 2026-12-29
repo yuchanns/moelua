@@ -747,7 +747,7 @@ func (s *State) OpenLibs(mask LibMask) error {
 	if !s.ready() {
 		return ErrStateClosed
 	}
-	return s.vm.OpenLibs(mask)
+	return s.vm.OpenSelectedLibs(mask, 0)
 }
 
 // PreloadLibs registers lazy loaders for the selected Lua 5.5.1 standard libraries into
@@ -900,7 +900,7 @@ func CompileReader(name string, r io.Reader) (*Chunk, error) {
 // LoadChunk decodes and verifies a PUC-Rio Lua 5.5.1 binary chunk using the slice fast path.
 // Binary chunks are trusted input; verification provides panic-freedom defense in depth.
 func LoadChunk(binary []byte) (*Chunk, error) {
-	p, err := bytecode.Undump(binary)
+	p, err := bytecode.Undump(binary, nil)
 	if err != nil {
 		return nil, vm.WrapSyntaxError(err)
 	}
@@ -932,7 +932,7 @@ func (c *Chunk) DumpTo(w io.Writer, strip bool) error {
 	if c == nil || c.proto == nil {
 		return fmt.Errorf("moelua: nil chunk")
 	}
-	return bytecode.DumpTo(w, c.proto, strip)
+	return bytecode.DumpTo(w, c.proto, strip, nil)
 }
 
 // Proto returns the underlying *bytecode.Proto for read-only inspection.
@@ -1041,17 +1041,12 @@ func (s *State) NewExternalString(data []byte, release func([]byte)) (Value, err
 	return v, nil
 }
 
-// NewUserdata creates a full Lua userdata carrying arbitrary Go data with zero Lua user
-// values after checking and accounting for its wrapper storage against the State's memory limit.
-func (s *State) NewUserdata(data any) (Value, error) {
-	return s.NewUserdataUV(data, 0)
-}
-
-// NewUserdataUV creates a full Lua userdata carrying arbitrary Go data and nUValues Lua
+// NewUserdata creates a full Lua userdata carrying arbitrary Go data and nUValues Lua
 // user value slots (initialized to nil), analogous to PUC-Rio lua_newuserdatauv.
+// Pass nUValues == 0 when no Lua user value slots are needed.
 // Returns an error if s is closed, nUValues is outside PUC-Rio's valid range [0, 32766]
 // (0 <= nuvalue < SHRT_MAX), or allocation exceeds the State's memory limit or MemoryResource.
-func (s *State) NewUserdataUV(data any, nUValues int) (Value, error) {
+func (s *State) NewUserdata(data any, nUValues int) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
 	}
@@ -1134,7 +1129,7 @@ func (s *State) NewUserdataWithMeta(data any, mt *Table) (Value, error) {
 			return vm.NilValue(), err
 		}
 	}
-	u, err := s.NewUserdata(data)
+	u, err := s.NewUserdata(data, 0)
 	if err != nil {
 		return vm.NilValue(), err
 	}
@@ -1142,8 +1137,7 @@ func (s *State) NewUserdataWithMeta(data any, mt *Table) (Value, error) {
 		if err := s.vm.PinTemp(u); err != nil {
 			return vm.NilValue(), err
 		}
-		s.vm.SetMetatableOf(u, mt.raw)
-		if err := s.vm.ConsumeMemErr(); err != nil {
+		if err := s.vm.SetMetatableOf(u, mt.raw); err != nil {
 			return vm.NilValue(), err
 		}
 	}
@@ -1187,8 +1181,7 @@ func (s *State) SetMetatable(v Value, mt *Table) error {
 	} else if err := s.vm.PinTemp(v); err != nil {
 		return err
 	}
-	s.vm.SetMetatableOf(v, rawMT)
-	return s.vm.ConsumeMemErr()
+	return s.vm.SetMetatableOf(v, rawMT)
 }
 
 // NewMetatable creates and registers a named metatable in the Lua registry (analogous to
@@ -2042,7 +2035,7 @@ func (s *State) DoStringNamed(name, src string) ([]Value, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	fn, err := s.finishLoad(s.vm.LoadTextString(src, name))
+	fn, err := s.finishLoad(s.vm.LoadChunkString(src, name, vm.LoadOptions{HasMode: true, Mode: "t"}))
 	if err != nil {
 		return nil, err
 	}
@@ -2159,11 +2152,7 @@ func (t *Table) Set(key, val Value) error {
 	if err := t.state.vm.PinTemp(vm.TableValue(t.raw), key, val); err != nil {
 		return err
 	}
-	if err := t.raw.RawSet(t.state.vm, key, val); err != nil {
-		_ = t.state.vm.ConsumeMemErr()
-		return err
-	}
-	return t.state.vm.ConsumeMemErr()
+	return t.raw.RawSet(t.state.vm, key, val)
 }
 
 // GetInt returns rawget(t, i).
@@ -2179,8 +2168,7 @@ func (t *Table) SetInt(i int64, val Value) error {
 	if !t.ready() {
 		return ErrStateClosed
 	}
-	t.raw.RawSetInt(t.state.vm, i, val)
-	return t.state.vm.ConsumeMemErr()
+	return t.raw.RawSetInt(t.state.vm, i, val)
 }
 
 // GetString returns rawget(t, key).
@@ -2227,8 +2215,7 @@ func (t *Table) SetString(key string, val Value) error {
 			return err
 		}
 	}
-	t.raw.RawSetStr(t.state.vm, ls, val)
-	return t.state.vm.ConsumeMemErr()
+	return t.raw.RawSetStr(t.state.vm, ls, val)
 }
 
 // Metatable returns t's metatable, or nil if none is set (or t/State is closed).

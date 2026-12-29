@@ -19,7 +19,7 @@ func runLuaProgram(t *testing.T, src string, useJIT bool) (string, error) {
 	if err != nil {
 		t.Fatalf("compile failed: %v\nsource:\n%s", err, src)
 	}
-	s := vm.NewState()
+	s := newTestState()
 	defer s.Close()
 	if useJIT {
 		s.SetJITEnabled(true)
@@ -126,7 +126,7 @@ return total
 		}
 		t.Run("live_intr_flag_pcall_"+mode, func(t *testing.T) {
 			var flag atomic.Bool
-			s := vm.NewState()
+			s := newTestState()
 			defer s.Close()
 			if useJIT {
 				s.SetJITEnabled(true)
