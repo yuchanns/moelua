@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"math"
 	"testing"
 
 	"github.com/yuchanns/moelua/internal/arena"
@@ -346,11 +347,7 @@ func TestTableSortCustomComparatorAndSetTabUpIC(t *testing.T) {
 		table.sort(tn, math.ult)
 		for i = 1, 5 do assert(tn[i] == i) end
 
-		-- 4. Invalid order function error propagation still matches Lua 5.5.
-		local ok, err = pcall(table.sort, {1, 2, 3, 4}, function() return true end)
-		assert(not ok and tostring(err):find("invalid order function"))
-
-		-- 5. Float typed-array sort with NaN falls back to PUC-Rio auxsort (not Go slices.Sort).
+		-- 4. Float sort with NaN follows PUC-Rio auxsort.
 		local tnan = {3.0, 1.0, 0/0, 2.0, 4.0}
 		table.sort(tnan)
 		assert(tnan[1] == 2.0 and tnan[2] == 3.0 and tnan[3] ~= tnan[3] and tnan[4] == 1.0 and tnan[5] == 4.0)
@@ -366,5 +363,325 @@ func TestTableSortCustomComparatorAndSetTabUpIC(t *testing.T) {
 	res, err := s.Call(cl)
 	if err != nil || len(res) != 1 || s.FormatValue(res[0]) != "ok" {
 		t.Fatalf("unexpected result: res=%v err=%v", res, err)
+	}
+}
+
+func TestTableSortAuxSortParity(t *testing.T) {
+	s := NewState()
+	defer s.Close()
+
+	sortFn, err := s.GetField(s.GetGlobal("table"), "sort")
+	if err != nil {
+		t.Fatal(err)
+	}
+	demoteStr, err := s.Intern("demote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFloatParity := func(name string, vals []float64, wantBits []uint64) {
+		t.Helper()
+		tf, err := s.NewTable(0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tg, err := s.NewTable(0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range vals {
+			tf.RawSetInt(s, int64(i+1), FloatValue(v))
+			tg.RawSetInt(s, int64(i+1), FloatValue(v))
+		}
+		if OptimizeEnabled && tf.arrKind != arrFloat {
+			t.Fatalf("%s: expected arrFloat before sort, got %v", name, tf.arrKind)
+		}
+		tg.RawSetInt(s, int64(len(vals)+1), StringValue(demoteStr))
+		tg.RawSetInt(s, int64(len(vals)+1), NilValue())
+		if tg.arrKind != arrGeneric {
+			t.Fatalf("%s: expected arrGeneric demoted table, got %v", name, tg.arrKind)
+		}
+		if _, err := s.Call(sortFn, TableValue(tf)); err != nil {
+			t.Fatalf("%s: arrFloat sort err: %v", name, err)
+		}
+		if _, err := s.Call(sortFn, TableValue(tg)); err != nil {
+			t.Fatalf("%s: arrGeneric sort err: %v", name, err)
+		}
+		if OptimizeEnabled && tf.arrKind != arrFloat {
+			t.Fatalf("%s: expected arrFloat after sort, got %v", name, tf.arrKind)
+		}
+		for i := range vals {
+			b1 := math.Float64bits(tf.RawGetInt(s, int64(i+1)).Float())
+			b2 := math.Float64bits(tg.RawGetInt(s, int64(i+1)).Float())
+			if b1 != b2 {
+				t.Fatalf("%s slot %d: arrFloat=%016x arrGeneric=%016x", name, i+1, b1, b2)
+			}
+			if wantBits != nil && b1 != wantBits[i] {
+				t.Fatalf("%s slot %d: got %016x want %016x", name, i+1, b1, wantBits[i])
+			}
+		}
+	}
+
+	negZero := math.Copysign(0, -1)
+	nan := math.NaN()
+
+	// 1. Genuine arrFloat N=20 -0.0/+0.0 exact PUC-Rio Lua 5.5.1 sign-bit order
+	//    (diverged under parent slices.Sort), NaN parity, and skewed N=400
+	//    triggering nextSortPivotRng on round 1 (p=2, (400-3)/128 = 3 > 1).
+	zeros20 := make([]float64, 20)
+	for i := range zeros20 {
+		if (i+1)%2 == 0 {
+			zeros20[i] = negZero
+		}
+	}
+	zeros20[0], zeros20[9], zeros20[19] = 1.0, -1.0, 0.5
+	want20 := []float64{
+		-1.0, negZero, 0.0, 0.0, 0.0, 0.0, negZero, negZero, 0.0, 0.0,
+		0.0, 0.0, negZero, negZero, negZero, negZero, 0.0, negZero, 0.5, 1.0,
+	}
+	want20Bits := make([]uint64, len(want20))
+	for i, v := range want20 {
+		want20Bits[i] = math.Float64bits(v)
+	}
+	assertFloatParity("zeros20", zeros20, want20Bits)
+	assertFloatParity("nan_mixed", []float64{3.0, 1.0, nan, 2.0, 4.0, negZero, 0.0, nan}, nil)
+
+	skew400 := make([]float64, 400)
+	for i := range skew400 {
+		switch i % 3 {
+		case 0:
+			skew400[i] = negZero
+		case 1:
+			skew400[i] = 0.0
+		default:
+			skew400[i] = float64(i)
+		}
+	}
+	skew400[0], skew400[199], skew400[399] = -2.0, -1.0, 500.0
+	assertFloatParity("skew400_rng", skew400, nil)
+
+	// 2. Genuine arrInt prototype table notifies onProtoMutate when sorted via auxSortNumSmall.
+	proto, err := s.NewTable(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range []int64{3, 1, 2} {
+		proto.RawSetInt(s, int64(i+1), IntValue(v))
+	}
+	mt, err := s.NewTable(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxKey, err := s.Intern("__index")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mt.RawSet(s, StringValue(idxKey), TableValue(proto))
+	child, err := s.NewTable(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetMetatable(child, mt)
+	if v, err := s.tableGetInt(TableValue(child), 1); err != nil || v.Int() != 3 {
+		t.Fatalf("child[1] before sort = %v, err=%v", v, err)
+	}
+	if OptimizeEnabled && (proto.arrKind != arrInt || !proto.isProto()) {
+		t.Fatalf("expected proto arrInt before sort, got kind=%v isProto=%v", proto.arrKind, proto.isProto())
+	}
+	epochBefore := s.protoEpoch
+	if _, err := s.Call(sortFn, TableValue(proto)); err != nil {
+		t.Fatalf("proto arrInt sort err: %v", err)
+	}
+	if OptimizeEnabled && (proto.arrKind != arrInt || s.protoEpoch == epochBefore) {
+		t.Fatalf("expected arrInt onProtoMutate bump: kind=%v epoch=%d->%d", proto.arrKind, epochBefore, s.protoEpoch)
+	}
+	for i := int64(1); i <= 3; i++ {
+		if v, err := s.tableGetInt(TableValue(child), i); err != nil || v.Int() != i {
+			t.Fatalf("child[%d] after sort = %v, err=%v", i, v, err)
+		}
+	}
+
+	// 3. Genuine arrFloat with custom comparator exercises popSet arrFloat fast path
+	//    on the first two swaps, then demotes to arrGeneric mid-sort on call #3.
+	tfDemote, err := s.NewTable(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range []float64{3.0, 1.0, 4.0, 2.0} {
+		tfDemote.RawSetInt(s, int64(i+1), FloatValue(v))
+	}
+	if OptimizeEnabled && tfDemote.arrKind != arrFloat {
+		t.Fatalf("expected arrFloat before custom sort, got %v", tfDemote.arrKind)
+	}
+	s.SetGlobal("tfDemote", TableValue(tfDemote))
+
+	// 4. Lua-level PUC-Rio 5.5.1 parity: exact comparison/proxy order, j<i invalid order,
+	//    error priority, string table-like sort, debug.setlocal live slot 2, and HookMaskRet
+	//    on genuine arrInt/arrFloat tables.
+	cl, err := s.LoadChunk([]byte(`
+		-- Mid-sort demotion of genuine arrFloat after popSet arrFloat swaps.
+		do
+			local calls = 0
+			table.sort(tfDemote, function(x, y)
+				calls = calls + 1
+				if calls == 3 then tfDemote[5] = "demote" end
+				return x < y
+			end)
+			assert(tfDemote[1] == 1.0 and tfDemote[2] == 2.0 and tfDemote[3] == 3.0 and
+				tfDemote[4] == 4.0 and tfDemote[5] == "demote")
+		end
+
+		-- Exact comparison sequence (N=10).
+		do
+			local a, log = {5, 3, 8, 1, 9, 2, 7, 4, 6, 3}, {}
+			table.sort(a, function(x, y)
+				log[#log + 1] = x .. "," .. y
+				return x < y
+			end)
+			assert(table.concat(log, ";") ==
+				"3,5;9,3;5,9;3,5;8,5;5,4;1,5;6,5;5,7;5,2;6,5;5,2;9,7;8,7;9,8;6,8;8,8;8,6;6,7;2,3;4,2;3,4;3,3;3,1;3,3;3,1;4,3;1,2")
+		end
+
+		-- Exact proxy __len/__index/__newindex sequence.
+		do
+			local backing, ops = {5, 2, 4, 1, 3}, {}
+			local proxy = setmetatable({}, {
+				__len = function() ops[#ops + 1] = "L"; return #backing end,
+				__index = function(_, k) ops[#ops + 1] = "G" .. k; return backing[k] end,
+				__newindex = function(_, k, v) ops[#ops + 1] = "S" .. k .. "=" .. v; backing[k] = v end,
+			})
+			table.sort(proxy)
+			assert(table.concat(backing, ",") == "1,2,3,4,5")
+			assert(table.concat(ops, ";") ==
+				"L;G1;G5;S1=3;S5=5;G3;G1;G5;G3;G4;S3=1;S4=4;G2;G3;G4;G3;S4=4;S4=4;G1;G3;S1=1;S3=3;G2;G1;G3")
+		end
+
+		-- Backward j<i invalid order path (distinct from always-true i==up-1).
+		do
+			local c = 0
+			local ok, err = pcall(function()
+				table.sort({1, 2, 3, 4}, function(x, y)
+					c = c + 1
+					if c <= 3 then return x < y end
+					if c == 4 then return false end
+					return true
+				end)
+			end)
+			assert(not ok and c == 6 and tostring(err):find("invalid order function for sorting", 1, true))
+		end
+
+		-- Error priority: array too big precedes arg #2 type check.
+		do
+			local big = setmetatable({}, { __len = function() return (1 << 31) - 1 end })
+			local ok, err = pcall(table.sort, big, 5)
+			assert(not ok and tostring(err):find("array too big", 1, true))
+		end
+
+		-- Lua 5.5.1 string sort with __index/__newindex, plus checktab failure
+		-- keeping pushed slots and re-checking live slot 1 after __gc mutation.
+		do
+			local mt = getmetatable("")
+			local oldIdx, oldNew = mt.__index, mt.__newindex
+			local log = {}
+			mt.__index = function(str, k)
+				if type(k) == "number" then return string.byte(str, k) end
+				return oldIdx[k]
+			end
+			mt.__newindex = function(_, k, v) log[#log + 1] = k .. "=" .. v end
+			local ok, err = pcall(function() table.sort("cba") end)
+			mt.__index, mt.__newindex = oldIdx, oldNew
+			assert(ok, tostring(err))
+			assert(table.concat(log, ",") == "1=97,3=99,2=99,1=98")
+
+			local function runDrop(twoArgs)
+				local t = {3, 1, 2}
+				mt.__newindex = function() error("unexpected", 0) end
+				collectgarbage("incremental")
+				collectgarbage("param", "stepmul", 0)
+				collectgarbage("collect")
+				collectgarbage("stop")
+				setmetatable({}, { __gc = function()
+					if debug.getinfo(2, "f").func == table.sort then
+						mt.__newindex = nil
+						debug.setlocal(2, 1, t)
+					end
+				end })
+				collectgarbage("restart")
+				local okDrop, errDrop
+				if twoArgs then okDrop, errDrop = pcall(table.sort, "x", nil)
+				else okDrop, errDrop = pcall(table.sort, "x") end
+				mt.__newindex = oldNew
+				return okDrop, errDrop, t
+			end
+			local ok2, err2, t2 = runDrop(true)
+			assert(ok2 and err2 == nil and t2[1] == 1 and t2[2] == 2 and t2[3] == 3)
+			local ok1, err1 = runDrop(false)
+			assert(not ok1 and tostring(err1):find("bad argument #2", 1, true) and tostring(err1):find("got table", 1, true))
+		end
+
+		-- Live slot 2 mutation via debug.setlocal in __len and comparator.
+		do
+			local a, called = {3, 1, 2}, 0
+			setmetatable(a, {
+				__len = function()
+					debug.setlocal(2, 2, function(x, y) called = called + 1; return x > y end)
+					return 3
+				end
+			})
+			table.sort(a, nil)
+			assert(called > 0 and a[1] == 3 and a[2] == 2 and a[3] == 1)
+
+			local b = {3, 1, 2}
+			setmetatable(b, {
+				__len = function()
+					debug.setlocal(2, 2, "bad")
+					return 3
+				end
+			})
+			local okBad, eBad = pcall(function() table.sort(b, nil) end)
+			assert(not okBad and tostring(eBad):find("function expected, got string", 1, true))
+
+			local c, switched = {5, 1, 4, 2, 3}, 0
+			table.sort(c, function(x, y)
+				switched = switched + 1
+				debug.setlocal(2, 2, nil)
+				return x < y
+			end)
+			assert(switched == 1 and table.concat(c, ",") == "1,2,3,4,5")
+		end
+
+		-- Return hook sees lua_settop(L, 2) on genuine arrInt/arrFloat (ftransfer=3, ntransfer=0).
+		do
+			local function checkRetHook(t, ...)
+				local info
+				debug.sethook(function(ev)
+					if ev == "return" then
+						local d = debug.getinfo(2, "nr")
+						if d.name == "sort" then
+							info = d.ftransfer .. "," .. d.ntransfer
+						end
+					end
+				end, "r")
+				table.sort(t, ...)
+				debug.sethook()
+				return info
+			end
+			local ti, tf = {}, {}
+			for i = 1, 3 do ti[i] = 4 - i; tf[i] = (4 - i) * 1.0 end
+			assert(checkRetHook(ti) == "3,0")
+			assert(checkRetHook(ti, nil, "extra") == "3,0")
+			assert(checkRetHook(tf) == "3,0")
+			assert(checkRetHook({1}) == "2,0")
+		end
+		return "ok"
+	`), "=sort_auxsort_parity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.Call(cl)
+	if err != nil || len(res) != 1 || s.FormatValue(res[0]) != "ok" {
+		t.Fatalf("unexpected result: res=%v err=%v", res, err)
+	}
+	if tfDemote.arrKind != arrGeneric {
+		t.Fatalf("expected tfDemote to demote to arrGeneric, got %v", tfDemote.arrKind)
 	}
 }

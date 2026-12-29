@@ -385,6 +385,52 @@ func (s *State) PinTemp(vals ...Value) error {
 	return s.pinTempSlow(vals)
 }
 
+// tryPinCallOperands pushes up to two caller operands (k1, k2) into inline
+// s.tempRoots slots without touching transient dispatch targets (fnTM, fnObj).
+// Kept within the Go inliner budget so call1Meta2, finishGetStep, and
+// finishSetStep pin common depths inline before falling back to pinCallOperandsSlow.
+func (s *State) tryPinCallOperands(k1, k2 Value) (int, bool) {
+	t := &s.tempRoots
+	n := t.len
+	if t.ref != arena.NullRef || int(n) > len(t.inline)-2 {
+		return 0, false
+	}
+	mark := int(n)
+	if k1.tag-tagFirstGC <= tagLastGC-tagFirstGC {
+		t.inline[n] = arena.ObjRef(k1.bits)
+		n++
+	}
+	if k2.tag-tagFirstGC <= tagLastGC-tagFirstGC {
+		t.inline[n] = arena.ObjRef(k2.bits)
+		n++
+	}
+	t.len = n
+	return mark, true
+}
+
+//go:noinline
+func (s *State) pinCallOperandsSlow(fnTM, fnObj, k1, k2, k3 Value) (int, error) {
+	if mark, ok := s.tryPinTempNoAlloc(gcRefOf(k1), gcRefOf(k2), gcRefOf(k3)); ok {
+		return mark, nil
+	}
+	mark := int(s.tempRoots.len)
+	if err := s.PinTemp(k1, k2, k3, fnTM, fnObj); err != nil {
+		s.UnpinTemp(mark)
+		return 0, err
+	}
+	drop := 0
+	if gcRefOf(fnTM) != arena.NullRef {
+		drop++
+	}
+	if gcRefOf(fnObj) != arena.NullRef {
+		drop++
+	}
+	if drop > 0 {
+		s.UnpinTemp(int(s.tempRoots.len) - drop)
+	}
+	return mark, nil
+}
+
 //go:noinline
 func (s *State) pinTempSlow(vals []Value) error {
 	t := &s.tempRoots
