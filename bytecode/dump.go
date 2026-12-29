@@ -5,17 +5,30 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"strings"
 )
 
 type dumper struct {
-	buf     []byte
-	w       io.Writer // nil on in-memory Dump fast path; non-nil for streaming DumpTo
-	written int       // bytes already flushed to w
-	err     error     // sticky write error for streaming DumpTo
-	strip   bool
-	strings map[string]uint64 // 1-indexed saved strings for Lua 5.5 deduplication
-	nstr    uint64
+	buf      []byte
+	w        io.Writer // nil on in-memory Dump fast path; non-nil for streaming DumpTo
+	written  int       // bytes already flushed to w
+	err      error     // sticky write/budget error for streaming DumpTo
+	strip    bool
+	strings  map[string]uint64 // 1-indexed saved strings for Lua 5.5 deduplication
+	nstr     uint64
+	checkMem func(int64) error // optional incremental scratch-memory budget check
+	memUsed  int64
+}
+
+func (d *dumper) accountMem(delta int64) error {
+	if d.checkMem == nil || delta <= 0 {
+		return nil
+	}
+	if err := d.checkMem(d.memUsed + delta); err != nil {
+		d.err = err
+		return err
+	}
+	d.memUsed += delta
+	return nil
 }
 
 // Dump serializes a Proto tree into a PUC-Rio Lua 5.5.1 binary chunk
@@ -43,7 +56,9 @@ func Dump(p *Proto, strip bool) ([]byte, error) {
 
 // DumpTo streams a PUC-Rio Lua 5.5.1 binary chunk directly to w using a small
 // chunk buffer (matching ldump.c byte-for-byte without materializing the full chunk).
-func DumpTo(w io.Writer, p *Proto, strip bool) error {
+// When checkMem != nil, checkMem(totalScratchBytes) is invoked before allocating its
+// flush buffer and deduplication map entries (single real deduplication pass).
+func DumpTo(w io.Writer, p *Proto, strip bool, checkMem func(int64) error) error {
 	if w == nil {
 		return fmt.Errorf("dump: nil writer")
 	}
@@ -53,28 +68,26 @@ func DumpTo(w io.Writer, p *Proto, strip bool) error {
 	if len(p.Upvalues) > MaxArgA {
 		return fmt.Errorf("dump: too many root upvalues (%d)", len(p.Upvalues))
 	}
+	const bufCap = 4096
 	d := &dumper{
-		buf:     make([]byte, 0, 4096),
-		w:       w,
-		strip:   strip,
-		strings: make(map[string]uint64),
+		w:        w,
+		strip:    strip,
+		checkMem: checkMem,
 	}
+	if err := d.accountMem(bufCap); err != nil {
+		return err
+	}
+	d.buf = make([]byte, 0, bufCap)
+	d.strings = make(map[string]uint64)
 	d.writeHeader()
 	d.writeByte(byte(len(p.Upvalues)))
+	if d.err != nil {
+		return d.err
+	}
 	if err := d.writeFunction(p); err != nil {
 		return err
 	}
 	return d.flush()
-}
-
-// DumpString serializes a Proto tree directly into a single Go string via DumpTo
-// without an intermediate full []byte copy.
-func DumpString(p *Proto, strip bool) (string, error) {
-	var sb strings.Builder
-	if err := DumpTo(&sb, p, strip); err != nil {
-		return "", err
-	}
-	return sb.String(), nil
 }
 
 func (d *dumper) flush() error {
@@ -97,8 +110,8 @@ func (d *dumper) flush() error {
 	return nil
 }
 
-func (d *dumper) maybeFlush() {
-	if d.w != nil && len(d.buf) >= 4096 {
+func (d *dumper) ensureSpace(n int) {
+	if d.w != nil && len(d.buf)+n > cap(d.buf) {
 		_ = d.flush()
 	}
 }
@@ -107,72 +120,67 @@ func (d *dumper) writeByte(b byte) {
 	if d.err != nil {
 		return
 	}
-	d.buf = append(d.buf, b)
-	d.maybeFlush()
-}
-
-func (d *dumper) writeBytes(b []byte) {
+	d.ensureSpace(1)
 	if d.err != nil {
 		return
 	}
-	if d.w != nil && len(d.buf)+len(b) >= 4096 {
-		if err := d.flush(); err != nil {
-			return
-		}
-		if len(b) >= 4096 {
-			n, err := d.w.Write(b)
-			d.written += n
-			if err == nil && n < len(b) {
-				err = io.ErrShortWrite
-			}
-			if err != nil {
-				d.err = err
-			}
-			return
-		}
-	}
-	d.buf = append(d.buf, b...)
-	d.maybeFlush()
+	d.buf = append(d.buf, b)
 }
 
 func (d *dumper) writeStringLiteral(s string) {
 	if d.err != nil {
 		return
 	}
-	if d.w != nil && len(d.buf)+len(s) >= 4096 {
+	if d.w != nil && len(d.buf)+len(s) > cap(d.buf) {
 		if err := d.flush(); err != nil {
 			return
 		}
-		if len(s) >= 4096 {
-			n, err := io.WriteString(d.w, s)
-			d.written += n
-			if err == nil && n < len(s) {
-				err = io.ErrShortWrite
+		if len(s) >= cap(d.buf) {
+			if sw, ok := d.w.(io.StringWriter); ok {
+				n, err := sw.WriteString(s)
+				d.written += n
+				if err == nil && n < len(s) {
+					err = io.ErrShortWrite
+				}
+				if err != nil {
+					d.err = err
+				}
+				return
 			}
-			if err != nil {
-				d.err = err
+			for len(s) > 0 {
+				n := copy(d.buf[:cap(d.buf)], s)
+				d.buf = d.buf[:n]
+				if err := d.flush(); err != nil {
+					return
+				}
+				s = s[n:]
 			}
 			return
 		}
 	}
 	d.buf = append(d.buf, s...)
-	d.maybeFlush()
 }
 
 func (d *dumper) writeUint32(v uint32) {
 	if d.err != nil {
 		return
 	}
+	d.ensureSpace(4)
+	if d.err != nil {
+		return
+	}
 	d.buf = binary.LittleEndian.AppendUint32(d.buf, v)
-	d.maybeFlush()
 }
 
 func (d *dumper) writeUint64(v uint64) {
 	if d.err != nil {
 		return
 	}
+	d.ensureSpace(8)
+	if d.err != nil {
+		return
+	}
 	d.buf = binary.LittleEndian.AppendUint64(d.buf, v)
-	d.maybeFlush()
 }
 
 func (d *dumper) writeAlign(align int) {
@@ -181,9 +189,12 @@ func (d *dumper) writeAlign(align int) {
 	}
 	pad := align - ((d.written + len(d.buf)) % align)
 	if pad < align {
+		d.ensureSpace(pad)
+		if d.err != nil {
+			return
+		}
 		var zeros [8]byte
 		d.buf = append(d.buf, zeros[:pad]...)
-		d.maybeFlush()
 	}
 }
 
@@ -191,12 +202,19 @@ func (d *dumper) writeAlign(align int) {
 // varint encoding (ldump.c:dumpVarint). Bit 7 == 1 means more bytes follow;
 // bit 7 == 0 terminates.
 func (d *dumper) writeVarint(x uint64) {
+	if d.err != nil {
+		return
+	}
 	var buff [10]byte // ceil(64 / 7) == 10
 	n := 1
 	buff[len(buff)-1] = byte(x & 0x7f)
 	for x >>= 7; x != 0; x >>= 7 {
 		n++
 		buff[len(buff)-n] = byte((x & 0x7f) | 0x80)
+	}
+	d.ensureSpace(n)
+	if d.err != nil {
+		return
 	}
 	d.buf = append(d.buf, buff[len(buff)-n:]...)
 }
@@ -262,16 +280,26 @@ func (d *dumper) writeNullString() {
 // writeString dumps a non-NULL string using Lua 5.5.1's string deduplication
 // table (ldump.c:dumpString).
 func (d *dumper) writeString(s string) error {
+	if d.err != nil {
+		return d.err
+	}
 	if idx, ok := d.strings[s]; ok {
 		d.writeVarint(0)
 		d.writeVarint(idx)
-		return nil
+		return d.err
+	}
+	const dumpMapEntryMetaBytes = 32
+	if err := d.accountMem(dumpMapEntryMetaBytes); err != nil {
+		return err
 	}
 	if err := d.writeSize(len(s) + 1); err != nil {
 		return err
 	}
 	d.writeStringLiteral(s)
 	d.writeByte(0) // trailing NUL byte required by Lua 5.5.1
+	if d.err != nil {
+		return d.err
+	}
 	d.nstr++
 	d.strings[s] = d.nstr
 	return nil
@@ -450,7 +478,7 @@ func (d *dumper) writeFunction(p *Proto) error {
 		return err
 	}
 	d.writeByte(p.NumParams)
-	d.writeByte(p.Flag &^ PFFixed)
+	d.writeByte(p.Flag)
 	d.writeByte(p.MaxStackSize)
 	if err := d.writeCode(p); err != nil {
 		return err

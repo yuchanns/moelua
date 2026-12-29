@@ -391,8 +391,9 @@ gettabup_have_tv:
 	MOVWU	TBL_SELF(R4), R11
 	CMP	R11, R10
 	BNE	exit_cold
-	MOVWU	TBL_HASHREF(R4), R12
-	CBZ	R12, exit_cold
+	MOVBU	TBL_FLAGS(R4), R12
+	TBZ	$TBL_FLAG_HASH_BIT, R12, exit_cold
+	MOVWU	TBL_STORAGEREF(R4), R12
 	RESOLVE_SMALL(R12, R13, R7)         // R13 = *tableHash
 	MOVD	IC_EPOCH(R8), R14
 	MOVD	THASH_DICTGEN(R13), R15
@@ -422,7 +423,7 @@ gettabup_check_own:
 	CMP	R11, R10
 	BNE	exit_cold
 	MOVW	IC_SLOT(R8), R12
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, gettabup_own_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	gettabup_own_load
@@ -486,8 +487,9 @@ settabup_have_val:
 	MOVWU	TBL_SELF(R4), R6
 	CMP	R6, R5
 	BNE	exit_cold
-	MOVWU	TBL_HASHREF(R4), R12
-	CBZ	R12, exit_cold
+	MOVBU	TBL_FLAGS(R4), R12
+	TBZ	$TBL_FLAG_HASH_BIT, R12, exit_cold
+	MOVWU	TBL_STORAGEREF(R4), R12
 	RESOLVE_SMALL(R12, R13, R7)         // R13 = *tableHash
 	MOVD	IC_EPOCH(R8), R14
 	MOVD	THASH_DICTGEN(R13), R15
@@ -536,7 +538,7 @@ op_GETFIELD:
 	CMP	$IC_OWNSLOT, R11
 	BNE	getfield_proto
 	MOVW	IC_SLOT(R8), R12
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, getfield_own_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	getfield_own_load
@@ -594,7 +596,7 @@ getfield_poly_match:
 	CMP	$IC_OWNSLOT, R14
 	BNE	getfield_poly_proto
 	MOVW	POLY_SLOT(R12), R13
-	MOVWU	TBL_SLOTSREF(R4), R15
+	MOVWU	TBL_STORAGEREF(R4), R15
 	CBNZ	R15, getfield_poly_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	getfield_poly_load
@@ -666,7 +668,7 @@ self_own:
 	CMP	$IC_OWNSLOT, R11
 	BNE	self_poly
 	MOVW	IC_SLOT(R8), R12
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, self_own_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	self_own_load
@@ -720,7 +722,7 @@ self_poly_own:
 	CMP	$IC_OWNSLOT, R14
 	BNE	exit_cold
 	MOVW	POLY_SLOT(R12), R13
-	MOVWU	TBL_SLOTSREF(R4), R15
+	MOVWU	TBL_STORAGEREF(R4), R15
 	CBNZ	R15, self_poly_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	self_poly_load
@@ -776,7 +778,7 @@ setfield_have_val:
 	CMP	$IC_OWNSLOT, R11
 	BNE	setfield_addslot
 	MOVW	IC_SLOT(R8), R12
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, setfield_own_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	setfield_own_ptr
@@ -824,7 +826,7 @@ setfield_add_ok_epoch:
 	BGE	exit_cold
 	MOVBU	TBL_MARK(R4), R15
 	TBNZ	$MARK_BLACK_BIT, R15, exit_cold
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, setfield_add_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	setfield_add_store
@@ -856,7 +858,7 @@ setfield_poly_match:
 	CMP	$IC_OWNSLOT, R14
 	BNE	setfield_poly_add
 	MOVW	POLY_SLOT(R12), R13
-	MOVWU	TBL_SLOTSREF(R4), R15
+	MOVWU	TBL_STORAGEREF(R4), R15
 	CBNZ	R15, setfield_poly_own_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	setfield_poly_own_ptr
@@ -896,7 +898,7 @@ setfield_poly_add_epoch:
 	BGE	exit_cold
 	MOVBU	TBL_MARK(R4), R15
 	TBNZ	$MARK_BLACK_BIT, R15, exit_cold
-	MOVWU	TBL_SLOTSREF(R4), R13
+	MOVWU	TBL_STORAGEREF(R4), R13
 	CBNZ	R13, setfield_poly_add_ext
 	ADD	$TBL_INLINESLOTS, R4, R14
 	B	setfield_add_store
@@ -1146,8 +1148,8 @@ settab_maybe_append:
 	MOVWU	TBL_ARRCAP(R4), R11
 	CMP	R11, R6
 	BHS	exit_cold                   // n >= arrCap
-	MOVWU	TBL_HASHREF(R4), R11
-	CBNZ	R11, exit_cold
+	MOVBU	TBL_FLAGS(R4), R11
+	TBNZ	$TBL_FLAG_HASH_BIT, R11, exit_cold
 	MOVWU	TBL_METAREF(R4), R11
 	CBNZ	R11, exit_cold
 	MOVWU	TBL_ARRREF(R4), R8
@@ -1818,8 +1820,8 @@ op_LEN:
 	RESOLVE_SMALL(R5, R7, R8)
 	MOVWU	TBL_METAREF(R7), R9
 	CBNZ	R9, exit_cold
-	MOVWU	TBL_HASHREF(R7), R9
-	CBNZ	R9, exit_cold
+	MOVBU	TBL_FLAGS(R7), R9
+	TBNZ	$TBL_FLAG_HASH_BIT, R9, exit_cold
 	MOVBU	TBL_ARRKIND(R7), R9
 	SUB	$ARR_INT, R9, R10
 	CMP	$(ARR_BOOL-ARR_INT), R10    // dense arrInt/arrFloat/arrBool
@@ -1833,7 +1835,7 @@ len_check_str:
 	CMP	$TAG_STRING, R6
 	BNE	exit_cold
 	RESOLVE_FAST(R5, R7, R8, len_str_large, len_str_ready)
-	MOVWU	STR_LEN(R7), R11
+	MOVD	STR_LEN(R7), R11
 	UBFX	$7, R25, $8, R2
 	ADD	R2<<4, R21, R12
 	STP	(R11, ZR), (R12)
@@ -2295,6 +2297,8 @@ op_TAILCALL:
 	MOVD	(R9)(R8<<3), R10            // R10 = *boundProto
 	MOVBU	BP_ISVARARG(R10), R11
 	CBNZ	R11, exit_cold              // vararg -> Go
+	MOVD	BP_ICSLOTS(R10), R11
+	CBZ	R11, exit_cold              // fixed proto without IC -> Go
 	// Load current callFrame cf = &frames[curCI]
 	MOVD	CTX_CI(R19), R12
 	MOVD	$CF_SIZE, R13
@@ -2305,11 +2309,11 @@ op_TAILCALL:
 	ADD	$1, R14, R15                // newBase = funcIdx + 1
 	SUB	$1, R3, R3                  // nargs = B - 1
 	MOVBU	BP_MAXSTACK(R10), R8        // maxStack
-	// Compute need = newBase + max(nargs, maxStack) + STACK_SLACK
-	CMP	R8, R3
-	CSEL	GT, R3, R8, R9              // max(nargs, maxStack)
-	ADD	R15, R9, R9                 // newBase + max(nargs, maxStack)
-	ADD	$STACK_SLACK, R9, R11
+	// Compute need = funcIdx + 2 + a + nargs + maxStack + STACK_SLACK (ldo.c:682)
+	ADD	R3, R8, R9                  // nargs + maxStack
+	ADD	R2, R9, R9                  // a + nargs + maxStack
+	ADD	R15, R9, R9                 // funcIdx + 1 + a + nargs + maxStack
+	ADD	$(1+STACK_SLACK), R9, R11
 	MOVD	CTX_TH(R19), R12
 	MOVD	TH_STACKLEN(R12), R2
 	CMP	R2, R11
@@ -2399,6 +2403,8 @@ op_CALL:
 	MOVD	(R9)(R8<<3), R10            // R10 = *boundProto
 	MOVBU	BP_ISVARARG(R10), R11
 	CBNZ	R11, exit_cold              // vararg -> Go
+	MOVD	BP_ICSLOTS(R10), R11
+	CBZ	R11, exit_cold              // fixed proto without IC -> Go
 	MOVD	CTX_TH(R19), R12            // R12 = *Thread
 	MOVD	TH_NFRAME(R12), R13         // newCI = th.nframe
 	MOVD	TH_FRAMESCAP(R12), R14
@@ -2409,18 +2415,19 @@ op_CALL:
 	ADD	$1, R14, R15                // newBase = funcIdx + 1
 	MOVBU	BP_MAXSTACK(R10), R8
 	ADD	R8, R15, R9                 // frameEnd = newBase + maxStack
-	ADD	$STACK_SLACK, R9, R11       // need = frameEnd + stackSlack
+	ADD	R3, R9, R11                 // frameEnd + B (= newBase + nargs + maxStack + 1)
+	ADD	$(STACK_SLACK-1), R11, R11  // need = newBase + nargs + maxStack + stackSlack (ldo.c:734)
 	MOVD	TH_STACKLEN(R12), R2
 	CMP	R2, R11
 	BGT	exit_cold                   // need > stackLen -> Go
-	// Compute nf = &frames[newCI] (sizeof(callFrame) == 200)
+	// Compute nf = &frames[newCI] (sizeof(callFrame) == 160)
 	MOVD	$CF_SIZE, R2
 	MUL	R13, R2, R4
 	MOVD	CTX_FRAMES(R19), R6
 	ADD	R4, R6, R4                  // R4 = nf
 	MOVBU	CF_DIRTY(R4), R11
 	CBZ	R11, call_nf_clean
-	// Lazily clear dirty callFrame in place (200B = 12*16B + 8B) so future calls at this
+	// Lazily clear dirty callFrame in place (160B = 10*16B) so future calls at this
 	// depth stay inside Plan 9 asm instead of bouncing to callSlow/pushLuaFrame!
 	STP	(ZR, ZR), 0(R4)
 	STP	(ZR, ZR), 16(R4)
@@ -2432,9 +2439,6 @@ op_CALL:
 	STP	(ZR, ZR), 112(R4)
 	STP	(ZR, ZR), 128(R4)
 	STP	(ZR, ZR), 144(R4)
-	STP	(ZR, ZR), 160(R4)
-	STP	(ZR, ZR), 176(R4)
-	MOVD	ZR, 192(R4)
 call_nf_clean:
 	// Fill missing params with nil: nargs = B - 1 < nparams
 	SUB	$1, R3, R3                  // nargs = B - 1
@@ -2476,6 +2480,7 @@ call_params_done:
 	MOVD	R2, TH_HIGHFRAMES(R12)
 call_hf_ok:
 	// R9 still holds frameEnd = newBase + maxStack
+	MOVD	R9, TH_TOP(R12)
 	MOVD	TH_HIGHSTACK(R12), R3
 	CMP	R3, R9
 	BLE	call_hs_ok
@@ -2672,6 +2677,7 @@ ret_check_bp:
 	MOVD	R22, CTX_CONSTS(R19)
 	MOVD	R14, CTX_ICSLOTS(R19)
 	MOVD	R15, CTX_IC(R19)
+	CBZ	R14, exit_reload            // fixed-buffer caller (no IC slots) -> Go fallback
 ret_same_bp:
 	MOVD	CF_PC(R4), R14
 	ADD	R14<<2, R16, R20            // R_PC = insns + caller.pc*4

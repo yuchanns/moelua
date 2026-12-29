@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"testing"
@@ -77,7 +78,7 @@ func TestSizeClassesAndAlignment(t *testing.T) {
 		}
 	}
 
-	// Free everything (including duplicate Free calls to verify double-free safety) and verify complete reclamation.
+	// Free everything and verify complete reclamation (double-free must panic loudly).
 	for _, ref := range refs {
 		if !a.IsLive(ref) {
 			t.Fatalf("expected ref %v to be live before Free", ref)
@@ -86,8 +87,15 @@ func TestSizeClassesAndAlignment(t *testing.T) {
 		if a.IsLive(ref) {
 			t.Fatalf("expected ref %v to be dead after Free", ref)
 		}
-		a.Free(ref) // idempotent double-free must not corrupt accounting or free list
 	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic on double-free")
+			}
+		}()
+		a.Free(refs[0])
+	}()
 	a.Free(arena.NullRef)
 	if a.LiveObjects() != 0 || a.AllocBytes() != 0 {
 		t.Fatalf("after freeing all: live=%d allocBytes=%d, want 0/0", a.LiveObjects(), a.AllocBytes())
@@ -105,7 +113,7 @@ func TestGCHeaderAndTypedViews(t *testing.T) {
 	a := arena.New()
 	defer a.Close()
 
-	ref, err := a.AllocGC(int(unsafe.Sizeof(testNode{})), 7, arena.MarkWhite0)
+	ref, err := a.AllocGCInTx(nil, int(unsafe.Sizeof(testNode{})), 7, arena.MarkWhite0)
 	if err != nil {
 		t.Fatalf("AllocGC failed: %v", err)
 	}
@@ -319,6 +327,10 @@ func TestProgressiveSlabGrowthAndSpareSafety(t *testing.T) {
 	for _, r := range ramp {
 		a.Free(r)
 	}
+	if a.ActivePages() != 1 || a.BackingBytes() != arena.PageSize {
+		t.Fatalf("freeing 32 KiB ramp pages must not stash them in smallSpare: pages=%d backing=%d",
+			a.ActivePages(), a.BackingBytes())
+	}
 	a.Free(rBig1)
 	a.Free(rBig2)
 	if a.ActivePages() != 0 || a.BackingBytes() != arena.PageSize {
@@ -339,6 +351,92 @@ func TestProgressiveSlabGrowthAndSpareSafety(t *testing.T) {
 			a.ActivePages(), a.BackingBytes())
 	}
 	a.Free(rAfter)
+
+	// Small-page bitmap accounting & sole-page reclassification invariants:
+	// 1) <= 2 KiB 32B page bills 16B (2 words); 16B->32B sole-page reclassify keeps metaDelta == 0.
+	allocN := func(ar *arena.Arena, n, sz int) []arena.ObjRef {
+		t.Helper()
+		refs := make([]arena.ObjRef, n)
+		for i := range refs {
+			r, err := ar.AllocZeroed(sz)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refs[i] = r
+		}
+		return refs
+	}
+	freeSlice := func(ar *arena.Arena, refs []arena.ObjRef) {
+		for _, r := range refs {
+			ar.Free(r)
+		}
+	}
+
+	ba := arena.New()
+	defer ba.Close()
+	var bl arena.Ledger
+	bl.Init(ba.AllocBytes(), ba.MetadataBytes())
+	ba.BindLedger(&bl)
+	bl.SetReady(true)
+
+	baseMeta := ba.MetadataBytes()
+	_, m32, ok := ba.AllocCost(32)
+	r32Init := allocN(ba, 1, 32)[0]
+	if !ok || ba.MetadataBytes()-baseMeta != m32 || bl.Stats().Metadata != ba.MetadataBytes() {
+		t.Fatalf("initial 32B meta delta=%d want %d (ledger=%d)", ba.MetadataBytes()-baseMeta, m32, bl.Stats().Metadata)
+	}
+	preFreeMeta := ba.MetadataBytes()
+	ba.Free(r32Init)
+	if preFreeMeta-ba.MetadataBytes() != 16 {
+		t.Fatalf("<= 2 KiB 32B bitmap bytes = %d, want 16", preFreeMeta-ba.MetadataBytes())
+	}
+
+	r16 := allocN(ba, 1, 16)[0]
+	metaReclass, usedBefore := ba.MetadataBytes(), bl.Used()
+	if rl, rm, ok := ba.ReallocCost(r16, 32); !ok || rl != 16 || rm != 0 {
+		t.Fatalf("2 KiB 16B->32B ReallocCost = (%d,%d,%v), want (16,0,true)", rl, rm, ok)
+	}
+	bl.SetLimit(usedBefore + 15)
+	if _, err := ba.Realloc(r16, 16, 32, false); !errors.Is(err, arena.ErrOutOfMemory) {
+		t.Fatalf("15B-headroom 16B->32B Realloc unexpectedly succeeded: %v", err)
+	}
+	bl.SetLimit(usedBefore + 16)
+	r32, err := ba.Realloc(r16, 16, 32, false)
+	if err != nil || ba.ActivePages() != 1 || ba.MetadataBytes() != metaReclass || bl.Used() != usedBefore+16 {
+		t.Fatalf("exact-fit 16B->32B reclassify mismatch: err=%v pages=%d meta=%d->%d used=%d->%d",
+			err, ba.ActivePages(), metaReclass, ba.MetadataBytes(), usedBefore, bl.Used())
+	}
+	bl.SetLimit(0)
+	ba.Free(r32)
+
+	// 2) >= 4 KiB page (16B 4-word -> 32B 2-word) allocates a fresh page instead of retaining cap=4.
+	hold32 := allocN(ba, 64, 32)
+	p16 := allocN(ba, 129, 16)
+	freeSlice(ba, p16[:128])
+	meta4K := ba.MetadataBytes()
+	if rl, rm, ok := ba.ReallocCost(p16[128], 32); !ok || rl != 16 || rm != -16 {
+		t.Fatalf("4 KiB 16B->32B ReallocCost = (%d,%d,%v), want (16,-16,true)", rl, rm, ok)
+	}
+	r4k32, err := ba.Realloc(p16[128], 16, 32, false)
+	if err != nil || r4k32 == p16[128] || ba.MetadataBytes() != meta4K-16 || bl.Stats().Metadata != ba.MetadataBytes() {
+		t.Fatalf("4 KiB 16B->32B Realloc mismatch: err=%v ref=%v->%v meta=%d->%d", err, p16[128], r4k32, meta4K, ba.MetadataBytes())
+	}
+	ba.Free(r4k32)
+	freeSlice(ba, hold32)
+
+	// 3) Single-page CompactSnapshot (1-word liveBits) neither reclassifies into 2-word class nor enters spareSmall.
+	ca := arena.New()
+	defer ca.Close()
+	c32 := allocN(ca, 64, 32)
+	ca.CompactSnapshot()
+	anchor := allocN(ca, 1, 128)[0]
+	freeSlice(ca, c32[1:])
+	if _, rm, ok := ca.ReallocCost(c32[0], 16); !ok || rm != 8 {
+		t.Fatalf("compacted single-page 32B->16B ReallocCost metaDelta=%d ok=%v, want (8,true)", rm, ok)
+	}
+	ca.Free(c32[0])
+	freeSlice(ca, allocN(ca, 128, 16))
+	ca.Free(anchor)
 }
 
 func TestCompactSnapshotAndCloneSnapshot(t *testing.T) {
@@ -381,17 +479,24 @@ func TestCompactSnapshotAndCloneSnapshot(t *testing.T) {
 	}
 	copy(src.Bytes(r512, 10), "slot-512-x")
 
+	rLarge, err := src.AllocZeroed(40000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(src.Bytes(rLarge, 10), "large-span")
+
 	beforeBacking := src.BackingBytes()
 	src.CompactSnapshot()
 	afterBacking := src.BackingBytes()
-	// Exact bumped prefix: 16B + 3*64B (192B) + 512B = 720B.
-	if afterBacking != 16+192+512 {
-		t.Fatalf("CompactSnapshot BackingBytes=%d, want %d (before=%d)", afterBacking, 16+192+512, beforeBacking)
+	// Exact bumped prefix: 16B + 3*64B (192B) + 512B + 40000B large span = 40720B.
+	if afterBacking != 16+192+512+40000 {
+		t.Fatalf("CompactSnapshot BackingBytes=%d, want %d (before=%d)", afterBacking, 16+192+512+40000, beforeBacking)
 	}
 	if !bytes.Equal(src.Bytes(r16, 16), []byte("0123456789abcdef")) ||
 		!bytes.Equal(src.Bytes(r64a, 12), []byte("keep-slot-64")) ||
 		!bytes.Equal(src.Bytes(r64b, 12), []byte("tail-slot-64")) ||
-		!bytes.Equal(src.Bytes(r512, 10), []byte("slot-512-x")) {
+		!bytes.Equal(src.Bytes(r512, 10), []byte("slot-512-x")) ||
+		!bytes.Equal(src.Bytes(rLarge, 10), []byte("large-span")) {
 		t.Fatalf("CompactSnapshot corrupted live slot contents")
 	}
 
@@ -401,6 +506,16 @@ func TestCompactSnapshotAndCloneSnapshot(t *testing.T) {
 	if clone.BackingBytes() != afterBacking || clone.AllocBytes() != src.AllocBytes() || clone.LiveObjects() != src.LiveObjects() {
 		t.Fatalf("clone stats mismatch: got (backing=%d alloc=%d live=%d) want (%d %d %d)",
 			clone.BackingBytes(), clone.AllocBytes(), clone.LiveObjects(), afterBacking, src.AllocBytes(), src.LiveObjects())
+	}
+	if clone.PtrSmall(r16) != clone.Ptr(r16) || clone.PtrFast(r16) != clone.Ptr(r16) || clone.PtrSmall(r16) == src.PtrSmall(r16) {
+		t.Fatalf("clone PtrSmall/PtrFast mismatch or aliased src")
+	}
+	if clone.PtrFast(rLarge) != clone.Ptr(rLarge) || !bytes.Equal(clone.Bytes(rLarge, 10), []byte("large-span")) {
+		t.Fatalf("clone large span mismatch: %q", clone.Bytes(rLarge, 10))
+	}
+	copy(clone.Bytes(rLarge, 10), "MUTATED_LG")
+	if !bytes.Equal(src.Bytes(rLarge, 10), []byte("large-span")) {
+		t.Fatalf("mutating clone large span affected src: %q", src.Bytes(rLarge, 10))
 	}
 
 	// First 64B alloc in clone must reuse preserved r64free slot without opening a new page.
@@ -439,7 +554,7 @@ func TestCompactSnapshotAndCloneSnapshot(t *testing.T) {
 	}
 
 	// Free the remaining objects on the other two shared sub-pages -> shared flat slab bytes are now released,
-	// leaving only the standalone 2 KiB runtime page holding fresh64.
+	// leaving only the standalone 2 KiB runtime page holding fresh64 plus the 40000B large span.
 	clone.Free(r64a)
 	clone.Free(reused)
 	clone.Free(r64b)
@@ -448,115 +563,15 @@ func TestCompactSnapshotAndCloneSnapshot(t *testing.T) {
 			clone.ActivePages(), clone.BackingBytes(), afterBacking+2048)
 	}
 	clone.Free(r512)
-	if clone.ActivePages() != 1 || clone.BackingBytes() != 2048 {
-		t.Fatalf("after releasing final shared sub-page: pages=%d backing=%d want (1, 2048)",
-			clone.ActivePages(), clone.BackingBytes())
+	if clone.ActivePages() != 1 || clone.BackingBytes() != 2048+40000 {
+		t.Fatalf("after releasing final shared sub-page: pages=%d backing=%d want (1, %d)",
+			clone.ActivePages(), clone.BackingBytes(), 2048+40000)
 	}
+	clone.Free(rLarge)
 	clone.Free(fresh64)
 	if clone.ActivePages() != 0 || clone.BackingBytes() != 0 {
 		t.Fatalf("after freeing all pages: pages=%d backing=%d want (0, 0)",
 			clone.ActivePages(), clone.BackingBytes())
-	}
-}
-
-func TestMemoryLimitEnforcement(t *testing.T) {
-	a := arena.New()
-	defer a.Close()
-
-	a.SetLimit(256)
-	var refs []arena.ObjRef
-	for range 4 {
-		ref, err := a.Alloc(64)
-		if err != nil {
-			t.Fatalf("expected allocation within 256B limit, got %v", err)
-		}
-		refs = append(refs, ref)
-	}
-	if _, err := a.Alloc(16); !errors.Is(err, arena.ErrOutOfMemory) {
-		t.Fatalf("expected ErrOutOfMemory above limit, got %v", err)
-	}
-	if _, err := a.Alloc(40000); !errors.Is(err, arena.ErrOutOfMemory) {
-		t.Fatalf("expected ErrOutOfMemory for oversized large span, got %v", err)
-	}
-	if _, err := a.Alloc(0); !errors.Is(err, arena.ErrOutOfMemory) {
-		t.Fatalf("expected ErrOutOfMemory for zero size, got %v", err)
-	}
-	if _, err := a.Alloc(-8); !errors.Is(err, arena.ErrOutOfMemory) {
-		t.Fatalf("expected ErrOutOfMemory for negative size, got %v", err)
-	}
-
-	// Free one 64B slot -> allocating a 64B slot must succeed again.
-	a.Free(refs[0])
-	if _, err := a.Alloc(64); err != nil {
-		t.Fatalf("expected allocation after Free to succeed, got %v", err)
-	}
-}
-
-func TestCloneSnapshotIndependence(t *testing.T) {
-	src := arena.New()
-	defer src.Close()
-
-	r1, err := src.AllocZeroed(64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	copy(src.Bytes(r1, 12), "hello moelua")
-
-	rLarge, err := src.AllocZeroed(40000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	copy(src.Bytes(rLarge, 10), "large-span")
-
-	// Also exercise cloning a non-empty free list inside a slab page.
-	rTemp, err := src.AllocZeroed(64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	src.Free(rTemp)
-
-	clone := src.CloneSnapshot()
-	defer clone.Close()
-
-	if clone.AllocBytes() != src.AllocBytes() || clone.LiveObjects() != src.LiveObjects() {
-		t.Fatalf("clone accounting mismatch: (%d,%d) vs (%d,%d)",
-			clone.AllocBytes(), clone.LiveObjects(), src.AllocBytes(), src.LiveObjects())
-	}
-	if !bytes.Equal(clone.Bytes(r1, 12), []byte("hello moelua")) {
-		t.Fatalf("clone small bytes mismatch: %q", clone.Bytes(r1, 12))
-	}
-	if !bytes.Equal(clone.Bytes(rLarge, 10), []byte("large-span")) {
-		t.Fatalf("clone large bytes mismatch: %q", clone.Bytes(rLarge, 10))
-	}
-
-	// Mutating clone must not affect src (and vice versa).
-	copy(clone.Bytes(r1, 12), "MUTATED_CLON")
-	copy(clone.Bytes(rLarge, 10), "MUTATED_LG")
-	if !bytes.Equal(src.Bytes(r1, 12), []byte("hello moelua")) {
-		t.Fatalf("mutating clone small slot affected src: %q", src.Bytes(r1, 12))
-	}
-	if !bytes.Equal(src.Bytes(rLarge, 10), []byte("large-span")) {
-		t.Fatalf("mutating clone large span affected src: %q", src.Bytes(rLarge, 10))
-	}
-
-	// Reusing freed slot in clone must work independently.
-	rReused, err := clone.AllocZeroed(64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rReused != rTemp {
-		t.Fatalf("expected clone free-list reuse of %v, got %v", rTemp, rReused)
-	}
-
-	// Verify fast pointer accessors on cloned Arena match Ptr() and stay isolated from src.
-	if clone.PtrSmall(r1) != clone.Ptr(r1) || clone.PtrFast(r1) != clone.Ptr(r1) {
-		t.Fatalf("clone PtrSmall/PtrFast mismatch on small ref")
-	}
-	if clone.PtrFast(rLarge) != clone.Ptr(rLarge) {
-		t.Fatalf("clone PtrFast mismatch on large ref")
-	}
-	if clone.PtrSmall(r1) == src.PtrSmall(r1) {
-		t.Fatalf("clone PtrSmall aliased src backing page")
 	}
 }
 
@@ -571,7 +586,7 @@ func TestFastPtrAccessorsAndWholePageReclamation(t *testing.T) {
 		t.Fatalf("expected nil for zero-length SliceFast")
 	}
 
-	rSmall, err := a.AllocGC(int(unsafe.Sizeof(testNode{})), 3, arena.MarkWhite0)
+	rSmall, err := a.AllocGCInTx(nil, int(unsafe.Sizeof(testNode{})), 3, arena.MarkWhite0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -781,7 +796,10 @@ func TestGoRefsGenerationalSafetyAndGCReclamation(t *testing.T) {
 	p1 := &payload{id: 101}
 	wp1 := weak.Make(p1)
 
-	h1 := g.Alloc(p1)
+	h1, err := g.Alloc(p1)
+	if err != nil {
+		t.Fatalf("Alloc(p1): %v", err)
+	}
 	p1 = nil // only GoRefs keeps payload alive now
 	if h1.IsNull() || g.LiveCount() != 1 {
 		t.Fatalf("unexpected handle %v live=%d", h1, g.LiveCount())
@@ -814,7 +832,10 @@ func TestGoRefsGenerationalSafetyAndGCReclamation(t *testing.T) {
 	}
 
 	// Allocate into the recycled slot: new handle must have a different generation so h1 stays invalid!
-	h2 := g.Alloc("reused")
+	h2, err := g.Alloc("reused")
+	if err != nil {
+		t.Fatalf("Alloc(reused): %v", err)
+	}
 	if h2 == h1 {
 		t.Fatalf("ABA violation: reused handle %v equals freed handle %v", h2, h1)
 	}
@@ -840,7 +861,10 @@ func TestGoRefsGenerationalSafetyAndGCReclamation(t *testing.T) {
 	}
 
 	// Nil interface payload is valid and distinguishable from freed handle.
-	hNil := g.Alloc(nil)
+	hNil, err := g.Alloc(nil)
+	if err != nil {
+		t.Fatalf("Alloc(nil): %v", err)
+	}
 	if v, ok := g.Get(hNil); !ok || v != nil {
 		t.Fatalf("Get(hNil) = (%v, %v), want (nil, true)", v, ok)
 	}
@@ -854,7 +878,10 @@ func TestGoRefsGenerationalSafetyAndGCReclamation(t *testing.T) {
 	// ClearAll releases all handles and invalidates them.
 	p2 := &payload{id: 202}
 	wp2 := weak.Make(p2)
-	h3 := g.Alloc(p2)
+	h3, err := g.Alloc(p2)
+	if err != nil {
+		t.Fatalf("Alloc(p2): %v", err)
+	}
 	p2 = nil
 	g.ClearAll()
 	if g.LiveCount() != 0 {
@@ -897,7 +924,7 @@ func BenchmarkMultiVMGoGCScan(b *testing.B) {
 			a := arena.New()
 			var prev arena.ObjRef
 			for j := range nodesPerVM {
-				ref, err := a.AllocGC(nodeSizeBytes, 1, arena.MarkWhite0)
+				ref, err := a.AllocGCInTx(nil, nodeSizeBytes, 1, arena.MarkWhite0)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -952,7 +979,7 @@ func BenchmarkArenaPtrDeref(b *testing.B) {
 	const n = 256
 	refs := make([]arena.ObjRef, n)
 	for i := range n {
-		ref, err := a.AllocGC(int(unsafe.Sizeof(testNode{})), 1, arena.MarkWhite0)
+		ref, err := a.AllocGCInTx(nil, int(unsafe.Sizeof(testNode{})), 1, arena.MarkWhite0)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -1000,4 +1027,280 @@ func BenchmarkArenaPtrDeref(b *testing.B) {
 			b.Fatal(sum)
 		}
 	})
+}
+
+func TestArenaAllocBoundsNoArtificial1GiBCap(t *testing.T) {
+	a := arena.New()
+	defer a.Close()
+
+	// No artificial 1 GiB cap when limit == 0 on 64-bit platforms (preflight via AllocCost without allocating GiB).
+	if ^uint(0)>>63 == 1 {
+		if _, _, ok := a.AllocCost((1 << 30) + 8); !ok {
+			t.Fatal("AllocCost(1GiB+8) should succeed when unlimited on 64-bit")
+		}
+		if _, _, ok := a.AllocCost(arena.MaxAllocSize); !ok {
+			t.Fatal("AllocCost(MaxAllocSize) should succeed when unlimited")
+		}
+	}
+
+	// Sizes exceeding MaxAllocSize or overflowing alignment must fail with ErrOutOfMemory.
+	if _, err := a.Alloc(arena.MaxAllocSize + 1); !errors.Is(err, arena.ErrOutOfMemory) {
+		t.Fatalf("Alloc(MaxAllocSize+1) = %v, want ErrOutOfMemory", err)
+	}
+	if _, err := a.Alloc(math.MaxInt); !errors.Is(err, arena.ErrOutOfMemory) {
+		t.Fatalf("Alloc(math.MaxInt) = %v, want ErrOutOfMemory", err)
+	}
+	if cls, sz := arena.SizeClassFor(arena.MaxAllocSize); cls != arena.LargeClass || sz != arena.MaxAllocSize {
+		t.Fatalf("SizeClassFor(MaxAllocSize) = (%d, %d), want (%d, %d)", cls, sz, arena.LargeClass, arena.MaxAllocSize)
+	}
+
+	// Explicit memory limit is strictly enforced.
+	a.SetLimit(1 << 20)
+	if _, err := a.Alloc((1 << 20) + 8); !errors.Is(err, arena.ErrOutOfMemory) {
+		t.Fatalf("Alloc(>limit) = %v, want ErrOutOfMemory", err)
+	}
+}
+
+func TestFreeAtLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		keep bool
+	}{
+		{"same-page", 64, true},
+		{"last-slot", 64, false},
+		{"large", arena.MaxSmallSize + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := arena.New()
+			alloc := func(a *arena.Arena) arena.ObjRef {
+				r, err := a.Alloc(tc.size)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return r
+			}
+			r := alloc(a)
+			var live arena.ObjRef
+			if tc.keep {
+				live = alloc(a)
+			}
+			a.SetLimit(a.AllocBytes())
+			// AllocsPerRun warms up once. Use a separate snapshot for that call.
+			current := a.CloneSnapshot()
+			if n := testing.AllocsPerRun(1, func() {
+				current.Free(r)
+				current = a
+			}); n != 0 {
+				t.Fatalf("first Free allocated %v times", n)
+			}
+			if a.IsLive(r) || a.IsLive(live) != tc.keep || a.AllocBytes() != int64(a.SlotSize(live)) {
+				t.Fatal("incorrect liveness or accounting after Free")
+			}
+			clone := a.CloneSnapshot()
+			if alloc(clone) != r || a.IsLive(r) || alloc(a) != r {
+				t.Fatal("snapshot and source must reuse the same ID independently")
+			}
+		})
+	}
+}
+
+type testEmergencyGC struct{ fn func() }
+
+func (e *testEmergencyGC) CollectEmergency() {
+	if e.fn != nil {
+		e.fn()
+	}
+}
+
+func TestLedgerReallocReplaceAndEmergencyGC(t *testing.T) {
+	a := arena.New()
+	defer a.Close()
+	var l arena.Ledger
+	l.Init(a.AllocBytes(), a.MetadataBytes())
+	a.BindLedger(&l)
+
+	inGCProbe := false
+	var inGCErr error
+	c := arena.NewCollector(a, arena.Callbacks{
+		MarkRoots: func(_ *arena.Collector) {
+			if !inGCProbe {
+				return
+			}
+			inGCProbe = false
+			_, inGCErr = a.Alloc(64)
+		},
+	})
+	l.BindCollector(c)
+	l.SetReady(true)
+
+	// 1. Realloc: same-class reuse, 1B-short rollback, exact-fit grow, shrink over limit, 0-free.
+	r, err := a.AllocZeroed(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(a.Bytes(r, 16), "hello-realloc!!!")
+	if same, err := a.Realloc(r, 5, 56, true); err != nil || same != r || string(a.Bytes(same, 6)) != "hello\x00" {
+		t.Fatalf("same-class Realloc failed: ref=%v err=%v", same, err)
+	}
+	growSz := arena.MaxSmallSize + 4096
+	liveD, metaD, ok := a.ReallocCost(r, growSz)
+	if !ok || liveD <= 0 {
+		t.Fatalf("ReallocCost grow = (%d,%d,%v)", liveD, metaD, ok)
+	}
+	base := l.Used()
+	l.SetLimit(base + liveD + metaD - 1)
+	if _, err := a.Realloc(r, 5, growSz, true); !errors.Is(err, arena.ErrOutOfMemory) || !a.IsLive(r) || l.Used() != base || l.Stats().Reserved != 0 {
+		t.Fatalf("1B-short Realloc rollback failed: err=%v used=%d", err, l.Used())
+	}
+	l.SetLimit(base + liveD + metaD)
+	grown, err := a.Realloc(r, 5, growSz, true)
+	if err != nil || a.IsLive(r) || string(a.Bytes(grown, 6)) != "hello\x00" || l.Used() != base+liveD+metaD {
+		t.Fatalf("exact-fit Realloc grow mismatch: err=%v used=%d", err, l.Used())
+	}
+	l.SetLimit(1)
+	usedBefore := l.Used()
+	sLive, sMeta, _ := a.ReallocCost(grown, 128)
+	shrunk, err := a.Realloc(grown, 5, 128, false)
+	if err != nil || string(a.Bytes(shrunk, 5)) != "hello" || l.Used()-usedBefore != sLive+sMeta {
+		t.Fatalf("Realloc shrink over limit failed: err=%v usedD=%d", err, l.Used()-usedBefore)
+	}
+	usedBefore = l.Used()
+	fLive, fMeta := a.FreeCredit(shrunk)
+	if ref, err := a.Realloc(shrunk, 0, 0, false); err != nil || ref != arena.NullRef || l.Used()-usedBefore != -(fLive+fMeta) {
+		t.Fatalf("Realloc(0) failed: ref=%v err=%v usedD=%d", ref, err, l.Used()-usedBefore)
+	}
+
+	// 2. Temporary, ReserveTx, and ReplaceCost same-page bitmap accuracy.
+	l.SetLimit(l.Used() + 1024)
+	if !l.AddTemporary(512) || l.Stats().Temporary != 512 {
+		t.Fatalf("AddTemporary mismatch: %+v", l.Stats())
+	}
+	tx, ok := l.BeginReserveNoGC(256, 0)
+	if !ok || l.Stats().Reserved != 256 || l.AddTemporary(300) {
+		t.Fatalf("ReserveTx mismatch: %+v", l.Stats())
+	}
+	tx.Release(&l)
+	l.SubTemporary(512)
+	l.SetLimit(0)
+	soleRef, err := a.Alloc(160)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, fl, fm, rok := a.ReplaceCost([]int{160, 16}, []arena.ObjRef{soleRef}); !rok || fl != 160 || fm != 0 {
+		t.Fatalf("ReplaceCost same-page credit = (%d,%d,%v), want (160,0,true)", fl, fm, rok)
+	}
+
+	// 3. Emergency GC gates: !ready, stopEm, inGC, max-once non-reentrant, and retry success.
+	emCalls := 0
+	var reenterErr error
+	reclaim := arena.NullRef
+	l.BindEmergencyGC(&testEmergencyGC{fn: func() {
+		emCalls++
+		_, reenterErr = a.Alloc(64)
+		if reclaim != arena.NullRef {
+			a.Free(reclaim)
+			reclaim = arena.NullRef
+		}
+	}})
+	l.SetLimit(l.Used())
+	l.SetReady(false)
+	if _, err := a.Alloc(64); !errors.Is(err, arena.ErrOutOfMemory) || emCalls != 0 {
+		t.Fatalf("!ready triggered emergency GC: calls=%d err=%v", emCalls, err)
+	}
+	l.SetReady(true)
+	l.EnterStopEmergency()
+	if _, err := a.Alloc(64); !errors.Is(err, arena.ErrOutOfMemory) || emCalls != 0 {
+		t.Fatalf("stopEm triggered emergency GC: calls=%d err=%v", emCalls, err)
+	}
+	l.LeaveStopEmergency()
+	inGCProbe = true
+	c.Full(false)
+	if !errors.Is(inGCErr, arena.ErrOutOfMemory) || emCalls != 0 {
+		t.Fatalf("inGC triggered emergency GC: calls=%d err=%v", emCalls, inGCErr)
+	}
+	if _, err := a.Alloc(64); !errors.Is(err, arena.ErrOutOfMemory) || emCalls != 1 || !errors.Is(reenterErr, arena.ErrOutOfMemory) {
+		t.Fatalf("failing retry: calls=%d reenterErr=%v err=%v", emCalls, reenterErr, err)
+	}
+	reclaim, emCalls, reenterErr = soleRef, 0, nil
+	ref, err := a.Alloc(64)
+	if err != nil || emCalls != 1 || !errors.Is(reenterErr, arena.ErrOutOfMemory) {
+		t.Fatalf("succeeding retry: calls=%d reenterErr=%v err=%v", emCalls, reenterErr, err)
+	}
+	l.SetLimit(0)
+	a.Free(ref)
+	if st := l.Stats(); st.Live != a.AllocBytes() || st.Metadata != a.MetadataBytes() || st.Reserved != 0 || l.Used() != st.Used() {
+		t.Fatalf("post-free invariants mismatch: %+v", st)
+	}
+}
+
+func TestArenaIndexShrinkAndPreservation(t *testing.T) {
+	a := arena.New()
+	defer a.Close()
+	var l arena.Ledger
+	l.Init(a.AllocBytes(), a.MetadataBytes())
+	a.BindLedger(&l)
+
+	allocN := func(n, sz int, base byte) []arena.ObjRef {
+		refs := make([]arena.ObjRef, n)
+		for i := range refs {
+			ref, err := a.AllocZeroed(sz)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.Bytes(ref, 8)[0] = base + byte(i)
+			refs[i] = ref
+		}
+		return refs
+	}
+	slabs := allocN(36, arena.MaxSmallSize, 1)
+	larges := allocN(20, arena.MaxSmallSize+64, 100)
+	peakPageCap, peakLargeCap := cap(a.PagePtrs()), cap(a.LargeSpans())
+	if peakPageCap <= 8 || peakLargeCap <= 4 || l.Stats().Metadata != a.MetadataBytes() {
+		t.Fatalf("expected index growth: pages=%d large=%d meta=%d ledger=%d", peakPageCap, peakLargeCap, a.MetadataBytes(), l.Stats().Metadata)
+	}
+
+	// Keep low/high anchors with freed middle holes to exercise freePage and freeLarge rebuild.
+	keepSlab0, keepSlab3, keepLarge0, keepLarge2 := slabs[0], slabs[3], larges[0], larges[2]
+	a.Free(slabs[1])
+	a.Free(slabs[2])
+	for _, ref := range slabs[4:] {
+		a.Free(ref)
+	}
+	a.Free(larges[1])
+	for _, ref := range larges[3:] {
+		a.Free(ref)
+	}
+
+	usedBefore, metaBefore := l.Used(), a.MetadataBytes()
+	l.SetLimit(usedBefore)
+	if a.ShrinkIndex() || a.ShrinkIndex() || a.MetadataBytes() != metaBefore || l.Used() != usedBefore {
+		t.Fatalf("arm/0-headroom ShrinkIndex mutated state: meta %d->%d used %d->%d", metaBefore, a.MetadataBytes(), usedBefore, l.Used())
+	}
+	l.SetLimit(usedBefore + 4096)
+	if !a.ShrinkIndex() || cap(a.PagePtrs()) >= peakPageCap || cap(a.LargeSpans()) >= peakLargeCap ||
+		a.MetadataBytes() >= metaBefore || l.Stats().Metadata != a.MetadataBytes() || l.Used() != a.AllocBytes()+a.MetadataBytes() {
+		t.Fatalf("post-shrink mismatch: pages %d->%d large %d->%d meta %d->%d ledger=%+v",
+			peakPageCap, cap(a.PagePtrs()), peakLargeCap, cap(a.LargeSpans()), metaBefore, a.MetadataBytes(), l.Stats())
+	}
+	if !a.IsLive(keepSlab0) || a.Bytes(keepSlab0, 8)[0] != 1 || !a.IsLive(keepSlab3) || a.Bytes(keepSlab3, 8)[0] != 4 ||
+		!a.IsLive(keepLarge0) || a.Bytes(keepLarge0, 8)[0] != 100 || !a.IsLive(keepLarge2) || a.Bytes(keepLarge2, 8)[0] != 102 ||
+		a.IsLive(slabs[len(slabs)-1]) || a.IsLive(larges[len(larges)-1]) {
+		t.Fatal("live/dead ObjRef invariants violated after ShrinkIndex")
+	}
+
+	l.SetLimit(0)
+	if reused, err := a.AllocZeroed(arena.MaxSmallSize + 64); err != nil || reused != larges[1] {
+		t.Fatalf("freeLarge hole reuse = (%v, %v), want %v", reused, err, larges[1])
+	} else {
+		a.Free(reused)
+	}
+	if reused, err := a.AllocZeroed(arena.MaxSmallSize); err != nil || reused != slabs[1] {
+		t.Fatalf("freePage hole reuse = (%v, %v), want %v", reused, err, slabs[1])
+	}
+	a.Free(keepLarge2)
+	a.CompactSnapshot()
+	if len(a.LargeSpans()) != 2 || l.Stats().Metadata != a.MetadataBytes() {
+		t.Fatalf("CompactSnapshot largeSpans len=%d meta=%d ledger=%d", len(a.LargeSpans()), a.MetadataBytes(), l.Stats().Metadata)
+	}
 }

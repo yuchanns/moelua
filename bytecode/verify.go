@@ -5,7 +5,6 @@ import "fmt"
 // Verify validates a Proto tree before execution so unchecked VM fast paths
 // cannot dereference out-of-bounds constants, upvalues, prototypes, or code offsets.
 // It proves that:
-//   - proto nesting depth is bounded (<= maxProtoDepth, preventing Go stack overflow)
 //   - all opcodes are valid (< NumOpcodes) and EXTRAARG / MMBIN* pairings are well-formed
 //   - all control-flow successors (fallthrough, skip-1, jumps, loops) lie inside [0, len(Code))
 //     and never land on OP_EXTRAARG or an unpaired OP_MMBIN*
@@ -15,43 +14,15 @@ import "fmt"
 //
 // Binary chunks remain trusted host/application input; Verify provides panic-freedom
 // defense in depth rather than a security sandbox boundary.
-func Verify(p *Proto) error {
-	return VerifyWithControls(p, nil, nil)
-}
-
-// VerifyWithControls validates a Proto tree while honoring optional incremental
-// memory-budget and cooperative cancellation callbacks.
-func VerifyWithControls(p *Proto, checkMem func(int64) error, cancelFn func() error) error {
+// When checkMem != nil, checkMem(totalBytes) is invoked before growing verification scratch buffers.
+func Verify(p *Proto, checkMem func(int64) error) error {
 	var memUsed int64
-	var work int64
-	return verifyDepth(p, 0, checkMem, &memUsed, cancelFn, &work)
+	return verifyProto(p, checkMem, &memUsed)
 }
 
-func verifyTick(cancelFn func() error, work *int64, delta int64) error {
-	if cancelFn == nil || delta <= 0 {
-		return nil
-	}
-	prev := *work >> 12
-	*work += delta
-	next := *work >> 12
-	for prev < next {
-		if err := cancelFn(); err != nil {
-			return err
-		}
-		prev++
-	}
-	return nil
-}
-
-func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64, cancelFn func() error, work *int64) error {
+func verifyProto(p *Proto, checkMem func(int64) error, memUsed *int64) error {
 	if p == nil {
 		return fmt.Errorf("verify: nil proto")
-	}
-	if depth > maxProtoDepth {
-		return fmt.Errorf("verify: proto nesting depth exceeds limit (%d)", maxProtoDepth)
-	}
-	if err := verifyTick(cancelFn, work, 64); err != nil {
-		return err
 	}
 	if len(p.Code) == 0 {
 		return fmt.Errorf("verify: empty code in proto %q", p.Source)
@@ -62,7 +33,7 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 	if p.Flag&(PFVarargHidden|PFVarargTable) == (PFVarargHidden | PFVarargTable) {
 		return fmt.Errorf("verify: conflicting vararg flags 0x%02x", p.Flag)
 	}
-	if p.Flag &^ (PFVarargHidden|PFVarargTable|PFFixed) != 0 {
+	if p.Flag&^(PFVarargHidden|PFVarargTable|PFFixed) != 0 {
 		return fmt.Errorf("verify: invalid proto flags 0x%02x", p.Flag)
 	}
 	if p.MaxStackSize > MaxArgA {
@@ -79,11 +50,6 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			return fmt.Errorf("verify: abslineinfo present without lineinfo")
 		}
 		for i, ali := range p.AbsLineInfo {
-			if i > 0 && (i&4095) == 0 {
-				if err := verifyTick(cancelFn, work, 4096); err != nil {
-					return err
-				}
-			}
 			if ali.PC < 0 || int(ali.PC) >= len(p.LineInfo) {
 				return fmt.Errorf("verify: abslineinfo[%d].PC=%d out of [0,%d)", i, ali.PC, len(p.LineInfo))
 			}
@@ -94,17 +60,29 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 	}
 
 	n := len(p.Code)
+	isFixed := p.Flag&PFFixed != 0
 	if checkMem != nil {
-		scratchBytes := int64(n)*6 + int64(len(p.Protos))
+		var scratchBytes int64
+		if isFixed {
+			scratchBytes = int64(n)*2 + int64(len(p.Protos))
+		} else {
+			scratchBytes = int64(n)*6 + int64(len(p.Protos))
+		}
 		if err := checkMem(*memUsed + scratchBytes); err != nil {
 			return err
 		}
-		*memUsed += int64(n) * 4 // ICSlot is retained on Proto
+		if !isFixed {
+			*memUsed += int64(n) * 4 // ICSlot is retained on Proto
+		}
 	}
 	maxStack := int(p.MaxStackSize)
-	p.ICSlot = make([]int32, n)
-	for i := range p.ICSlot {
-		p.ICSlot[i] = -1
+	if isFixed {
+		p.ICSlot = nil
+	} else {
+		p.ICSlot = make([]int32, n)
+		for i := range p.ICSlot {
+			p.ICSlot[i] = -1
+		}
 	}
 	isExtraArg := make([]bool, n)
 	isMMBin := make([]bool, n)
@@ -138,11 +116,6 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 	}
 
 	for pc := 0; pc < n; pc++ {
-		if cancelFn != nil && pc > 0 && (pc&4095) == 0 {
-			if err := verifyTick(cancelFn, work, 4096); err != nil {
-				return err
-			}
-		}
 		inst := p.Code[pc]
 		op := inst.Op()
 		if op >= NumOpcodes {
@@ -212,8 +185,10 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			if err := checkShortStrConst(pc, op, "C", inst.C()); err != nil {
 				return err
 			}
-			p.ICSlot[pc] = int32(icCount)
-			icCount++
+			if p.ICSlot != nil {
+				p.ICSlot[pc] = int32(icCount)
+				icCount++
+			}
 		case OP_SETTABUP:
 			if inst.A() >= len(p.Upvalues) {
 				return fmt.Errorf("verify: pc %d SETTABUP A=%d >= %d", pc, inst.A(), len(p.Upvalues))
@@ -228,8 +203,10 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			} else if err := checkReg(pc, op, "C", inst.C()); err != nil {
 				return err
 			}
-			p.ICSlot[pc] = int32(icCount)
-			icCount++
+			if p.ICSlot != nil {
+				p.ICSlot[pc] = int32(icCount)
+				icCount++
+			}
 		case OP_GETTABLE:
 			if err := checkReg(pc, op, "A", inst.A()); err != nil {
 				return err
@@ -260,8 +237,10 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			if err := checkShortStrConst(pc, op, "C", inst.C()); err != nil {
 				return err
 			}
-			p.ICSlot[pc] = int32(icCount)
-			icCount++
+			if p.ICSlot != nil {
+				p.ICSlot[pc] = int32(icCount)
+				icCount++
+			}
 		case OP_SETFIELD:
 			if err := checkReg(pc, op, "A", inst.A()); err != nil {
 				return err
@@ -276,8 +255,10 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			} else if err := checkReg(pc, op, "C", inst.C()); err != nil {
 				return err
 			}
-			p.ICSlot[pc] = int32(icCount)
-			icCount++
+			if p.ICSlot != nil {
+				p.ICSlot[pc] = int32(icCount)
+				icCount++
+			}
 		case OP_SETTABLE:
 			if err := checkReg(pc, op, "A", inst.A()); err != nil {
 				return err
@@ -312,9 +293,6 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			}
 			if inst.VB() > 31 {
 				return fmt.Errorf("verify: pc %d NEWTABLE vB=%d too large", pc, inst.VB())
-			}
-			if inst.K() && p.Code[pc+1].Ax() > (1<<20)-1 {
-				return fmt.Errorf("verify: pc %d NEWTABLE Ax=%d too large", pc, p.Code[pc+1].Ax())
 			}
 			isExtraArg[pc+1] = true
 			pc++
@@ -520,8 +498,10 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 			if op == OP_CALL && inst.C() >= 2 && inst.A()+inst.C()-2 >= maxStack {
 				return fmt.Errorf("verify: pc %d CALL results A=%d C=%d >= maxstack %d", pc, inst.A(), inst.C(), maxStack)
 			}
-			p.ICSlot[pc] = int32(icCount)
-			icCount++
+			if p.ICSlot != nil {
+				p.ICSlot[pc] = int32(icCount)
+				icCount++
+			}
 		case OP_RETURN:
 			if inst.B() == 0 {
 				if err := checkReg(pc, op, "A", inst.A()); err != nil {
@@ -610,11 +590,6 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 		return nil
 	}
 	for pc := 0; pc < n; pc++ {
-		if cancelFn != nil && pc > 0 && (pc&4095) == 0 {
-			if err := verifyTick(cancelFn, work, 4096); err != nil {
-				return err
-			}
-		}
 		if isExtraArg[pc] {
 			continue
 		}
@@ -663,7 +638,7 @@ func verifyDepth(p *Proto, depth int, checkMem func(int64) error, memUsed *int64
 	}
 
 	for _, sub := range p.Protos {
-		if err := verifyDepth(sub, depth+1, checkMem, memUsed, cancelFn, work); err != nil {
+		if err := verifyProto(sub, checkMem, memUsed); err != nil {
 			return err
 		}
 	}

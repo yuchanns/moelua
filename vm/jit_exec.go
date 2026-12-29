@@ -10,6 +10,7 @@ import (
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/internal/arena"
 	"github.com/yuchanns/moelua/internal/jit/call"
+	"github.com/yuchanns/moelua/internal/jit/execmem"
 )
 
 // protoHasLoop reports whether p contains any numeric/generic loop or backward branch.
@@ -31,15 +32,17 @@ func protoHasLoop(p *bytecode.Proto) bool {
 
 // getOrCompileJIT returns the compiled jitFunc for bp if already compiled or once
 // its hotness threshold is reached. Returns nil while the function remains cold or
-// if compilation fails/is skipped.
-func (j *jitState) getOrCompileJIT(bp *boundProto) *jitFunc {
+// if compilation fails/is skipped (including memory-limit pressure).
+func (j *jitState) getOrCompileJIT(s *State, bp *boundProto) *jitFunc {
 	idx := bp.protoIdx
-	j.ensureIdx(idx)
+	if !j.ensureIdx(s, idx) {
+		return nil
+	}
 	if f := j.funcs[idx]; f != nil {
 		if f.proto == bp.proto {
 			return f
 		}
-		j.invalidateProto(idx)
+		j.invalidateProto(s, idx)
 	}
 	if j.entries[idx] == jitEntrySkip {
 		return nil
@@ -49,15 +52,24 @@ func (j *jitState) getOrCompileJIT(bp *boundProto) *jitFunc {
 	if h < jitCompileThreshold && !protoHasLoop(bp.proto) {
 		return nil
 	}
+	if s != nil && s.memLimit > 0 && !s.mem.CanFit(jitFuncStructBytes) {
+		return nil
+	}
 	f, err := getOrCompileSharedTier1(bp, !j.disableSIMD)
 	if err != nil || f == nil || len(f.pcEntries) == 0 {
 		j.entries[idx] = jitEntrySkip
 		return nil
 	}
 	f.tier = 1
+	owned := f.ownedBytes()
+	if s != nil && s.memLimit > 0 && !s.mem.CanFit(owned) {
+		f.free()
+		return nil
+	}
 	j.funcs[idx] = f
 	j.entries[idx] = f.pcEntries[0]
 	j.pcTables[idx] = uintptr(unsafe.Pointer(&f.pcEntries[0]))
+	j.adjustMeta(s, owned)
 	return f
 }
 
@@ -71,13 +83,20 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 	if old == nil || old.tier >= 2 || !old.hasFeedbackQ {
 		return old
 	}
-	fb := collectJITFeedback(s, cl, bp, regs, !j.disableSIMD)
-	f2, err := compileBaselineNative(bp, fb)
-	if err != nil || f2 == nil || len(f2.pcEntries) == 0 {
-		old.tier = 2 // avoid retrying
-		return old
+	pcTableBytes := int64(len(bp.proto.Code)) * int64(unsafe.Sizeof(uintptr(0)))
+	baseOwn := jitFuncStructBytes + jitCodeStructBytes + pcTableBytes
+	oldOwn := old.ownedBytes()
+	if s.memLimit > 0 {
+		// Pre-check minimum Tier-2 cost (exclusive 1-page executable region + jitCode + pcEntries)
+		// before collecting feedback or compiling native machine code.
+		minDelta := baseOwn + int64(execmem.RoundUpPage(1)) - oldOwn
+		if minDelta > 0 && !s.mem.CanFit(minDelta) {
+			old.hasFeedbackQ = false
+			return old
+		}
 	}
-	f2.tier = 2
+	fb := collectJITFeedback(s, cl, bp, regs, !j.disableSIMD)
+	var depShapes []arena.ObjRef
 	if len(fb.FieldICs) > 0 {
 		deps := make([]arena.ObjRef, 0, len(fb.FieldICs))
 		for _, ff := range fb.FieldICs {
@@ -86,8 +105,9 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 				deps = append(deps, shRef)
 			}
 		}
-		f2.depShapes = deps
+		depShapes = slices.Clip(deps)
 	}
+	var depCallees []uint32
 	if len(fb.InlineCalls) > 0 {
 		deps := make([]uint32, 0, len(fb.InlineCalls))
 		for _, it := range fb.InlineCalls {
@@ -95,7 +115,35 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 				deps = append(deps, it.ProtoIdx)
 			}
 		}
-		f2.depCallees = deps
+		depCallees = slices.Clip(deps)
+	}
+	depBytes := int64(cap(depShapes))*int64(unsafe.Sizeof(arena.ObjRef(0))) +
+		int64(cap(depCallees))*int64(unsafe.Sizeof(uint32(0)))
+	var canPublish func(regionBytes int64) bool
+	if s.memLimit > 0 {
+		minDelta := baseOwn + int64(execmem.RoundUpPage(1)) + depBytes - oldOwn
+		if minDelta > 0 && !s.mem.CanFit(minDelta) {
+			old.hasFeedbackQ = false
+			return old
+		}
+		canPublish = func(regionBytes int64) bool {
+			delta := baseOwn + regionBytes + depBytes - oldOwn
+			return delta <= 0 || s.mem.CanFit(delta)
+		}
+	}
+	f2, err := compileBaselineNativeWithBudget(bp, fb, canPublish)
+	if err != nil || f2 == nil || len(f2.pcEntries) == 0 {
+		old.hasFeedbackQ = false // avoid retrying while preserving Tier-1 ownership accounting
+		return old
+	}
+	f2.tier = 2
+	f2.depShapes = depShapes
+	f2.depCallees = depCallees
+	netDelta := f2.ownedBytes() - oldOwn
+	if s.memLimit > 0 && netDelta > 0 && !s.mem.CanFit(netDelta) {
+		f2.free()
+		old.hasFeedbackQ = false
+		return old
 	}
 	if old.hasDeps() && j.tier2DepCount > 0 {
 		j.tier2DepCount--
@@ -106,6 +154,7 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 	j.funcs[idx] = f2
 	j.entries[idx] = f2.pcEntries[0]
 	j.pcTables[idx] = uintptr(unsafe.Pointer(&f2.pcEntries[0]))
+	j.adjustMeta(s, netDelta)
 	old.free()
 	return f2
 }
@@ -116,7 +165,7 @@ func (s *State) maybeUpgradeTier2(cl *Closure, bp *boundProto, regs *[256]Value)
 func (s *State) runJIT(th *Thread, entryDepth int) error {
 	trampEntry, trampEpilogue, ok := getJITTrampoline()
 	if !ok {
-		if s.hasInterruptControl() {
+		if s.intrFlag != nil {
 			return s.runHooked(th, entryDepth)
 		}
 		return s.runFallbackNoJIT(th, entryDepth)
@@ -129,8 +178,8 @@ func (s *State) runJIT(th *Thread, entryDepth int) error {
 	ctx.th = uintptr(unsafe.Pointer(th))
 	ctx.thSelf = uint32(th.self)
 	ctx.epilogue = trampEpilogue
-	ctx.sqrtIdx = staticMathSqrtIdx.Load()
-	ctx.absIdx = staticMathAbsIdx.Load()
+	ctx.sqrtIdx = s.natives.sqrtIdx
+	ctx.absIdx = s.natives.absIdx
 
 	var regs *[256]Value
 	var pc int
@@ -167,8 +216,8 @@ reloadFrame:
 	pc = cf.pc
 	ev.stack = th.stackSlice(s.arena)
 	regs = windowIn(ev.stack, ev.base)
-	if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
-		reload, err := s.checkAsyncInterrupt(th, &ev, pc, true, entryDepth)
+	if s.closeSelfPending || s.intrFlag != nil {
+		reload, err := s.checkAsyncInterrupt(th, &ev, pc, entryDepth)
 		if err != nil {
 			return err
 		}
@@ -176,7 +225,7 @@ reloadFrame:
 			goto reloadFrame
 		}
 	}
-	jf = s.jit.getOrCompileJIT(ev.bp)
+	jf = s.jit.getOrCompileJIT(s, ev.bp)
 	if jf != nil && jf.tier == 1 && jf.hasFeedbackQ {
 		idx := ev.bp.protoIdx
 		s.jit.hotness[idx]++
@@ -208,8 +257,8 @@ reloadFrame:
 			if reload {
 				goto reloadFrame
 			}
-			if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
-				ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, true, entryDepth)
+			if s.closeSelfPending || s.intrFlag != nil {
+				ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, entryDepth)
 				if ierr != nil {
 					return ierr
 				}
@@ -282,8 +331,8 @@ reloadFrame:
 				ev.cl = s.frameClosure(cf)
 			}
 			pc = int(ctx.pc)
-			if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
-				reload, err := s.checkAsyncInterrupt(th, &ev, pc, true, entryDepth)
+			if s.closeSelfPending || s.intrFlag != nil {
+				reload, err := s.checkAsyncInterrupt(th, &ev, pc, entryDepth)
 				if err != nil {
 					runtime.KeepAlive(s)
 					return err
@@ -374,8 +423,8 @@ reloadFrame:
 		if reload {
 			goto reloadFrame
 		}
-		if s.abortErr != nil || s.intrFlag != nil || s.ctx != nil {
-			ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, true, entryDepth)
+		if s.closeSelfPending || s.intrFlag != nil {
+			ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, entryDepth)
 			if ierr != nil {
 				runtime.KeepAlive(s)
 				return ierr
@@ -389,7 +438,7 @@ reloadFrame:
 		ev.stack = th.stackSlice(s.arena)
 		regs = windowIn(ev.stack, ev.base)
 		if jf == nil || jf.proto != ev.bp.proto {
-			jf = s.jit.getOrCompileJIT(ev.bp)
+			jf = s.jit.getOrCompileJIT(s, ev.bp)
 		}
 	}
 }
@@ -412,125 +461,125 @@ func (s *State) stepJITUncompiled(th *Thread, ev *frameEnv, ipc int, w bytecode.
 		regs[a] = regs[uint8(w>>bytecode.PosB)]
 		return pc, false, false, nil
 	case bytecode.OP_LOADI:
-		regs[a].SetInt(int64(w.SBx()))
+		regs[a].setInt(int64(w.SBx()))
 		return pc, false, false, nil
 	case bytecode.OP_LOADF:
-		regs[a].SetFloat(float64(w.SBx()))
+		regs[a].setFloat(float64(w.SBx()))
 		return pc, false, false, nil
 	case bytecode.OP_LOADK:
 		regs[a] = ev.consts[w.Bx()]
 		return pc, false, false, nil
 	case bytecode.OP_LOADFALSE:
-		regs[a].SetBool(false)
+		regs[a].setBool(false)
 		return pc, false, false, nil
 	case bytecode.OP_LFALSESKIP:
-		regs[a].SetBool(false)
+		regs[a].setBool(false)
 		return pc + 1, false, false, nil
 	case bytecode.OP_LOADTRUE:
-		regs[a].SetBool(true)
+		regs[a].setBool(true)
 		return pc, false, false, nil
 	case bytecode.OP_LOADNIL:
 		b := int(uint8(w >> bytecode.PosB))
 		for i := 0; i <= b; i++ {
-			regs[uint8(int(a)+i)].SetNil()
+			regs[uint8(int(a)+i)].setNil()
 		}
 		return pc, false, false, nil
 	case bytecode.OP_ADDI:
 		rb := regs[uint8(w>>bytecode.PosB)]
 		sc := int64(w.SC())
 		if rb.IsInt() {
-			regs[a].SetInt(rb.Int() + sc)
+			regs[a].setInt(rb.Int() + sc)
 			return pc + 1, false, false, nil
 		}
 		if rb.IsFloat() {
-			regs[a].SetFloat(rb.Float() + float64(sc))
+			regs[a].setFloat(rb.Float() + float64(sc))
 			return pc + 1, false, false, nil
 		}
 		return pc, false, false, nil
 	case bytecode.OP_ADDK:
 		rb, kc := regs[uint8(w>>bytecode.PosB)], ev.consts[uint8(w>>bytecode.PosC)]
-		if BothInt(rb, kc) {
-			regs[a].SetInt(rb.Int() + kc.Int())
+		if bothInt(rb, kc) {
+			regs[a].setInt(rb.Int() + kc.Int())
 			return pc + 1, false, false, nil
 		}
-		if BothFloat(rb, kc) {
-			regs[a].SetFloat(rb.Float() + kc.Float())
+		if bothFloat(rb, kc) {
+			regs[a].setFloat(rb.Float() + kc.Float())
 			return pc + 1, false, false, nil
 		}
 	case bytecode.OP_SUBK:
 		rb, kc := regs[uint8(w>>bytecode.PosB)], ev.consts[uint8(w>>bytecode.PosC)]
-		if BothInt(rb, kc) {
-			regs[a].SetInt(rb.Int() - kc.Int())
+		if bothInt(rb, kc) {
+			regs[a].setInt(rb.Int() - kc.Int())
 			return pc + 1, false, false, nil
 		}
-		if BothFloat(rb, kc) {
-			regs[a].SetFloat(rb.Float() - kc.Float())
+		if bothFloat(rb, kc) {
+			regs[a].setFloat(rb.Float() - kc.Float())
 			return pc + 1, false, false, nil
 		}
 	case bytecode.OP_MULK:
 		rb, kc := regs[uint8(w>>bytecode.PosB)], ev.consts[uint8(w>>bytecode.PosC)]
-		if BothInt(rb, kc) {
-			regs[a].SetInt(rb.Int() * kc.Int())
+		if bothInt(rb, kc) {
+			regs[a].setInt(rb.Int() * kc.Int())
 			return pc + 1, false, false, nil
 		}
-		if BothFloat(rb, kc) {
-			regs[a].SetFloat(rb.Float() * kc.Float())
+		if bothFloat(rb, kc) {
+			regs[a].setFloat(rb.Float() * kc.Float())
 			return pc + 1, false, false, nil
 		}
 	case bytecode.OP_ADD:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
-		if BothInt(rb, rc) {
-			regs[a].SetInt(rb.Int() + rc.Int())
+		if bothInt(rb, rc) {
+			regs[a].setInt(rb.Int() + rc.Int())
 			return pc + 1, false, false, nil
 		}
-		if BothFloat(rb, rc) {
-			regs[a].SetFloat(rb.Float() + rc.Float())
+		if bothFloat(rb, rc) {
+			regs[a].setFloat(rb.Float() + rc.Float())
 			return pc + 1, false, false, nil
 		}
 	case bytecode.OP_SUB:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
-		if BothInt(rb, rc) {
-			regs[a].SetInt(rb.Int() - rc.Int())
+		if bothInt(rb, rc) {
+			regs[a].setInt(rb.Int() - rc.Int())
 			return pc + 1, false, false, nil
 		}
-		if BothFloat(rb, rc) {
-			regs[a].SetFloat(rb.Float() - rc.Float())
+		if bothFloat(rb, rc) {
+			regs[a].setFloat(rb.Float() - rc.Float())
 			return pc + 1, false, false, nil
 		}
 	case bytecode.OP_MUL:
 		rb, rc := regs[uint8(w>>bytecode.PosB)], regs[uint8(w>>bytecode.PosC)]
-		if BothInt(rb, rc) {
-			regs[a].SetInt(rb.Int() * rc.Int())
+		if bothInt(rb, rc) {
+			regs[a].setInt(rb.Int() * rc.Int())
 			return pc + 1, false, false, nil
 		}
-		if BothFloat(rb, rc) {
-			regs[a].SetFloat(rb.Float() * rc.Float())
+		if bothFloat(rb, rc) {
+			regs[a].setFloat(rb.Float() * rc.Float())
 			return pc + 1, false, false, nil
 		}
 	case bytecode.OP_UNM:
 		rb := regs[uint8(w>>bytecode.PosB)]
 		if rb.IsInt() {
-			regs[a].SetInt(-rb.Int())
+			regs[a].setInt(-rb.Int())
 			return pc, false, false, nil
 		}
 		if rb.IsFloat() {
-			regs[a].SetFloat(-rb.Float())
+			regs[a].setFloat(-rb.Float())
 			return pc, false, false, nil
 		}
 	case bytecode.OP_NOT:
-		regs[a].SetBool(regs[uint8(w>>bytecode.PosB)].IsFalsy())
+		regs[a].setBool(regs[uint8(w>>bytecode.PosB)].IsFalsy())
 		return pc, false, false, nil
 	case bytecode.OP_JMP:
 		return pc + w.SJ(), false, false, nil
 	case bytecode.OP_LT:
 		ra, rb := regs[a], regs[uint8(w>>bytecode.PosB)]
-		if BothInt(ra, rb) {
+		if bothInt(ra, rb) {
 			if (ra.Int() < rb.Int()) != w.K() {
 				return pc + 1, false, false, nil
 			}
 			return pc + 1 + ev.insns.at(pc).SJ(), false, false, nil
 		}
-		if BothFloat(ra, rb) {
+		if bothFloat(ra, rb) {
 			if (ra.Float() < rb.Float()) != w.K() {
 				return pc + 1, false, false, nil
 			}
@@ -538,13 +587,13 @@ func (s *State) stepJITUncompiled(th *Thread, ev *frameEnv, ipc int, w bytecode.
 		}
 	case bytecode.OP_LE:
 		ra, rb := regs[a], regs[uint8(w>>bytecode.PosB)]
-		if BothInt(ra, rb) {
+		if bothInt(ra, rb) {
 			if (ra.Int() <= rb.Int()) != w.K() {
 				return pc + 1, false, false, nil
 			}
 			return pc + 1 + ev.insns.at(pc).SJ(), false, false, nil
 		}
-		if BothFloat(ra, rb) {
+		if bothFloat(ra, rb) {
 			if (ra.Float() <= rb.Float()) != w.K() {
 				return pc + 1, false, false, nil
 			}
@@ -636,8 +685,8 @@ func (s *State) stepJITUncompiled(th *Thread, ev *frameEnv, ipc int, w bytecode.
 			if regs[a].IsInt() && regs[a+2].IsInt() {
 				cnt := uint64(regs[a].Int())
 				if cnt > 0 {
-					regs[a].SetInt(int64(cnt - 1))
-					regs[a+2].SetInt(regs[a+2].Int() + regs[a+1].Int())
+					regs[a].setInt(int64(cnt - 1))
+					regs[a+2].setInt(regs[a+2].Int() + regs[a+1].Int())
 					pc -= w.Bx()
 				}
 			}
@@ -648,7 +697,7 @@ func (s *State) stepJITUncompiled(th *Thread, ev *frameEnv, ipc int, w bytecode.
 			idx := regs[a+2].Float() + step
 			lim := regs[a].Float()
 			if (step > 0 && idx <= lim) || (step <= 0 && idx >= lim) {
-				regs[a+2].SetFloat(idx)
+				regs[a+2].setFloat(idx)
 				pc -= w.Bx()
 			}
 		}

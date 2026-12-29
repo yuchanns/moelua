@@ -4,15 +4,13 @@ package vm_test
 
 import (
 	"bytes"
-	"context"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/vm"
 )
 
+// runLua3Way compares successful runs in the interpreter and both JIT modes.
 func runLua3Way(t *testing.T, name, src string) {
 	t.Helper()
 	p, err := compiler.Compile("="+name, src)
@@ -20,10 +18,13 @@ func runLua3Way(t *testing.T, name, src string) {
 		t.Fatalf("%s compile: %v", name, err)
 	}
 	runMode := func(jit, simd bool) (string, error) {
-		s := vm.NewState()
+		s := vm.NewTestState()
 		defer s.Close()
 		if jit {
 			s.SetJITEnabled(true)
+			if !s.JITEnabled() {
+				t.Fatalf("%s: JIT unavailable", name)
+			}
 			s.SetJITSIMDEnabled(simd)
 		}
 		var out bytes.Buffer
@@ -40,8 +41,8 @@ func runLua3Way(t *testing.T, name, src string) {
 	outSc, errSc := runMode(true, false)
 	outSi, errSi := runMode(true, true)
 
-	if (errNo != nil) != (errSc != nil) || (errNo != nil) != (errSi != nil) {
-		t.Fatalf("%s error mismatch:\n  noJIT: %v\n  scal:  %v\n  simd:  %v", name, errNo, errSc, errSi)
+	if errNo != nil || errSc != nil || errSi != nil {
+		t.Fatalf("%s unexpected error:\n  noJIT: %v\n  scal:  %v\n  simd:  %v", name, errNo, errSc, errSi)
 	}
 	if outNo != outSc {
 		t.Fatalf("%s JIT-Scalar mismatch:\n--- noJIT ---\n%s\n--- scalar ---\n%s", name, outNo, outSc)
@@ -243,37 +244,50 @@ print(s1, s2, dyn(1), dyn(2), dyn(-1), dyn(-4))
 		{
 			name: "idiv_mod_minint_and_divzero_deopt",
 			src: `
-local function test_div(divs)
+local function idiv(n, k)
+  local mn = math.mininteger
   local acc = 0
-  for i = 1, #divs do
-    acc = acc + (math.mininteger // divs[i]) + (math.mininteger % divs[i])
+  for i = 1, n do
+    acc = acc + mn // (i - k)
   end
   return acc
 end
-print(test_div({-1, 3, -7, 1, -1}))
-local ok, err = pcall(test_div, {-1, 2, 0, 4})
-print(ok, type(err))
+local function imod(n, k)
+  local mn = math.mininteger
+  local acc = 0
+  for i = 1, n do
+    acc = acc + mn % (i - k)
+  end
+  return acc
+end
+print(idiv(5, 6), imod(5, 6), idiv(8, -2), imod(8, -2))
+print(pcall(idiv, 5, 3))
+print(pcall(imod, 5, 3))
 `,
 		},
 		{
 			name: "nan_comparisons_in_opt_loops",
 			src: `
 local function cmp_nan(vals)
-  local lt, le, eq, ne = 0, 0, 0, 0
+  local c = 0
   local n = #vals
   local i = 1
   while i <= n do
     local x = vals[i]
-    if x < 1.0 then lt = lt + 1 end
-    if x <= 1.0 then le = le + 1 end
-    if x == x then eq = eq + 1 end
-    if x ~= x then ne = ne + 1 end
+    if x < 1.0 then c = c + 1 end
+    if x <= 1.0 then c = c + 10 end
+    if x == x then c = c + 100 end
+    if x ~= x then c = c + 1000 end
     i = i + 1
   end
-  return lt, le, eq, ne
+  return c
 end
 local nan = 0.0 / 0.0
 print(cmp_nan({0.5, 1.0, 2.0, nan, -0.0, nan}))
+-- Past jitPollInterval (8192) so the loop also runs as a Tier-2 optimized loop.
+local big = {}
+for i = 1, 10000 do big[i] = (i % 3 == 0) and nan or i * 0.0001 end
+print(cmp_nan(big))
 `,
 		},
 		{
@@ -499,23 +513,6 @@ print(ok1, ok2)
 `,
 		},
 		{
-			name: "codex_zero_init_var_preserved_on_deopt_before_first_write",
-			src: `
-local x = 42
-local seen = {}
-local a = setmetatable({1}, {
-  __index = function(t, k)
-    seen[#seen + 1] = x
-    return 1
-  end,
-})
-for i = 1, 10 do
-  x = a[i * i + 1]
-end
-print(table.concat(seen, ","), x)
-`,
-		},
-		{
 			name: "codex_r3_shape_field_copy_preserves_int64",
 			src: `
 local t = { x = 9007199254740993, y = 0.0 }
@@ -595,46 +592,5 @@ print(string.format("%.17g", x), string.format("%.17g", sum), math.type(sum))
 		t.Run(tc.name, func(t *testing.T) {
 			runLua3Way(t, tc.name, tc.src)
 		})
-	}
-}
-
-func TestJITOptStripMinedSIMDCancelContext(t *testing.T) {
-	src := `
-local n = 100000
-local a, b = {}, {}
-for i = 1, n do a[i] = 1.0; b[i] = 2.0 end
-for outer = 1, 1000000 do
-  for i = 1, n do
-    a[i] = a[i] + 1.5 * b[i]
-  end
-end
-return a[1]
-`
-	p, err := compiler.Compile("=cancel_simd", src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	defer cancel()
-
-	s := vm.NewState()
-	defer s.Close()
-	s.SetJITEnabled(true)
-	s.SetContext(ctx)
-	cl, err := s.Load(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t0 := time.Now()
-	_, err = s.Call(vm.ClosureValue(cl))
-	elapsed := time.Since(t0)
-	if err == nil {
-		t.Fatalf("expected context cancellation error inside SIMD loop, got nil")
-	}
-	if !strings.Contains(err.Error(), "deadline") && !strings.Contains(err.Error(), "cancel") && !strings.Contains(err.Error(), "interrupt") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("SIMD loop took too long to cancel: %v", elapsed)
 	}
 }

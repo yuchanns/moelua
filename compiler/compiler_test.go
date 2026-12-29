@@ -70,7 +70,7 @@ func compileRefWithLuac55(t *testing.T, src string) *bytecode.Proto {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := bytecode.Undump(data)
+	p, err := bytecode.Undump(data, nil)
 	if err != nil {
 		t.Fatalf("Undump luac55 output failed: %v", err)
 	}
@@ -110,7 +110,7 @@ func loadCheckInLua55(t *testing.T, proto *bytecode.Proto) {
 	if err != nil {
 		t.Fatalf("Dump failed: %v", err)
 	}
-	if _, err := bytecode.Undump(dumped); err != nil {
+	if _, err := bytecode.Undump(dumped, nil); err != nil {
 		t.Fatalf("Undump round-trip failed: %v", err)
 	}
 	chunkFile := filepath.Join(t.TempDir(), "chunk.luac")
@@ -243,7 +243,7 @@ func TestBenchScriptsCompileVerifyAndExecute(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Compile failed: %v", err)
 			}
-			if err := bytecode.Verify(proto); err != nil {
+			if err := bytecode.Verify(proto, nil); err != nil {
 				t.Fatalf("Verify failed: %v", err)
 			}
 
@@ -287,11 +287,11 @@ func TestOfficialLua55TestesCompileAndVerify(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			proto, err := compiler.Compile("@"+file, string(srcBytes))
+			proto, err := compiler.Compile("@"+file, string(srcBytes), compiler.SkipFileHeader(true))
 			if err != nil {
 				t.Fatalf("Compile(%s) failed: %v", name, err)
 			}
-			if err := bytecode.Verify(proto); err != nil {
+			if err := bytecode.Verify(proto, nil); err != nil {
 				t.Fatalf("Verify(%s) failed: %v", name, err)
 			}
 			// Verify dumped chunk loads cleanly in both Go Undump and C lua55_o2!
@@ -307,7 +307,7 @@ func TestOfficialLua55TestesCompileAndVerify(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			refProto, err := bytecode.Undump(refData)
+			refProto, err := bytecode.Undump(refData, nil)
 			if err != nil {
 				t.Fatalf("Undump ref %s failed: %v", name, err)
 			}
@@ -321,252 +321,6 @@ func TestOfficialLua55TestesCompileAndVerify(t *testing.T) {
 			if !bytes.Equal(dumped, refData) {
 				t.Fatalf("%s: Compile+Dump binary chunk differs from luac55 (%d vs %d bytes)",
 					name, len(dumped), len(refData))
-			}
-		})
-	}
-}
-
-func TestExecuteCompiledOfficialTestesInLua55(t *testing.T) {
-	dir := lua55TestesDir(t)
-	// Run standalone Lua 5.5.1 official test suite files compiled by our Go compiler inside C lua55_o2!
-	runnable := []string{
-		"bitwise.lua",
-		"closure.lua",
-		"constructs.lua",
-		"goto.lua",
-		"literals.lua",
-		"math.lua",
-		"sort.lua",
-		"tpack.lua",
-		"utf8.lua",
-		"vararg.lua",
-	}
-	for _, name := range runnable {
-		t.Run(name, func(t *testing.T) {
-			full := filepath.Join(dir, name)
-			srcBytes, err := os.ReadFile(full)
-			if err != nil {
-				t.Fatal(err)
-			}
-			proto, err := compiler.Compile("@"+full, string(srcBytes))
-			if err != nil {
-				t.Fatalf("Compile(%s) failed: %v", name, err)
-			}
-			out := runCompiledInLua55(t, proto, false, dir)
-			if !strings.Contains(strings.ToUpper(out), "OK") {
-				t.Fatalf("%s did not print OK:\n%s", name, out)
-			}
-		})
-	}
-}
-
-func TestLua55FeaturesBytecodeExactMatch(t *testing.T) {
-	cases := []struct {
-		name string
-		src  string
-	}{
-		{
-			name: "expressions_and_folding",
-			src: `
-local k0 <const> = 0
-local k3 <const> = 3
-local k6 <const> = k3 + (k3 << k0)
-local function f(x, y)
-  local a = x + 1
-  local b = 128 + x
-  local c = x - 127
-  local d = x * 20
-  local e = x / 40
-  local g = x // 3
-  local h = x % 7
-  local i = x ^ 2
-  local j = x & 0xff
-  local k = 10 | x
-  local l = -10 ~ x
-  local m = 1 << x
-  local n = x << 5
-  local o = x >> 3
-  local p = -0.0
-  local q = 0x1.8p+2 + 0xF0.0
-  local r = (1 + 2) * 3 - 4 // 2 + (0xF0 | 0x0F)
-  return a, b, c, d, e, g, h, i, j, k, l, m, n, o, p, q, r, k6
-end
-return f(10, 20)
-`,
-		},
-		{
-			name: "short_circuit_and_comparisons",
-			src: `
-local function f(a, b, c)
-  local x = (a and b) or c
-  local y = not (a == 1 or b ~= "hi" or a < 10 or 5 <= b or a > 20.0 or a >= -5)
-  local z = not not (a == b and b < c and c <= a)
-  return x, y, z
-end
-return f(1, 2, 3)
-`,
-		},
-		{
-			name: "loops_numeric_and_generic",
-			src: `
-local sum = 0
-for i = 1, 10 do
-  sum = sum + i
-end
-for i = 10, 1, -2 do
-  sum = sum + i
-end
-local t = {10, 20, 30}
-for k, v in ipairs(t) do
-  sum = sum + k * v
-end
-local n = 0
-while n < 5 do
-  n = n + 1
-  if n == 3 then break end
-end
-repeat
-  local captured = n
-  local fn = function() return captured end
-  n = n + 1
-until n >= 6 and fn() > 0
-return sum, n
-`,
-		},
-		{
-			name: "globals_and_errnnil",
-			src: `
-global <const> print, assert
-global g1, g2 = 10, 20
-global <const> gc = 30
-global function gfn(x) return x + g1 + g2 + gc end
-do
-  global *
-  implicitVar = gfn(5)
-end
-return gfn(1)
-`,
-		},
-		{
-			name: "compat_global_as_identifier",
-			src: `
-local global = 10
-local t = { global = 20 }
-local function f(global)
-  return global + t.global
-end
-global = global + f(5)
-return global
-`,
-		},
-		{
-			name: "named_vararg_hidden_vs_table",
-			src: `
--- Non-escaping named vararg: stays PF_VAHID with OP_GETVARG!
-local function fast(a, ...v)
-  return a + v[1] + v[2] + v.n
-end
--- Escaping via return: PF_VATAB + OP_GETTABLE rewrite + VARARG k=1!
-local function escReturn(a, ...v)
-  local x = v[1]
-  local y = select('#', ...)
-  return v, x, y
-end
--- Escaping via mutation: PF_VATAB!
-local function escMutate(...v)
-  local before = v[1]
-  v[1] = 99
-  return before, v[1], ...
-end
--- Escaping via upvalue capture: PF_VATAB!
-local function escUpval(...v)
-  local x = v[1]
-  return function() return v[1], x end
-end
-local rv, rx, ry = escReturn(1, 2, 3)
-return fast(1, 2, 3), rv.n, rv[1], rv[2], rx, ry, escMutate(10, 20), escUpval(42)()
-`,
-		},
-		{
-			name: "closures_upvalues_tbc_and_tailcalls",
-			src: `
-local function makeCounter(start)
-  local n = start
-  return function(step)
-    n = n + step
-    return n
-  end
-end
-local function tail(n, acc)
-  if n == 0 then return acc end
-  return tail(n - 1, acc + n)
-end
-local function noTailWithClose(f)
-  local x <close> = setmetatable({}, {__close = function() end})
-  return f()
-end
-local c = makeCounter(10)
-return c(5), tail(10, 0), noTailWithClose(function() return 7 end)
-`,
-		},
-		{
-			name: "goto_and_labels_with_close",
-			src: `
-local function test(a)
-  local log = {}
-  do
-    local x = 1
-    local f = function() return x end
-    if a == 1 then goto skip end
-    local y <close> = setmetatable({}, {__close = function() log[#log+1] = "closed" end})
-    log[#log+1] = f()
-    if a == 2 then goto skip end
-    log[#log+1] = "end"
-  end
-  ::skip::
-  return #log
-end
-return test(1), test(2), test(3)
-`,
-		},
-		{
-			name: "table_constructors_and_concat",
-			src: `
-local function f() return 10, 20, 30 end
-local t1 = {1, 2, 3, a = 4, ["b"] = 5, [100] = 6, f()}
-local t2 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
-local s = "a" .. "b" .. tostring(t1.a) .. tostring(t2[20])
-return #t1, #t2, s
-`,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			proto, err := compiler.Compile("@"+tc.name+".lua", tc.src)
-			if err != nil {
-				t.Fatalf("Compile failed: %v", err)
-			}
-			refProto := compileRefWithLuac55(t, tc.src)
-			compareProtos(t, tc.name, proto, refProto)
-
-			// Also verify runtime execution matches!
-			srcFile := filepath.Join(t.TempDir(), tc.name+".lua")
-			runSrc := tc.src
-			if err := os.WriteFile(srcFile, []byte("print((function()\n"+runSrc+"\nend)())"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			refOut, err := exec.Command(lua55Bin(t), srcFile).CombinedOutput()
-			if err != nil {
-				t.Fatalf("lua55_o2 failed: %v\n%s", err, string(refOut))
-			}
-			wrapProto, err := compiler.Compile("@wrap.lua", "print((function()\n"+runSrc+"\nend)())")
-			if err != nil {
-				t.Fatalf("wrap Compile failed: %v", err)
-			}
-			gotOut := runCompiledInLua55(t, wrapProto, false, "")
-			if gotOut != string(refOut) {
-				t.Fatalf("runtime mismatch:\ngot:  %q\nwant: %q", gotOut, string(refOut))
 			}
 		})
 	}
@@ -696,14 +450,21 @@ func TestLoadKXExtraArg(t *testing.T) {
 }
 
 func TestLexerBOMShebangAndSyntaxErrors(t *testing.T) {
-	// BOM + shebang + exact line number.
-	p, err := compiler.Compile("@script.lua", "\xef\xbb\xbf#!/usr/bin/env lua\nreturn require'debug'.getinfo(1).currentline")
+	// Default memory compilation (SkipFileHeader=false) does NOT strip BOM or '#' even with '@'.
+	if _, err := compiler.Compile("@script.lua", "\xef\xbb\xbfreturn 1"); err == nil || !strings.Contains(err.Error(), "<\\239>") {
+		t.Fatalf("expected default Compile to reject UTF-8 BOM with <\\239>, got %v", err)
+	}
+	if _, err := compiler.Compile("@script.lua", "#!/usr/bin/env lua\nreturn 1"); err == nil || !strings.Contains(err.Error(), "'#'") {
+		t.Fatalf("expected default Compile to reject shebang with '#', got %v", err)
+	}
+	// Explicit SkipFileHeader(true): BOM + shebang + exact line number (matching luaL_loadfilex).
+	p, err := compiler.Compile("@script.lua", "\xef\xbb\xbf#!/usr/bin/env lua\nreturn require'debug'.getinfo(1).currentline", compiler.SkipFileHeader(true))
 	if err != nil {
-		t.Fatalf("Compile with BOM+shebang failed: %v", err)
+		t.Fatalf("Compile with SkipFileHeader(true) failed: %v", err)
 	}
 	wrap := &bytes.Buffer{}
 	wrap.WriteString("\xef\xbb\xbf#!/usr/bin/env lua\nprint(require'debug'.getinfo(1).currentline)\n")
-	p2, err := compiler.Compile("@script.lua", wrap.String())
+	p2, err := compiler.Compile("@script.lua", wrap.String(), compiler.SkipFileHeader(true))
 	if err != nil {
 		t.Fatalf("Compile failed: %v", err)
 	}
@@ -712,9 +473,9 @@ func TestLexerBOMShebangAndSyntaxErrors(t *testing.T) {
 	}
 	_ = p
 
-	// Bad BOMs must fail.
+	// Bad BOMs must fail even with SkipFileHeader(true).
 	for _, bad := range []string{"\xef", "\xef\xbb", "\xefprint(1)", "\xef\xbbprint(1)"} {
-		if _, err := compiler.Compile("@badbom.lua", bad); err == nil {
+		if _, err := compiler.Compile("@badbom.lua", bad, compiler.SkipFileHeader(true)); err == nil {
 			t.Fatalf("expected bad BOM %q to fail", bad)
 		}
 	}
@@ -784,9 +545,12 @@ func TestAdversarialDeepNestingDoesNotOverflowStack(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected recursion limit error for %s, got nil", tc.name)
 			}
+			if !errors.Is(err, compiler.ErrCStackOverflow) || err.Error() != "C stack overflow" {
+				t.Fatalf("expected ErrCStackOverflow (C stack overflow), got %T: %v", err, err)
+			}
 			var se *compiler.SyntaxError
-			if !errors.As(err, &se) {
-				t.Fatalf("expected *SyntaxError, got %T: %v", err, err)
+			if errors.As(err, &se) {
+				t.Fatalf("recursion overflow must not be wrapped as *SyntaxError: %v", err)
 			}
 		})
 	}

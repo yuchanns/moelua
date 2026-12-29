@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/moelua-logo.jpg" alt="MoeLua logo" width="256" height="256">
+</p>
+
 # MoeLua
 
 A high-performance Go implementation of Lua 5.5 featuring a Plan 9 direct-threaded interpreter, an optional native ARM64/AMD64 JIT, per-`State` noscan Arenas with a true Lua 5.5.1 GC, and a standalone CLI.
@@ -29,7 +33,7 @@ Both charts above are automatically regenerated on every merge to `main` by GitH
 - **Zero CGo, zero-dependency core, opt-in native JIT**: the core library builds with `CGO_ENABLED=0` and zero third-party dependencies, cross-compiles cleanly to Linux, macOS, and Windows, works with `pprof` and `-race`, and avoids CGo thread pinning. Runs a Plan 9 direct-threaded bytecode interpreter by default (`MoeLua 5.5 (noJIT)`); opt into the native ARM64/AMD64 baseline + typed-SSA/SIMD JIT (`MoeLua 5.5 (JIT)`) per `State` via `moelua.WithJIT()` or CLI `-jit`, with automatic graceful fallback to the interpreter on unsupported platforms or restricted `PROT_EXEC` environments. Build with `-tags moeluanojit` to exclude the JIT backend, or `-tags "purego moeluanojit"` for a 100% pure-Go build with zero assembly.
 - **Noscan Arena, true Lua 5.5.1 GC, and shared JIT code cache**: all Lua values (16-byte tagged `Value`, `ptrdata == 0`), tables, shapes, inline caches, strings, closures, upvalues, threads, and frames live in per-`State` noscan `[]byte` slabs managed by a PUC-Rio Lua 5.5.1 incremental + generational GC (`__gc`, weak tables, ephemerons, resurrection). Shared Tier-1 native code regions are reference-counted across independent `State`s, so Go's GC performs zero pointer scanning inside Lua heaps and enabling JIT adds ~1 KiB/VM at 1,000 active VMs.
 - **Lua 5.5.1 compatibility (pure-Go `CGO_ENABLED=0`)**: passes the official PUC-Rio Lua 5.5.1 portable conformance suite (`_U=true` `testes/`, `big.lua`, `main.lua` on Linux/macOS, and byte-for-byte `luac 5.5.1` binary chunk identity), supporting `global`, `<const>`, `<close>`, named/hidden varargs, stackful yieldable coroutines (across metamethods, `pcall`/`xpcall`, iterators, and `<close>`), and the standard library (`base`, `math`, `table`, `string`, `utf8`, `coroutine`, `debug`, `io`, `os`, `package`). Pure-Go boundaries: `package.loadlib` reports `"absent"` (no `dlopen`), and `os.setlocale` is `"C"`/`"POSIX"` only.
-- **Built for safe host embedding**: selective standard library loading and lazy preloading (`WithLibs(LibSafe | LibPackageSafe)`, `WithPreloadLibs`, `OpenLibs`, `RequireLib`), reusable zero-relocation `*moelua.Template` snapshots (`NewTemplate` / `(*Template).NewState`) for pre-populated multi-worker VMs, cooperative `context.Context` cancellation (uncatchable by Lua `pcall`/`xpcall`, zero overhead when unset, polled at native JIT/asm safepoints) and exact deterministic instruction budgets (`WithInstructionLimit`, enforced per-instruction in the hooked Go interpreter without JIT/asm), per-`State` memory limits, `io/fs.FS` / `embed.FS` module loading, zero-allocation `Call1` / `RegisterFunc1`, and immutable `*moelua.Chunk` sharing across independent goroutines.
+- **Built for safe host embedding**: selective standard library loading and lazy preloading (`WithLibs(LibSafe | LibPackageSafe)`, `WithPreloadLibs`, `OpenLibs`, `RequireLib`), reusable zero-relocation `*moelua.Template` snapshots (`NewTemplate` / `(*Template).NewState`) for pre-populated multi-worker VMs, per-`State` memory limits, `io/fs.FS` / `embed.FS` module loading, zero-allocation `Call1` / `RegisterFunc1`, and immutable `*moelua.Chunk` sharing across independent goroutines.
 
 ## Installation
 
@@ -55,10 +59,8 @@ Requires Go 1.27 or later. Each `*moelua.State` is single-goroutine and lock-fre
 package main
 
 import (
-	"context"
 	"embed"
 	"fmt"
-	"time"
 
 	"github.com/yuchanns/moelua"
 )
@@ -67,25 +69,24 @@ import (
 var scriptsFS embed.FS
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	s := moelua.New(
-		moelua.WithJIT(), // optional native JIT on arm64/amd64 (works with WithContext; falls back cleanly)
-		moelua.WithContext(ctx),
+	s, err := moelua.New(
+		moelua.WithJIT(), // optional native JIT on arm64/amd64
 		moelua.WithMemoryLimit(32<<20),
-		// Note: add moelua.WithInstructionLimit(1_000_000) for exact per-instruction budgets
-		// (dispatches through the pure-Go hooked interpreter instead of JIT/asm).
 		moelua.WithFS(scriptsFS),
 	)
+	if err != nil {
+		panic(err)
+	}
 	defer s.Close()
 
 	// Zero-allocation single-return Go callback:
-	s.RegisterFunc1("add", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	if err := s.RegisterFunc1("add", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		a, _ := args[0].ToInt()
 		b, _ := args[1].ToInt()
 		return moelua.Int(a + b), nil
-	})
+	}); err != nil {
+		panic(err)
+	}
 
 	chunk, err := moelua.Compile("=example", `return add(20, 22)`)
 	if err != nil {

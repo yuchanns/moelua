@@ -29,9 +29,9 @@ func TestRunIsNotBig(t *testing.T) {
 	}
 	// Verify key hot Value helpers are actually inlined inside BOTH interp_run.go and interp_run_hooked.go.
 	mustInline := []string{
-		"inlining call to (*Value).SetInt",
-		"inlining call to (*Value).SetFloat",
-		"inlining call to BothInt",
+		"inlining call to (*Value).setInt",
+		"inlining call to (*Value).setFloat",
+		"inlining call to bothInt",
 		"inlining call to nonNilWindow",
 		"inlining call to codeWords.at",
 	}

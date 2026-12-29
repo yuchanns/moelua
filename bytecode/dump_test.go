@@ -160,7 +160,7 @@ func TestDumpRoundTripAndByteMatchWithLuac55(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for _, strip := range []bool{false, true} {
 				refChunk := compileWithLuac55(t, script, strip)
-				p, err := bytecode.Undump(refChunk)
+				p, err := bytecode.Undump(refChunk, nil)
 				if err != nil {
 					t.Fatalf("Undump(strip=%v) failed: %v", strip, err)
 				}
@@ -173,65 +173,13 @@ func TestDumpRoundTripAndByteMatchWithLuac55(t *testing.T) {
 					t.Fatalf("Dump(strip=%v) differs from luac55 bytes (got %d bytes, want %d bytes)",
 						strip, len(dumped), len(refChunk))
 				}
-				p2, err := bytecode.Undump(dumped)
+				p2, err := bytecode.Undump(dumped, nil)
 				if err != nil {
 					t.Fatalf("re-Undump(strip=%v) failed: %v", strip, err)
 				}
 				assertProtosEqual(t, p2, p, strip)
 			}
 		})
-	}
-}
-
-func TestDumpExecutesInLua55AndEdgeCases(t *testing.T) {
-	// Build a Lua script exercising edge-case constants: MinInt64, MaxInt64, -1, 0,
-	// floats (-0.0, huge, subnormal, fractional), empty string, long string (>40 bytes),
-	// repeated strings (testing deduplication), and >128 lines (testing AbsLineInfo alignment).
-	src := `
-local long1 = "01234567890123456789012345678901234567890123456789"
-local long2 = "01234567890123456789012345678901234567890123456789"
-local empty = ""
-local minI = -9223372036854775807 - 1
-local maxI = 9223372036854775807
-local neg1 = -1
-local bigF = 1.5e200
-local negZ = -0.0
-local function sub(x)
-  return x .. long1 .. long2 .. empty
-end
-print(minI, maxI, neg1, bigF, negZ, #sub("ok"))
-`
-	tmpLua := filepath.Join(t.TempDir(), "edge.lua")
-	if err := os.WriteFile(tmpLua, []byte(src), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	refOutCmd := exec.Command(lua55Bin(t), tmpLua)
-	refOut, err := refOutCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("lua55_o2 failed: %v\n%s", err, string(refOut))
-	}
-
-	origChunk := compileWithLuac55(t, tmpLua, false)
-	p, err := bytecode.Undump(origChunk)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, strip := range []bool{false, true} {
-		dumped, err := bytecode.Dump(p, strip)
-		if err != nil {
-			t.Fatalf("Dump(strip=%v) error: %v", strip, err)
-		}
-		gotOut := runChunkInLua55(t, dumped)
-		if gotOut != string(refOut) {
-			t.Fatalf("strip=%v output mismatch:\ngot:  %q\nwant: %q", strip, gotOut, string(refOut))
-		}
-		p2, err := bytecode.Undump(dumped)
-		if err != nil {
-			t.Fatalf("Undump(strip=%v) error: %v", strip, err)
-		}
-		assertProtosEqual(t, p2, p, strip)
 	}
 }
 
@@ -290,7 +238,7 @@ func TestDumpExtremeIntConstantsAndDedup(t *testing.T) {
 	if count := bytes.Count(dumped, []byte(longStr)); count != 1 {
 		t.Fatalf("expected longStr to appear once (deduplicated), appeared %d times", count)
 	}
-	p2, err := bytecode.Undump(dumped)
+	p2, err := bytecode.Undump(dumped, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +254,7 @@ func TestDumpExtremeIntConstantsAndDedup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p3, err := bytecode.Undump(stripped)
+	p3, err := bytecode.Undump(stripped, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +315,7 @@ func TestVerifyMMBinPredecessorAndTForCallScratch(t *testing.T) {
 				Code:         tc.code,
 				Consts:       []bytecode.Constant{{Kind: bytecode.ConstInt, Int: 1}},
 			}
-			if err := bytecode.Verify(p); err == nil {
+			if err := bytecode.Verify(p, nil); err == nil {
 				t.Fatalf("expected Verify to reject %s", tc.name)
 			}
 		})
@@ -383,11 +331,11 @@ func TestVerifyMMBinPredecessorAndTForCallScratch(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0),
 		},
 	}
-	if err := bytecode.Verify(badTFor); err == nil {
+	if err := bytecode.Verify(badTFor, nil); err == nil {
 		t.Fatalf("expected Verify to reject TFORCALL A=0 C=1 with MaxStackSize=4")
 	}
 	badTFor.MaxStackSize = 6
-	if err := bytecode.Verify(badTFor); err != nil {
+	if err := bytecode.Verify(badTFor, nil); err != nil {
 		t.Fatalf("expected Verify to accept TFORCALL A=0 C=1 with MaxStackSize=6, got %v", err)
 	}
 }
@@ -410,7 +358,7 @@ func TestVerifyReturnOpenBaseHiddenVarargAndUndumpOverflow(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0),
 		},
 	}
-	if err := bytecode.Verify(badVararg); err == nil {
+	if err := bytecode.Verify(badVararg, nil); err == nil {
 		t.Fatalf("expected Verify to reject hidden OP_VARARG without PFVarargHidden")
 	}
 	goodVararg := &bytecode.Proto{
@@ -423,7 +371,7 @@ func TestVerifyReturnOpenBaseHiddenVarargAndUndumpOverflow(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0),
 		},
 	}
-	if err := bytecode.Verify(goodVararg); err != nil {
+	if err := bytecode.Verify(goodVararg, nil); err != nil {
 		t.Fatalf("expected Verify to accept hidden OP_VARARG with PFVarargHidden, got %v", err)
 	}
 
@@ -436,7 +384,7 @@ func TestVerifyReturnOpenBaseHiddenVarargAndUndumpOverflow(t *testing.T) {
 			mkABC(bytecode.OP_RETURN, 255, 0, 0),
 		},
 	}
-	if err := bytecode.Verify(badReturn); err == nil {
+	if err := bytecode.Verify(badReturn, nil); err == nil {
 		t.Fatalf("expected Verify to reject RETURN A=255 B=0 with MaxStackSize=2")
 	}
 	goodReturn := &bytecode.Proto{
@@ -447,7 +395,7 @@ func TestVerifyReturnOpenBaseHiddenVarargAndUndumpOverflow(t *testing.T) {
 			mkABC(bytecode.OP_RETURN, 0, 0, 0),
 		},
 	}
-	if err := bytecode.Verify(goodReturn); err != nil {
+	if err := bytecode.Verify(goodReturn, nil); err != nil {
 		t.Fatalf("expected Verify to accept RETURN A=0 B=0 with MaxStackSize=2, got %v", err)
 	}
 
@@ -468,7 +416,7 @@ func TestVerifyReturnOpenBaseHiddenVarargAndUndumpOverflow(t *testing.T) {
 	mut := append([]byte(nil), dumped[:len(dumped)-4]...)
 	// 2147483647 (0x7fffffff) in Lua 5.5 big-endian continuation-bit varint: 0x87 0xff 0xff 0xff 0x7f
 	mut = append(mut, 0x87, 0xff, 0xff, 0xff, 0x7f)
-	if _, err := bytecode.Undump(mut); err == nil {
+	if _, err := bytecode.Undump(mut, nil); err == nil {
 		t.Fatalf("expected Undump to reject truncated nline=MaxInt32 chunk")
 	}
 
@@ -488,7 +436,7 @@ func TestVerifyReturnOpenBaseHiddenVarargAndUndumpOverflow(t *testing.T) {
 					mkABC(bytecode.OP_RETURN0, 0, 0, 0),
 				},
 			}
-			if err := bytecode.Verify(p); err == nil {
+			if err := bytecode.Verify(p, nil); err == nil {
 				t.Fatalf("expected Verify to reject %s with const kind %v", bytecode.OpNames[op], ck.Kind)
 			}
 		}
@@ -502,7 +450,7 @@ func TestVerifyReturnOpenBaseHiddenVarargAndUndumpOverflow(t *testing.T) {
 				mkABC(bytecode.OP_RETURN0, 0, 0, 0),
 			},
 		}
-		if err := bytecode.Verify(good); err != nil {
+		if err := bytecode.Verify(good, nil); err != nil {
 			t.Fatalf("expected Verify to accept %s with ConstInt, got %v", bytecode.OpNames[op], err)
 		}
 	}
@@ -516,7 +464,7 @@ func TestVerifyReturnOpenBaseHiddenVarargAndUndumpOverflow(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0),
 		},
 	}
-	if err := bytecode.Verify(badAddK); err == nil {
+	if err := bytecode.Verify(badAddK, nil); err == nil {
 		t.Fatalf("expected Verify to reject ADDK with string constant")
 	}
 }

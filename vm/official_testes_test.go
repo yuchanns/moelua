@@ -30,11 +30,19 @@ func testesDir(t *testing.T) string {
 	return dir
 }
 
+type officialTestOpts struct {
+	hookCount    int
+	jit          bool
+	generational bool
+	soft         bool
+}
+
 // runOfficialTestSource executes Lua source of one official testes file inside MoeLua
-// with the official portable _U=true globals (_soft=true, _port=true, _nomsg=true, T=nil).
+// with _U=true and _nomsg=true, enabling _soft only when opts.soft is set (or under a
+// debug hook) and _port only for attrib.lua/files.lua.
 // When hookCount > 0, installs a no-op debug count hook before executing the chunk so the
 // entire file executes inside (*State).runHooked.
-func runOfficialTestSource(t *testing.T, dir, file, src string, hookCount int) (bool, string, string) {
+func runOfficialTestSource(t *testing.T, dir, file, src string, opts officialTestOpts) (bool, string, string) {
 	t.Helper()
 	tmpDir := t.TempDir()
 	origWD, err := os.Getwd()
@@ -51,19 +59,44 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, hookCount int) (
 		t.Fatalf("compile %s: %v", file, err)
 	}
 
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
+	if opts.jit {
+		s.SetJITEnabled(true)
+		if !s.JITEnabled() {
+			t.Skip("JIT unavailable at runtime on this host")
+		}
+	}
+	if opts.generational {
+		if _, err := s.SetGCMode(vm.GCGenerational); err != nil {
+			t.Fatalf("SetGCMode(GCGenerational): %v", err)
+		}
+	}
 	var out bytes.Buffer
 	s.SetOutput(&out)
 	s.SetErrOutput(&out)
-
-	// Set official Lua 5.5.1 portable test profile (_U = true)
-	s.SetGlobal("_U", vm.TrueValue())
-	s.SetGlobal("_soft", vm.TrueValue())
-	s.SetGlobal("_port", vm.TrueValue())
-	s.SetGlobal("_nomsg", vm.TrueValue())
-	pkg := s.AsTable(s.GetGlobal("package"))
-	pkg.RawSetStr(s, s.Intern("path"), vm.StringValue(s.Intern(filepath.Join(dir, "?.lua")+";./?.lua")))
+	// Set official Lua 5.5.1 test profile (_U = true); gate _soft only on secondary
+	// matrix suites (Generational/JIT/Hooked) and constructs.lua (level=4 covers 0 extra
+	// compiler blocks over level=3 while taking >100s under -race), and _port only on
+	// attrib.lua/files.lua.
+	vm.MustNoErr(t, s.SetGlobalMM("_U", vm.BoolValue(true)))
+	if opts.soft || opts.hookCount > 0 || file == "constructs.lua" {
+		vm.MustNoErr(t, s.SetGlobalMM("_soft", vm.BoolValue(true)))
+	}
+	if file == "attrib.lua" || file == "files.lua" {
+		vm.MustNoErr(t, s.SetGlobalMM("_port", vm.BoolValue(true)))
+	}
+	vm.MustNoErr(t, s.SetGlobalMM("_nomsg", vm.BoolValue(true)))
+	pkg := s.AsTable(vm.GetGlobalRaw(s, "package"))
+	str1, err := s.Intern("path")
+	if err != nil {
+		t.Fatal(err)
+	}
+	str2, err := s.Intern(filepath.Join(dir, "?.lua") + ";./?.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.MustNoErr(t, pkg.RawSetStr(s, str1, vm.StringValue(str2)))
 
 	cl, err := s.Load(proto)
 	if err != nil {
@@ -75,10 +108,10 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, hookCount int) (
 		}
 	}()
 	// Run via a tiny Lua xpcall wrapper (non-tailcall!) so frameXPCall catches errors while full Lua stack is live!
-	s.SetGlobal("__moelua_test_chunk", vm.ClosureValue(cl))
+	vm.MustNoErr(t, s.SetGlobalMM("__moelua_test_chunk", vm.ClosureValue(cl)))
 	harness := `local ok, err = xpcall(__moelua_test_chunk, debug.traceback); return ok, err`
-	if hookCount > 0 {
-		harness = `debug.sethook(function() end, "", 100000); local ok, err = xpcall(__moelua_test_chunk, debug.traceback); debug.sethook(); return ok, err`
+	if opts.hookCount > 0 {
+		harness = fmt.Sprintf(`debug.sethook(function() end, "", %d); local ok, err = xpcall(__moelua_test_chunk, debug.traceback); debug.sethook(); return ok, err`, opts.hookCount)
 	}
 	wrapProto, err := compiler.Compile("=harness", harness)
 	if err != nil {
@@ -102,13 +135,13 @@ func runOfficialTestSource(t *testing.T, dir, file, src string, hookCount int) (
 	return true, "", out.String()
 }
 
-func runOfficialTestFile(t *testing.T, dir, file string) {
+func runOfficialTestFile(t *testing.T, dir, file string, opts officialTestOpts) {
 	t.Helper()
 	srcBytes, err := os.ReadFile(filepath.Join(dir, file))
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok, msg, out := runOfficialTestSource(t, dir, file, string(srcBytes), 0)
+	ok, msg, out := runOfficialTestSource(t, dir, file, string(srcBytes), opts)
 	if !ok {
 		t.Fatalf("%s failed: %s\n--- output tail ---\n%s", file, msg, tailString(out, 1500))
 	}
@@ -157,11 +190,12 @@ var portableOfficialTestesFiles = []string{
 	"verybig.lua",
 }
 
-func TestOfficialLua55Testes(t *testing.T) {
+func runOfficialTestSuite(t *testing.T, opts officialTestOpts) {
+	t.Helper()
 	dir := testesDir(t)
 	for _, f := range portableOfficialTestesFiles {
 		t.Run(f, func(t *testing.T) {
-			runOfficialTestFile(t, dir, f)
+			runOfficialTestFile(t, dir, f, opts)
 		})
 	}
 	t.Run("files.lua", func(t *testing.T) {
@@ -174,7 +208,7 @@ func TestOfficialLua55Testes(t *testing.T) {
 		}
 		src := string(srcBytes)
 		if hasWritableDevFull() {
-			ok, msg, out := runOfficialTestSource(t, dir, "files.lua", src, 0)
+			ok, msg, out := runOfficialTestSource(t, dir, "files.lua", src, opts)
 			if !ok {
 				t.Fatalf("files.lua failed: %s\n--- output tail ---\n%s", msg, tailString(out, 1500))
 			}
@@ -182,7 +216,7 @@ func TestOfficialLua55Testes(t *testing.T) {
 		}
 		// macOS has no writable /dev/full (even C lua55_o2 fails at files.lua:474).
 		// 1. Verify unmodified files.lua reaches the exact same /dev/full failure at line 474.
-		ok, msg, out := runOfficialTestSource(t, dir, "files.lua", src, 0)
+		ok, msg, out := runOfficialTestSource(t, dir, "files.lua", src, opts)
 		if ok || !strings.Contains(msg, "files.lua:474:") || !strings.Contains(msg, "/dev/full") {
 			t.Fatalf("unmodified files.lua expected macOS /dev/full failure at line 474, got ok=%v msg=%s\n--- output tail ---\n%s",
 				ok, msg, tailString(out, 1500))
@@ -198,7 +232,7 @@ func TestOfficialLua55Testes(t *testing.T) {
 		if patched == src {
 			t.Fatalf("could not locate /dev/full block in files.lua")
 		}
-		ok2, msg2, out2 := runOfficialTestSource(t, dir, "files.lua", patched, 0)
+		ok2, msg2, out2 := runOfficialTestSource(t, dir, "files.lua", patched, opts)
 		if !ok2 {
 			t.Fatalf("files.lua (post-/dev/full) failed: %s\n--- output tail ---\n%s", msg2, tailString(out2, 1500))
 		}
@@ -218,11 +252,19 @@ func TestOfficialLua55Testes(t *testing.T) {
 			assert(ok2, tostring(v2))
 			assert(v2 == 'a', "expected return 'a', got " .. tostring(v2))
 		`, bigPath)
-		ok, msg, out := runOfficialTestSource(t, dir, "big_driver.lua", src, 0)
+		ok, msg, out := runOfficialTestSource(t, dir, "big_driver.lua", src, opts)
 		if !ok {
 			t.Fatalf("big.lua failed: %s\n--- output tail ---\n%s", msg, tailString(out, 1500))
 		}
 	})
+}
+
+func TestOfficialLua55Testes(t *testing.T) {
+	runOfficialTestSuite(t, officialTestOpts{})
+}
+
+func TestOfficialLua55TestesGenerational(t *testing.T) {
+	runOfficialTestSuite(t, officialTestOpts{generational: true, soft: true})
 }
 
 // TestOfficialLua55TestesHooked verifies the generated (*State).runHooked dispatch loop
@@ -235,14 +277,7 @@ func TestOfficialLua55TestesHooked(t *testing.T) {
 			continue
 		}
 		t.Run(f, func(t *testing.T) {
-			srcBytes, err := os.ReadFile(filepath.Join(dir, f))
-			if err != nil {
-				t.Fatal(err)
-			}
-			ok, msg, out := runOfficialTestSource(t, dir, f, string(srcBytes), 100000)
-			if !ok {
-				t.Fatalf("%s (hooked) failed: %s\n--- output tail ---\n%s", f, msg, tailString(out, 1500))
-			}
+			runOfficialTestFile(t, dir, f, officialTestOpts{hookCount: 100000})
 		})
 	}
 }

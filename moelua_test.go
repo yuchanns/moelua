@@ -2,44 +2,67 @@ package moelua_test
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
-	"time"
 
 	"github.com/yuchanns/moelua"
+	"github.com/yuchanns/moelua/compiler"
 )
+
+func mustNewState(t testing.TB, opts ...moelua.Option) *moelua.State {
+	t.Helper()
+	s, err := moelua.New(opts...)
+	if err != nil {
+		t.Fatalf("moelua.New failed: %v", err)
+	}
+	return s
+}
 
 func TestPublicAPIQuickstart(t *testing.T) {
 	var out bytes.Buffer
-	s := moelua.New(moelua.WithOutput(&out))
+	s := mustNewState(t, moelua.WithOutput(&out))
 	defer s.Close()
 
-	s.RegisterFunc("add", func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	if err := s.RegisterFunc("add", func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		a, _ := args[0].ToInt()
 		b, _ := args[1].ToInt()
 		return []moelua.Value{moelua.Int(a + b)}, nil
-	})
-	s.RegisterFunc1("fast_mul", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterFunc1("fast_mul", func(s *moelua.State, args []moelua.Value) (moelua.Value, error) {
 		a, _ := args[0].ToInt()
 		b, _ := args[1].ToInt()
 		return moelua.Int(a * b), nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	tbl := s.NewTable(0, 2)
-	if err := tbl.SetString("greeting", s.String("hello")); err != nil {
+	tbl, err := s.NewTable(0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	greeting, err := s.NewString("hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SetString("greeting", greeting); err != nil {
 		t.Fatal(err)
 	}
 	if err := tbl.SetInt(1, moelua.Int(42)); err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("cfg", tbl.Value())
+	if err := s.SetGlobal("cfg", tbl.Value()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.Load(nil); err == nil {
 		t.Fatalf("expected error on Load(nil)")
 	}
@@ -61,9 +84,9 @@ func TestPublicAPIQuickstart(t *testing.T) {
 }
 
 func TestPublicAPIPinHandleGCAnchoring(t *testing.T) {
-	// Go-held Lua values anchored via State.Pin survive Tier 1 GC & weak-value tables,
+	// Go-held Lua values anchored via State.Pin survive Arena GC & weak-value tables,
 	// and are collected promptly once Handle.Release is called.
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	res, err := s.DoString(`
@@ -78,7 +101,10 @@ func TestPublicAPIPinHandleGCAnchoring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("setup failed: %v", err)
 	}
-	h := s.Pin(res[0])
+	h, err := s.Pin(res[0])
+	if err != nil {
+		t.Fatalf("Pin failed: %v", err)
+	}
 
 	// Object is unreachable from Lua globals, ONLY anchored by Go Handle h!
 	s.CollectGarbage()
@@ -89,7 +115,7 @@ func TestPublicAPIPinHandleGCAnchoring(t *testing.T) {
 		t.Fatalf("handle value mismatch")
 	}
 
-	// Releasing handle allows GC to clear weak table and fire __gc finalizer!
+	// Releasing handle allows GC to clear weak table, fire __gc finalizer, and reclaim pin table!
 	h.Release()
 	h.Release() // idempotent
 	if !h.Value().IsNil() {
@@ -98,6 +124,41 @@ func TestPublicAPIPinHandleGCAnchoring(t *testing.T) {
 	s.CollectGarbage()
 	if _, err := s.DoString(`assert(weak[1] == nil and finalized == true)`); err != nil {
 		t.Fatalf("released value should be collected: %v", err)
+	}
+
+	// Pin/PinAll enforce SetMemoryLimit with typed ErrorMemory and keep batches rooted across growth.
+	s.CollectGarbage()
+	s.SetMemoryLimit(s.MemoryUsage())
+	if hOOM, err := s.Pin(moelua.Int(1)); hOOM != nil {
+		t.Fatalf("expected nil handle on Pin OOM, got %v err=%v", hOOM, err)
+	} else if kind, ok := moelua.ErrorKindOf(err); !ok || kind != moelua.ErrorMemory {
+		t.Fatalf("expected ErrorMemory on Pin OOM, got %v", err)
+	}
+	if hs, err := s.PinAll(moelua.Int(1), moelua.Int(2)); hs != nil {
+		t.Fatalf("expected nil handles on PinAll OOM, got %v err=%v", hs, err)
+	} else if kind, ok := moelua.ErrorKindOf(err); !ok || kind != moelua.ErrorMemory {
+		t.Fatalf("expected ErrorMemory on PinAll OOM, got %v", err)
+	}
+	s.SetMemoryLimit(0)
+	if _, err := s.NewString(strings.Repeat("z", 8192)); err != nil {
+		t.Fatal(err)
+	}
+	pair, err := s.DoString(`return {11}, {42}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetMemoryLimit(s.MemoryUsage())
+	hs, err := s.PinAll(pair...)
+	s.SetMemoryLimit(0)
+	if err != nil || len(hs) != 2 {
+		t.Fatalf("PinAll under reclaimable limit failed: hs=%v err=%v", hs, err)
+	}
+	s.CollectGarbage()
+	if s.TableOf(hs[0].Value()).GetInt(1).Int() != 11 || s.TableOf(hs[1].Value()).GetInt(1).Int() != 42 {
+		t.Fatalf("PinAll lost batch values across emergency GC")
+	}
+	for _, ph := range hs {
+		ph.Release()
 	}
 }
 
@@ -136,7 +197,11 @@ func TestPublicAPISharedChunkParallelStates(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for iter := range 20 {
-				s := moelua.New()
+				s, err := moelua.New()
+				if err != nil {
+					errs <- err
+					return
+				}
 				ch := chunk
 				if iter%2 == 1 {
 					ch = reloaded
@@ -171,212 +236,11 @@ func TestPublicAPISharedChunkParallelStates(t *testing.T) {
 	}
 
 	// Verify fresh State still has unmodified math.sin and no math.custom_field!
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 	if _, err := s.DoString(`assert(math.sin(0) == 0.0 and math.custom_field == nil)`); err != nil {
 		t.Fatalf("template isolation broken: %v", err)
 	}
-}
-
-func TestPublicAPIMemoryLimit(t *testing.T) {
-	s := moelua.New(moelua.WithMemoryLimit(512 * 1024))
-	defer s.Close()
-
-	res, err := s.DoString(`
-		local ok1, err1 = pcall(function() return string.rep("x", 2 * 1024 * 1024) end)
-		assert(not ok1 and tostring(err1):find("not enough memory"), tostring(err1))
-
-		local ok2, err2 = pcall(function() return table.create(100000, 0) end)
-		assert(not ok2 and tostring(err2):find("not enough memory"), tostring(err2))
-
-		local ok3, err3 = pcall(function()
-			local keep = {}
-			for i = 1, 100000 do keep[i] = {i, i+1, i+2} end
-		end)
-		assert(not ok3 and tostring(err3):find("not enough memory"), tostring(err3))
-
-		-- After failed allocations, garbage is reclaimable and State remains usable!
-		collectgarbage()
-		return "still-alive"
-	`)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(res) != 1 || s.FormatValue(res[0]) != "still-alive" {
-		t.Fatalf("unexpected res: %v", res)
-	}
-}
-
-func TestPublicAPIDoFileBOMAndShebang(t *testing.T) {
-	tmp := t.TempDir()
-	path := filepath.Join(tmp, "script.lua")
-	content := "\xEF\xBB\xBF#!/usr/bin/env lua\nreturn 7 * 6\n"
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	s := moelua.New()
-	defer s.Close()
-	res, err := s.DoFile(path)
-	if err != nil {
-		t.Fatalf("DoFile failed: %v", err)
-	}
-	if len(res) != 1 || res[0].Int() != 42 {
-		t.Fatalf("got %v, want 42", res)
-	}
-
-	// Verify Close flushes open files.
-	outFile := filepath.Join(tmp, "out.txt")
-	s2 := moelua.New()
-	_, err = s2.DoString(fmt.Sprintf(`F = assert(io.open(%q, "w")); F:setvbuf("full", 4096); F:write("public-api-close")`, outFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s2.Close()
-	got, err := os.ReadFile(outFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.EqualFold(string(got), "public-api-close") {
-		t.Fatalf("expected flushed file, got %q", string(got))
-	}
-}
-
-func TestPublicAPIContextCancellationAndDeadline(t *testing.T) {
-	// 1. Pre-canceled context aborts before executing any instruction.
-	cctx, cancelNow := context.WithCancel(context.Background())
-	cancelNow()
-	s0 := moelua.New(moelua.WithContext(cctx))
-	defer s0.Close()
-	if _, err := s0.DoString(`return 1 + 1`); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
-	}
-
-	// 2. Deadline aborts infinite loops and CANNOT be trapped by pcall, xpcall, or coroutine.resume.
-	for _, tc := range []struct {
-		name string
-		src  string
-	}{
-		{"plain_loop", `while true do end`},
-		{"pcall_escape", `while true do pcall(function() while true do end end) end`},
-		{"xpcall_escape", `while true do xpcall(function() while true do end end, function(e) return e end) end`},
-		{"coro_resume_escape", `while true do local co = coroutine.create(function() while true do end end); coroutine.resume(co) end`},
-		{"coro_wrap_escape", `while true do local f = coroutine.wrap(function() while true do end end); pcall(f) end`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-			defer cancel()
-			s := moelua.New(moelua.WithContext(ctx))
-			defer s.Close()
-			_, err := s.DoString(tc.src)
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("%s: expected context.DeadlineExceeded, got %v", tc.name, err)
-			}
-			// Clearing context restores usability of the State.
-			s.SetContext(nil)
-			res, err := s.DoString(`return 21 * 2`)
-			if err != nil || len(res) != 1 || res[0].Int() != 42 {
-				t.Fatalf("%s: state unusable after SetContext(nil): res=%v err=%v", tc.name, res, err)
-			}
-		})
-	}
-}
-
-func TestPublicAPIInstructionLimit(t *testing.T) {
-	s := moelua.New(moelua.WithInstructionLimit(5000))
-	defer s.Close()
-
-	// Within budget succeeds and counts instructions.
-	res, err := s.DoString(`local sum = 0; for i = 1, 100 do sum = sum + i end; return sum`)
-	if err != nil {
-		t.Fatalf("unexpected error within budget: %v", err)
-	}
-	if len(res) != 1 || res[0].Int() != 5050 {
-		t.Fatalf("got %v want 5050", res)
-	}
-	if n := s.InstructionsExecuted(); n <= 0 || n > 5000 {
-		t.Fatalf("unexpected InstructionsExecuted: %d", n)
-	}
-
-	// Exceeding budget aborts with ErrInstructionLimit and cannot be trapped by pcall or coroutine.resume.
-	s.SetInstructionLimit(2000)
-	_, err = s.DoString(`while true do pcall(function() while true do end end) end`)
-	if !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit, got %v", err)
-	}
-
-	s.SetInstructionLimit(2000)
-	_, err = s.DoString(`while true do local co = coroutine.create(function() while true do end end); coroutine.resume(co) end`)
-	if !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit from coroutine, got %v", err)
-	}
-
-	// Resetting limit restores normal execution; setting limit from inside a host callback takes effect immediately.
-	s.SetInstructionLimit(0)
-	s.RegisterFunc("arm_limit", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-		st.SetInstructionLimit(1000)
-		return nil, nil
-	})
-	_, err = s.DoString(`arm_limit(); while true do end`)
-	if !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit after dynamic arm_limit, got %v", err)
-	}
-
-	// Regression: uncatchable instruction limit across all indirect native/metamethod/GC/TBC paths.
-	uncatchableCases := []struct {
-		name string
-		src  string
-	}{
-		{"index_pcall", `local function spin() while true do end end; local t = setmetatable({}, {__index = function() return pcall(spin) end}); return t.x`},
-		{"native_pcall_metatable", `local t = setmetatable({}, {__index = pcall}); local _ = t[1]; local a = {function() while true do end end, function() while true do end end}; table.sort(a, pcall)`},
-		{"xpcall_msgh_spin", `xpcall(function() error("boom") end, function() while true do end end)`},
-		{"load_reader_spin", `load(function() while true do end end)`},
-		{"tbc_close_spin_in_pcall", `pcall(function() local _ <close> = setmetatable({}, {__close = function() while true do end end}); error("boom") end)`},
-		{"gc_finalizer_spin", `do local _ = setmetatable({}, {__gc = function() while true do end end}) end; collectgarbage()`},
-		{"pattern_backtracking", `string.find(string.rep("a", 30), "a*a*a*a*a*a*a*a*a*b")`},
-	}
-	for _, tc := range uncatchableCases {
-		t.Run(tc.name, func(t *testing.T) {
-			st := moelua.New(moelua.WithInstructionLimit(5000))
-			defer st.Close()
-			_, err := st.DoString(tc.src)
-			if !errors.Is(err, moelua.ErrInstructionLimit) {
-				t.Fatalf("%s: expected ErrInstructionLimit, got %v", tc.name, err)
-			}
-			// After hard abort (including TBC discard), clearing limit keeps State cleanly usable.
-			st.SetInstructionLimit(0)
-			out, err := st.DoString(`local _ <close> = setmetatable({}, {__close = function() end}); return 42`)
-			if err != nil || len(out) != 1 || out[0].Int() != 42 {
-				t.Fatalf("%s: state broken after abort: out=%v err=%v", tc.name, out, err)
-			}
-		})
-	}
-
-	// Regression: catastrophic string.find backtracking respects context deadline promptly.
-	t.Run("pattern_ctx_deadline", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-		defer cancel()
-		st := moelua.New(moelua.WithContext(ctx))
-		defer st.Close()
-		start := time.Now()
-		_, err := st.DoString(`return string.find(string.rep("a", 30), "a*a*a*a*a*a*a*a*a*b")`)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
-		}
-		if elapsed > time.Second {
-			t.Fatalf("pattern deadline took too long: %v", elapsed)
-		}
-	})
-
-	// Non-cancelable context.Background() must not error or leak abort state.
-	t.Run("background_ctx_noop", func(t *testing.T) {
-		st := moelua.New(moelua.WithContext(context.Background()))
-		defer st.Close()
-		out, err := st.DoString(`return 6 * 7`)
-		if err != nil || len(out) != 1 || out[0].Int() != 42 {
-			t.Fatalf("unexpected background ctx result: %v %v", out, err)
-		}
-	})
 }
 
 func TestPublicAPIFSModuleLoaderAndCustomSearcher(t *testing.T) {
@@ -400,21 +264,46 @@ func TestPublicAPIFSModuleLoaderAndCustomSearcher(t *testing.T) {
 		"only_fs2.lua":   {Data: []byte(`return "layer2"`)},
 	}
 
-	s := moelua.New(moelua.WithNoEnv(), moelua.WithFS(fs1), moelua.WithFS(fs2))
+	s := mustNewState(t, moelua.WithNoEnv(), moelua.WithFS(fs1), moelua.WithFS(fs2))
 	defer s.Close()
 
-	s.AddSearcher("virtual", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+	s.CollectGarbage()
+	beforeSearcher := s.Raw().ArenaStats()
+	if err := s.AddSearcher("virtual", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		name := st.FormatValue(args[0])
 		if name == "virtual.cfg" {
-			loader := st.NewFunc("virtual_loader", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-				tbl := st.NewTable(0, 1)
-				_ = tbl.SetString("mode", st.String("embedded"))
+			loader, err := st.NewFunc("virtual_loader", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+				tbl, err := st.NewTable(0, 1)
+				if err != nil {
+					return nil, err
+				}
+				moduleMode, err := st.NewString("embedded")
+				if err != nil {
+					return nil, err
+				}
+				_ = tbl.SetString("mode", moduleMode)
 				return []moelua.Value{tbl.Value()}, nil
 			})
-			return []moelua.Value{loader, st.String(":virtual:")}, nil
+			if err != nil {
+				return nil, err
+			}
+			loaderData, err := st.NewString(":virtual:")
+			if err != nil {
+				return nil, err
+			}
+			return []moelua.Value{loader, loaderData}, nil
 		}
-		return []moelua.Value{st.String("no virtual module '" + name + "'")}, nil
-	})
+		searcherMessage, err := st.NewString("no virtual module '" + name + "'")
+		if err != nil {
+			return nil, err
+		}
+		return []moelua.Value{searcherMessage}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if delta := s.Raw().ArenaStats().GoRefsLive - beforeSearcher.GoRefsLive; delta != 1 {
+		t.Fatalf("AddSearcher allocated %d GoRefs (callables), want 1", delta)
+	}
 
 	res, err := s.DoString(`
 		-- First WithFS layer wins over second layer; BOM + shebang supported.
@@ -464,25 +353,42 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	nilState.Close()
 	nilState.SetOutput(nil)
 	nilState.SetErrorOutput(nil)
+	nilState.SetWarnings(true)
+	nilState.SetWarnFunc(func(string, bool) {})
+	nilState.Warning("ignored", false)
 	nilState.SetMemoryLimit(100)
-	nilState.SetContext(context.Background())
-	nilState.SetInstructionLimit(100)
-	nilState.ResetInstructionCount()
 	nilState.CollectGarbage()
-	nilState.AddFS(nil)
-	nilState.AddSearcher("x", nil)
+	if err := nilState.AddFS(nil); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("AddFS on nil state = %v, want ErrStateClosed", err)
+	}
+	if err := nilState.AddSearcher("x", nil); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("AddSearcher on nil state = %v, want ErrStateClosed", err)
+	}
 	nilState.RegisterFunc("x", nil)
 	nilState.RegisterFunc1("x", nil)
 	nilState.SetGlobal("x", moelua.Int(1))
-	if nilState.Raw() != nil || nilState.MemoryUsage() != 0 || nilState.InstructionsExecuted() != 0 {
+	if nilState.Raw() != nil || nilState.MemoryUsage() != 0 {
 		t.Fatalf("unexpected non-zero nil State getters")
 	}
-	if !nilState.GetGlobal("x").IsNil() || !nilState.String("x").IsNil() || !nilState.NewUserdata(1).IsNil() {
-		t.Fatalf("expected Nil from nil State value constructors")
+	if v, err := nilState.GetGlobal("x"); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("GetGlobal on nil state: %v, %v", v, err)
 	}
-	if nilState.NewTable(0, 0) != nil || nilState.TableOf(moelua.Nil()) != nil || nilState.Pin(moelua.Nil()) != nil {
-		t.Fatalf("expected nil handle/table from nil State")
+	if nilState.TableOf(moelua.Nil()) != nil {
+		t.Fatalf("expected nil table from nil State")
 	}
+	if h, err := nilState.Pin(moelua.Nil()); h != nil || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("Pin on nil State = (%v, %v), want (nil, ErrStateClosed)", h, err)
+	}
+	if v, err := nilState.NewString("x"); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("String on nil state: %v, %v", v, err)
+	}
+	if v, err := nilState.NewUserdata(1, 0); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("NewUserdata on nil state: %v, %v", v, err)
+	}
+	if v, err := nilState.NewTable(0, 0); v != nil || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("NewTable on nil state: %v, %v", v, err)
+	}
+
 	if _, err := nilState.DoString("return 1"); !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("expected ErrStateClosed on nil State.DoString, got %v", err)
 	}
@@ -513,12 +419,24 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	}
 
 	// Post-Close guards on real State, Table, and Handle.
-	s := moelua.New()
-	tbl := s.NewTable(0, 1)
+	s := mustNewState(t)
+	tbl, err := s.NewTable(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_ = tbl.SetString("k", moelua.Int(7))
-	h := s.Pin(tbl.Value())
+	h, err := s.Pin(tbl.Value())
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.Close()
 	s.Close() // idempotent
+	s.SetWarnings(true)
+	s.SetWarnFunc(func(string, bool) { t.Fatalf("WarnFunc must not run after Close") })
+	s.Warning("ignored", false)
+	if h2, err := s.Pin(moelua.Int(1)); h2 != nil || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("Pin on closed State = (%v, %v), want (nil, ErrStateClosed)", h2, err)
+	}
 
 	if s.Raw() != nil {
 		t.Fatalf("expected nil Raw() after Close")
@@ -557,32 +475,126 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	if err := tbl.ForEach(func(_, _ moelua.Value) error { return nil }); !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("expected ErrStateClosed on closed Table.ForEach, got %v", err)
 	}
+	if _, err := s.GetTable(moelua.Nil(), moelua.Nil()); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.GetTable, got %v", err)
+	}
+	if _, err := s.Arith(moelua.ArithAdd, moelua.Int(1), moelua.Int(2)); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.Arith, got %v", err)
+	}
+	if _, err := s.Compare(moelua.CompareEQ, moelua.Int(1), moelua.Int(1)); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.Compare, got %v", err)
+	}
+	if _, err := s.Concat(moelua.Int(1), moelua.Int(2)); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.Concat, got %v", err)
+	}
+	if _, err := s.Len(moelua.Nil()); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.Len, got %v", err)
+	}
+	if _, err := s.LenInt(moelua.Nil()); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed State.LenInt, got %v", err)
+	}
+	closedSc := s.OpenCloseScope()
+	if _, err := closedSc.ToClose(moelua.Nil()); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed CloseScope.ToClose, got %v", err)
+	}
+	if err := closedSc.CloseSlot(moelua.CloseSlot{}); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed CloseScope.CloseSlot, got %v", err)
+	}
+	if err := closedSc.Close(nil); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("expected ErrStateClosed on closed CloseScope.Close, got %v", err)
+	}
 }
 
 func TestMetatablesAndTypedUserdata(t *testing.T) {
 	type counter struct{ n int64 }
 
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
-	mt, created := s.NewMetatable("moelua.Counter")
+	mt, created, err := s.NewMetatable("moelua.Counter")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !created || mt == nil {
 		t.Fatalf("expected new metatable created=true")
 	}
-	mt2, created2 := s.NewMetatable("moelua.Counter")
+	mt2, created2, err := s.NewMetatable("moelua.Counter")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if created2 || mt2.Raw() != mt.Raw() {
 		t.Fatalf("expected second NewMetatable to return existing table")
 	}
-	if got := s.GetMetatableByName("moelua.Counter"); got == nil || got.Raw() != mt.Raw() {
-		t.Fatalf("GetMetatableByName mismatch")
+	if got, err := s.GetMetatableByName("moelua.Counter"); err != nil || got == nil || got.Raw() != mt.Raw() {
+		t.Fatalf("GetMetatableByName mismatch: got=%v err=%v", got, err)
 	}
 	if name := mt.GetString("__name"); !name.IsString() || s.FormatValue(name) != "moelua.Counter" {
 		t.Fatalf("expected __name='moelua.Counter', got %v", name)
 	}
 
-	methods := s.NewTable(0, 2)
-	_ = methods.SetString("inc", s.NewFunc1("inc", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		c, ok := st.CheckUserdata[*counter](args[0], "moelua.Counter")
+	// A real non-table registry entry (truthy 123) is a conflict and stays untouched;
+	// the falsy false path is covered through the virtual registry below.
+	if _, err := s.DoString(`debug.getregistry()["conflict.num"] = 123`); err != nil {
+		t.Fatal(err)
+	}
+	if cmt, ccreated, cerr := s.NewMetatable("conflict.num"); cerr == nil || cmt != nil || ccreated {
+		t.Fatalf("NewMetatable(conflict.num) = (%v, %v, %v), want conflict error", cmt, ccreated, cerr)
+	}
+	if _, err := s.DoString(`assert(debug.getregistry()["conflict.num"] == 123)`); err != nil {
+		t.Fatalf("NewMetatable conflict mutated registry: %v", err)
+	}
+
+	// Registry __index / __newindex metamethods are honored across NewMetatable, GetMetatableByName,
+	// TestUserdata, and CheckUserdata, and callback errors propagate directly.
+	if _, err := s.DoString(`
+		local shadow = { ["mm.false"] = false }
+		setmetatable(debug.getregistry(), {
+			__index = function(_, k) if k == "mm.geterr" then error("reg_get_err") end; return shadow[k] end,
+			__newindex = function(_, k, v) if k == "mm.seterr" then error("reg_set_err") end; shadow[k] = v end,
+		})
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if vmt, created, err := s.NewMetatable("mm.false"); err == nil || created || vmt != nil {
+		t.Fatalf("NewMetatable(mm.false) = (%v, %v, %v), want conflict error", vmt, created, err)
+	}
+	smt, created, err := s.NewMetatable("mm.shadow")
+	if err != nil || !created || smt == nil {
+		t.Fatalf("NewMetatable(mm.shadow) = (%v, %v, %v)", smt, created, err)
+	}
+	if got, err := s.GetMetatableByName("mm.shadow"); err != nil || got == nil || got.Raw() != smt.Raw() {
+		t.Fatalf("GetMetatableByName(mm.shadow) = (%v, %v)", got, err)
+	}
+	sud, err := s.NewUserdataWithMeta(42, smt)
+	mustOK(t, err)
+	if v, ok, err := s.TestUserdata[int](sud, "mm.shadow"); err != nil || !ok || v != 42 {
+		t.Fatalf("TestUserdata(mm.shadow) = (%v, %v, %v)", v, ok, err)
+	}
+	if v, err := s.CheckUserdata[int]([]moelua.Value{sud}, 1, "mm.shadow"); err != nil || v != 42 {
+		t.Fatalf("CheckUserdata(mm.shadow) = (%v, %v)", v, err)
+	}
+	if _, _, err := s.NewMetatable("mm.seterr"); err == nil || !strings.Contains(err.Error(), "reg_set_err") {
+		t.Fatalf("NewMetatable(mm.seterr) err = %v", err)
+	}
+	if _, err := s.GetMetatableByName("mm.geterr"); err == nil || !strings.Contains(err.Error(), "reg_get_err") {
+		t.Fatalf("GetMetatableByName(mm.geterr) err = %v", err)
+	}
+	if _, err := s.CheckUserdata[int]([]moelua.Value{sud}, 1, "mm.geterr"); err == nil || !strings.Contains(err.Error(), "reg_get_err") {
+		t.Fatalf("CheckUserdata(mm.geterr) err = %v", err)
+	}
+	if _, err := s.DoString(`setmetatable(debug.getregistry(), nil)`); err != nil {
+		t.Fatal(err)
+	}
+
+	methods, err := s.NewTable(0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incrementFunc, err := s.NewFunc1("inc", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
+		c, ok, err := st.TestUserdata[*counter](args[0], "moelua.Counter")
+		if err != nil {
+			return moelua.Nil(), err
+		}
 		if !ok {
 			return moelua.Nil(), errors.New("expected Counter")
 		}
@@ -594,16 +606,24 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 		}
 		c.n += delta
 		return moelua.Int(c.n), nil
-	}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = methods.SetString("inc", incrementFunc)
 	_ = mt.SetString("__index", methods.Value())
 
 	finalized := int64(0)
-	_ = mt.SetString("__gc", s.NewFunc1("gc", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
-		if c, ok := st.CheckUserdata[*counter](args[0], "moelua.Counter"); ok {
+	finalizer, err := s.NewFunc1("gc", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
+		if c, ok, err := st.TestUserdata[*counter](args[0], "moelua.Counter"); err == nil && ok && c != nil {
 			finalized = c.n
 		}
 		return moelua.Nil(), nil
-	}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mt.SetString("__gc", finalizer)
 
 	ud, err := s.NewUserdataWithMeta(&counter{n: 10}, mt)
 	if err != nil {
@@ -612,30 +632,95 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	if gotMT := s.GetMetatable(ud); gotMT == nil || gotMT.Raw() != mt.Raw() {
 		t.Fatalf("GetMetatable(ud) mismatch")
 	}
-	if _, ok := s.CheckUserdata[*counter](ud, "other.Type"); ok {
-		t.Fatalf("CheckUserdata should reject mismatched metatable name")
+	if _, ok, err := s.TestUserdata[*counter](ud, "other.Type"); err != nil || ok {
+		t.Fatalf("TestUserdata should reject mismatched metatable name: ok=%v err=%v", ok, err)
 	}
-	if _, ok := s.CheckUserdata[string](ud, "moelua.Counter"); ok {
-		t.Fatalf("CheckUserdata should reject mismatched Go payload type")
+	if _, ok, err := s.TestUserdata[string](ud, "moelua.Counter"); err != nil || ok {
+		t.Fatalf("TestUserdata should reject mismatched Go payload type: ok=%v err=%v", ok, err)
 	}
 	nilUD, err := s.NewUserdataWithMeta(nil, mt)
-	if err != nil {
-		t.Fatalf("NewUserdataWithMeta(nil): %v", err)
+	mustOK(t, err)
+	noMetaNilUD, err := s.NewUserdata(nil, 0)
+	mustOK(t, err)
+	typedNilUD, err := s.NewUserdataWithMeta((*counter)(nil), mt)
+	mustOK(t, err)
+	if _, ok, err := s.TestUserdata[*counter](nilUD, "moelua.Counter"); err != nil || ok {
+		t.Fatal("TestUserdata[*counter] should reject untyped nil payload")
 	}
-	if _, ok := s.CheckUserdata[*counter](nilUD, "moelua.Counter"); ok {
-		t.Fatalf("CheckUserdata should reject nil payload")
+	if got, ok, err := s.TestUserdata[any](nilUD, "moelua.Counter"); err != nil || !ok || got != nil {
+		t.Fatalf("TestUserdata[any](nilUD) = (%v, %v, %v), want (nil, true, nil)", got, ok, err)
 	}
-	if _, ok := s.CheckUserdata[any](nilUD, "moelua.Counter"); ok {
-		t.Fatalf("CheckUserdata[any] should reject nil payload")
+	if _, ok, err := s.TestUserdata[any](nilUD, "other.Type"); err != nil || ok {
+		t.Fatal("TestUserdata[any] should reject mismatched metatable")
 	}
-	if got, ok := s.CheckUserdata[any](ud, "moelua.Counter"); !ok || got.(*counter).n != 10 {
-		t.Fatalf("CheckUserdata[any] = (%v, %v), want (*counter{10}, true)", got, ok)
+	if _, ok, err := s.TestUserdata[any](noMetaNilUD, "moelua.Counter"); err != nil || ok {
+		t.Fatal("TestUserdata[any] should reject userdata without metatable")
 	}
+	if got, ok, err := s.TestUserdata[*counter](typedNilUD, "moelua.Counter"); err != nil || !ok || got != nil {
+		t.Fatalf("TestUserdata[*counter](typedNilUD) = (%v, %v, %v), want (nil, true, nil)", got, ok, err)
+	}
+	if got, ok, err := s.TestUserdata[any](ud, "moelua.Counter"); err != nil || !ok || got.(*counter).n != 10 {
+		t.Fatalf("TestUserdata[any] = (%v, %v, %v), want (*counter{10}, true, nil)", got, ok, err)
+	}
+
+	// Ordinary host userdata payload read/write without requiring a named metatable.
+	if got, ok := s.UserdataData[*counter](ud); !ok || got.n != 10 {
+		t.Fatalf("UserdataData[*counter](ud) = (%v, %v)", got, ok)
+	}
+	if got, ok := s.UserdataData[any](noMetaNilUD); !ok || got != nil {
+		t.Fatalf("UserdataData[any](noMetaNilUD) = (%v, %v), want (nil, true)", got, ok)
+	}
+	if _, ok := s.UserdataData[*counter](noMetaNilUD); ok {
+		t.Fatal("UserdataData[*counter](noMetaNilUD) should return false")
+	}
+	for _, nonHost := range []moelua.Value{moelua.Int(1), moelua.LightUserdata(7)} {
+		if _, ok := s.UserdataData[any](nonHost); ok {
+			t.Fatalf("UserdataData[any](%v) should return false", nonHost)
+		}
+	}
+	mustOK(t, s.SetUserdataData(noMetaNilUD, "attached"))
+	if got, ok := s.UserdataData[string](noMetaNilUD); !ok || got != "attached" {
+		t.Fatalf("UserdataData[string] = (%q, %v), want (attached, true)", got, ok)
+	}
+	mustOK(t, s.SetUserdataData(noMetaNilUD, nil))
+	if got, ok := s.UserdataData[any](noMetaNilUD); !ok || got != nil {
+		t.Fatalf("UserdataData[any] after clear = (%v, %v)", got, ok)
+	}
+	if err := s.SetUserdataData(moelua.LightUserdata(7), "x"); err == nil || !strings.Contains(err.Error(), "light userdata") {
+		t.Fatalf("SetUserdataData(LightUserdata) err = %v", err)
+	}
+
+	// VM-internal userdata (io file, string.gmatch state) must stay isolated from host payload APIs.
+	intRes, err := s.DoString(`F = assert(io.tmpfile()); G = string.gmatch("ab", "."); local _, gu = debug.getupvalue(G, 3); return F, gu`)
+	mustOK(t, err)
+	fileUD, gmatchUD := intRes[0], intRes[1]
+	if _, ok, err := s.TestUserdata[any](fileUD, "FILE*"); err != nil || ok {
+		t.Fatal("TestUserdata[any] must not expose internal FILE* payload")
+	}
+	for _, iv := range []moelua.Value{fileUD, gmatchUD} {
+		if _, ok := s.UserdataData[any](iv); ok {
+			t.Fatal("UserdataData[any] must not expose VM-internal userdata")
+		}
+		if err := s.SetUserdataData(iv, "hijack"); err == nil {
+			t.Fatal("SetUserdataData must reject VM-internal userdata")
+		}
+	}
+	_, err = s.DoString(`assert(io.type(F) == "file" and F:write("ok") == F and G() == "a"); F:close()`)
+	mustOK(t, err)
+
 	var nilState *moelua.State
-	if _, ok := nilState.CheckUserdata[*counter](ud, "moelua.Counter"); ok {
-		t.Fatalf("nil State.CheckUserdata should return false")
+	if _, ok, err := nilState.TestUserdata[*counter](ud, "moelua.Counter"); ok || !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("nil State.TestUserdata = (ok=%v, err=%v), want (false, ErrStateClosed)", ok, err)
 	}
-	s.SetGlobal("c", ud)
+	if _, ok := nilState.UserdataData[any](ud); ok {
+		t.Fatal("nil State.UserdataData should return false")
+	}
+	if err := nilState.SetUserdataData(ud, "x"); !errors.Is(err, moelua.ErrStateClosed) {
+		t.Fatalf("nil State.SetUserdataData err = %v, want ErrStateClosed", err)
+	}
+	if err := s.SetGlobal("c", ud); err != nil {
+		t.Fatal(err)
+	}
 
 	res, err := s.DoString(`return c:inc(), c:inc(5), tostring(c):find("moelua.Counter", 1, true) ~= nil`)
 	if err != nil {
@@ -646,14 +731,19 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	}
 
 	// Verify __gc triggers on CollectGarbage once unreferenced.
-	s.SetGlobal("c", moelua.Nil())
+	if err := s.SetGlobal("c", moelua.Nil()); err != nil {
+		t.Fatal(err)
+	}
 	s.CollectGarbage()
 	if finalized != 16 {
 		t.Fatalf("expected __gc finalizer to observe counter=16, got %d", finalized)
 	}
 
 	// Verify Table.SetMetatable / Table.Metatable and cross-State rejection.
-	tbl := s.NewTable(0, 1)
+	tbl, err := s.NewTable(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := tbl.SetMetatable(mt); err != nil {
 		t.Fatalf("Table.SetMetatable: %v", err)
 	}
@@ -664,16 +754,272 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 		t.Fatalf("clearing Table metatable failed: err=%v mt=%v", err, tbl.Metatable())
 	}
 
-	other := moelua.New()
+	other := mustNewState(t)
 	defer other.Close()
-	otherMT := other.NewTable(0, 1)
+	otherMT, err := other.NewTable(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := s.SetMetatable(tbl.Value(), otherMT); err == nil {
 		t.Fatalf("expected cross-State SetMetatable error")
 	}
 }
 
+func TestUserdataUVLightTokenAndGC(t *testing.T) {
+	// 1. Multi-uservalue Go API, Lua debug.{get,set}uservalue parity, and LightUserdata tokens.
+	t.Run("uv_and_light_tokens", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		u0, err := s.NewUserdata("zero", 0)
+		mustOK(t, err)
+		if _, ok := s.GetUserValue(u0, 1); ok || s.SetUserValue(u0, 1, moelua.Int(1)) {
+			t.Fatal("0-uvalue userdata must reject index 1")
+		}
+
+		u, err := s.NewUserdata("multi", 3)
+		mustOK(t, err)
+		mustOK(t, s.SetGlobal("U", u))
+		for _, bad := range []int{-1, 0, 4} {
+			if v, ok := s.GetUserValue(u, bad); ok || !v.IsNil() || s.SetUserValue(u, bad, moelua.Int(1)) {
+				t.Fatalf("out-of-range uservalue index %d unexpectedly succeeded", bad)
+			}
+		}
+		tbl, err := s.NewTable(0, 1)
+		mustOK(t, err)
+		mustOK(t, tbl.SetString("k", moelua.Int(77)))
+		if !s.SetUserValue(u, 1, tbl.Value()) || !s.SetUserValue(u, 3, u) {
+			t.Fatal("SetUserValue failed on valid slots")
+		}
+		if v, ok := s.GetUserValue(u, 1); !ok || !s.RawEqual(v, tbl.Value()) {
+			t.Fatalf("GetUserValue(u, 1) = (%v, %v)", v, ok)
+		}
+		if v, ok := s.GetUserValue(u, 2); !ok || !v.IsNil() {
+			t.Fatalf("GetUserValue(u, 2) = (%v, %v), want (nil, true)", v, ok)
+		}
+		if v, ok := s.GetUserValue(u, 3); !ok || !s.RawEqual(v, u) {
+			t.Fatalf("GetUserValue(u, 3) = (%v, %v)", v, ok)
+		}
+
+		l0, l1, lMax := moelua.LightUserdata(0), moelua.LightUserdata(0x1234), moelua.LightUserdata(^uint64(0))
+		tok0, ok0 := l0.LightUDToken()
+		tokMax, okMax := lMax.LightUDToken()
+		if !l0.IsLightUD() || l0.IsUserdata() || !ok0 || tok0 != 0 || !okMax || tokMax != ^uint64(0) {
+			t.Fatalf("LightUserdata token round-trip failed: (%d,%v) (%x,%v)", tok0, ok0, tokMax, okMax)
+		}
+		if _, ok := moelua.Int(0).LightUDToken(); ok {
+			t.Fatal("Int(0).LightUDToken() should return false")
+		}
+		if _, ok := s.GetUserValue(l1, 1); ok || s.SetUserValue(l1, 1, moelua.Int(1)) {
+			t.Fatal("LightUserdata must reject GetUserValue/SetUserValue")
+		}
+
+		mustOK(t, s.SetGlobal("L0", l0))
+		mustOK(t, s.SetGlobal("L1", l1))
+		mustOK(t, s.SetGlobal("L1B", moelua.LightUserdata(0x1234)))
+		mustOK(t, s.SetGlobal("L2", moelua.LightUserdata(1)))
+		res, err := s.DoString(`
+			-- Go <-> Lua uservalue interop and PUC-Rio ldblib.c (int) index truncation.
+			local v1, ok1 = debug.getuservalue(U, 1)
+			assert(ok1 == true and v1.k == 77)
+			assert(debug.setuservalue(U, 99, 4294967298) == U and debug.getuservalue(U, 2) == 99)
+			assert(debug.setuservalue(U, 101, -4294967294) == U and debug.getuservalue(U, "4294967298") == 101)
+			assert(debug.setuservalue(U, 12, 0x7fffffffffffffff) == nil and debug.getuservalue(L1) == nil)
+
+			-- PUC-Rio ldblib.c:79-85 check order (#3 -> #1 -> #2), callee name, and method self diagnostics.
+			local ok, msg = pcall(debug.setuservalue, U)
+			assert(not ok and msg:find("bad argument #2 to 'debug.setuservalue' (value expected)", 1, true), msg)
+			ok, msg = pcall(debug.setuservalue, "x", 1, "bad")
+			assert(not ok and msg:find("bad argument #3 to 'debug.setuservalue'", 1, true), msg)
+			ok, msg = pcall(debug.setuservalue, L1, {})
+			assert(not ok and msg:find("bad argument #1 to 'debug.setuservalue' (userdata expected, got light userdata)", 1, true), msg)
+			local box = { write = debug.setuservalue }
+			ok, msg = pcall(function() box:write("data") end)
+			assert(not ok and msg:find("calling 'write' on bad self (userdata expected, got table)", 1, true), msg)
+
+			-- Non-zero light userdata tokens: identity, upvalueid isolation, weak table survival, shared type MT.
+			local upv = 1
+			local fn = function() return upv end
+			local upid = debug.upvalueid(fn, 1)
+			assert(rawequal(L1, L1B) and L1 == L1B and L1 ~= L0 and L2 ~= upid)
+			assert(string.format("%p", L1) == "0x1234")
+			local wk = setmetatable({ [L1] = L0 }, { __mode = "kv" })
+			collectgarbage("collect")
+			assert(wk[L1B] == L0)
+
+			local lmt = { __name = "Tok", __eq = function() return true end, __index = { ping = function() return 42 end } }
+			debug.setmetatable(L1, lmt)
+			assert(tostring(L1) == "Tok: 0x1234" and L0.ping() == 42 and L0 ~= L1)
+			return upid
+		`)
+		mustOK(t, err)
+		if !res[0].IsLightUD() {
+			t.Fatal("debug.upvalueid expected light userdata")
+		}
+		if _, ok := res[0].LightUDToken(); ok {
+			t.Fatal("debug.upvalueid internal token must not decode via host LightUDToken")
+		}
+		if v, ok := s.GetUserValue(u, 2); !ok || v.Int() != 101 {
+			t.Fatalf("GetUserValue(u, 2) = (%v, %v), want (101, true)", v, ok)
+		}
+		// Go TestUserdata[T] reads full host userdata payloads only (never light userdata).
+		mt, _, err := s.NewMetatable("TokMT")
+		mustOK(t, err)
+		mustOK(t, s.SetMetatable(l1, mt))
+		if _, ok, err := s.TestUserdata[any](l1, "TokMT"); err != nil || ok {
+			t.Fatal("TestUserdata must return false for light userdata")
+		}
+	})
+
+	// 2. Uservalue GC liveness with __gc finalizer across incremental/generational modes,
+	// plus mid-allocation MemoryResource denial rollback (0 B leaked header).
+	for _, tc := range []struct {
+		name string
+		mode moelua.GCMode
+	}{{"incremental", moelua.GCIncremental}, {"generational", moelua.GCGenerational}} {
+		t.Run("gc_"+tc.name, func(t *testing.T) {
+			res := newTestMemResource("ud-uv", 0)
+			s := mustNewState(t, moelua.WithLibs(moelua.LibBase), moelua.WithMemoryResource(res))
+			defer func() {
+				s.Close()
+				res.assertClean(t)
+			}()
+			_, err := s.SetGCMode(tc.mode)
+			mustOK(t, err)
+
+			cur, err := s.NewUserdata("root", 1)
+			mustOK(t, err)
+			mustOK(t, s.SetGlobal("CHAIN", cur))
+			leaf, err := s.NewTable(0, 1)
+			mustOK(t, err)
+			mustOK(t, leaf.SetString("x", moelua.Int(100)))
+			if !s.SetUserValue(cur, 1, leaf.Value()) {
+				t.Fatal("SetUserValue(leaf) failed")
+			}
+
+			var finSaw int64
+			mt, err := s.NewTable(0, 1)
+			mustOK(t, err)
+			finFn, err := s.NewFunc1("ud_fin", func(st *moelua.State, args []moelua.Value) (moelua.Value, error) {
+				if uv, ok := st.GetUserValue(args[0], 1); ok {
+					if tb := st.TableOf(uv); tb != nil {
+						finSaw = tb.GetString("x").Int()
+					}
+				}
+				return moelua.Nil(), nil
+			})
+			mustOK(t, err)
+			mustOK(t, mt.SetString("__gc", finFn))
+			mustOK(t, s.SetMetatable(cur, mt))
+
+			for range 4 {
+				next, err := s.NewUserdata(nil, 1)
+				mustOK(t, err)
+				if !s.SetUserValue(next, 1, cur) {
+					t.Fatal("SetUserValue(chain) failed")
+				}
+				mustOK(t, s.SetGlobal("CHAIN", next))
+				cur = next
+			}
+			mustOK(t, s.CollectGarbage())
+			mustOK(t, s.SetGlobal("CHAIN", moelua.Nil()))
+			mustOK(t, s.CollectGarbage())
+			if finSaw != 100 {
+				t.Fatalf("finalizer observed %d, want 100", finSaw)
+			}
+
+			// Single mid-allocation MemoryResource denial retries & succeeds; double denial rolls back cleanly (0 B leaked).
+			if tc.mode == moelua.GCIncremental {
+				mustOK(t, s.CollectGarbage())
+				mustOK(t, s.CollectGarbage())
+				const slots = 8192
+				res.failSizeOnce = slots * 16
+				res.failSizeHits = 0
+				uv, err := s.NewUserdata("retry-ok", slots)
+				if err != nil || !s.SetUserValue(uv, slots, moelua.Int(88)) {
+					t.Fatalf("1x deny NewUserdata retry failed: err=%v", err)
+				}
+				if got, ok := s.GetUserValue(uv, slots); !ok || got.Int() != 88 {
+					t.Fatalf("1x deny last slot = (%v, %v), want (88, true)", got, ok)
+				}
+				mustOK(t, s.CollectGarbage())
+				mustOK(t, s.CollectGarbage())
+				before := s.MemoryStats()
+				res.failSizeOnce = 0
+				res.failAfter = res.attempts + 1
+				if v, err := s.NewUserdata("deny-2x", slots); err == nil || !v.IsNil() {
+					t.Fatalf("2x deny NewUserdata unexpectedly succeeded: v=%v err=%v", v, err)
+				}
+				after := s.MemoryStats()
+				res.failAfter = 0
+				if after.Live != before.Live || after.Metadata != before.Metadata || after.Reserved != 0 {
+					t.Fatalf("2x deny leaked memory: live %d->%d meta %d->%d reserved=%d",
+						before.Live, after.Live, before.Metadata, after.Metadata, after.Reserved)
+				}
+			}
+		})
+	}
+
+	// 3. Template cloning isolates multi-uvalue userdata & light userdata across concurrent clones.
+	t.Run("template_concurrent_clones", func(t *testing.T) {
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
+			u, err := s.NewUserdata("shared-immutable", 2)
+			if err != nil {
+				return err
+			}
+			if !s.SetUserValue(u, 1, moelua.Int(10)) || !s.SetUserValue(u, 2, moelua.LightUserdata(0xBEEF)) {
+				return errors.New("template SetUserValue failed")
+			}
+			return s.SetGlobal("TUD", u)
+		}, moelua.WithLibs(moelua.LibBase))
+		mustOK(t, err)
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+		for id := range 4 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				cs, err := tmpl.NewState()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer cs.Close()
+				u, err := cs.GetGlobal("TUD")
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if got, ok := cs.UserdataData[string](u); !ok || got != "shared-immutable" {
+					errCh <- fmt.Errorf("clone %d payload = (%q, %v)", id, got, ok)
+					return
+				}
+				v1, ok1 := cs.GetUserValue(u, 1)
+				v2, ok2 := cs.GetUserValue(u, 2)
+				if !ok1 || v1.Int() != 10 || !ok2 || v2 != moelua.LightUserdata(0xBEEF) {
+					errCh <- fmt.Errorf("clone %d uv = (%v,%v) (%v,%v)", id, v1, ok1, v2, ok2)
+					return
+				}
+				if !cs.SetUserValue(u, 1, moelua.Int(int64(100+id))) {
+					errCh <- fmt.Errorf("clone %d SetUserValue failed", id)
+					return
+				}
+				if v1, ok := cs.GetUserValue(u, 1); !ok || v1.Int() != int64(100+id) {
+					errCh <- fmt.Errorf("clone %d mutated uv1 = (%v, %v)", id, v1, ok)
+				}
+			}(id)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestTableNextAndForEach(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	res, err := s.DoString(`return { 10, 20, 30, a = "alpha", b = "beta" }`)
@@ -717,22 +1063,78 @@ func TestTableNextAndForEach(t *testing.T) {
 	}
 
 	// Invalid key to Next returns an error.
-	if _, _, _, err := tbl.Next(s.String("nonexistent-key")); err == nil {
+	missingKey, err := s.NewString("nonexistent-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := tbl.Next(missingKey); err == nil {
 		t.Fatalf("expected invalid key error from Next")
+	}
+
+	// Unpinned table + GC keys/values stay live across GC and decoy slot reuse in ForEach.
+	unpinned, _ := s.NewTable(0, 4)
+	tagTbl := func(tag int64) moelua.Value {
+		tb, _ := s.NewTable(0, 1)
+		_ = tb.SetInt(1, moelua.Int(tag))
+		return tb.Value()
+	}
+	wantKeyStr := strings.Repeat("k2_", 32)
+	k2Str, _ := s.NewString(wantKeyStr)
+	_ = unpinned.Set(tagTbl(101), tagTbl(201))
+	_ = unpinned.Set(k2Str, tagTbl(202))
+	gcSeen := map[int64]bool{}
+	err = unpinned.ForEach(func(k, v moelua.Value) error {
+		if err := unpinned.Set(k, moelua.Nil()); err != nil {
+			return err
+		}
+		s.CollectGarbage()
+		for range 16 {
+			decoy, _ := s.NewTable(0, 4)
+			_ = decoy.SetString("decoy", moelua.Int(999))
+		}
+		tag := s.TableOf(v).GetInt(1).Int()
+		if kt := s.TableOf(k); kt != nil {
+			if kt.GetInt(1).Int() != 101 || tag != 201 {
+				t.Fatalf("table key/val corrupted across GC: tag=%d", tag)
+			}
+		} else if ks, ok := s.ToString(k); !ok || ks != wantKeyStr || tag != 202 {
+			t.Fatalf("string key/val corrupted across GC: key=%q tag=%d", ks, tag)
+		}
+		gcSeen[tag] = true
+		return nil
+	})
+	if err != nil || len(gcSeen) != 2 || !gcSeen[201] || !gcSeen[202] || s.Raw().PinTempMark() != 0 {
+		t.Fatalf("ForEach GC protection failed: err=%v seen=%v depth=%d", err, gcSeen, s.Raw().PinTempMark())
+	}
+	s.CollectGarbage()
+	if s.Raw().IsLive(unpinned.Value()) {
+		t.Fatalf("unpinned table leaked after ForEach exited")
+	}
+	closeTbl, _ := s.NewTable(1, 0)
+	_ = closeTbl.SetInt(1, moelua.Int(1))
+	if got := closeTbl.ForEach(func(_, _ moelua.Value) error { s.Close(); return nil }); !errors.Is(got, moelua.ErrStateClosed) {
+		t.Fatalf("ForEach after Close = %v, want ErrStateClosed", got)
 	}
 }
 
 func TestPreloadModule(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	loads := 0
 	if err := s.Preload("native.mathx", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		loads++
-		mod := st.NewTable(0, 1)
-		_ = mod.SetString("triple", st.NewFunc1("triple", func(_ *moelua.State, a []moelua.Value) (moelua.Value, error) {
+		mod, err := st.NewTable(0, 1)
+		if err != nil {
+			return nil, err
+		}
+		tripleFunc, err := st.NewFunc1("triple", func(_ *moelua.State, a []moelua.Value) (moelua.Value, error) {
 			return moelua.Int(a[0].Int() * 3), nil
-		}))
+		})
+		if err != nil {
+			return nil, err
+		}
+		_ = mod.SetString("triple", tripleFunc)
 		return []moelua.Value{mod.Value()}, nil
 	}); err != nil {
 		t.Fatalf("Preload: %v", err)
@@ -752,7 +1154,7 @@ func TestPreloadModule(t *testing.T) {
 }
 
 func TestGoDrivenCoroutines(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	res, err := s.DoString(`
@@ -800,7 +1202,11 @@ func TestGoDrivenCoroutines(t *testing.T) {
 	if th.Status() != moelua.ThreadDead || th.StatusString() != "dead" {
 		t.Fatalf("after return status=%v (%q)", th.Status(), th.StatusString())
 	}
-	if !s.GetGlobal("closed").IsTrue() {
+	closed, err := s.GetGlobal("closed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !closed.IsTrue() {
 		t.Fatalf("expected <close> variable to run on coroutine completion")
 	}
 
@@ -827,45 +1233,45 @@ func TestGoDrivenCoroutines(t *testing.T) {
 	if err := th2.Close(); err != nil {
 		t.Fatalf("th2.Close: %v", err)
 	}
-	if th2.Status() != moelua.ThreadDead || !s.GetGlobal("aborted_closed").IsTrue() {
-		t.Fatalf("expected th2 dead and <close> executed; status=%v closed=%v", th2.Status(), s.GetGlobal("aborted_closed"))
-	}
-
-	// Test instruction limit propagation out of Thread.Resume.
-	limState := moelua.New(moelua.WithInstructionLimit(5000))
-	defer limState.Close()
-	fnRes, err := limState.DoString(`return function() while true do end end`)
+	abortedClosed, err := s.GetGlobal("aborted_closed")
 	if err != nil {
-		t.Fatalf("DoString lim: %v", err)
+		t.Fatal(err)
 	}
-	limTh, err := limState.NewThread(fnRes[0])
-	if err != nil {
-		t.Fatalf("NewThread lim: %v", err)
-	}
-	_, yielded, err = limTh.Resume()
-	if yielded || !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit from Thread.Resume, got yielded=%v err=%v", yielded, err)
+	if th2.Status() != moelua.ThreadDead || !abortedClosed.IsTrue() {
+		t.Fatalf("expected th2 dead and <close> executed; status=%v closed=%v", th2.Status(), abortedClosed)
 	}
 }
 
 func TestDynamicGoFuncsCollectableInWeakTables(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
-	s.RegisterFunc("make_fn", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+	if err := s.RegisterFunc("make_fn", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+		dynamicFunc, err := s.NewFunc("dyn", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			return []moelua.Value{moelua.Int(1)}, nil
+		})
+		if err != nil {
+			return nil, err
+		}
 		return []moelua.Value{
-			s.NewFunc("dyn", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
-				return []moelua.Value{moelua.Int(1)}, nil
-			}),
+			dynamicFunc,
 		}, nil
-	})
-	s.RegisterFunc("make_fn1", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterFunc("make_fn1", func(s *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+		dynamicFastFunc, err := s.NewFunc1("dyn1", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			return moelua.Int(2), nil
+		})
+		if err != nil {
+			return nil, err
+		}
 		return []moelua.Value{
-			s.NewFunc1("dyn1", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-				return moelua.Int(2), nil
-			}),
+			dynamicFastFunc,
 		}, nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := s.DoString(`
 		local w = setmetatable({}, {__mode = "v"})
@@ -880,269 +1286,325 @@ func TestDynamicGoFuncsCollectableInWeakTables(t *testing.T) {
 	}
 }
 
-func TestNewTableMemoryLimitEnforcement(t *testing.T) {
-	s := moelua.New(moelua.WithMemoryLimit(131072))
-	defer s.Close()
-
-	if tbl := s.NewTable(0, 100000); tbl != nil {
-		t.Fatalf("expected nil from NewTable(0, 100000) under 128KiB memory limit")
-	}
-	if tbl, err := s.TryNewTable(0, 100000); tbl != nil || err == nil || !strings.Contains(err.Error(), "not enough memory") {
-		t.Fatalf("expected memory error from TryNewTable(0, 100000), got tbl=%v err=%v", tbl, err)
-	}
-	before := s.MemoryUsage()
-	tbl, err := s.TryNewTable(0, 200)
-	if err != nil || tbl == nil {
-		t.Fatalf("expected TryNewTable(0, 200) to succeed, got tbl=%v err=%v", tbl, err)
-	}
-	if after := s.MemoryUsage(); after <= before {
-		t.Fatalf("expected MemoryUsage to increase after TryNewTable(0, 200): before=%d after=%d", before, after)
-	}
-}
-
-func TestStringMemoryLimitEnforcement(t *testing.T) {
-	s := moelua.New(moelua.WithMemoryLimit(131072))
-	defer s.Close()
-
-	huge := strings.Repeat("x", 1_000_000)
-	if v := s.String(huge); !v.IsNil() {
-		t.Fatalf("expected Nil from String(1MB) under 128KiB memory limit, got %v", v)
-	}
-	if v, err := s.TryString(huge); !v.IsNil() || err == nil || !strings.Contains(err.Error(), "not enough memory") {
-		t.Fatalf("expected memory error from TryString(1MB), got v=%v err=%v", v, err)
-	}
-	before := s.MemoryUsage()
-	med, err := s.TryString(strings.Repeat("a", 8192))
-	if err != nil || !med.IsString() {
-		t.Fatalf("expected TryString(8KiB) to succeed, got v=%v err=%v", med, err)
-	}
-	if after := s.MemoryUsage(); after < before+8192 {
-		t.Fatalf("expected MemoryUsage to include 8KiB string: before=%d after=%d", before, after)
-	}
-}
-
-func TestNewMetatableMemoryLimitEnforcement(t *testing.T) {
-	s := moelua.New(moelua.WithMemoryLimit(65536))
-	defer s.Close()
-
-	// Repeatedly register distinct metatable names until the 64 KiB limit is hit.
-	failedNew := false
-	for i := range 500 {
-		name := fmt.Sprintf("type_mt_%d", i)
-		mt, created := s.NewMetatable(name)
-		if mt == nil {
-			if created {
-				t.Fatalf("NewMetatable(%q) returned nil with created=true", name)
-			}
-			if got := s.GetMetatableByName(name); got != nil {
-				t.Fatalf("failed NewMetatable(%q) unexpectedly registered in registry", name)
-			}
-			failedNew = true
-			break
-		}
-		if !created {
-			t.Fatalf("expected first NewMetatable(%q) to report created=true", name)
-		}
-		if got := s.GetMetatableByName(name); got == nil || got.Raw() != mt.Raw() {
-			t.Fatalf("NewMetatable(%q) reported success but GetMetatableByName returned %v", name, got)
-		}
-	}
-	if !failedNew {
-		t.Fatalf("expected NewMetatable loop to eventually hit 64KiB memory limit")
-	}
-
-	// TryNewMetatable must expose the memory-limit error explicitly.
-	if mt, created, err := s.TryNewMetatable("type_mt_overflow"); mt != nil || created || err == nil || !strings.Contains(err.Error(), "not enough memory") {
-		t.Fatalf("expected memory error from TryNewMetatable, got mt=%v created=%v err=%v", mt, created, err)
-	}
-
-	// No unconsumed memory error should poison subsequent Lua execution that fits in budget.
-	s.SetMemoryLimit(0)
-	res, err := s.DoString(`return 1 + 2`)
-	if err != nil || len(res) != 1 || res[0].Int() != 3 {
-		t.Fatalf("subsequent Lua execution failed after NewMetatable OOM: res=%v err=%v", res, err)
-	}
-
-	// Regression: distinct <=40-byte metatable names must be accounted BEFORE interning so
-	// recounted live storage never silently exceeds WithMemoryLimit.
-	s2 := moelua.New(moelua.WithMemoryLimit(65536))
-	defer s2.Close()
-	s2.CollectGarbage()
-	hitLimit := false
-	for i := range 200 {
-		name := fmt.Sprintf("%040d", i) // exact 40-byte short string
-		mt, created, err := s2.TryNewMetatable(name)
-		if err != nil {
-			if mt != nil || created || !strings.Contains(err.Error(), "not enough memory") {
-				t.Fatalf("unexpected TryNewMetatable error at %d: mt=%v created=%v err=%v", i, mt, created, err)
-			}
-			hitLimit = true
-			break
-		}
-		if !created || mt == nil {
-			t.Fatalf("expected created=true for %q", name)
-		}
-	}
-	if !hitLimit {
-		t.Fatalf("expected 40-byte TryNewMetatable registrations to hit 64KiB memory limit")
-	}
-	s2.CollectGarbage()
-	if usage := s2.MemoryUsage(); usage > 65536 {
-		t.Fatalf("recounted MemoryUsage()=%d exceeded 65536 limit after short-name TryNewMetatable registrations", usage)
-	}
-}
-
-func TestLookupBeforeInsertPreservesMemoryLimit(t *testing.T) {
-	const limit = int64(65536)
-
-	t.Run("GetGlobal_before_TrySetGlobal", func(t *testing.T) {
-		s := moelua.New(moelua.WithMemoryLimit(limit))
+func TestGoClosureUpvalues(t *testing.T) {
+	// 1. Upvalue binding, 255/256 bounds, Lua debug bidirectional interop, rooted nested callbacks,
+	// host hook isolation, and Go message-handler isolation.
+	t.Run("api_interop_and_isolation", func(t *testing.T) {
+		s := mustNewState(t)
 		defer s.Close()
-		s.CollectGarbage()
-		hit := false
-		for i := range 500 {
-			name := fmt.Sprintf("g%039d", i)
-			if !s.GetGlobal(name).IsNil() {
-				t.Fatalf("unexpected existing global %q", name)
+
+		var nilState *moelua.State
+		if v, ok := s.Upvalue(1); ok || !v.IsNil() || s.SetUpvalue(1, moelua.Int(1)) || nilState.SetUpvalue(1, moelua.Int(1)) {
+			t.Fatal("Upvalue/SetUpvalue outside callback or on nil State must return false")
+		}
+
+		// Bounds: 256 upvalues rejected, 255 accepted (lfunc.h:29 / lapi.c:619 MAXUPVAL = 255).
+		var tooMany [256]moelua.Value
+		if _, err := s.NewFunc("too_many", func(*moelua.State, []moelua.Value) ([]moelua.Value, error) { return nil, nil }, tooMany[:]...); err == nil {
+			t.Fatal("NewFunc with 256 upvalues must fail")
+		}
+		var maxUV [255]moelua.Value
+		maxUV[254] = moelua.Int(255)
+		maxFn, err := s.NewFunc1("max_uv", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			v, ok := cur.Upvalue(255)
+			if !ok || cur.SetUpvalue(256, moelua.Int(1)) {
+				return moelua.Nil(), errors.New("slot 255 missing or 256 accepted")
 			}
-			// Deleting unseen key must also avoid interning it.
-			if err := s.TrySetGlobal(name, moelua.Nil()); err != nil {
-				t.Fatalf("unexpected error deleting unseen global: %v", err)
+			if _, ok := cur.Upvalue(0); ok {
+				return moelua.Nil(), errors.New("slot 0 accepted")
 			}
-			if err := s.TrySetGlobal(name, moelua.Int(int64(i))); err != nil {
-				if !strings.Contains(err.Error(), "not enough memory") {
-					t.Fatalf("unexpected TrySetGlobal error: %v", err)
+			return v, nil
+		}, maxUV[:]...)
+		mustOK(t, err)
+		if got, err := s.Call1(maxFn); err != nil || got.Int() != 255 {
+			t.Fatalf("Call1(maxFn) = (%v, %v), want (255, nil)", got, err)
+		}
+
+		// Multi-upvalue NewFunc & NewFunc1, valid nil slot, rooted nested callback & Lua debug interop.
+		mustOK(t, s.RegisterFunc1("probe", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			v, _ := cur.Upvalue(1)
+			return v, nil
+		}, moelua.Int(700)))
+		mustOK(t, s.RegisterFunc("outer", func(cur *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			u1, ok1 := cur.Upvalue(1)
+			u2, ok2 := cur.Upvalue(2)
+			if !ok1 || !ok2 {
+				return nil, errors.New("outer upvalues missing")
+			}
+			probe, err := cur.GetGlobal("probe")
+			if err != nil {
+				return nil, err
+			}
+			inVal, err := cur.Call1(probe)
+			if err != nil {
+				return nil, err
+			}
+			if len(args) > 0 && !cur.SetUpvalue(2, args[0]) {
+				return nil, errors.New("SetUpvalue(2) failed")
+			}
+			return []moelua.Value{u1, u2, inVal}, nil
+		}, moelua.Int(10), moelua.Nil()))
+		mustOK(t, s.RegisterFunc1("bump", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+			v, _ := cur.Upvalue(1)
+			next := moelua.Int(v.Int() + 1)
+			cur.SetUpvalue(1, next)
+			return next, nil
+		}, moelua.Int(0)))
+
+		mustOK(t, s.CollectGarbage())
+		_, err = s.DoString(`
+			assert(debug.getinfo(outer, "u").nups == 2 and debug.getinfo(bump, "u").nups == 1)
+			local _, v1 = debug.getupvalue(outer, 1)
+			local _, v2 = debug.getupvalue(outer, 2)
+			assert(v1 == 10 and v2 == nil)
+			local a, b, c = outer("set")
+			assert(a == 10 and b == nil and c == 700)
+			assert(debug.setupvalue(outer, 1, 20) == "")
+			local a2, b2 = outer()
+			assert(a2 == 20 and b2 == "set" and bump() == 1 and bump() == 2)
+		`)
+		mustOK(t, err)
+
+		// Host hook cannot access hooked frame's upvalues, while nested Call1 of rooted probe accesses its own.
+		var hookSawUV bool
+		var hookNested int64
+		mustOK(t, s.SetHostHook(func(hs *moelua.State, _ moelua.HookEvent, _ int) error {
+			if _, ok := hs.Upvalue(1); ok {
+				hookSawUV = true
+			}
+			if hookNested == 0 {
+				if probe, err := hs.GetGlobal("probe"); err == nil {
+					if v, err := hs.Call1(probe); err == nil {
+						hookNested = v.Int()
+					}
 				}
-				hit = true
-				break
 			}
+			return nil
+		}, moelua.HookMaskCall, 0))
+		mustOK(t, s.CollectGarbage())
+		_, err = s.DoString(`bump()`)
+		mustOK(t, err)
+		mustOK(t, s.SetHostHook(nil, 0, 0))
+		if hookSawUV || hookNested != 700 {
+			t.Fatalf("hook isolation: sawUV=%v nested=%d", hookSawUV, hookNested)
 		}
-		if !hit {
-			t.Fatalf("expected GetGlobal+TrySetGlobal loop to hit 64KiB memory limit")
-		}
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > limit {
-			t.Fatalf("recounted MemoryUsage()=%d exceeded %d after GetGlobal+TrySetGlobal", usage, limit)
+
+		// Go message handler cannot read errored callback's upvalues.
+		failFn, err := s.NewFunc1("fail_uv", func(*moelua.State, []moelua.Value) (moelua.Value, error) {
+			return moelua.Nil(), errors.New("boom")
+		}, moelua.Int(123))
+		mustOK(t, err)
+		msgSawUV := false
+		_, err = s.CallProtected1WithHandler(failFn, func(ms *moelua.State, errVal moelua.Value) (moelua.Value, error) {
+			if _, ok := ms.Upvalue(1); ok {
+				msgSawUV = true
+			}
+			return errVal, nil
+		})
+		if err == nil || msgSawUV {
+			t.Fatalf("msg handler isolation: err=%v msgSawUV=%v", err, msgSawUV)
 		}
 	})
 
-	t.Run("TableGetString_before_SetString", func(t *testing.T) {
-		s := moelua.New(moelua.WithMemoryLimit(limit))
+	// 2. GC liveness/reclamation (incremental & generational, __gc finalizer with upvalue),
+	// MemoryResource header-page & upval-slice denial rollback (0 B Live/Metadata/Reserved leak),
+	// emergency-GC root preservation on retry, and 0-alloc fast paths.
+	t.Run("gc_rollback_and_fastpath", func(t *testing.T) {
+		for _, mode := range []moelua.GCMode{moelua.GCIncremental, moelua.GCGenerational} {
+			res := newTestMemResource("upval-gc", 0)
+			s := mustNewState(t, moelua.WithLibs(moelua.LibBase), moelua.WithMemoryResource(res))
+			_, err := s.SetGCMode(mode)
+			mustOK(t, err)
+
+			released := 0
+			ext, err := s.NewExternalString([]byte("upval-ext-payload"), func([]byte) { released++ })
+			mustOK(t, err)
+			mustOK(t, s.RegisterFunc1("read_box", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+				uv, _ := cur.Upvalue(1)
+				return uv, nil
+			}, ext))
+
+			var finSaw int64
+			mt, _, err := s.NewMetatable("uv_fin_mt")
+			mustOK(t, err)
+			finFn, err := s.NewFunc1("uv_fin", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+				if v, ok := cur.Upvalue(1); ok {
+					finSaw = v.Int()
+				}
+				return moelua.Nil(), nil
+			}, moelua.Int(55))
+			mustOK(t, err)
+			mustOK(t, mt.SetString("__gc", finFn))
+			ud, err := s.NewUserdataWithMeta(nil, mt)
+			mustOK(t, err)
+			mustOK(t, s.SetGlobal("FIN_UD", ud))
+
+			mustOK(t, s.CollectGarbage())
+			mustOK(t, s.CollectGarbage())
+			if released != 0 {
+				t.Fatalf("mode %v: external string upvalue prematurely released", mode)
+			}
+			got, err := s.DoString(`return read_box()`)
+			mustOK(t, err)
+			if s.FormatValue(got[0]) != "upval-ext-payload" {
+				t.Fatalf("mode %v: read_box() = %q", mode, s.FormatValue(got[0]))
+			}
+			mustOK(t, s.SetGlobal("read_box", moelua.Nil()))
+			mustOK(t, s.SetGlobal("FIN_UD", moelua.Nil()))
+			mustOK(t, s.CollectGarbage())
+			mustOK(t, s.CollectGarbage())
+			if released != 1 || finSaw != 55 {
+				t.Fatalf("mode %v: released=%d finSaw=%d, want 1 and 55", mode, released, finSaw)
+			}
+
+			// 1x deny on 4096 B upval slice triggers emergency GC keeping unpinned uvs[0] alive on retry.
+			if mode == moelua.GCIncremental {
+				var uvs [255]moelua.Value
+				anchor, err := s.NewTable(0, 1)
+				mustOK(t, err)
+				mustOK(t, anchor.SetString("k", moelua.Int(77)))
+				uvs[0] = anchor.Value()
+				res.failSizeOnce = 4096
+				res.failSizeHits = 0
+				okFn, err := s.NewFunc1("retry1", func(cur *moelua.State, _ []moelua.Value) (moelua.Value, error) {
+					v, _ := cur.Upvalue(1)
+					return cur.TableOf(v).GetString("k"), nil
+				}, uvs[:]...)
+				res.failSizeOnce = 0
+				mustOK(t, err)
+				if res.failSizeHits != 2 {
+					t.Fatalf("1x deny expected 2 hits (1 deny + 1 retry), got %d", res.failSizeHits)
+				}
+				if v, err := s.Call1(okFn); err != nil || v.Int() != 77 {
+					t.Fatalf("1x deny retry Call1 = (%v, %v), want (77, nil)", v, err)
+				}
+			}
+			s.Close()
+			res.assertClean(t)
+
+			// Mid-allocation denial on 2048 B header page (allowing 4096 B upval slice) must roll
+			// back with zero Live/Metadata/Reserved leak (including zero GoRefs growth).
+			hRes := newTestMemResource("upval-hdr-deny", 0)
+			hs := mustNewState(t, moelua.WithLibs(moelua.LibNone), moelua.WithMemoryResource(hRes))
+			_, err = hs.SetGCMode(mode)
+			mustOK(t, err)
+			pre, err := hs.NewTable(0, 0)
+			mustOK(t, err)
+			mustOK(t, hs.SetGlobal("PRE", pre.Value()))
+			mustOK(t, hs.CollectGarbage())
+			mustOK(t, hs.CollectGarbage())
+			before := hs.MemoryStats()
+			var uvs [255]moelua.Value
+			hRes.failAfter = hRes.attempts + 2 // allow first 4096 B slice, deny 2048 B header page and retry
+			startAttempts := hRes.attempts
+			if v, err := hs.NewFunc1("deny_hdr", func(*moelua.State, []moelua.Value) (moelua.Value, error) { return moelua.Nil(), nil }, uvs[:]...); err == nil || !v.IsNil() {
+				t.Fatalf("mode %v: header-page deny NewFunc1 succeeded: v=%v err=%v", mode, v, err)
+			}
+			hRes.failAfter = 0
+			mustOK(t, hs.CollectGarbage())
+			mustOK(t, hs.CollectGarbage())
+			after := hs.MemoryStats()
+			if hRes.attempts-startAttempts < 3 || after.Live != before.Live || after.Metadata != before.Metadata || after.Reserved != 0 {
+				t.Fatalf("mode %v: header deny leaked: attempts=%d live %d->%d meta %d->%d reserved=%d",
+					mode, hRes.attempts-startAttempts, before.Live, after.Live, before.Metadata, after.Metadata, after.Reserved)
+			}
+			hs.SetMemoryLimit(before.Used() + 256)
+			if _, err := hs.NewTable(0, 0); err != nil {
+				t.Fatalf("mode %v: NewTable under before+256B failed after rollback: %v", mode, err)
+			}
+			hs.SetMemoryLimit(0)
+			hs.Close()
+			hRes.assertClean(t)
+		}
+
+		// Zero-alloc single-return fast path for NewFunc1 with upvalues: Call1, OP_CALL, and OP_TAILCALL.
+		s := mustNewState(t, moelua.WithLibs(moelua.LibNone))
 		defer s.Close()
-		tbl, err := s.TryNewTable(0, 0)
-		if err != nil {
+		mustOK(t, s.RegisterFunc1("fast_uv", func(cur *moelua.State, args []moelua.Value) (moelua.Value, error) {
+			v, _ := cur.Upvalue(1)
+			next := moelua.Int(v.Int() + args[0].Int())
+			cur.SetUpvalue(1, next)
+			return next, nil
+		}, moelua.Int(0)))
+		_, err := s.DoString(`
+			tail_fn = function(x) return fast_uv(x) end
+			call_fn = function(x) local r = fast_uv(x); return r end
+		`)
+		mustOK(t, err)
+		for _, name := range []string{"fast_uv", "tail_fn", "call_fn"} {
+			fn, err := s.GetGlobal(name)
+			mustOK(t, err)
+			if allocs := testing.AllocsPerRun(100, func() {
+				if _, err := s.Call1(fn, moelua.Int(1)); err != nil {
+					t.Fatal(err)
+				}
+			}); allocs != 0 {
+				t.Fatalf("%s(NewFunc1+upvalue) allocs/op = %v, want 0", name, allocs)
+			}
+		}
+	})
+
+	// 3. Template cloning isolates Go closure Lua upvalues (table, string, int) across concurrent clones.
+	t.Run("template_concurrent_clones", func(t *testing.T) {
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
+			vals, err := s.DoString(`return {base = 10}, 0, "clone-tag"`)
+			if err != nil {
+				return err
+			}
+			return s.RegisterFunc1("step", func(cur *moelua.State, args []moelua.Value) (moelua.Value, error) {
+				cVal, _ := cur.Upvalue(1)
+				nVal, _ := cur.Upvalue(2)
+				sVal, _ := cur.Upvalue(3)
+				if cur.FormatValue(sVal) != "clone-tag" {
+					return moelua.Nil(), errors.New("corrupted string upvalue")
+				}
+				next := moelua.Int(nVal.Int() + args[0].Int())
+				cur.SetUpvalue(2, next)
+				return moelua.Int(cur.TableOf(cVal).GetString("base").Int() + next.Int()), nil
+			}, vals...)
+		}, moelua.WithLibs(moelua.LibNone))
+		mustOK(t, err)
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+		for id := range 4 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				cs, err := tmpl.NewState()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer cs.Close()
+				fn, err := cs.GetGlobal("step")
+				if err != nil {
+					errCh <- err
+					return
+				}
+				v1, err1 := cs.Call1(fn, moelua.Int(int64(id+1)))
+				v2, err2 := cs.Call1(fn, moelua.Int(int64(id+1)))
+				if err1 != nil || err2 != nil || v1.Int() != int64(10+id+1) || v2.Int() != int64(10+2*(id+1)) {
+					errCh <- fmt.Errorf("clone %d got (%v,%v) (%v,%v)", id, v1, err1, v2, err2)
+				}
+			}(id)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
 			t.Fatal(err)
 		}
-		if err := s.TrySetGlobal("t", tbl.Value()); err != nil {
-			t.Fatal(err)
-		}
-		s.CollectGarbage()
-		hit := false
-		for i := range 500 {
-			key := fmt.Sprintf("k%039d", i)
-			if !tbl.GetString(key).IsNil() {
-				t.Fatalf("unexpected existing key %q", key)
-			}
-			if err := tbl.SetString(key, moelua.Nil()); err != nil {
-				t.Fatalf("unexpected error deleting unseen key: %v", err)
-			}
-			if err := tbl.SetString(key, moelua.Int(int64(i))); err != nil {
-				if !strings.Contains(err.Error(), "not enough memory") {
-					t.Fatalf("unexpected Table.SetString error: %v", err)
-				}
-				hit = true
-				break
-			}
-		}
-		if !hit {
-			t.Fatalf("expected Table.GetString+SetString loop to hit 64KiB memory limit")
-		}
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > limit {
-			t.Fatalf("recounted MemoryUsage()=%d exceeded %d after Table.GetString+SetString", usage, limit)
-		}
 	})
-
-	t.Run("GetMetatableByName_before_TryNewMetatable", func(t *testing.T) {
-		s := moelua.New(moelua.WithMemoryLimit(limit))
-		defer s.Close()
-		s.CollectGarbage()
-		hit := false
-		for i := range 300 {
-			name := fmt.Sprintf("m%039d", i)
-			if s.GetMetatableByName(name) != nil {
-				t.Fatalf("unexpected existing metatable %q", name)
-			}
-			if _, _, err := s.TryNewMetatable(name); err != nil {
-				if !strings.Contains(err.Error(), "not enough memory") {
-					t.Fatalf("unexpected TryNewMetatable error: %v", err)
-				}
-				hit = true
-				break
-			}
-		}
-		if !hit {
-			t.Fatalf("expected GetMetatableByName+TryNewMetatable loop to hit 64KiB memory limit")
-		}
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > limit {
-			t.Fatalf("recounted MemoryUsage()=%d exceeded %d after GetMetatableByName+TryNewMetatable", usage, limit)
-		}
-	})
-}
-
-func TestTableSetStringMemoryLimitEnforcement(t *testing.T) {
-	s := moelua.New(moelua.WithMemoryLimit(131072))
-	defer s.Close()
-
-	tbl, err := s.TryNewTable(0, 0)
-	if err != nil {
-		t.Fatalf("TryNewTable failed: %v", err)
-	}
-	if err := s.TrySetGlobal("host_tbl", tbl.Value()); err != nil {
-		t.Fatalf("TrySetGlobal failed: %v", err)
-	}
-
-	hugeKey := strings.Repeat("k", 1_000_000)
-
-	// Table.SetString must reject oversized string keys before mutating the table.
-	if err := tbl.SetString(hugeKey, moelua.Int(1)); err == nil || !strings.Contains(err.Error(), "not enough memory") {
-		t.Fatalf("expected memory error from Table.SetString(1MB), got %v", err)
-	}
-	if !tbl.GetString(hugeKey).IsNil() {
-		t.Fatalf("Table.SetString mutated table despite OOM")
-	}
-
-	// State.TrySetGlobal / Preload / TryNewMetatable must also enforce key string budgets.
-	if err := s.TrySetGlobal(hugeKey, moelua.Int(1)); err == nil || !strings.Contains(err.Error(), "not enough memory") {
-		t.Fatalf("expected memory error from TrySetGlobal(1MB), got %v", err)
-	}
-	if err := s.Preload(hugeKey, func(*moelua.State, []moelua.Value) ([]moelua.Value, error) { return nil, nil }); err == nil || !strings.Contains(err.Error(), "not enough memory") {
-		t.Fatalf("expected memory error from Preload(1MB), got %v", err)
-	}
-	if mt, created, err := s.TryNewMetatable(hugeKey); mt != nil || created || err == nil || !strings.Contains(err.Error(), "not enough memory") {
-		t.Fatalf("expected memory error from TryNewMetatable(1MB), got mt=%v created=%v err=%v", mt, created, err)
-	}
-
-	// Keys within budget must be accounted in MemoryUsage() and remain readable from Lua.
-	before := s.MemoryUsage()
-	mediumKey := strings.Repeat("m", 8192)
-	if err := tbl.SetString(mediumKey, moelua.Int(42)); err != nil {
-		t.Fatalf("expected 8KiB key within budget to succeed, got %v", err)
-	}
-	if after := s.MemoryUsage(); after < before+8192 {
-		t.Fatalf("expected MemoryUsage to account for 8KiB key: before=%d after=%d", before, after)
-	}
-	res, err := s.DoString(`local n = 0; for k, v in pairs(host_tbl) do n = n + #k + v end; return n`)
-	if err != nil || len(res) != 1 || res[0].Int() != 8192+42 {
-		t.Fatalf("unexpected Lua readback: res=%v err=%v", res, err)
-	}
 }
 
 func TestStreamingPublicAPI(t *testing.T) {
-	// 1. CompileReader + Chunk.DumpTo + LoadChunkReader round-trip.
-	src := "\xef\xbb\xbf#!/usr/bin/env lua\nreturn 6 * 7\n"
-	ch, err := moelua.CompileReader("@stream_api.lua", strings.NewReader(src))
+	// 1. CompileReader + Chunk.DumpTo + LoadChunkReader round-trip (memory stream does not strip BOM/#).
+	fileSrc := "\xef\xbb\xbf#!/usr/bin/env lua\nreturn debug.getinfo(1).currentline, 6 * 7\n"
+	memSrc := "return 6 * 7\n"
+	if _, err := moelua.CompileReader("@stream_api.lua", strings.NewReader(fileSrc)); err == nil {
+		t.Fatalf("expected CompileReader on memory stream to reject BOM/shebang")
+	}
+	ch, err := moelua.CompileReader("@stream_api.lua", strings.NewReader(memSrc))
 	if err != nil {
 		t.Fatalf("CompileReader failed: %v", err)
 	}
@@ -1155,7 +1617,7 @@ func TestStreamingPublicAPI(t *testing.T) {
 		t.Fatalf("LoadChunkReader failed: %v", err)
 	}
 
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 	fn, err := s.Load(ch2)
 	if err != nil {
@@ -1167,7 +1629,7 @@ func TestStreamingPublicAPI(t *testing.T) {
 	}
 
 	// 2. State.DoReader streams both text and binary chunks (including large comments under a tight memLimit).
-	sMem := moelua.New(moelua.WithMemoryLimit(131072))
+	sMem := mustNewState(t, moelua.WithMemoryLimit(131072))
 	defer sMem.Close()
 	bigSrc := strings.Repeat("-- "+strings.Repeat("x", 1020)+"\n", 512) + "return 9876\n"
 	resMem, err := sMem.DoReader("=big_stream_api", strings.NewReader(bigSrc))
@@ -1175,15 +1637,21 @@ func TestStreamingPublicAPI(t *testing.T) {
 		t.Fatalf("DoReader large source under 128KiB memLimit failed: res=%v err=%v", resMem, err)
 	}
 
-	// 3. State.DoFile streams text (with BOM/shebang) and binary files.
+	// 3. State.DoFile streams text (stripping BOM + single '#' line while preserving line 2) and binary files.
 	dir := t.TempDir()
 	textPath := filepath.Join(dir, "script.lua")
-	if err := os.WriteFile(textPath, []byte(src), 0o600); err != nil {
+	if err := os.WriteFile(textPath, []byte(fileSrc), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	resText, err := s.DoFile(textPath)
-	if err != nil || len(resText) != 1 || resText[0].Int() != 42 {
+	if err != nil || len(resText) != 2 || resText[0].Int() != 2 || resText[1].Int() != 42 {
 		t.Fatalf("DoFile(text) failed: res=%v err=%v", resText, err)
+	}
+	if err := os.WriteFile(textPath, []byte("#1\n#2\nreturn 1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LoadFile(textPath); err == nil || !strings.Contains(err.Error(), ":2:") {
+		t.Fatalf("LoadFile(two '#' lines) expected line-2 error, got %v", err)
 	}
 	binPath := filepath.Join(dir, "script.luac")
 	if err := os.WriteFile(binPath, binBuf.Bytes(), 0o600); err != nil {
@@ -1193,90 +1661,16 @@ func TestStreamingPublicAPI(t *testing.T) {
 	if err != nil || len(resBin) != 1 || resBin[0].Int() != 42 {
 		t.Fatalf("DoFile(binary) failed: res=%v err=%v", resBin, err)
 	}
-}
-
-func TestCallbackFactoryMemoryLimitAccounting(t *testing.T) {
-	s := moelua.New(moelua.WithMemoryLimit(65536))
-	defer s.Close()
-
-	var pinned []*moelua.Handle
-	defer func() {
-		for _, h := range pinned {
-			h.Release()
-		}
-	}()
-
-	var hitErr error
-	for i := range 3000 {
-		var (
-			fn  moelua.Value
-			err error
-		)
-		if i%2 == 0 {
-			fn, err = s.TryNewFunc("cb", func(_ *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
-				return args, nil
-			})
-		} else {
-			fn, err = s.TryNewFunc1("cb1", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) {
-				return moelua.Int(1), nil
-			})
-		}
-		if err != nil {
-			hitErr = err
-			break
-		}
-		pinned = append(pinned, s.Pin(fn))
+	if err := os.WriteFile(binPath, append([]byte("\xef\xbb\xbf#!\r\n"), binBuf.Bytes()...), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if hitErr == nil || !strings.Contains(hitErr.Error(), "not enough memory") {
-		t.Fatalf("expected TryNewFunc/TryNewFunc1 to enforce 64KiB memory limit, pinned=%d err=%v", len(pinned), hitErr)
-	}
-	if usage := s.MemoryUsage(); usage < int64(len(pinned))*48 {
-		t.Fatalf("expected MemoryUsage (%d) to account for %d pinned callbacks (>= %d)", usage, len(pinned), int64(len(pinned))*48)
-	}
-	// Non-erroring NewFunc / NewFunc1 must return Nil rather than bypassing the limit.
-	if v := s.NewFunc("over", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) { return nil, nil }); !v.IsNil() {
-		t.Fatalf("expected NewFunc to return Nil when over memory limit, got %v", v)
-	}
-	if v := s.NewFunc1("over1", func(_ *moelua.State, _ []moelua.Value) (moelua.Value, error) { return moelua.Nil(), nil }); !v.IsNil() {
-		t.Fatalf("expected NewFunc1 to return Nil when over memory limit, got %v", v)
+	resBinHdr, err := s.DoFile(binPath, moelua.WithLoadMode("b"))
+	if err != nil || len(resBinHdr) != 1 || resBinHdr[0].Int() != 42 {
+		t.Fatalf("DoFile(BOM+shebang+binary) failed: res=%v err=%v", resBinHdr, err)
 	}
 }
 
-func TestUserdataMemoryLimitAccounting(t *testing.T) {
-	s := moelua.New(moelua.WithMemoryLimit(65536))
-	defer s.Close()
-
-	var pinned []*moelua.Handle
-	defer func() {
-		for _, h := range pinned {
-			h.Release()
-		}
-	}()
-
-	var hitErr error
-	for i := range 3000 {
-		u, err := s.TryNewUserdata(i)
-		if err != nil {
-			hitErr = err
-			break
-		}
-		pinned = append(pinned, s.Pin(u))
-	}
-	if hitErr == nil || !strings.Contains(hitErr.Error(), "not enough memory") {
-		t.Fatalf("expected TryNewUserdata to enforce 64KiB memory limit, pinned=%d err=%v", len(pinned), hitErr)
-	}
-	if usage := s.MemoryUsage(); usage < int64(len(pinned))*64 {
-		t.Fatalf("expected MemoryUsage (%d) to account for %d pinned userdata (>= %d)", usage, len(pinned), int64(len(pinned))*64)
-	}
-	if u := s.NewUserdata("over"); !u.IsNil() {
-		t.Fatalf("expected NewUserdata to return Nil when over memory limit, got %v", u)
-	}
-	if u, err := s.NewUserdataWithMeta("over", nil); !u.IsNil() || err == nil || !strings.Contains(err.Error(), "not enough memory") {
-		t.Fatalf("expected NewUserdataWithMeta to fail with memory error, got u=%v err=%v", u, err)
-	}
-}
-
-func TestStateCompileEnforcesSandboxControls(t *testing.T) {
+func TestStateCompileChecksStateAndMemoryLimit(t *testing.T) {
 	// 1. Closed / nil State returns ErrStateClosed from Compile and CompileReader.
 	var nilState *moelua.State
 	if _, err := nilState.Compile("=nil", "return 1"); !errors.Is(err, moelua.ErrStateClosed) {
@@ -1285,7 +1679,7 @@ func TestStateCompileEnforcesSandboxControls(t *testing.T) {
 	if _, err := nilState.CompileReader("=nil", strings.NewReader("return 1")); !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("expected ErrStateClosed on nil State.CompileReader, got %v", err)
 	}
-	closed := moelua.New()
+	closed := mustNewState(t)
 	closed.Close()
 	if _, err := closed.Compile("=closed", "return 1"); !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("expected ErrStateClosed on closed State.Compile, got %v", err)
@@ -1296,7 +1690,7 @@ func TestStateCompileEnforcesSandboxControls(t *testing.T) {
 
 	// 2. State.Compile, State.CompileReader, and State.DoString enforce WithMemoryLimit.
 	hugeLit := `return "` + strings.Repeat("a", 512*1024) + `"`
-	sMem := moelua.New(moelua.WithMemoryLimit(128 * 1024))
+	sMem := mustNewState(t, moelua.WithMemoryLimit(128*1024))
 	defer sMem.Close()
 	if _, err := sMem.Compile("=big", hugeLit); err == nil || !strings.Contains(err.Error(), "not enough memory") {
 		t.Fatalf("expected memory error from State.Compile, got %v", err)
@@ -1308,241 +1702,68 @@ func TestStateCompileEnforcesSandboxControls(t *testing.T) {
 		t.Fatalf("expected memory error from State.DoString, got %v", err)
 	}
 
-	// 3. State.Compile and State.CompileReader honor pre-canceled context.
-	cctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	sCtx := moelua.New(moelua.WithContext(cctx))
-	defer sCtx.Close()
-	if _, err := sCtx.Compile("=cancel", "return 1"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled from State.Compile, got %v", err)
-	}
-	if _, err := sCtx.CompileReader("=cancel", strings.NewReader("return 1")); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled from State.CompileReader, got %v", err)
-	}
-
-	// 4. State.Compile, State.CompileReader, and State.DoString honor WithInstructionLimit on huge source.
-	hugeComments := strings.Repeat("-- "+strings.Repeat("x", 1020)+"\n", 64) + "return 1\n"
-	sInsn := moelua.New(moelua.WithInstructionLimit(500))
-	defer sInsn.Close()
-	if _, err := sInsn.Compile("=huge", hugeComments); !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit from State.Compile, got %v", err)
-	}
-	sInsn.SetInstructionLimit(500)
-	if _, err := sInsn.CompileReader("=huge", strings.NewReader(hugeComments)); !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit from State.CompileReader, got %v", err)
-	}
-	sInsn.SetInstructionLimit(500)
-	if _, err := sInsn.DoString(hugeComments); !errors.Is(err, moelua.ErrInstructionLimit) {
-		t.Fatalf("expected ErrInstructionLimit from State.DoString, got %v", err)
-	}
-	sInsn.SetInstructionLimit(0)
-	res, err := sInsn.DoString("return 21 + 21")
-	if err != nil || len(res) != 1 || res[0].Int() != 42 {
-		t.Fatalf("State unusable after compile abort: res=%v err=%v", res, err)
-	}
-}
-
-func TestRootValueBeforeKeyAllocationPreservesMemoryLimit(t *testing.T) {
-	const limit = int64(65536)
-	// Size value and key at 60% of the remaining headroom each: the value alone fits, but
-	// value+key cannot, so an unrooted value would let the assignment exceed the limit.
-	sizes := func(s *moelua.State) (string, string) {
-		n := int((limit - s.MemoryUsage()) * 3 / 5)
-		return strings.Repeat("v", n), strings.Repeat("k", n)
+	// 3. Standalone and State compile/load APIs share unified C stack overflow semantics
+	//    (bare "C stack overflow", ErrCStackOverflow, not *SyntaxError) and live nCcalls budget.
+	codeN := func(n int) string { return "return " + strings.Repeat("(", n) + "1" + strings.Repeat(")", n) }
+	sRec := mustNewState(t)
+	for _, tc := range []struct {
+		name string
+		fn   func(string) error
+	}{
+		{"moelua.Compile", func(src string) error { _, e := moelua.Compile("=p", src); return e }},
+		{"moelua.CompileReader", func(src string) error { _, e := moelua.CompileReader("=p", strings.NewReader(src)); return e }},
+		{"State.Compile", func(src string) error { _, e := sRec.Compile("=p", src); return e }},
+		{"State.CompileReader", func(src string) error { _, e := sRec.CompileReader("=p", strings.NewReader(src)); return e }},
+	} {
+		if err := tc.fn(codeN(197)); err != nil {
+			t.Fatalf("%s(197) failed: %v", tc.name, err)
+		}
+		err := tc.fn(codeN(198))
+		var se *compiler.SyntaxError
+		if kind, ok := moelua.ErrorKindOf(err); !ok || kind != moelua.ErrorRuntime || err.Error() != "C stack overflow" || !errors.Is(err, compiler.ErrCStackOverflow) || errors.As(err, &se) {
+			t.Fatalf("%s(198) = (%T, kind=%v/%v) %v, want bare ErrCStackOverflow (ErrorRuntime)", tc.name, err, kind, ok, err)
+		}
 	}
 
-	t.Run("TrySetGlobal", func(t *testing.T) {
-		s := moelua.New(moelua.WithMemoryLimit(limit))
-		defer s.Close()
-		s.CollectGarbage()
-		big, name := sizes(s)
-		v, err := s.TryString(big)
-		if err != nil {
-			t.Fatal(err)
+	cb, err := sRec.NewFunc("compile_nested", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		src := codeN(int(args[0].Int()))
+		_, e1 := st.Compile("=nested_str", src)
+		_, e2 := st.CompileReader("=nested_rdr", strings.NewReader(src))
+		_, e3 := st.LoadReader("=nested_load", strings.NewReader(src))
+		fmtErr := func(e error) moelua.Value {
+			if e == nil {
+				return moelua.Nil()
+			}
+			v, _ := st.NewString(e.Error())
+			return v
 		}
-		err = s.TrySetGlobal(name, v)
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > limit {
-			t.Fatalf("TrySetGlobal err=%v but recounted MemoryUsage()=%d exceeded %d", err, usage, limit)
-		}
+		return []moelua.Value{fmtErr(e1), fmtErr(e2), fmtErr(e3)}, nil
 	})
-
-	t.Run("Table.SetString", func(t *testing.T) {
-		s := moelua.New(moelua.WithMemoryLimit(limit))
-		defer s.Close()
-		tbl, err := s.TryNewTable(0, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.TrySetGlobal("t", tbl.Value()); err != nil {
-			t.Fatal(err)
-		}
-		s.CollectGarbage()
-		big, name := sizes(s)
-		v, err := s.TryString(big)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = tbl.SetString(name, v)
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > limit {
-			t.Fatalf("SetString err=%v but recounted MemoryUsage()=%d exceeded %d", err, usage, limit)
-		}
-	})
-}
-
-func TestRootOperandsAcrossAllocationPreservesMemoryLimit(t *testing.T) {
-	t.Run("Table.SetInt", func(t *testing.T) {
-		s := moelua.New()
-		defer s.Close()
-		tbl := s.NewTable(2000, 0)
-		if err := s.TrySetGlobal("t", tbl.Value()); err != nil {
-			t.Fatal(err)
-		}
-		s.CollectGarbage()
-		// 50,000 bytes of headroom: the 30,000-byte value fits, value+array growth does not.
-		limit := s.MemoryUsage() + 50000
-		s.SetMemoryLimit(limit)
-		v, err := s.TryString(strings.Repeat("v", 30000))
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = tbl.SetInt(1, v)
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > limit {
-			t.Fatalf("SetInt err=%v but recounted MemoryUsage()=%d exceeded %d", err, usage, limit)
-		}
-	})
-
-	t.Run("Table.Set_int_key", func(t *testing.T) {
-		s := moelua.New()
-		defer s.Close()
-		tbl := s.NewTable(2000, 0)
-		if err := s.TrySetGlobal("t", tbl.Value()); err != nil {
-			t.Fatal(err)
-		}
-		s.CollectGarbage()
-		// 50,000 bytes of headroom: the 30,000-byte value fits, value+array growth does not.
-		limit := s.MemoryUsage() + 50000
-		s.SetMemoryLimit(limit)
-		v, err := s.TryString(strings.Repeat("v", 30000))
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = tbl.Set(moelua.Int(1), v)
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > limit {
-			t.Fatalf("Set err=%v but recounted MemoryUsage()=%d exceeded %d", err, usage, limit)
-		}
-	})
-
-	t.Run("Table.SetString_key", func(t *testing.T) {
-		s := moelua.New()
-		defer s.Close()
-		tbl := s.NewTable(0, 0)
-		if err := s.TrySetGlobal("t", tbl.Value()); err != nil {
-			t.Fatal(err)
-		}
-		s.CollectGarbage()
-		// Room for the 30,000-byte key (len+48) but not for the table's storage growth, so the
-		// insertion runs an emergency GC that must still count the new key.
-		limit := s.MemoryUsage() + 30048
-		s.SetMemoryLimit(limit)
-		err := tbl.SetString(strings.Repeat("k", 30000), moelua.Int(1))
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > limit {
-			t.Fatalf("SetString err=%v but recounted MemoryUsage()=%d exceeded %d", err, usage, limit)
-		}
-	})
-
-	nameLimit := func(s *moelua.State, name string) int64 {
-		s.CollectGarbage()
-		// Room for the interned name (len+48) plus a few bytes: the following allocation must not fit.
-		l := s.MemoryUsage() + int64(len(name)) + 48 + 8
-		s.SetMemoryLimit(l)
-		return l
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	t.Run("Preload", func(t *testing.T) {
-		s := moelua.New()
-		defer s.Close()
-		name := strings.Repeat("p", 30000)
-		l := nameLimit(s, name)
-		err := s.Preload(name, func(*moelua.State, []moelua.Value) ([]moelua.Value, error) { return nil, nil })
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > l {
-			t.Fatalf("Preload err=%v but recounted MemoryUsage()=%d exceeded %d", err, usage, l)
-		}
-	})
-
-	t.Run("TryNewMetatable", func(t *testing.T) {
-		s := moelua.New()
-		defer s.Close()
-		name := strings.Repeat("m", 30000)
-		l := nameLimit(s, name)
-		_, _, err := s.TryNewMetatable(name)
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > l {
-			t.Fatalf("TryNewMetatable err=%v but recounted MemoryUsage()=%d exceeded %d", err, usage, l)
-		}
-	})
-
-	t.Run("NewThread", func(t *testing.T) {
-		s := moelua.New()
-		defer s.Close()
-		s.SetMemoryLimit(1 << 30)
-		rets, err := s.DoString(`local big = string.rep("c", 35000) return function() return #big end`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fn := rets[0]
-		// Too little headroom for the thread, so its allocation runs an emergency GC; that GC
-		// must still count fn's 35,000-byte upvalue.
-		l := s.MemoryUsage() + 5000
-		s.SetMemoryLimit(l)
-		th, err := s.NewThread(fn)
-		if err != nil {
-			return
-		}
-		h := s.Pin(th.Value())
-		defer h.Release()
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > l {
-			t.Fatalf("NewThread succeeded but recounted MemoryUsage()=%d exceeded %d", usage, l)
-		}
-	})
-
-	t.Run("NewUserdataWithMeta", func(t *testing.T) {
-		s := moelua.New()
-		defer s.Close()
-		s.SetMemoryLimit(1 << 30)
-		rets, err := s.DoString(`return {payload = string.rep("m", 30000)}`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		mt := s.TableOf(rets[0])
-		pin := s.Pin(rets[0])
-		s.CollectGarbage()
-		pin.Release()
-		// Less headroom than the 64-byte userdata, so its allocation runs an emergency GC; that
-		// GC must still count the metatable's 30,000-byte payload.
-		l := s.MemoryUsage() + 32
-		s.SetMemoryLimit(l)
-		u, err := s.NewUserdataWithMeta(struct{}{}, mt)
-		if err != nil {
-			return
-		}
-		h := s.Pin(u)
-		defer h.Release()
-		s.CollectGarbage()
-		if usage := s.MemoryUsage(); usage > l {
-			t.Fatalf("NewUserdataWithMeta succeeded but recounted MemoryUsage()=%d exceeded %d", usage, l)
-		}
-	})
+	sRec.SetGlobal("compile_nested", cb)
+	if _, err := sRec.DoString(`
+		local ok1, e1, e2, e3 = pcall(compile_nested, 195)
+		assert(ok1 and e1 == nil and e2 == nil and e3 == nil, tostring(e1) .. " " .. tostring(e2) .. " " .. tostring(e3))
+		local ok2, f1, f2, f3 = pcall(compile_nested, 196)
+		assert(ok2 and f1 == "C stack overflow" and f2 == "C stack overflow" and f3 == "C stack overflow",
+			tostring(f1) .. " | " .. tostring(f2) .. " | " .. tostring(f3))
+		local ok3, r1, r2, r3 = pcall(compile_nested, 195)
+		assert(ok3 and r1 == nil and r2 == nil and r3 == nil, "budget not restored after overflow")
+	`); err != nil {
+		t.Fatalf("root unified nCcalls check failed: %v", err)
+	}
+	// Top-level Compile C stack overflow error message must stay valid after State.Close.
+	_, ovfErr := sRec.Compile("=top_ovf", codeN(200))
+	sRec.Close()
+	if ovfErr == nil || ovfErr.Error() != "C stack overflow" {
+		t.Fatalf("expected materialized C stack overflow after Close, got %v", ovfErr)
+	}
 }
 
 func TestCall1AndToStringClonesAcrossClose(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	res, err := s.DoString(`return function(a, b) return "sum=" .. tostring(a + b) end`)
 	if err != nil || len(res) != 1 {
 		t.Fatalf("DoString failed: %v %v", res, err)
@@ -1569,11 +1790,14 @@ func TestCall1AndToStringClonesAcrossClose(t *testing.T) {
 }
 
 func TestStateFormatValueRawEqualAndLuaErrorStability(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	if got := s.FormatValue(moelua.Int(123)); got != "123" {
 		t.Fatalf("FormatValue(123) = %q", got)
 	}
-	strVal := s.String("arena_boundary_msg_1")
+	strVal, err := s.NewString("arena_boundary_msg_1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	gotStr := s.FormatValue(strVal)
 	if gotStr != "arena_boundary_msg_1" {
 		t.Fatalf("FormatValue(str) = %q", gotStr)
@@ -1581,7 +1805,23 @@ func TestStateFormatValueRawEqualAndLuaErrorStability(t *testing.T) {
 	if !s.RawEqual(moelua.Int(7), moelua.Float(7.0)) || s.RawEqual(moelua.Int(7), moelua.Int(8)) {
 		t.Fatalf("RawEqual numeric mismatch")
 	}
-	if !s.RawEqual(s.String("hello"), s.String("hello")) || s.RawEqual(s.String("hello"), s.String("world")) {
+	helloA, err := s.NewString("hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	helloB, err := s.NewString("hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	helloC, err := s.NewString("hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	world, err := s.NewString("world")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.RawEqual(helloA, helloB) || s.RawEqual(helloC, world) {
 		t.Fatalf("RawEqual string mismatch")
 	}
 
@@ -1615,7 +1855,11 @@ func TestStateFormatValueRawEqualAndLuaErrorStability(t *testing.T) {
 	// Sweep unreachable Arena error strings and overwrite slots with fresh 21-byte strings.
 	s.CollectGarbage()
 	for i := range 64 {
-		_ = s.String(fmt.Sprintf("overwrite_slot_x_%04d", i))
+		replacement, err := s.NewString(fmt.Sprintf("overwrite_slot_x_%04d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = replacement
 	}
 	if callErr.Error() != "err_payload_call_0001" {
 		t.Fatalf("DoString LuaError corrupted after GC reuse: %q", callErr.Error())
@@ -1637,13 +1881,16 @@ func TestStateFormatValueRawEqualAndLuaErrorStability(t *testing.T) {
 }
 
 func TestDeleteLongStringKeyViaLookupString(t *testing.T) {
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 
 	longKey := strings.Repeat("k", 64)
 	missingKey := strings.Repeat("m", 64)
 
-	tbl := s.NewTable(0, 4)
+	tbl, err := s.NewTable(0, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := tbl.SetString(longKey, moelua.Int(123)); err != nil {
 		t.Fatalf("SetString insert: %v", err)
 	}
@@ -1662,18 +1909,18 @@ func TestDeleteLongStringKeyViaLookupString(t *testing.T) {
 		t.Fatalf("SetString delete missing: %v", err)
 	}
 
-	// Same path through TrySetGlobal and Preload.
-	if err := s.TrySetGlobal(longKey, moelua.Int(456)); err != nil {
-		t.Fatalf("TrySetGlobal insert: %v", err)
+	// Same path through SetGlobal and Preload.
+	if err := s.SetGlobal(longKey, moelua.Int(456)); err != nil {
+		t.Fatalf("SetGlobal insert: %v", err)
 	}
-	if got := s.GetGlobal(longKey); !got.IsInt() || got.Int() != 456 {
-		t.Fatalf("GetGlobal before delete = %v, want 456", got)
+	if got, err := s.GetGlobal(longKey); err != nil || !got.IsInt() || got.Int() != 456 {
+		t.Fatalf("GetGlobal before delete = (%v, %v), want (456, nil)", got, err)
 	}
-	if err := s.TrySetGlobal(longKey, moelua.Nil()); err != nil {
-		t.Fatalf("TrySetGlobal delete: %v", err)
+	if err := s.SetGlobal(longKey, moelua.Nil()); err != nil {
+		t.Fatalf("SetGlobal delete: %v", err)
 	}
-	if got := s.GetGlobal(longKey); !got.IsNil() {
-		t.Fatalf("GetGlobal after delete = %v, want nil", got)
+	if got, err := s.GetGlobal(longKey); err != nil || !got.IsNil() {
+		t.Fatalf("GetGlobal after delete = (%v, %v), want (nil, nil)", got, err)
 	}
 	if err := s.Preload(longKey, func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
 		return []moelua.Value{moelua.Bool(true)}, nil
@@ -1685,181 +1932,830 @@ func TestDeleteLongStringKeyViaLookupString(t *testing.T) {
 	}
 }
 
-func TestRetainedInlineCachesAccountedInMemoryLimit(t *testing.T) {
-	// Generate a chunk with many distinct GETFIELD/SETFIELD IC sites.
-	var sb strings.Builder
-	sb.WriteString("local t = {a=1}\n")
-	for i := range 64 {
-		fmt.Fprintf(&sb, "t.f%d = t.a\n", i)
-	}
-	sb.WriteString("return t.a\n")
-	chunk, err := moelua.Compile("=ic_heavy", sb.String())
+func TestChunkBorrowedVsDoStringOwned(t *testing.T) {
+	payload := strings.Repeat("Q", 64*1024)
+	src := `return function() return "` + payload + `" end`
+	ch, err := moelua.Compile("=shared", src)
 	if err != nil {
-		t.Fatalf("Compile: %v", err)
+		t.Fatal(err)
 	}
-
-	// Verify MemoryUsage grows with retained IC slices and drops when unpinned & collected.
-	s := moelua.New()
+	s := mustNewState(t)
 	defer s.Close()
 	s.CollectGarbage()
 	base := s.MemoryUsage()
 
-	var pins []*moelua.Handle
-	for range 20 {
-		fn, err := s.Load(chunk)
-		if err != nil {
-			t.Fatalf("Load: %v", err)
-		}
-		pins = append(pins, s.Pin(fn))
+	loadFn, err := s.Load(ch)
+	if err != nil {
+		t.Fatal(err)
 	}
+	fn1, err := s.Call1(loadFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := s.Pin(fn1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	borrowedDelta := s.MemoryUsage() - base
+	p1.Release()
 	s.CollectGarbage()
-	withPins := s.MemoryUsage()
-	if withPins <= base {
-		t.Fatalf("expected MemoryUsage to grow with retained IC chunks: base=%d withPins=%d", base, withPins)
+
+	res2, err := s.DoString(src)
+	if err != nil || len(res2) != 1 {
+		t.Fatalf("DoString: (%v, %v)", res2, err)
 	}
-	// Under a tight memory limit just above base, pinning many copies must hit OOM
-	// rather than letting uncounted IC slices exceed the limit.
-	limit := base + (withPins-base)/2
-	sLim := moelua.New(moelua.WithMemoryLimit(limit))
-	defer sLim.Close()
-	var limPins []*moelua.Handle
-	oom := false
-	for range 30 {
-		fn, err := sLim.Load(chunk)
-		if err != nil {
-			if strings.Contains(err.Error(), "not enough memory") {
-				oom = true
-				break
-			}
-			t.Fatalf("unexpected Load error: %v", err)
-		}
-		limPins = append(limPins, sLim.Pin(fn))
+	p2, err := s.Pin(res2[0])
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !oom {
-		t.Fatalf("expected OOM loading IC-heavy chunks under limit=%d (usage=%d)", limit, sLim.MemoryUsage())
+	if ownedDelta := s.MemoryUsage() - base; ownedDelta <= borrowedDelta+int64(len(payload))/2 {
+		t.Fatalf("owned delta (%d) did not exceed borrowed delta (%d)", ownedDelta, borrowedDelta)
 	}
-	sLim.CollectGarbage()
-	if usage := sLim.MemoryUsage(); usage > limit {
-		t.Fatalf("retained IC chunks exceeded memory limit: usage=%d limit=%d", usage, limit)
-	}
-	for _, h := range limPins {
-		h.Release()
-	}
-	for _, h := range pins {
-		h.Release()
-	}
+	p2.Release()
 	s.CollectGarbage()
-	afterFree := s.MemoryUsage()
-	if afterFree > base+256 {
-		t.Fatalf("expected IC memory reclaimed after unpinning: base=%d afterFree=%d", base, afterFree)
+	if st := s.MemoryStats(); st.Temporary != 0 || st.Reserved != 0 {
+		t.Fatalf("residual stats: %+v", st)
 	}
 }
 
-func TestTempRootsZeroAllocAndEmergencyGCSafety(t *testing.T) {
-	s := moelua.New()
-	defer s.Close()
+func TestMetamethodValueOps(t *testing.T) {
+	t.Run("IndexingAndReceiverSurvival", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
 
-	// 1. Immediate non-GC values must not push onto tempRoots or allocate.
-	raw := s.Raw()
-	if mark := raw.PinTempMark(); mark != 0 {
-		t.Fatalf("expected initial PinTempMark=0, got %d", mark)
-	}
-	raw.PinTemp(moelua.Nil())
-	raw.PinTemp(moelua.Bool(true))
-	raw.PinTemp(moelua.Int(42))
-	raw.PinTemp(moelua.Float(3.14))
-	if got := raw.PinTempMark(); got != 0 {
-		t.Fatalf("expected non-GC immediates to skip tempRoots, got depth=%d", got)
-	}
-
-	// 2. GC objects pinned via PinTemp must survive CollectFull and release cleanly on UnpinTemp.
-	unrooted := s.NewTable(0, 0)
-	mark := raw.PinTempMark()
-	raw.PinTemp(unrooted.Value())
-	if raw.PinTempMark() != mark+1 {
-		t.Fatalf("expected GC table to push onto tempRoots")
-	}
-	raw.CollectFull()
-	if err := unrooted.SetInt(1, moelua.Int(99)); err != nil {
-		t.Fatalf("pinned unrooted table should remain live across CollectFull: %v", err)
-	}
-	if got := unrooted.GetInt(1); !got.IsInt() || got.Int() != 99 {
-		t.Fatalf("unexpected value in surviving table: %v", got)
-	}
-	raw.UnpinTemp(mark)
-	if raw.PinTempMark() != 0 {
-		t.Fatalf("expected PinTempMark=0 after UnpinTemp, got %d", raw.PinTempMark())
-	}
-
-	// 3. Oversized tempRoots (>64) shrinks back to inline buffer on full unwind.
-	deepMark := raw.PinTempMark()
-	tbl := s.NewTable(0, 0)
-	s.SetGlobal("keep_tbl", tbl.Value())
-	for range 80 {
-		raw.PinTemp(tbl.Value())
-	}
-	if raw.PinTempMark() != 80 {
-		t.Fatalf("expected depth=80, got %d", raw.PinTempMark())
-	}
-	raw.UnpinTemp(deepMark)
-	if raw.PinTempMark() != 0 {
-		t.Fatalf("expected depth=0 after deep unwind, got %d", raw.PinTempMark())
-	}
-
-	// 4. High-level Table.Set, Table.SetInt, Table.SetString, and TrySetGlobal must be 0 allocs/op.
-	if err := tbl.SetString("alpha", moelua.Int(1)); err != nil {
-		t.Fatal(err)
-	}
-	if err := tbl.SetInt(1, moelua.Int(1)); err != nil {
-		t.Fatal(err)
-	}
-	keyStr := s.String("alpha")
-	valStr := s.String("payload")
-	if err := s.TrySetGlobal("bench_g", valStr); err != nil {
-		t.Fatal(err)
-	}
-
-	checkZeroAlloc := func(name string, fn func()) {
-		t.Helper()
-		allocs := testing.AllocsPerRun(200, fn)
-		if allocs != 0 {
-			t.Fatalf("%s allocated %.2f allocs/op, want 0", name, allocs)
-		}
-	}
-	checkZeroAlloc("Table.Set(int, int)", func() {
-		if err := tbl.Set(moelua.Int(1), moelua.Int(123)); err != nil {
+		if _, err := s.DoString(`
+			writes = {}
+			backing = { x = 10, [1] = "one" }
+			proxy = setmetatable({ own = 7 }, {
+				__index = setmetatable({}, { __index = backing }),
+				__newindex = function(t, k, v)
+					writes[#writes + 1] = tostring(k) .. "=" .. tostring(v)
+				end,
+			})
+			c2000 = { v = 77 }
+			for i = 1, 2000 do c2000 = setmetatable({}, { __index = c2000 }) end
+			c2000m = {}
+			for i = 1, 2000 do c2000m = setmetatable({}, { __index = c2000m }) end
+		`); err != nil {
 			t.Fatal(err)
+		}
+
+		proxy, _ := s.GetGlobal("proxy")
+		if v, err := s.GetField(proxy, "x"); err != nil || v.Int() != 10 {
+			t.Fatalf("GetField chain: (%v, %v)", v, err)
+		}
+		if v, err := s.GetIndex(proxy, 1); err != nil || s.FormatValue(v) != "one" {
+			t.Fatalf("GetIndex chain: (%v, %v)", v, err)
+		}
+		if err := s.SetField(proxy, "own", moelua.Int(8)); err != nil {
+			t.Fatalf("SetField existing: %v", err)
+		}
+		if err := s.SetField(proxy, "missing", moelua.Int(9)); err != nil {
+			t.Fatalf("SetField __newindex: %v", err)
+		}
+		if err := s.SetIndex(proxy, 2, moelua.Int(20)); err != nil {
+			t.Fatalf("SetIndex __newindex: %v", err)
+		}
+		if err := s.SetTable(proxy, moelua.Nil(), moelua.Int(30)); err != nil {
+			t.Fatalf("SetTable nil key with __newindex: %v", err)
+		}
+		if err := s.SetTable(proxy, moelua.Float(math.NaN()), moelua.Int(40)); err != nil {
+			t.Fatalf("SetTable NaN key with __newindex: %v", err)
+		}
+		res, err := s.DoString(`return proxy.own, table.concat(writes, ",")`)
+		if err != nil || res[0].Int() != 8 || s.FormatValue(res[1]) != "missing=9,2=20,nil=30,nan=40" {
+			t.Fatalf("proxy state mismatch: %v, %v", res, err)
+		}
+
+		// Non-table indexing (string metatable __index and named userdata __name error) + depth-2000 parity.
+		strVal, _ := s.NewString("abc")
+		upperFn, err := s.GetField(strVal, "upper")
+		if err != nil || !upperFn.IsFunction() {
+			t.Fatalf("string GetField upper: (%v, %v)", upperFn, err)
+		}
+		udMT, _ := s.NewTable(0, 1)
+		udName, _ := s.NewString("Widget")
+		_ = udMT.SetString("__name", udName)
+		ud, _ := s.NewUserdataWithMeta(struct{}{}, udMT)
+		if _, err := s.GetField(ud, "x"); err == nil || err.Error() != "attempt to index a Widget value" {
+			t.Fatalf("named ud GetField err = %v", err)
+		}
+		c2000, _ := s.GetGlobal("c2000")
+		if v, err := s.GetField(c2000, "v"); err != nil || v.Int() != 77 {
+			t.Fatalf("depth-2000 Go hit: (%v, %v)", v, err)
+		}
+		if res, err := s.DoString(`return c2000.v`); err != nil || res[0].Int() != 77 {
+			t.Fatalf("depth-2000 VM hit: (%v, %v)", res, err)
+		}
+		c2000m, _ := s.GetGlobal("c2000m")
+		if _, err := s.GetField(c2000m, "v"); err == nil || !strings.Contains(err.Error(), "'__index' chain too long") {
+			t.Fatalf("depth-2000 miss err = %v", err)
+		}
+
+		// Receiver stays alive across table-forwarded __index callbacks that clear globals and run GC.
+		for _, mode := range []string{"field", "index", "table"} {
+			res, err := s.DoString(`
+				local kept = setmetatable({}, { __mode = "v" })
+				local mid = setmetatable({}, { __index = function()
+					owner = nil
+					collectgarbage("collect")
+					collectgarbage("collect")
+					return kept[1] ~= nil
+				end })
+				local r = setmetatable({}, { __index = mid })
+				kept[1] = r
+				owner = r
+				return r
+			`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got moelua.Value
+			switch mode {
+			case "field":
+				got, err = s.GetField(res[0], "k")
+			case "index":
+				got, err = s.GetIndex(res[0], 1)
+			case "table":
+				k, _ := s.NewString("k")
+				got, err = s.GetTable(res[0], k)
+			}
+			if err != nil || !got.IsTrue() {
+				t.Fatalf("receiver survival (%s): got (%v, %v), want true", mode, got, err)
+			}
 		}
 	})
-	checkZeroAlloc("Table.Set(str, str)", func() {
-		if err := tbl.Set(keyStr, valStr); err != nil {
+
+	t.Run("ArithCompareConcatLen", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		// Arith: unary (a,a) metamethod args, direct string metamethod calls, and bitwise/div0 errors.
+		if _, err := s.DoString(`
+			local mt = getmetatable("")
+			assert(mt.__unm("3") == -3 and mt.__unm("3", "7") == -7 and mt.__add("4") == 8 and mt.__sub("10") == 0 and mt.__mod("7") == 0)
+			va = setmetatable({ v = 2 }, {
+				__name = "Vec",
+				__unm = function(a, b) return a == b and -a.v or 0 end,
+				__bnot = function(a, b) return a == b and ~a.v or 0 end,
+			})
+			b1 = setmetatable({ v = 1 }, { __name = "Box", __eq = function(a, b) return a.v == b.v end, __lt = function(a, b) return a.v < b.v end })
+			b2 = setmetatable({ v = 1 }, getmetatable(b1))
+			b3 = setmetatable({ v = 2 }, getmetatable(b1))
+			getmetatable("").__len = function() return 999 end
+			t_str = setmetatable({}, { __len = function(a, b) return a == b and "42" or "bad" end })
+			t_flt = setmetatable({}, { __len = function() return 7.5 end })
+		`); err != nil {
 			t.Fatal(err)
 		}
-	})
-	checkZeroAlloc("Table.SetInt(1, valStr)", func() {
-		if err := tbl.SetInt(1, valStr); err != nil {
+		va, _ := s.GetGlobal("va")
+		if got, err := s.Arith(moelua.ArithUnm, va, moelua.Int(99)); err != nil || got.Int() != -2 {
+			t.Fatalf("ArithUnm (a,a): (%v, %v)", got, err)
+		}
+		if got, err := s.Arith(moelua.ArithBNot, va, moelua.Int(99)); err != nil || got.Int() != ^int64(2) {
+			t.Fatalf("ArithBNot (a,a): (%v, %v)", got, err)
+		}
+		if _, err := s.Arith(moelua.ArithIDiv, moelua.Int(1), moelua.Int(0)); err == nil || err.Error() != "attempt to divide by zero" {
+			t.Fatalf("ArithIDiv 0 err = %v", err)
+		}
+		if _, err := s.Arith(moelua.ArithBAnd, moelua.Float(3.5), moelua.Int(1)); err == nil || err.Error() != "number has no integer representation" {
+			t.Fatalf("ArithBAnd float err = %v", err)
+		}
+
+		// Compare: int/float bounds, __eq, __lt, and no __le -> __lt fallback.
+		if lt, err := s.Compare(moelua.CompareLT, moelua.Int(math.MaxInt64), moelua.Float(float64(math.MaxInt64))); err != nil || !lt {
+			t.Fatalf("MaxInt64 < float(MaxInt64): (%v, %v)", lt, err)
+		}
+		b1, _ := s.GetGlobal("b1")
+		b2, _ := s.GetGlobal("b2")
+		b3, _ := s.GetGlobal("b3")
+		if eq, err := s.Compare(moelua.CompareEQ, b1, b2); err != nil || !eq {
+			t.Fatalf("CompareEQ: (%v, %v)", eq, err)
+		}
+		if lt, err := s.Compare(moelua.CompareLT, b1, b3); err != nil || !lt {
+			t.Fatalf("CompareLT: (%v, %v)", lt, err)
+		}
+		if _, err := s.Compare(moelua.CompareLE, b1, b3); err == nil || err.Error() != "attempt to compare two Box values" {
+			t.Fatalf("CompareLE no fallback err = %v", err)
+		}
+
+		// Concat: 0/1 operands, and stack shrink during __concat after collapsing 999 strings.
+		if v, err := s.Concat(); err != nil || s.FormatValue(v) != "" {
+			t.Fatalf("Concat(): (%v, %v)", v, err)
+		}
+		if v, err := s.Concat(b1); err != nil || !s.RawEqual(v, b1) {
+			t.Fatalf("Concat(1): (%v, %v)", v, err)
+		}
+		res, err := s.DoString(`return setmetatable({}, { __concat = function(_, b) collectgarbage("collect"); collectgarbage("collect"); return #b end }), "x"`)
+		if err != nil {
 			t.Fatal(err)
 		}
-	})
-	checkZeroAlloc("Table.SetString(alpha, int)", func() {
-		if err := tbl.SetString("alpha", moelua.Int(456)); err != nil {
+		pins, err := s.PinAll(res[0], res[1])
+		if err != nil {
 			t.Fatal(err)
 		}
+		vals := make([]moelua.Value, 1000)
+		vals[0] = pins[0].Value()
+		for i := 1; i < len(vals); i++ {
+			vals[i] = pins[1].Value()
+		}
+		if got, err := s.Concat(vals...); err != nil || !got.IsInt() || got.Int() != 999 {
+			t.Fatalf("Concat stack-shrink GC: (%v, %v)", got, err)
+		}
+		pins[0].Release()
+		pins[1].Release()
+
+		// Len vs LenInt: string ignores __len, raw non-int vs coerced int vs error.
+		sv, _ := s.NewString("a\x00bc")
+		if lv, err := s.Len(sv); err != nil || lv.Int() != 4 {
+			t.Fatalf("string Len: (%v, %v)", lv, err)
+		}
+		tStr, _ := s.GetGlobal("t_str")
+		if lv, err := s.Len(tStr); err != nil || !lv.IsString() || s.FormatValue(lv) != "42" {
+			t.Fatalf("Len raw: (%v, %v)", lv, err)
+		}
+		if n, err := s.LenInt(tStr); err != nil || n != 42 {
+			t.Fatalf("LenInt coerced: (%d, %v)", n, err)
+		}
+		tFlt, _ := s.GetGlobal("t_flt")
+		if _, err := s.LenInt(tFlt); err == nil || err.Error() != "object length is not an integer" {
+			t.Fatalf("LenInt non-int err = %v", err)
+		}
 	})
-	checkZeroAlloc("State.TrySetGlobal(bench_g, valStr)", func() {
-		if err := s.TrySetGlobal("bench_g", valStr); err != nil {
+
+	t.Run("HostBoundaryAndMemLimit", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		// <close> unwinds cleanly inside metamethod; outer xpcall handler stays isolated on Go recovery.
+		_ = s.RegisterFunc("try_add", func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			_, err := s.Arith(moelua.ArithAdd, args[0], moelua.Int(1))
+			if err != nil {
+				if args[1].IsTrue() {
+					return nil, err
+				}
+				v, _ := s.NewString("recovered:" + err.Error())
+				return []moelua.Value{v}, nil
+			}
+			return nil, nil
+		})
+		res, err := s.DoString(`
+			closed = 0
+			bad = setmetatable({}, {
+				__add = function()
+					local _ <close> = setmetatable({}, { __close = function() closed = closed + 1 end })
+					error("boom")
+				end,
+			})
+			local hcalls = 0
+			local ok1, r1 = xpcall(function() return try_add(bad, false) end, function(e) hcalls = hcalls + 1; return e end)
+			local ok2, r2 = xpcall(function() return try_add(bad, true) end, function(e) hcalls = hcalls + 1; return "H:" .. tostring(e) end)
+			return ok1, r1, ok2, r2, closed, hcalls
+		`)
+		if err != nil || !res[0].IsTrue() || !strings.Contains(s.FormatValue(res[1]), "recovered:") ||
+			res[2].IsTrue() || !strings.Contains(s.FormatValue(res[3]), "H:") ||
+			res[4].Int() != 2 || res[5].Int() != 1 {
+			t.Fatalf("host boundary mismatch: %v, %v", res, err)
+		}
+
+		// Pin receiver before GC + tight MemoryLimit; OOM fails cleanly and the same table stays usable after unlock.
+		tbl, err := s.NewTable(0, 0)
+		if err != nil {
 			t.Fatal(err)
+		}
+		pin, err := s.Pin(tbl.Value())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pin.Release()
+		s.CollectGarbage()
+		s.SetMemoryLimit(s.MemoryUsage() + 1024)
+		longKey := strings.Repeat("k", 16384)
+		if _, err := s.GetField(pin.Value(), longKey); err == nil || !strings.Contains(err.Error(), "not enough memory") {
+			t.Fatalf("GetField OOM err = %v", err)
+		}
+		if err := s.SetField(pin.Value(), longKey, moelua.Int(1)); err == nil || !strings.Contains(err.Error(), "not enough memory") {
+			t.Fatalf("SetField OOM err = %v", err)
+		}
+		s.SetMemoryLimit(0)
+		if err := s.SetField(pin.Value(), longKey, moelua.Int(77)); err != nil {
+			t.Fatalf("SetField after unlock: %v", err)
+		}
+		if got, err := s.GetField(pin.Value(), longKey); err != nil || got.Int() != 77 {
+			t.Fatalf("GetField after unlock: (%v, %v)", got, err)
+		}
+
+		// Receiver survives table-forwarded __newindex typed-array promotion emergency GC.
+		for _, useFloat := range []bool{false, true} {
+			ps := mustNewState(t)
+			res, err := ps.DoString(`collectgarbage("stop"); b = {}; for i = 1, 512 do b[i] = i end; k = setmetatable({}, { __mode = "v" }); local r = setmetatable({}, { __newindex = b }); k[1] = r; return r`)
+			val, _ := ps.NewString("x")
+			for range 32 {
+				_, _ = ps.NewString(strings.Repeat("g", 1024))
+			}
+			ps.SetMemoryLimit(ps.MemoryUsage() + 1)
+			if err == nil {
+				if useFloat {
+					err = ps.SetTable(res[0], moelua.Float(1.0), val)
+				} else {
+					err = ps.SetIndex(res[0], 1, val)
+				}
+			}
+			ps.SetMemoryLimit(0)
+			if err == nil {
+				_, err = ps.DoString(`assert(k[1] ~= nil and b[1] == "x")`)
+			}
+			ps.Close()
+			if err != nil {
+				t.Fatalf("forwarded __newindex array promotion (float=%v): %v", useFloat, err)
+			}
+		}
+
+		// Weak-value metatable closures must survive emergency GC when PinTemp spills past inline slots.
+		for _, mm := range []string{"__len", "__index", "__newindex"} {
+			ws := mustNewState(t)
+			_ = ws.RegisterFunc("nest_call", func(s *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+				if depth := args[0].Int(); depth > 0 {
+					v, err := s.GetIndex(args[1], depth-1)
+					return []moelua.Value{v}, err
+				}
+				for range 32 {
+					if _, err := s.NewString(strings.Repeat("g", 1024)); err != nil {
+						return nil, err
+					}
+				}
+				usage := s.MemoryUsage()
+				s.SetMemoryLimit(usage + 1)
+				defer s.SetMemoryLimit(0)
+				var err error
+				switch mm {
+				case "__len":
+					_, err = s.Len(args[2])
+				case "__index":
+					_, err = s.GetIndex(args[2], 1)
+				default:
+					err = s.SetIndex(args[2], 1, moelua.Int(2))
+				}
+				if err == nil && s.MemoryUsage() >= usage {
+					err = fmt.Errorf("expected emergency GC on weak %s spill", mm)
+				}
+				return nil, err
+			})
+			_, err := ws.DoString(fmt.Sprintf(`
+				collectgarbage("stop")
+				called = 0
+				mt = setmetatable({}, { __mode = "v" })
+				owner = setmetatable({}, mt)
+				mt[%q] = function() called = 77; return 77 end
+				outer = setmetatable({}, { __index = function(t, k) return nest_call(k, t, owner) end })
+				return outer[8]
+			`, mm))
+			called, gerr := ws.GetGlobal("called")
+			ws.Close()
+			if err != nil || gerr != nil || called.Int() != 77 {
+				t.Fatalf("weak %s spill GC: err=%v gerr=%v called=%v", mm, err, gerr, called)
+			}
+		}
+	})
+}
+
+type gcOnTabWriter struct {
+	s   *moelua.State
+	buf bytes.Buffer
+}
+
+func (w *gcOnTabWriter) Write(p []byte) (int, error) {
+	if w.s != nil && len(p) == 1 && p[0] == '\t' {
+		if err := w.s.CollectGarbage(); err != nil {
+			return 0, err
+		}
+	}
+	return w.buf.Write(p)
+}
+
+func TestConvCheckFormatAndPrintBilling(t *testing.T) {
+	t.Run("HostConversionsStringifyAndNUL", func(t *testing.T) {
+		s := mustNewState(t)
+
+		// lua_stringtonumber stops at first NUL; Lua-string ToNumber/ToInteger reject embedded NUL.
+		if v, ok := s.StringToNumber("123\x00bad"); !ok || !v.IsInt() || v.Int() != 123 {
+			t.Fatalf("StringToNumber(NUL) = (%v, %v)", v, ok)
+		}
+		nulStr, err := s.NewString("123\x00bad")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := s.ToNumber(nulStr); ok {
+			t.Fatal("ToNumber should reject Lua string with embedded NUL")
+		}
+		if _, ok := s.ToInteger(nulStr); ok {
+			t.Fatal("ToInteger should reject Lua string with embedded NUL")
+		}
+		if err := s.Errorf("progress: 100%%"); err == nil || err.Error() != "progress: 100%" {
+			t.Fatalf("Errorf(100%%%%) = %v", err)
+		}
+		optVal, err := s.NewString("set")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if idx, err := s.CheckOption([]moelua.Value{optVal}, 1, []string{"set\x00suffix", "end"}); err != nil || idx != 0 {
+			t.Fatalf("CheckOption(NUL option) = (%d, %v)", idx, err)
+		}
+
+		res, err := s.DoString(`return setmetatable({}, {__name = "Foo\0Bar"}), setmetatable({}, {__tostring = function() return 99 end})`)
+		if err != nil || len(res) != 2 {
+			t.Fatalf("setup failed: %v", err)
+		}
+		pins, err := s.PinAll(res...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotNul, err := s.ToStringValue(res[0])
+		if err != nil || !strings.HasPrefix(gotNul, "Foo: 0x") {
+			t.Fatalf("ToStringValue(nulName) = (%q, %v)", gotNul, err)
+		}
+		gotNum, err := s.ToStringValue(res[1])
+		if err != nil || gotNum != "99" {
+			t.Fatalf("ToStringValue(numTS) = (%q, %v)", gotNum, err)
+		}
+		gotType := s.ObjTypeName(res[0])
+		if gotType != "Foo" {
+			t.Fatalf("ObjTypeName(nulName) = %q", gotType)
+		}
+		for _, h := range pins {
+			h.Release()
+		}
+		if err := s.CollectGarbage(); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		if !strings.HasPrefix(gotNul, "Foo: 0x") || gotType != "Foo" || s.FormatValue(moelua.Int(1)) != "" {
+			t.Fatalf("post-Close stability/empty check failed: %q / %q", gotNul, gotType)
+		}
+	})
+
+	t.Run("FrameIsolationAndCaughtHostErrors", func(t *testing.T) {
+		s := mustNewState(t)
+		defer s.Close()
+
+		if err := s.RegisterFunc("probe", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+			if err := st.CheckStack(20000, "grow"); err != nil {
+				return nil, err
+			}
+			// Synthetic slice at index 1 must NOT overwrite live frame slot #1 ("op").
+			if syn, err := st.CheckString([]moelua.Value{moelua.Int(777)}, 1); err != nil || syn != "777" {
+				return nil, fmt.Errorf("synthetic CheckString = (%q, %v)", syn, err)
+			}
+			a1, err := st.CheckAny(args, 1)
+			if err != nil || st.FormatValue(a1) != "op" {
+				return nil, fmt.Errorf("slot #1 clobbered: %q %v", st.FormatValue(a1), err)
+			}
+			str2, err := st.CheckString(args, 2)
+			if err != nil || str2 != "123" {
+				return nil, fmt.Errorf("slot #2 CheckString = (%q, %v)", str2, err)
+			}
+			a2, err := st.CheckAny(args, 2)
+			if err != nil || !a2.IsString() {
+				return nil, fmt.Errorf("slot #2 not coerced in-place: %v %v", a2.Type(), err)
+			}
+			// Catching a host Check* error must NOT leave leftover error slots on the active frame.
+			if _, err := st.CheckInteger(args, 1); err == nil {
+				return nil, fmt.Errorf("expected integer error")
+			}
+			return st.Call(args[2])
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := s.DoStringNamed("@check.lua", `
+			return probe("op", 123, function()
+				local k = debug.getlocal(2, 4)
+				return k == nil
+			end)
+		`)
+		if err != nil || len(res) != 1 || !res[0].IsTrue() {
+			t.Fatalf("leftover frame slot = (%v, %v), want true (no slot #4)", res, err)
+		}
+
+		var hookWhere string
+		if err := s.SetHostHook(func(h *moelua.State, _ moelua.HookEvent, _ int) error {
+			if hookWhere == "" {
+				hookWhere = h.Where(0)
+			}
+			return nil
+		}, moelua.HookMaskLine, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DoStringNamed("@where0.lua", "local x = 1\nreturn x"); err != nil {
+			t.Fatal(err)
+		}
+		if hookWhere != "where0.lua:1: " {
+			t.Fatalf("Where(0) in line hook = %q, want %q", hookWhere, "where0.lua:1: ")
+		}
+	})
+
+	t.Run("PrintBudgetPartialOrderAndExternalRoot", func(t *testing.T) {
+		out := &gcOnTabWriter{}
+		s, err := moelua.New(moelua.WithOutput(out))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		out.s = s
+
+		// 1. Custom writer running CollectGarbage() on '\t' must not reclaim __tostring external string before write.
+		released := false
+		if err := s.RegisterFunc("show_ext", func(st *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+			v, err := st.NewExternalString([]byte("visible"), func(b []byte) {
+				released = true
+				clear(b)
+			})
+			return []moelua.Value{v}, err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DoString(`print("a", setmetatable({}, {__tostring = show_ext}))`); err != nil {
+			t.Fatal(err)
+		}
+		if out.buf.String() != "a\tvisible\n" || released {
+			t.Fatalf("print external root: out=%q released=%v", out.buf.String(), released)
+		}
+
+		// 2. Failure on arg 2 must NOT emit trailing '\t' (lbaselib.c:28-35).
+		out.s = nil
+		out.buf.Reset()
+		_, err = s.DoString(`print("ok", setmetatable({}, {__tostring = function() return {} end}))`)
+		if err == nil || !strings.Contains(err.Error(), "'__tostring' must return a string") {
+			t.Fatalf("expected __tostring error, got %v", err)
+		}
+		if out.buf.String() != "ok" {
+			t.Fatalf("print output before arg 2 error = %q, want %q", out.buf.String(), "ok")
+		}
+
+		// 3. Under tight cap at current usage, print(existing) succeeds while print(table/new number) fail OOM.
+		out.buf.Reset()
+		res, err := s.DoString(`return print, "already_interned_print_str", {}`)
+		if err != nil || len(res) != 3 {
+			t.Fatalf("setup failed: %v", err)
+		}
+		pins, err := s.PinAll(res...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			for _, h := range pins {
+				h.Release()
+			}
+		}()
+		if err := s.CollectGarbage(); err != nil {
+			t.Fatal(err)
+		}
+		s.SetMemoryLimit(s.MemoryUsage())
+		defer s.SetMemoryLimit(0)
+
+		if _, err := s.Call(res[0], res[1]); err != nil {
+			t.Fatalf("print(existing) failed under tight cap: %v", err)
+		}
+		if out.buf.String() != "already_interned_print_str\n" {
+			t.Fatalf("print(existing) = %q", out.buf.String())
+		}
+		for _, val := range []moelua.Value{res[2], moelua.Int(987654321012345)} {
+			if _, err := s.Call(res[0], val); err == nil {
+				t.Fatalf("expected OOM for print(%v)", val.Type())
+			} else if kind, ok := moelua.ErrorKindOf(err); !ok || kind != moelua.ErrorMemory {
+				t.Fatalf("print(%v) err = %v (kind=%v ok=%v), want ErrorMemory", val.Type(), err, kind, ok)
+			}
+		}
+	})
+}
+
+func TestWarning(t *testing.T) {
+	type frag struct {
+		msg    string
+		toCont bool
+	}
+
+	// 1. Go Warning / SetWarnings share the 3-state default handler with Lua warn(),
+	// including trailing-@on recovery from warnfoff, NUL truncation, and WithErrorOutput(nil).
+	t.Run("go_lua_shared_state_and_nil_output", func(t *testing.T) {
+		var buf bytes.Buffer
+		s := mustNewState(t, moelua.WithErrorOutput(&buf))
+		defer s.Close()
+
+		s.Warning("go:", true)
+		if _, err := s.DoString(`
+			warn("lua", "!")
+			warn("@off")
+			warn("@on", "YYY", "@on")
+			warn("back")
+			warn("@off\0tail")
+			warn("silenced_by_nul_off")
+			warn("\0@on")
+		`); err != nil {
+			t.Fatal(err)
+		}
+		s.Warning("still_off", false)
+		s.SetWarnings(true)
+		s.Warning("re", true)
+		s.Warning("enabled\x00drop", false)
+		s.SetWarnings(false)
+		s.Warning("off_again", false)
+		s.Warning("@on", false)
+		s.Warning("final", false)
+
+		want := "Lua warning: go:lua!\nLua warning: back\nLua warning: reenabled\nLua warning: final\n"
+		if got := buf.String(); got != want {
+			t.Fatalf("default warning output mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+
+		// WithWarnings(false) starts OFF; WithErrorOutput(nil) silences output while advancing state.
+		var buf2 bytes.Buffer
+		s2 := mustNewState(t, moelua.WithWarnings(false), moelua.WithErrorOutput(nil))
+		defer s2.Close()
+		s2.Warning("muted_off", false)
+		s2.Warning("@on", false)
+		s2.Warning("muted_partial", true)
+		s2.Warning("muted_end", false)
+		s2.SetErrorOutput(&buf2)
+		s2.Warning("visible_fresh", false)
+		if got := buf2.String(); got != "Lua warning: visible_fresh\n" {
+			t.Fatalf("nil errOut state transition mismatch: %q", got)
+		}
+	})
+
+	// 2. Custom WarnFunc receives raw fragments, supports mid-warning switching and SetWarnFunc(nil)
+	// restoration, isolates borrowed external strings, preserves __gc 5-fragment ordering and GC
+	// context, and stops cleanly on reentrant Close().
+	t.Run("custom_warn_func_and_gc_finalizer_errors", func(t *testing.T) {
+		var got, switched []frag
+		var s *moelua.State
+		s = mustNewState(t, moelua.WithWarnings(false), moelua.WithWarnFunc(func(msg string, toCont bool) {
+			got = append(got, frag{msg, toCont})
+			if msg == "switch" {
+				s.SetWarnFunc(func(m string, c bool) {
+					switched = append(switched, frag{m, c})
+				})
+			}
+		}))
+		defer s.Close()
+
+		if _, err := s.DoString(`
+			warn("@off")
+			warn("p1", 42, "p3")
+			assert(not pcall(warn, "never", {}))
+			warn("switch", "next", "last")
+		`); err != nil {
+			t.Fatal(err)
+		}
+		wantGot := []frag{
+			{"@off", false},
+			{"p1", true}, {"42", true}, {"p3", false},
+			{"switch", true},
+		}
+		wantSwitched := []frag{{"next", true}, {"last", false}}
+		if !slices.Equal(got, wantGot) || !slices.Equal(switched, wantSwitched) {
+			t.Fatalf("handler fragments mismatch: got=%v switched=%v", got, switched)
+		}
+
+		// SetWarnFunc(nil) restores default handler preserving WithWarnings(false).
+		var defBuf bytes.Buffer
+		s.SetErrorOutput(&defBuf)
+		s.SetWarnFunc(nil)
+		s.Warning("still_off_default", false)
+		s.SetWarnings(true)
+		s.Warning("default_restored", false)
+		if defBuf.String() != "Lua warning: default_restored\n" {
+			t.Fatalf("SetWarnFunc(nil) restore mismatch: %q", defBuf.String())
+		}
+
+		// __gc finalizer errors emit 5 fragments during GC and Close(), and external string
+		// fragments remain intact after backing mutation on release.
+		var gcFrags []frag
+		s.SetWarnFunc(func(msg string, toCont bool) {
+			gcFrags = append(gcFrags, frag{msg, toCont})
+		})
+		extVal, err := s.NewExternalString([]byte("ext-warn"), func(b []byte) { copy(b, "MUTATED!") })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetGlobal("EXT_W", extVal); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DoString(`
+			warn(EXT_W)
+			EXT_W = nil
+			do
+				local a = setmetatable({}, {__gc = function() error("gc_boom", 0) end})
+				local b = setmetatable({}, {__gc = function() error({}) end})
+				a, b = nil, nil
+			end
+			collectgarbage()
+			keep_close = setmetatable({}, {__gc = function() error("close_boom", 0) end})
+		`); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+
+		wantSeq := []frag{
+			{"ext-warn", false},
+			{"error in ", true}, {"__gc", true}, {" (", true}, {"error object is not a string", true}, {")", false},
+			{"error in ", true}, {"__gc", true}, {" (", true}, {"gc_boom", true}, {")", false},
+			{"error in ", true}, {"__gc", true}, {" (", true}, {"close_boom", true}, {")", false},
+		}
+		if !slices.Equal(gcFrags, wantSeq) {
+			t.Fatalf("__gc warning fragments mismatch:\ngot:  %v\nwant: %v", gcFrags, wantSeq)
+		}
+
+		// Reentrant Close() inside WarnFunc stops multi-arg warn() cleanly with ErrStateClosed.
+		var closeFrags []string
+		var sClose *moelua.State
+		sClose = mustNewState(t, moelua.WithWarnFunc(func(msg string, _ bool) {
+			closeFrags = append(closeFrags, msg)
+			sClose.Close()
+		}))
+		if _, err := sClose.DoString(`warn("stop", "never")`); !errors.Is(err, moelua.ErrStateClosed) {
+			t.Fatalf("reentrant Close in WarnFunc: err=%v, want ErrStateClosed", err)
+		}
+		if !slices.Equal(closeFrags, []string{"stop"}) {
+			t.Fatalf("reentrant Close emitted extra fragments: %v", closeFrags)
+		}
+	})
+
+	// 3. Template inherits normalized setup warnMode, drops setup WarnFunc, and isolates clones.
+	t.Run("template_clone_isolation", func(t *testing.T) {
+		var setupFrags []string
+		tmpl, err := moelua.NewTemplate(func(s *moelua.State) error {
+			s.Warning("during_setup", false)
+			s.SetWarnings(false)
+			return nil
+		}, moelua.WithWarnFunc(func(msg string, _ bool) {
+			setupFrags = append(setupFrags, msg)
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(setupFrags, []string{"during_setup"}) {
+			t.Fatalf("setup WarnFunc mismatch: %v", setupFrags)
+		}
+
+		var b1, b2 bytes.Buffer
+		c1, err := tmpl.NewState(moelua.WithErrorOutput(&b1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c1.Close()
+		c2, err := tmpl.NewState(moelua.WithErrorOutput(&b2), moelua.WithWarnings(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c2.Close()
+
+		c1.Warning("off_in_c1", false)
+		c1.SetWarnings(true)
+		c1.Warning("on_in_c1", false)
+		c2.Warning("on_in_c2", false)
+		if len(setupFrags) != 1 || b1.String() != "Lua warning: on_in_c1\n" || b2.String() != "Lua warning: on_in_c2\n" {
+			t.Fatalf("clone isolation mismatch: setup=%v b1=%q b2=%q", setupFrags, b1.String(), b2.String())
+		}
+
+		tmplCont, err := moelua.NewTemplate(func(s *moelua.State) error {
+			s.Warning("unterminated", true)
+			return nil
+		}, moelua.WithErrorOutput(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var bCont bytes.Buffer
+		cCont, err := tmplCont.NewState(moelua.WithErrorOutput(&bCont))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cCont.Close()
+		cCont.Warning("clean_start", false)
+		if bCont.String() != "Lua warning: clean_start\n" {
+			t.Fatalf("template cont normalization mismatch: %q", bCont.String())
 		}
 	})
 }
 
 func BenchmarkTableSet(b *testing.B) {
-	s := moelua.New()
+	s := mustNewState(b)
 	defer s.Close()
-	tbl := s.NewTable(0, 0)
-	s.SetGlobal("t", tbl.Value())
-	key := s.String("field")
-	val := s.String("value")
+	tbl, err := s.NewTable(0, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := s.SetGlobal("t", tbl.Value()); err != nil {
+		b.Fatal(err)
+	}
+	key, err := s.NewString("field")
+	if err != nil {
+		b.Fatal(err)
+	}
+	val, err := s.NewString("value")
+	if err != nil {
+		b.Fatal(err)
+	}
 	_ = tbl.Set(key, val)
 	_ = tbl.SetInt(1, moelua.Int(1))
 

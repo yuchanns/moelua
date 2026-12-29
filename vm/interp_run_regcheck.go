@@ -2,12 +2,10 @@
 
 //go:build moeluaregcheck
 
-
 package vm
 
 import (
 	"math"
-	"sync/atomic"
 
 	"github.com/yuchanns/moelua/bytecode"
 )
@@ -51,7 +49,7 @@ reloadFrame:
 		if done {
 			return nil
 		}
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if (th.hookMask != 0 && ((!th.inHook && !th.suppressHook) || th.hookMask&HookMaskCount != 0)) || s.intrFlag != nil {
 			return s.runHooked(th, entryDepth)
 		}
 		ev.frames = th.framesSlice(s.arena)
@@ -83,11 +81,11 @@ reloadFrame:
 			continue
 
 		case bytecode.OP_LOADI:
-			regs[a].SetInt(int64(w.SBx()))
+			regs[a].setInt(int64(w.SBx()))
 			continue
 
 		case bytecode.OP_LOADF:
-			regs[a].SetFloat(float64(w.SBx()))
+			regs[a].setFloat(float64(w.SBx()))
 			continue
 
 		case bytecode.OP_LOADK:
@@ -95,22 +93,22 @@ reloadFrame:
 			continue
 
 		case bytecode.OP_LOADFALSE:
-			regs[a].SetBool(false)
+			regs[a].setBool(false)
 			continue
 
 		case bytecode.OP_LFALSESKIP:
-			regs[a].SetBool(false)
+			regs[a].setBool(false)
 			pc++
 			continue
 
 		case bytecode.OP_LOADTRUE:
-			regs[a].SetBool(true)
+			regs[a].setBool(true)
 			continue
 
 		case bytecode.OP_LOADNIL:
 			b := int(uint8(w >> bytecode.PosB))
 			for i := 0; i <= b; i++ {
-				regs[uint8(int(a)+i)].SetNil()
+				regs[uint8(int(a)+i)].setNil()
 			}
 			continue
 
@@ -148,10 +146,12 @@ reloadFrame:
 				tv = s.getCrossThreadUpval(uv)
 			}
 			if OptimizeEnabled && tv.IsTable() {
-				t := s.asTable(tv)
-				if v, ok := icAt(ev.bp.ic, ev.bp.icSlots[pc-1]).getTabUpFast(s.arena, t); ok {
-					regs[a] = v
-					continue
+				if icSlots := ev.bp.icSlots; uint(pc-1) < uint(len(icSlots)) {
+					t := s.asTable(tv)
+					if v, ok := icAt(ev.bp.ic, icSlots[pc-1]).getTabUpFast(s.arena, t); ok {
+						regs[a] = v
+						continue
+					}
 				}
 			}
 			ev.frames[ev.ci].pc = pc
@@ -161,17 +161,19 @@ reloadFrame:
 		case bytecode.OP_GETFIELD:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			if OptimizeEnabled && rb.IsTable() {
-				t := s.asTable(rb)
-				ic := icAt(ev.bp.ic, ev.bp.icSlots[pc-1])
-				if ic.hitOwnSlot(t) {
-					if v := t.slotAt(s.arena, int(ic.slot)); !v.IsNil() || ic.noMeta {
+				if icSlots := ev.bp.icSlots; uint(pc-1) < uint(len(icSlots)) {
+					t := s.asTable(rb)
+					ic := icAt(ev.bp.ic, icSlots[pc-1])
+					if ic.hitOwnSlot(t) {
+						if v := t.slotAt(s.arena, int(ic.slot)); !v.IsNil() || ic.noMeta {
+							regs[a] = v
+							continue
+						}
+					}
+					if v, ok := ic.getFieldFast(s.arena, t, s.protoEpoch); ok {
 						regs[a] = v
 						continue
 					}
-				}
-				if v, ok := ic.getFieldFast(s.arena, t, s.protoEpoch); ok {
-					regs[a] = v
-					continue
 				}
 			}
 			ev.frames[ev.ci].pc = pc
@@ -181,23 +183,25 @@ reloadFrame:
 		case bytecode.OP_SETFIELD:
 			ra := regs[a]
 			if OptimizeEnabled && ra.IsTable() {
-				t := s.asTable(ra)
-				var val Value
-				if w.K() {
-					val = ev.consts[uint8(w>>bytecode.PosC)]
-				} else {
-					val = regs[uint8(w>>bytecode.PosC)]
-				}
-				ic := icAt(ev.bp.ic, ev.bp.icSlots[pc-1])
-				if ic.hitSetOwnSlot(t) {
-					if sp := t.slotPtr(s.arena, int(ic.slot)); !sp.IsNil() || ic.noMeta {
-						*sp = val
-						s.tableBarrier(t, val)
+				if icSlots := ev.bp.icSlots; uint(pc-1) < uint(len(icSlots)) {
+					t := s.asTable(ra)
+					var val Value
+					if w.K() {
+						val = ev.consts[uint8(w>>bytecode.PosC)]
+					} else {
+						val = regs[uint8(w>>bytecode.PosC)]
+					}
+					ic := icAt(ev.bp.ic, icSlots[pc-1])
+					if ic.hitSetOwnSlot(t) {
+						if sp := t.slotPtr(s.arena, int(ic.slot)); !sp.IsNil() || ic.noMeta {
+							*sp = val
+							s.tableBarrier(t, val)
+							continue
+						}
+					}
+					if ic.setFieldFast(s, t, val, s.protoEpoch) {
 						continue
 					}
-				}
-				if ic.setFieldFast(s, t, val, s.protoEpoch) {
-					continue
 				}
 			}
 			ev.frames[ev.ci].pc = pc
@@ -205,7 +209,7 @@ reloadFrame:
 			goto slowFinish
 
 		case bytecode.OP_NEWTABLE:
-			if OptimizeEnabled && !s.gcNeedsStep() && s.memLimit == 0 && !w.K() && w.VC() == 0 && w.VB() <= 2 {
+			if OptimizeEnabled && !s.gcNeedsStep() && !s.allocCanFail() && !w.K() && w.VC() == 0 && w.VB() <= 2 {
 				if t := s.newSmallRecordTable(); t != nil {
 					regs[a] = TableValue(t)
 					pc++
@@ -218,17 +222,19 @@ reloadFrame:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			regs[a+1] = rb
 			if OptimizeEnabled && rb.IsTable() {
-				t := s.asTable(rb)
-				ic := icAt(ev.bp.ic, ev.bp.icSlots[pc-1])
-				if ic.hitOwnSlot(t) {
-					if v := t.slotAt(s.arena, int(ic.slot)); !v.IsNil() || ic.noMeta {
+				if icSlots := ev.bp.icSlots; uint(pc-1) < uint(len(icSlots)) {
+					t := s.asTable(rb)
+					ic := icAt(ev.bp.ic, icSlots[pc-1])
+					if ic.hitOwnSlot(t) {
+						if v := t.slotAt(s.arena, int(ic.slot)); !v.IsNil() || ic.noMeta {
+							regs[a] = v
+							continue
+						}
+					}
+					if v, ok := ic.getFieldFast(s.arena, t, s.protoEpoch); ok {
 						regs[a] = v
 						continue
 					}
-				}
-				if v, ok := ic.getFieldFast(s.arena, t, s.protoEpoch); ok {
-					regs[a] = v
-					continue
 				}
 			}
 			ev.frames[ev.ci].pc = pc
@@ -243,11 +249,11 @@ reloadFrame:
 				if idx < uint64(t.arrLen) {
 					if OptimizeEnabled {
 						if t.arrKind == arrInt {
-							regs[a].SetInt(t.arrIntAt(s.arena, idx))
+							regs[a].setInt(t.arrIntAt(s.arena, idx))
 							continue
 						}
 						if t.arrKind == arrFloat {
-							regs[a].SetFloat(t.arrFloatAt(s.arena, idx))
+							regs[a].setFloat(t.arrFloatAt(s.arena, idx))
 							continue
 						}
 					}
@@ -273,15 +279,15 @@ reloadFrame:
 				if idx < uint64(t.arrLen) {
 					if OptimizeEnabled {
 						if t.arrKind == arrInt {
-							regs[a].SetInt(t.arrIntAt(s.arena, idx))
+							regs[a].setInt(t.arrIntAt(s.arena, idx))
 							continue
 						}
 						if t.arrKind == arrFloat {
-							regs[a].SetFloat(t.arrFloatAt(s.arena, idx))
+							regs[a].setFloat(t.arrFloatAt(s.arena, idx))
 							continue
 						}
 						if t.arrKind == arrBool {
-							regs[a].SetBool(t.arrBoolAt(s.arena, idx))
+							regs[a].setBool(t.arrBoolAt(s.arena, idx))
 							continue
 						}
 					}
@@ -403,12 +409,12 @@ reloadFrame:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			sc := int64(w.SC())
 			if rb.IsInt() {
-				regs[a].SetInt(rb.Int() + sc)
+				regs[a].setInt(rb.Int() + sc)
 				pc++
 				continue
 			}
 			if rb.IsFloat() {
-				regs[a].SetFloat(rb.Float() + float64(sc))
+				regs[a].setFloat(rb.Float() + float64(sc))
 				pc++
 				continue
 			}
@@ -417,13 +423,13 @@ reloadFrame:
 		case bytecode.OP_ADDK:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			kc := ev.consts[uint8(w>>bytecode.PosC)]
-			if BothInt(rb, kc) {
-				regs[a].SetInt(rb.Int() + kc.Int())
+			if bothInt(rb, kc) {
+				regs[a].setInt(rb.Int() + kc.Int())
 				pc++
 				continue
 			}
-			if BothFloat(rb, kc) {
-				regs[a].SetFloat(rb.Float() + kc.Float())
+			if bothFloat(rb, kc) {
+				regs[a].setFloat(rb.Float() + kc.Float())
 				pc++
 				continue
 			}
@@ -432,13 +438,13 @@ reloadFrame:
 		case bytecode.OP_SUBK:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			kc := ev.consts[uint8(w>>bytecode.PosC)]
-			if BothInt(rb, kc) {
-				regs[a].SetInt(rb.Int() - kc.Int())
+			if bothInt(rb, kc) {
+				regs[a].setInt(rb.Int() - kc.Int())
 				pc++
 				continue
 			}
-			if BothFloat(rb, kc) {
-				regs[a].SetFloat(rb.Float() - kc.Float())
+			if bothFloat(rb, kc) {
+				regs[a].setFloat(rb.Float() - kc.Float())
 				pc++
 				continue
 			}
@@ -447,19 +453,19 @@ reloadFrame:
 		case bytecode.OP_MULK:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			kc := ev.consts[uint8(w>>bytecode.PosC)]
-			if BothInt(rb, kc) {
-				regs[a].SetInt(rb.Int() * kc.Int())
+			if bothInt(rb, kc) {
+				regs[a].setInt(rb.Int() * kc.Int())
 				pc++
 				continue
 			}
 			if kc.IsFloat() {
 				if rb.IsFloat() {
-					regs[a].SetFloat(rb.Float() * kc.Float())
+					regs[a].setFloat(rb.Float() * kc.Float())
 					pc++
 					continue
 				}
 				if rb.IsInt() {
-					regs[a].SetFloat(float64(rb.Int()) * kc.Float())
+					regs[a].setFloat(float64(rb.Int()) * kc.Float())
 					pc++
 					continue
 				}
@@ -469,8 +475,8 @@ reloadFrame:
 		case bytecode.OP_DIVK:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			kc := ev.consts[uint8(w>>bytecode.PosC)]
-			if BothFloat(rb, kc) {
-				regs[a].SetFloat(rb.Float() / kc.Float())
+			if bothFloat(rb, kc) {
+				regs[a].setFloat(rb.Float() / kc.Float())
 				pc++
 				continue
 			}
@@ -480,7 +486,7 @@ reloadFrame:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			kc := ev.consts[uint8(w>>bytecode.PosC)]
 			if rb.IsInt() {
-				regs[a].SetInt(rb.Int() & kc.Int())
+				regs[a].setInt(rb.Int() & kc.Int())
 				pc++
 				continue
 			}
@@ -490,7 +496,7 @@ reloadFrame:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			sc := w.SC()
 			if rb.IsInt() && uint(sc) < 64 {
-				regs[a].SetInt(int64(uint64(rb.Int()) >> uint(sc)))
+				regs[a].setInt(int64(uint64(rb.Int()) >> uint(sc)))
 				pc++
 				continue
 			}
@@ -499,18 +505,18 @@ reloadFrame:
 		case bytecode.OP_ADD:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			rc := regs[uint8(w>>bytecode.PosC)]
-			if BothInt(rb, rc) {
-				regs[a].SetInt(rb.Int() + rc.Int())
+			if bothInt(rb, rc) {
+				regs[a].setInt(rb.Int() + rc.Int())
 				pc++
 				continue
 			}
-			if BothFloat(rb, rc) {
-				regs[a].SetFloat(rb.Float() + rc.Float())
+			if bothFloat(rb, rc) {
+				regs[a].setFloat(rb.Float() + rc.Float())
 				pc++
 				continue
 			}
 			if rb.IsFloat() && rc.IsInt() {
-				regs[a].SetFloat(rb.Float() + float64(rc.Int()))
+				regs[a].setFloat(rb.Float() + float64(rc.Int()))
 				pc++
 				continue
 			}
@@ -519,13 +525,13 @@ reloadFrame:
 		case bytecode.OP_SUB:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			rc := regs[uint8(w>>bytecode.PosC)]
-			if BothInt(rb, rc) {
-				regs[a].SetInt(rb.Int() - rc.Int())
+			if bothInt(rb, rc) {
+				regs[a].setInt(rb.Int() - rc.Int())
 				pc++
 				continue
 			}
-			if BothFloat(rb, rc) {
-				regs[a].SetFloat(rb.Float() - rc.Float())
+			if bothFloat(rb, rc) {
+				regs[a].setFloat(rb.Float() - rc.Float())
 				pc++
 				continue
 			}
@@ -534,13 +540,13 @@ reloadFrame:
 		case bytecode.OP_MUL:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			rc := regs[uint8(w>>bytecode.PosC)]
-			if BothInt(rb, rc) {
-				regs[a].SetInt(rb.Int() * rc.Int())
+			if bothInt(rb, rc) {
+				regs[a].setInt(rb.Int() * rc.Int())
 				pc++
 				continue
 			}
-			if BothFloat(rb, rc) {
-				regs[a].SetFloat(rb.Float() * rc.Float())
+			if bothFloat(rb, rc) {
+				regs[a].setFloat(rb.Float() * rc.Float())
 				pc++
 				continue
 			}
@@ -549,8 +555,8 @@ reloadFrame:
 		case bytecode.OP_DIV:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			rc := regs[uint8(w>>bytecode.PosC)]
-			if BothFloat(rb, rc) {
-				regs[a].SetFloat(rb.Float() / rc.Float())
+			if bothFloat(rb, rc) {
+				regs[a].setFloat(rb.Float() / rc.Float())
 				pc++
 				continue
 			}
@@ -559,17 +565,17 @@ reloadFrame:
 		case bytecode.OP_UNM:
 			rb := regs[uint8(w>>bytecode.PosB)]
 			if rb.IsInt() {
-				regs[a].SetInt(-rb.Int())
+				regs[a].setInt(-rb.Int())
 				continue
 			}
 			if rb.IsFloat() {
-				regs[a].SetFloat(-rb.Float())
+				regs[a].setFloat(-rb.Float())
 				continue
 			}
 			goto cold
 
 		case bytecode.OP_NOT:
-			regs[a].SetBool(regs[uint8(w>>bytecode.PosB)].IsFalsy())
+			regs[a].setBool(regs[uint8(w>>bytecode.PosB)].IsFalsy())
 			continue
 
 		case bytecode.OP_LEN:
@@ -577,11 +583,11 @@ reloadFrame:
 			if rb.IsTable() {
 				t := s.asTable(rb)
 				if !t.hasMeta() {
-					regs[a].SetInt(t.Len(s))
+					regs[a].setInt(t.Len(s))
 					continue
 				}
 			} else if rb.IsString() {
-				regs[a].SetInt(int64(s.asString(rb).Len))
+				regs[a].setInt(int64(s.asString(rb).Len))
 				continue
 			}
 			goto cold
@@ -593,7 +599,7 @@ reloadFrame:
 		case bytecode.OP_EQ:
 			ra, rb := regs[a], regs[uint8(w>>bytecode.PosB)]
 			var cond bool
-			if BothInt(ra, rb) {
+			if bothInt(ra, rb) {
 				cond = ra.Int() == rb.Int()
 			} else if ra == rb && !ra.IsFloat() {
 				cond = true
@@ -605,7 +611,7 @@ reloadFrame:
 			} else if (ra.IsUserdata() && rb.IsUserdata()) || (ra.IsString() && rb.IsString()) {
 				goto cold
 			} else {
-				cond = RawEqual(ra, rb)
+				cond = rawEqualScalar(ra, rb)
 			}
 			if cond != w.K() {
 				pc++
@@ -617,9 +623,9 @@ reloadFrame:
 		case bytecode.OP_LT:
 			ra, rb := regs[a], regs[uint8(w>>bytecode.PosB)]
 			var cond bool
-			if BothInt(ra, rb) {
+			if bothInt(ra, rb) {
 				cond = ra.Int() < rb.Int()
-			} else if BothFloat(ra, rb) {
+			} else if bothFloat(ra, rb) {
 				cond = ra.Float() < rb.Float()
 			} else {
 				goto cold
@@ -634,9 +640,9 @@ reloadFrame:
 		case bytecode.OP_LE:
 			ra, rb := regs[a], regs[uint8(w>>bytecode.PosB)]
 			var cond bool
-			if BothInt(ra, rb) {
+			if bothInt(ra, rb) {
 				cond = ra.Int() <= rb.Int()
-			} else if BothFloat(ra, rb) {
+			} else if bothFloat(ra, rb) {
 				cond = ra.Float() <= rb.Float()
 			} else {
 				goto cold
@@ -656,7 +662,7 @@ reloadFrame:
 			} else if ra.IsString() && rb.IsString() {
 				goto cold
 			} else {
-				cond = RawEqual(ra, rb)
+				cond = rawEqualScalar(ra, rb)
 			}
 			if cond != w.K() {
 				pc++
@@ -782,10 +788,10 @@ reloadFrame:
 			if fn.IsClosure() {
 				callee := s.asClosure(fn)
 				bp := s.boundProtoOf(callee)
-				if !bp.isVararg && th.nframe < th.framesLen() {
+				if b != 0 && !bp.isVararg && th.nframe < th.framesLen() {
 					funcIdx := ev.base + int(a)
 					newBase := funcIdx + 1
-					need := newBase + int(bp.maxStack) + stackSlack
+					need := newBase + nargs + int(bp.maxStack) + stackSlack
 					if need <= th.stackSize() {
 						nparams := int(bp.numParams)
 						if nargs < nparams {
@@ -808,7 +814,9 @@ reloadFrame:
 						if newCI+1 > th.highFrames {
 							th.highFrames = newCI + 1
 						}
-						if frameEnd := newBase + int(bp.maxStack); frameEnd > th.highStack {
+						frameEnd := newBase + int(bp.maxStack)
+						th.top = frameEnd
+						if frameEnd > th.highStack {
 							th.highStack = frameEnd
 						}
 						ev.ci = newCI
@@ -821,7 +829,7 @@ reloadFrame:
 						ev.base = newBase
 						pc = 0
 						winGen = th.stackGen
-	regs = windowIn(ev.stack, newBase)
+						regs = windowIn(ev.stack, newBase)
 						continue
 					}
 				}
@@ -832,9 +840,7 @@ reloadFrame:
 						if c == 0 {
 							th.top = ev.base + int(a) + 1
 						} else if b == 0 {
-							if end := ev.base + int(ev.bp.maxStack); th.top < end {
-								th.top = end
-							}
+							th.top = ev.base + int(ev.bp.maxStack)
 						}
 						continue
 					}
@@ -889,7 +895,7 @@ reloadFrame:
 				ev.base = cf.base
 				pc = cf.pc
 				winGen = th.stackGen
-	regs = windowIn(ev.stack, ev.base)
+				regs = windowIn(ev.stack, ev.base)
 				continue
 			}
 			goto reloadFrame
@@ -899,8 +905,8 @@ reloadFrame:
 				if regs[a].IsInt() && regs[a+2].IsInt() {
 					cnt := uint64(regs[a].Int())
 					if cnt > 0 {
-						regs[a].SetInt(int64(cnt - 1))
-						regs[a+2].SetInt(regs[a+2].Int() + regs[a+1].Int())
+						regs[a].setInt(int64(cnt - 1))
+						regs[a+2].setInt(regs[a+2].Int() + regs[a+1].Int())
 						pc -= w.Bx()
 					}
 				}
@@ -911,7 +917,7 @@ reloadFrame:
 				idx := regs[a+2].Float() + step
 				lim := regs[a].Float()
 				if (step > 0 && idx <= lim) || (step <= 0 && idx >= lim) {
-					regs[a+2].SetFloat(idx)
+					regs[a+2].setFloat(idx)
 					pc -= w.Bx()
 				}
 			}
@@ -919,6 +925,7 @@ reloadFrame:
 
 		case bytecode.OP_FORPREP:
 			ev.frames[ev.ci].pc = pc
+			th.top = ev.base + int(ev.bp.maxStack)
 			skip, err := s.forPrepSlow(regs, a)
 			if err != nil {
 				if s.handleError(th, entryDepth, err) {
@@ -936,30 +943,19 @@ reloadFrame:
 			c := int(uint8(w >> bytecode.PosC))
 			if OptimizeEnabled && fn.IsNative() && s.asNative(fn).Intrinsic == intrIPairsIter && regs[a+1].IsTable() {
 				t := s.asTable(regs[a+1])
-				if !t.hasMeta() && regs[a+3].IsInt() {
+				if !t.hasMeta() && regs[a+3].IsInt() && s.nCcalls < maxCCalls-1 {
 					ni := regs[a+3].Int() + 1
 					v := t.RawGetInt(s, ni)
-					if v.IsNil() {
-						regs[a+3].SetNil()
+					if writeIPairsResult(regs, int(a)+3, c, ni, v) {
+						pc += 1 - ev.insns.at(pc).Bx()
 					} else {
-						regs[a+3].SetInt(ni)
-						if c >= 2 {
-							regs[a+4] = v
-							for k := 2; k < c; k++ {
-								regs[int(a)+3+k].SetNil()
-							}
-						}
-					}
-					w2 := ev.insns.at(pc)
-					pc++
-					if !regs[a+3].IsNil() {
-						pc -= w2.Bx()
+						pc++
 					}
 					continue
 				}
 			}
 			ev.frames[ev.ci].pc = pc
-			pushed, err = s.tforCallSlow(th, &ev, a, c)
+			pc, pushed, err = s.tforCallStepSlow(th, &ev, pc, a, c)
 			goto slowFinish
 
 		case bytecode.OP_TFORLOOP:
@@ -1000,18 +996,18 @@ reloadFrame:
 		}
 
 	slowContinue:
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if (th.hookMask != 0 && ((!th.inHook && !th.suppressHook) || th.hookMask&HookMaskCount != 0)) || s.intrFlag != nil {
 			th.framesSlice(s.arena)[ev.ci].pc = pc
 			return s.runHooked(th, entryDepth)
 		}
 		ev.frames = th.framesSlice(s.arena)
 		ev.stack = th.stackSlice(s.arena)
 		winGen = th.stackGen
-	regs = windowIn(ev.stack, ev.base)
+		regs = windowIn(ev.stack, ev.base)
 		continue
 
 	slowReload:
-		if (th.hookMask != 0 && !th.inHook) || s.hasInterruptControl() {
+		if (th.hookMask != 0 && ((!th.inHook && !th.suppressHook) || th.hookMask&HookMaskCount != 0)) || s.intrFlag != nil {
 			return s.runHooked(th, entryDepth)
 		}
 		goto reloadFrame
@@ -1029,10 +1025,10 @@ func execIntrinsic1(s *State, intr uint8, regs *[256]Value, a uint8, nargs int) 
 		}
 		if arg0.IsFloat() {
 			fl := math.Floor(arg0.Float())
-			if i, ok := FloatToIntExact(fl); ok {
-				regs[a].SetInt(i)
+			if i, ok := floatToIntExact(fl); ok {
+				regs[a].setInt(i)
 			} else {
-				regs[a].SetFloat(fl)
+				regs[a].setFloat(fl)
 			}
 			return true
 		}
@@ -1043,10 +1039,10 @@ func execIntrinsic1(s *State, intr uint8, regs *[256]Value, a uint8, nargs int) 
 		}
 		if arg0.IsFloat() {
 			cl := math.Ceil(arg0.Float())
-			if i, ok := FloatToIntExact(cl); ok {
-				regs[a].SetInt(i)
+			if i, ok := floatToIntExact(cl); ok {
+				regs[a].setInt(i)
 			} else {
-				regs[a].SetFloat(cl)
+				regs[a].setFloat(cl)
 			}
 			return true
 		}
@@ -1056,53 +1052,47 @@ func execIntrinsic1(s *State, intr uint8, regs *[256]Value, a uint8, nargs int) 
 			if x < 0 {
 				x = -x
 			}
-			regs[a].SetInt(x)
+			regs[a].setInt(x)
 			return true
 		}
 		if arg0.IsFloat() {
-			regs[a].SetFloat(math.Abs(arg0.Float()))
+			regs[a].setFloat(math.Abs(arg0.Float()))
 			return true
 		}
 	case intrMathSqrt:
 		if f, ok := arg0.ToFloat(); ok {
-			regs[a].SetFloat(math.Sqrt(f))
+			regs[a].setFloat(math.Sqrt(f))
 			return true
 		}
 	case intrMathSin:
 		if f, ok := arg0.ToFloat(); ok {
-			regs[a].SetFloat(math.Sin(f))
+			regs[a].setFloat(math.Sin(f))
 			return true
 		}
 	case intrMathCos:
 		if f, ok := arg0.ToFloat(); ok {
-			regs[a].SetFloat(math.Cos(f))
+			regs[a].setFloat(math.Cos(f))
 			return true
 		}
 	case intrRawGet:
 		if nargs >= 2 && arg0.IsTable() {
 			t := s.asTable(arg0)
 			k := regs[a+2]
-			if t.hasHash() && k.IsString() {
-				ls := s.asString(k)
-				if !ls.IsShort() && int(ls.Len) > strHashCancelChunk && atomic.LoadUint32(&ls.Hash) == 0 {
-					return false
-				}
-			}
 			regs[a] = t.RawGet(s, k)
 			return true
 		}
 	case intrRawLen:
 		if arg0.IsTable() {
-			regs[a].SetInt(s.asTable(arg0).Len(s))
+			regs[a].setInt(s.asTable(arg0).Len(s))
 			return true
 		}
 		if arg0.IsString() {
-			regs[a].SetInt(int64(s.asString(arg0).Len))
+			regs[a].setInt(int64(s.asString(arg0).Len))
 			return true
 		}
 	case intrStringLen:
 		if arg0.IsString() {
-			regs[a].SetInt(int64(s.asString(arg0).Len))
+			regs[a].setInt(int64(s.asString(arg0).Len))
 			return true
 		}
 	}

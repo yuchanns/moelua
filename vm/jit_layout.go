@@ -13,7 +13,7 @@ const jitLayoutSupported = true
 // jitExitCode values returned by native JIT code through internal/jit/call.Call.
 const (
 	jitExitDone   uint64 = 0 // Returned below entryDepth; execution complete
-	jitExitPoll   uint64 = 1 // Cooperative safepoint/preemption/context poll
+	jitExitPoll   uint64 = 1 // Return to Go for preemption and SIGINT
 	jitExitReload uint64 = 2 // Active frame/closure changed; reload JIT or interpreter
 	jitExitCold   uint64 = 3 // Fallback to Go interpreter for current PC
 )
@@ -30,7 +30,7 @@ type jitExecCtx struct {
 	regs        uintptr    // &stack[base] (frame R[0])
 	consts      uintptr    // &bp.consts[0]
 	pagePtrs    uintptr    // &s.arena.pagePtrs[0]
-	largeSpans  uintptr    // &s.arena.largeSpans[0] (24B Go slice headers)
+	largeSpans  uintptr    // &s.arena.largeSpans[0] (24B span descriptors)
 	stack       uintptr    // &th.stack[0]
 	frames      uintptr    // &th.frames[0]
 	protos      uintptr    // &s.protos[0]
@@ -107,9 +107,8 @@ const (
 	jitTblSelf        = int32(unsafe.Offsetof(Table{}.self))
 	jitTblShapeRef    = int32(unsafe.Offsetof(Table{}.shapeRef))
 	jitTblMetaRef     = int32(unsafe.Offsetof(Table{}.metaRef))
-	jitTblHashRef     = int32(unsafe.Offsetof(Table{}.hashRef))
 	jitTblArrRef      = int32(unsafe.Offsetof(Table{}.arrRef))
-	jitTblSlotsRef    = int32(unsafe.Offsetof(Table{}.slotsRef))
+	jitTblStorageRef  = int32(unsafe.Offsetof(Table{}.storageRef))
 	jitTblArrLen      = int32(unsafe.Offsetof(Table{}.arrLen))
 	jitTblArrCap      = int32(unsafe.Offsetof(Table{}.arrCap))
 	jitTblSlotsLen    = int32(unsafe.Offsetof(Table{}.slotsLen))
@@ -200,13 +199,15 @@ const (
 	jitStrKind = int32(unsafe.Offsetof(LuaString{}.hdr) + unsafe.Offsetof(arena.GCHeader{}.Kind))
 	jitStrLen  = int32(unsafe.Offsetof(LuaString{}.Len))
 
-	// Arena ObjRef & slab constants
-	jitArenaWordBits   = 13
-	jitArenaWordMask   = (1 << jitArenaWordBits) - 1
-	jitArenaAlignShift = 3
-	jitArenaLargeBit   = 31
-	jitMarkBlackBit    = 2
-	jitSliceHeaderSize = 24
+	// Arena ObjRef, Table flag & slab constants (derived from canonical package constants)
+	jitArenaWordBits     = arena.WordBits
+	jitArenaWordMask     = arena.WordMask
+	jitArenaAlignShift   = arena.AlignShift
+	jitArenaLargeBit     = arena.LargeBit
+	jitMarkBlackBit      = arena.MarkBlackBit
+	jitTblFlagIsProtoBit = tblFlagIsProtoBit
+	jitTblFlagHashBit    = tblFlagHasHashBit
+	jitSliceHeaderSize   = int32(unsafe.Sizeof([]byte(nil)))
 )
 
 // Compile-time invariants required by JIT code generation.
@@ -217,13 +218,16 @@ const (
 	_ = uint(jitValTag - 8)
 	_ = uint(tagInt - 0)
 	_ = uint(tagFloat - 1)
-	_ = uint(arena.PageSize - (1 << 16))
-	_ = uint((1 << 16) - arena.PageSize)
+	_ = uint(arena.PageSize - (1 << arena.PageShift))
+	_ = uint((1 << arena.PageShift) - arena.PageSize)
 	_ = uint(arena.Align - (1 << jitArenaAlignShift))
 	_ = uint((1 << jitArenaAlignShift) - arena.Align)
 	_ = uint(arena.MarkBlack - (1 << jitMarkBlackBit))
 	_ = uint((1 << jitMarkBlackBit) - arena.MarkBlack)
-	_ = uint(unsafe.Sizeof([]byte(nil)) - jitSliceHeaderSize)
-	_ = uint(jitSliceHeaderSize - unsafe.Sizeof([]byte(nil)))
-	_ = uint(jitCtxSize % 8)
+	_ = uint(tblFlagIsProto - (1 << jitTblFlagIsProtoBit))
+	_ = uint((1 << jitTblFlagIsProtoBit) - tblFlagIsProto)
+	_ = uint(jitSliceHeaderSize - 24)
+	_ = uint(24 - jitSliceHeaderSize)
+	_ = uint(-(jitCtxSize % 8))
+	_ = uint(-(jitCFSize % 8))
 )

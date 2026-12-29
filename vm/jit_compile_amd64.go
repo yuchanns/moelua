@@ -99,6 +99,10 @@ type x64Baseline struct {
 }
 
 func compileBaselineNative(bp *boundProto, fb *ir.Feedback) (*jitFunc, error) {
+	return compileBaselineNativeWithBudget(bp, fb, nil)
+}
+
+func compileBaselineNativeWithBudget(bp *boundProto, fb *ir.Feedback, canPublish func(regionBytes int64) bool) (*jitFunc, error) {
 	code := bp.proto.Code
 	n := len(code)
 	if n == 0 {
@@ -176,6 +180,9 @@ func compileBaselineNative(bp *boundProto, fb *ir.Feedback) (*jitFunc, error) {
 	bytes, err := c.a.Finish()
 	if err != nil {
 		return nil, err
+	}
+	if canPublish != nil && !canPublish(int64(execmem.RoundUpPage(len(bytes)))) {
+		return nil, fmt.Errorf("jit/amd64: tier-2 memory budget exceeded")
 	}
 	reg, err := execmem.Publish(bytes)
 	if err != nil {
@@ -295,7 +302,7 @@ func (c *x64Baseline) emitResolveFast(ref, dst, tmp amd64.Reg) {
 	c.a.Bind(lLarge)
 	c.a.MOVL(tmp, ref)
 	c.a.ANDLImm(tmp, 0x7FFFFFFF)
-	c.a.LEAQ(tmp, amd64.Indexed(tmp, tmp, 2, 0)) // idx * 3 (24B slice header = 3*8B)
+	c.a.LEAQ(tmp, amd64.Indexed(tmp, tmp, 2, 0)) // idx * 3 (24B span descriptor = 3*8B)
 	c.a.MOVQLoad(dst, amd64.BaseDisp(x64Ctx, jitCtxLargeSpans))
 	c.a.MOVQLoad(dst, amd64.Indexed(dst, tmp, 8, 0))
 	c.a.Bind(lDone)
@@ -975,13 +982,14 @@ func (c *x64Baseline) emitLen(ipc int, w bytecode.Instruction) {
 	c.emitResolveSmall(amd64.RAX, amd64.RCX, amd64.RSI)
 	c.a.CMPLMemImm(amd64.BaseDisp(amd64.RCX, jitTblMetaRef), 0)
 	c.a.JCC(amd64.NE, c.cold(ipc))
-	c.a.CMPLMemImm(amd64.BaseDisp(amd64.RCX, jitTblHashRef), 0)
+	c.a.MOVZXBL(amd64.RAX, amd64.BaseDisp(amd64.RCX, jitTblFlags))
+	c.a.TESTQImm(amd64.RAX, 1<<jitTblFlagHashBit)
 	c.a.JCC(amd64.NE, c.cold(ipc))
 	c.a.MOVLLoad(amd64.RAX, amd64.BaseDisp(amd64.RCX, jitTblArrLen))
 	lStoreLen := c.a.NewLabel()
 	c.a.CMPBMemImm(amd64.BaseDisp(amd64.RCX, jitTblArrKind), uint8(arrGeneric))
 	c.a.JCC(amd64.NE, lStoreLen)
-	// For arrGeneric with hashRef==0: #t == arrLen iff arrLen == 0 || !arr[arrLen-1].IsNil().
+	// For arrGeneric without a hash: #t == arrLen iff arrLen == 0 || !arr[arrLen-1].IsNil().
 	c.a.TESTQ(amd64.RAX, amd64.RAX)
 	c.a.JCC(amd64.E, lStoreLen)
 	c.a.MOVLLoad(amd64.RDX, amd64.BaseDisp(amd64.RCX, jitTblArrRef))
@@ -1000,7 +1008,7 @@ func (c *x64Baseline) emitLen(ipc int, w bytecode.Instruction) {
 	c.a.CMPQImm(amd64.RDX, int32(tagString))
 	c.a.JCC(amd64.NE, c.cold(ipc))
 	c.emitResolveFast(amd64.RAX, amd64.RCX, amd64.RSI)
-	c.a.MOVLLoad(amd64.RAX, amd64.BaseDisp(amd64.RCX, jitStrLen))
+	c.a.MOVQLoad(amd64.RAX, amd64.BaseDisp(amd64.RCX, jitStrLen))
 	c.storeRegTagImm(w.A(), amd64.RAX, int32(tagInt))
 	c.a.Bind(lDone)
 }
@@ -1472,7 +1480,7 @@ func (c *x64Baseline) emitTableSetIdx(ipc int, allowAppend bool) {
 		idxReg  = amd64.RDI
 	)
 	c.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(tblReg, jitTblFlags))
-	c.a.TESTQImm(amd64.RCX, 1)
+	c.a.TESTQImm(amd64.RCX, 1<<jitTblFlagIsProtoBit)
 	c.a.JCC(amd64.NE, c.cold(ipc))
 
 	c.a.MOVLLoad(amd64.RCX, amd64.BaseDisp(tblReg, jitTblArrLen))
@@ -1486,7 +1494,8 @@ func (c *x64Baseline) emitTableSetIdx(ipc int, allowAppend bool) {
 		c.a.MOVLLoad(amd64.R8, amd64.BaseDisp(tblReg, jitTblArrCap))
 		c.a.CMPQ(amd64.RCX, amd64.R8)
 		c.a.JCC(amd64.AE, c.cold(ipc))
-		c.a.CMPLMemImm(amd64.BaseDisp(tblReg, jitTblHashRef), 0)
+		c.a.MOVZXBL(amd64.R8, amd64.BaseDisp(tblReg, jitTblFlags))
+		c.a.TESTQImm(amd64.R8, 1<<jitTblFlagHashBit)
 		c.a.JCC(amd64.NE, c.cold(ipc))
 		c.a.CMPLMemImm(amd64.BaseDisp(tblReg, jitTblMetaRef), 0)
 		c.a.JCC(amd64.NE, c.cold(ipc))
@@ -1630,7 +1639,7 @@ func (c *x64Baseline) emitSetTable(ipc int, w bytecode.Instruction) {
 func (c *x64Baseline) emitTableSlotAddr(tblReg, slotReg, dstReg, tmpReg amd64.Reg) {
 	lExt := c.a.NewLabel()
 	lDone := c.a.NewLabel()
-	c.a.MOVLLoad(dstReg, amd64.BaseDisp(tblReg, jitTblSlotsRef))
+	c.a.MOVLLoad(dstReg, amd64.BaseDisp(tblReg, jitTblStorageRef))
 	c.a.TESTL(dstReg, dstReg)
 	c.a.JCC(amd64.NE, lExt)
 	c.a.MOVQ(tmpReg, slotReg)
@@ -1779,7 +1788,7 @@ func (c *x64Baseline) emitSetField(ipc int, w bytecode.Instruction) {
 	c.a.JCC(amd64.NE, c.cold(ipc))
 	c.emitResolveSmall(amd64.RAX, amd64.RSI, amd64.RCX) // RSI = *Table
 	c.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(amd64.RSI, jitTblFlags))
-	c.a.TESTQImm(amd64.RCX, 1)
+	c.a.TESTQImm(amd64.RCX, 1<<jitTblFlagIsProtoBit)
 	c.a.JCC(amd64.NE, c.cold(ipc))
 
 	c.a.MOVLLoad(amd64.RCX, amd64.BaseDisp(amd64.RSI, jitTblShapeRef))
@@ -1871,9 +1880,10 @@ func (c *x64Baseline) emitGetTabUp(ipc int, w bytecode.Instruction) {
 	c.a.MOVLLoad(amd64.R10, amd64.BaseDisp(amd64.RSI, jitTblSelf))
 	c.a.CMPL(amd64.R9, amd64.R10)
 	c.a.JCC(amd64.NE, c.cold(ipc))
-	c.a.MOVLLoad(amd64.R9, amd64.BaseDisp(amd64.RSI, jitTblHashRef))
-	c.a.TESTL(amd64.R9, amd64.R9)
+	c.a.MOVZXBL(amd64.R9, amd64.BaseDisp(amd64.RSI, jitTblFlags))
+	c.a.TESTQImm(amd64.R9, 1<<jitTblFlagHashBit)
 	c.a.JCC(amd64.E, c.cold(ipc))
+	c.a.MOVLLoad(amd64.R9, amd64.BaseDisp(amd64.RSI, jitTblStorageRef))
 	c.emitResolveSmall(amd64.R9, amd64.R9, amd64.R10) // *tableHash
 	c.a.MOVQLoad(amd64.R10, amd64.BaseDisp(amd64.R9, jitThashDictGen))
 	c.a.CMPQMem(amd64.R10, amd64.BaseDisp(amd64.R8, jitICEpoch))
@@ -1923,7 +1933,7 @@ func (c *x64Baseline) emitSetTabUp(ipc int, w bytecode.Instruction) {
 	c.a.JCC(amd64.NE, c.cold(ipc))
 	c.emitResolveSmall(amd64.R9, amd64.RSI, amd64.RCX)
 	c.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(amd64.RSI, jitTblFlags))
-	c.a.TESTQImm(amd64.RCX, 1)
+	c.a.TESTQImm(amd64.RCX, 1<<jitTblFlagIsProtoBit)
 	c.a.JCC(amd64.NE, c.cold(ipc))
 
 	c.loadRegOrConst(w.K(), w.C(), amd64.RAX, amd64.RDX, amd64.RCX)
@@ -1936,9 +1946,10 @@ func (c *x64Baseline) emitSetTabUp(ipc int, w bytecode.Instruction) {
 	c.a.MOVLLoad(amd64.R10, amd64.BaseDisp(amd64.RSI, jitTblSelf))
 	c.a.CMPL(amd64.R9, amd64.R10)
 	c.a.JCC(amd64.NE, c.cold(ipc))
-	c.a.MOVLLoad(amd64.R9, amd64.BaseDisp(amd64.RSI, jitTblHashRef))
-	c.a.TESTL(amd64.R9, amd64.R9)
+	c.a.MOVZXBL(amd64.R9, amd64.BaseDisp(amd64.RSI, jitTblFlags))
+	c.a.TESTQImm(amd64.R9, 1<<jitTblFlagHashBit)
 	c.a.JCC(amd64.E, c.cold(ipc))
+	c.a.MOVLLoad(amd64.R9, amd64.BaseDisp(amd64.RSI, jitTblStorageRef))
 	c.emitResolveSmall(amd64.R9, amd64.R9, amd64.R10)
 	c.a.MOVQLoad(amd64.R10, amd64.BaseDisp(amd64.R9, jitThashDictGen))
 	c.a.CMPQMem(amd64.R10, amd64.BaseDisp(amd64.R8, jitICEpoch))
@@ -2010,7 +2021,7 @@ func (c *x64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.LEAQ(amd64.RDI, amd64.BaseDisp(amd64.RDX, 1))
 	c.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(amd64.R8, jitBPMaxStack))
 	c.a.ADDQ(amd64.RCX, amd64.RDI) // frameEnd = newBase + maxStack
-	c.a.LEAQ(amd64.RCX, amd64.BaseDisp(amd64.RCX, stackSlack))
+	c.a.LEAQ(amd64.RCX, amd64.BaseDisp(amd64.RCX, int32(nargs+stackSlack)))
 	c.a.CMPQMem(amd64.RCX, amd64.BaseDisp(amd64.R9, jitThStackLen))
 	c.a.JCC(amd64.G, c.cold(ipc))
 
@@ -2072,6 +2083,7 @@ func (c *x64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.Bind(lHFOK)
 	c.a.MOVZXBL(amd64.RAX, amd64.BaseDisp(amd64.R8, jitBPMaxStack))
 	c.a.ADDQ(amd64.RAX, amd64.RDI) // frameEnd
+	c.a.MOVQStore(amd64.BaseDisp(amd64.R9, jitThTop), amd64.RAX)
 	lHSOK := c.a.NewLabel()
 	c.a.CMPQMem(amd64.RAX, amd64.BaseDisp(amd64.R9, jitThHighStack))
 	c.a.JCC(amd64.LE, lHSOK)
@@ -2199,11 +2211,8 @@ func (c *x64Baseline) emitTailCall(ipc int, w bytecode.Instruction) {
 	c.a.MOVQLoad(amd64.RDX, amd64.BaseDisp(amd64.R9, jitCFFuncIdx))
 	c.a.LEAQ(amd64.RDI, amd64.BaseDisp(amd64.RDX, 1))
 	c.a.MOVZXBL(amd64.RCX, amd64.BaseDisp(amd64.R8, jitBPMaxStack)) // maxStack
-	c.a.MOVImm32(amd64.R10, uint32(nargs))
-	c.a.CMPQ(amd64.R10, amd64.RCX)
-	c.a.CMOVQ(amd64.G, amd64.RCX, amd64.R10) // max(nargs, maxStack)
 	c.a.ADDQ(amd64.RCX, amd64.RDI)
-	c.a.ADDQImm(amd64.RCX, stackSlack)
+	c.a.ADDQImm(amd64.RCX, int32(1+a+nargs+stackSlack))
 	c.a.MOVQLoad(amd64.R10, amd64.BaseDisp(x64Ctx, jitCtxTh))
 	c.a.CMPQMem(amd64.RCX, amd64.BaseDisp(amd64.R10, jitThStackLen))
 	c.a.JCC(amd64.G, c.cold(ipc))

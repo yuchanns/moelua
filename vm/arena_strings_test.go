@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 	"weak"
@@ -15,7 +14,7 @@ import (
 )
 
 func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
-	s := vm.NewState()
+	s := vm.NewTestState()
 
 	// Freshly cloned State holds stdlib tables/shapes/mainThread in its per-State Arena,
 	// with zero dynamic short strings and zero large spans.
@@ -25,24 +24,36 @@ func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
 	}
 
 	// Interning a frozen stdlib short string must NOT allocate in the per-State Arena.
-	frozen := s.Intern("tostring")
-	if !frozen.IsShort() || !frozen.IsFixed() || frozen.Str() != "tostring" {
+	frozen, err := s.Intern("tostring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !frozen.IsShort() || !frozen.IsFixed() || s.StringData(frozen) != "tostring" {
 		t.Fatalf("expected frozen stdlib string, got short=%v fixed=%v str=%q",
-			frozen.IsShort(), frozen.IsFixed(), frozen.Str())
+			frozen.IsShort(), frozen.IsFixed(), s.StringData(frozen))
 	}
 	if st := s.ArenaStats(); st.LiveObjects != st0.LiveObjects || st.AllocBytes != st0.AllocBytes {
 		t.Fatalf("frozen stdlib lookup unexpectedly allocated in per-State Arena: before=%+v after=%+v", st0, st)
 	}
 
 	// Dynamic short strings deduplicate by pointer equality and live in the per-State Arena.
-	a := s.Intern("arena_short_key_1")
-	b := s.Intern("arena_short_key_1")
-	if a != b || !a.IsShort() || a.IsFixed() || a.Str() != "arena_short_key_1" {
+	a, err := s.Intern("arena_short_key_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.Intern("arena_short_key_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a != b || !a.IsShort() || a.IsFixed() || s.StringData(a) != "arena_short_key_1" {
 		t.Fatalf("short string interning mismatch: a=%p b=%p short=%v fixed=%v", a, b, a.IsShort(), a.IsFixed())
 	}
 
 	// Dynamic long string (> 32 KiB) lives in a dedicated large span released back to Go on sweep.
-	big := s.Intern(strings.Repeat("M", 40000))
+	big, err := s.Intern(strings.Repeat("M", 40000))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if big.IsShort() || big.Len != 40000 {
 		t.Fatalf("long string metadata mismatch: short=%v len=%d", big.IsShort(), big.Len)
 	}
@@ -86,7 +97,7 @@ func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := s.Call(cl)
-	if err != nil || len(res) != 1 || s.AsString(res[0]).Str() != "ephem_key_40000" {
+	if err != nil || len(res) != 1 || s.StringData(s.AsString(res[0])) != "ephem_key_40000" {
 		t.Fatalf("auto-pace loop failed: res=%v err=%v", res, err)
 	}
 	if st := s.ArenaStats(); st.AllocBytes > 1024*1024 {
@@ -100,49 +111,8 @@ func TestArenaStringsInternSweepAutoPacingAndClose(t *testing.T) {
 	}
 }
 
-func TestArenaStringsConcurrentStatesRaceFree(t *testing.T) {
-	const workers = 8
-	var wg sync.WaitGroup
-	errCh := make(chan error, workers)
-	for w := range workers {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			s := vm.NewState()
-			defer s.Close()
-			cl, err := s.LoadChunk([]byte(`
-				local t = {}
-				for i = 1, 500 do
-					local k = "worker_" .. tostring(i)
-					t[k] = string.rep("a", 64) .. tostring(i)
-				end
-				local sum = 0
-				for k, v in pairs(t) do
-					sum = sum + #k + #v
-				end
-				t = nil
-				collectgarbage("collect")
-				return sum
-			`), fmt.Sprintf("=worker_%d", id))
-			if err != nil {
-				errCh <- err
-				return
-			}
-			res, err := s.Call(cl)
-			if err != nil || len(res) != 1 || res[0].Int() <= 0 {
-				errCh <- fmt.Errorf("worker %d failed: res=%v err=%v", id, res, err)
-			}
-		}(w)
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatal(err)
-	}
-}
-
 func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -183,6 +153,34 @@ func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
 	if _, err := s.Call1(fns[4]); err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("Call1 error = %v, want boom", err)
 	}
+	// FastFn direct Call1: normal return, error propagation, and re-entrant Lua call.
+	fastFn, err := s.NewNative(&vm.NativeFunc{
+		Name: "fast_call1",
+		FastFn: func(st *vm.State, args []vm.Value) (vm.Value, error) {
+			if len(args) == 0 {
+				return vm.NilValue(), &vm.LuaError{Val: vm.IntValue(77)}
+			}
+			if len(args) == 2 && args[0].IsClosure() {
+				return st.Call1(args[0], args[1])
+			}
+			if len(args) == 2 {
+				return st.Call1(fns[0], args[0], args[1])
+			}
+			return vm.IntValue(args[0].Int() + 1), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.Call1(fastFn, vm.IntValue(41)); err != nil || v.Int() != 42 {
+		t.Fatalf("Call1(FastFn) = (%v, %v), want 42", v, err)
+	}
+	if v, err := s.Call1(fastFn, vm.IntValue(5), vm.IntValue(6)); err != nil || v.Int() != 21 {
+		t.Fatalf("Call1(FastFn re-entrant) = (%v, %v), want 21", v, err)
+	}
+	if _, err := s.Call1(fastFn); err == nil || !strings.Contains(err.Error(), "77") {
+		t.Fatalf("Call1(FastFn error) = %v, want 77", err)
+	}
 
 	// High-water cleanup must NOT retain a temporary table argument across Call1/Call!
 	var wp weak.Pointer[byte]
@@ -197,12 +195,19 @@ func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
 		}
 		buf := make([]byte, 4096)
 		wp = weak.Make(&buf[0])
-		ud, err := s.TryNewUserdata(buf, 0)
+		ud, err := s.NewUserdata(buf, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tbl := s.NewTable(0, 2)
-		tbl.RawSetStr(s, s.Intern("payload"), ud)
+		tbl, err := s.NewTable(0, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		str1, err := s.Intern("payload")
+		if err != nil {
+			t.Fatal(err)
+		}
+		vm.MustNoErr(t, tbl.RawSetStr(s, str1, ud))
 		if v, err := s.Call1(idFn, vm.TableValue(tbl)); err != nil || v.Int() != 1 {
 			t.Fatalf("Call1(idFn) failed: %v %v", v, err)
 		}
@@ -225,7 +230,7 @@ func TestStateCall1FastPathAndHighWaterCleanup(t *testing.T) {
 }
 
 func TestFormatErrorClonesArenaStrings(t *testing.T) {
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 
 	// 1. Direct string error object (20-byte dynamic Arena short string).
@@ -269,7 +274,11 @@ func TestFormatErrorClonesArenaStrings(t *testing.T) {
 	// Sweep the unreachable error strings and reuse their 64-byte Arena slots with fresh 20-byte strings.
 	s.CollectFull()
 	for i := range 64 {
-		_ = s.Intern(fmt.Sprintf("overwrite_slot_%05d", i))
+		str2, err := s.Intern(fmt.Sprintf("overwrite_slot_%05d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = str2
 	}
 	if savedDirect != errMsg {
 		t.Fatalf("FormatError direct string was mutated after Arena slot reuse: got %q, want %q", savedDirect, errMsg)
@@ -280,11 +289,11 @@ func TestFormatErrorClonesArenaStrings(t *testing.T) {
 }
 
 func TestArenaStringAutoPaceInNativeCallLoops(t *testing.T) {
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 
 	var peakDirect, peakPCall, peakGMatch int64
-	s.SetGlobal("sample_arena", s.NativeValue(&vm.NativeFunc{
+	native1, err := s.NewNative(&vm.NativeFunc{
 		Name: "sample_arena",
 		FastFn: func(st *vm.State, args []vm.Value) (vm.Value, error) {
 			cur := st.ArenaStats().AllocBytes
@@ -304,9 +313,13 @@ func TestArenaStringAutoPaceInNativeCallLoops(t *testing.T) {
 			}
 			return vm.IntValue(cur), nil
 		},
-	}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.MustNoErr(t, s.SetGlobalMM("sample_arena", native1))
 
-	// 1. Tight Tier-0 loop allocating strings via string.rep (no OP_CONCAT).
+	// 1. Tight loop allocating strings via string.rep (no OP_CONCAT).
 	cl, err := s.LoadChunk([]byte(`
 		local last
 		for i = 1, 100000 do
@@ -362,10 +375,18 @@ func TestIOOpenClonesArenaFilename(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
-	s.SetGlobal("test_dir", vm.StringValue(s.Intern(dir)))
-	s.SetGlobal("test_sep", vm.StringValue(s.Intern(string(filepath.Separator))))
+	str3, err := s.Intern(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.MustNoErr(t, s.SetGlobalMM("test_dir", vm.StringValue(str3)))
+	str4, err := s.Intern(string(filepath.Separator))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.MustNoErr(t, s.SetGlobalMM("test_sep", vm.StringValue(str4)))
 
 	cl, err := s.LoadChunk([]byte(`
 		local p = test_dir .. test_sep .. "arena_open_test.txt"

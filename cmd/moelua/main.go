@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/chzyer/readline"
 	"github.com/yuchanns/moelua/vm"
@@ -121,13 +122,32 @@ func printUsage(progName, badOpt, needArg string) {
 		"  -         stop handling options and execute stdin\n", progName)
 }
 
-func createArgTable(s *vm.State, argv []string, script int) {
+func createArgTable(s *vm.State, argv []string, script int) error {
 	narg := max(0, len(argv)-(script+1))
-	argTbl := s.NewTable(narg, script+1)
-	for i := 0; i < len(argv); i++ {
-		argTbl.RawSetInt(s, int64(i-script), vm.StringValue(s.Intern(argv[i])))
+	argTbl, err := s.NewTable(narg, script+1)
+	if err != nil {
+		return err
 	}
-	s.SetGlobal("arg", vm.TableValue(argTbl))
+	mark := s.PinTempMark()
+	if err := s.PinTemp(vm.TableValue(argTbl)); err != nil {
+		s.UnpinTemp(mark)
+		return err
+	}
+	for i := 0; i < len(argv); i++ {
+		str1, err := s.Intern(argv[i])
+		if err != nil {
+			return err
+		}
+		if err := argTbl.RawSetInt(s, int64(i-script), vm.StringValue(str1)); err != nil {
+			return err
+		}
+	}
+	// Match lua.c:199 (createargtable): lua_setglobal(L, "arg") runs unprotected inside pmain.
+	if err := s.Unprotected().SetGlobalMM("arg", vm.TableValue(argTbl)); err != nil {
+		return err
+	}
+	s.UnpinTemp(mark)
+	return nil
 }
 
 var intrFlag atomic.Bool
@@ -177,88 +197,66 @@ func lMessage(progName, msg string) {
 	}
 }
 
-func luaToStringErr(s *vm.State, err error) string {
+func formatLuaError(s *vm.State, err error, nonString string) string {
 	var le *vm.LuaError
 	if errors.As(err, &le) {
 		if le.Val.IsString() || le.Val.IsNumber() {
 			return s.FormatValue(le.Val)
 		}
-		return "(null)"
+		return nonString
 	}
 	return err.Error()
 }
 
-type cliState struct {
-	s    *vm.State
-	msgh vm.Value
+func reportError(s *vm.State, err error) string {
+	return formatLuaError(s, err, "(error message not a string)")
 }
 
-func newCLIState(noEnv, jit bool) *cliState {
-	var s *vm.State
-	if noEnv {
-		s = vm.NewStateNoEnv()
+// msghandler matches lua.c:142-154 (msghandler).
+func msghandler(s *vm.State, errVal vm.Value) (vm.Value, error) {
+	var msg string
+	if errVal.IsString() || errVal.IsNumber() {
+		msg = s.FormatValue(errVal)
 	} else {
-		s = vm.NewState()
+		if res, ok, err := s.Unprotected().CallToStringMeta(errVal); err != nil {
+			return vm.NilValue(), err
+		} else if ok && res.IsString() {
+			return res, nil
+		}
+		msg = fmt.Sprintf("(error object is a %s value)", errVal.TypeName())
+	}
+	return s.Unprotected().Traceback(nil, msg, true, 1)
+}
+
+type cliState struct {
+	s        *vm.State
+	progName string
+}
+
+func newCLIState(noEnv, jit bool) (*cliState, error) {
+	s, err := vm.NewStateWithLibs(vm.LibAll, noEnv, 0, nil)
+	if err != nil {
+		return nil, err
 	}
 	if jit {
 		s.SetJITEnabled(true)
 	}
-	// Match luaL_newstate (lauxlib.c:1201): warnings start ON so LUA_INIT warnings are emitted;
-	// runArgs turns them off after handleLuaInit unless -W is passed.
-	s.SetWarnings(true)
+	// Warnings start ON in vm.NewStateWithLibs (matching luaL_newstate, lauxlib.c:1201) so LUA_INIT
+	// warnings are emitted; runArgs turns them off after handleLuaInit unless -W is passed.
 	// Match lua.c:754: stand-alone interpreter switches GC to generational mode at startup.
-	s.SetGCGenerational()
-
-	// Native message handler matching lua.c:142-154 (msghandler) without pushing a Lua wrapper frame.
-	var msghNF *vm.NativeFunc
-	msghNF = &vm.NativeFunc{
-		Name: "msghandler",
-		Fn: func(s *vm.State, args []vm.Value) ([]vm.Value, error) {
-			errVal := vm.NilValue()
-			if len(args) > 0 {
-				errVal = args[0]
-			}
-			var msg string
-			if errVal.IsString() || errVal.IsNumber() {
-				msg = s.FormatValue(errVal)
-			} else {
-				if mt := s.GetMetatableOf(errVal); mt != nil {
-					tm := mt.RawGetStr(s, s.Intern("__tostring"))
-					if !tm.IsNil() {
-						r, err := s.Call(tm, errVal)
-						if err != nil {
-							return nil, err
-						}
-						if len(r) > 0 && r[0].IsString() {
-							return []vm.Value{r[0]}, nil
-						}
-					}
-				}
-				msg = fmt.Sprintf("(error object is a %s value)", errVal.TypeName())
-			}
-			tb := s.TracebackFromNative(msg, msghNF)
-			return []vm.Value{vm.StringValue(s.Intern(tb))}, nil
-		},
+	if _, err := s.SetGCMode(vm.GCGenerational); err != nil {
+		s.Close()
+		return nil, err
 	}
-	msgh := s.NativeValue(msghNF)
-	s.Ref(msgh)
-	return &cliState{s: s, msgh: msgh}
+	return &cliState{s: s}, nil
 }
 
 func (c *cliState) doCall(progName string, fn vm.Value, args ...vm.Value) ([]vm.Value, bool) {
 	disarm := armInterruptHandler(c.s)
 	defer disarm()
-	res, errVal, ok, abortErr := c.s.CallProtected(fn, c.msgh, args...)
-	if abortErr != nil {
-		lMessage(progName, c.s.FormatError(abortErr))
-		return nil, false
-	}
-	if !ok {
-		msg := "(error message not a string)"
-		if errVal.IsString() || errVal.IsNumber() {
-			msg = c.s.FormatValue(errVal)
-		}
-		lMessage(progName, msg)
+	res, err := c.s.CallProtectedWithHandler(fn, msghandler, args...)
+	if err != nil {
+		lMessage(progName, reportError(c.s, err))
 		return nil, false
 	}
 	return res, true
@@ -266,7 +264,7 @@ func (c *cliState) doCall(progName string, fn vm.Value, args ...vm.Value) ([]vm.
 
 func (c *cliState) doChunkString(progName, chunkName, src string) bool {
 	// Match lua.c:215 (dostring): luaL_loadbufferx(..., "t") with no BOM/# stripping and text-only mode.
-	fn, err := c.s.LoadTextChunk([]byte(src), chunkName)
+	fn, err := c.s.LoadChunk([]byte(src), chunkName, vm.LoadOptions{HasMode: true, Mode: "t"})
 	if err != nil {
 		lMessage(progName, c.s.FormatError(err))
 		return false
@@ -275,11 +273,11 @@ func (c *cliState) doChunkString(progName, chunkName, src string) bool {
 	return ok
 }
 
-func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool) bool {
+func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool) (bool, error) {
 	var fn vm.Value
 	var err error
 	if path == "-" && !literalFile {
-		fn, err = c.s.LoadChunkReader(c.s.StdinReader(), "=stdin")
+		fn, err = c.s.LoadFileReader(c.s.StdinReader(), "=stdin")
 	} else {
 		f, oerr := os.Open(path)
 		if oerr != nil {
@@ -289,60 +287,81 @@ func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool
 				reason = pe.Err.Error()
 			}
 			lMessage(progName, fmt.Sprintf("cannot open %s: %s", path, reason))
-			return false
+			return false, nil
 		}
 		if info, serr := f.Stat(); serr == nil && info.IsDir() {
 			_ = f.Close()
 			lMessage(progName, fmt.Sprintf("cannot read %s", path))
-			return false
+			return false, nil
 		}
-		fn, err = c.s.LoadChunkReader(f, "@"+path)
+		fn, err = c.s.LoadFileReader(f, "@"+path)
 		_ = f.Close()
 		if err != nil {
 			var pe *os.PathError
 			if errors.As(err, &pe) {
 				lMessage(progName, fmt.Sprintf("cannot read %s: %s", path, pe.Err.Error()))
-				return false
+				return false, nil
 			}
 		}
 	}
 	if err != nil {
 		lMessage(progName, c.s.FormatError(err))
-		return false
+		return false, nil
 	}
 	var args []vm.Value
 	if passArgs {
-		argVal, gerr := c.s.GetGlobalMM("arg")
-		if gerr != nil {
-			lMessage(progName, c.s.FormatError(gerr))
-			return false
+		mark := c.s.PinTempMark()
+		var perr error
+		args, perr = c.pushArgs(fn)
+		if perr != nil {
+			// Keep fn/argVal rooted until CallProtected(pmainFn, ...) finishes __close unwind.
+			return false, perr
 		}
-		if !argVal.IsTable() {
-			lMessage(progName, "'arg' is not a table")
-			return false
-		}
-		n, lerr := c.s.TableLen(argVal)
-		if lerr != nil {
-			lMessage(progName, c.s.FormatError(lerr))
-			return false
-		}
-		if n > 1_000_000 {
-			lMessage(progName, "too many arguments to script")
-			return false
-		}
-		if n > 0 {
-			argTbl := c.s.AsTable(argVal)
-			args = make([]vm.Value, n)
-			for i := int64(1); i <= n; i++ {
-				args[i-1] = argTbl.RawGetInt(c.s, i)
-			}
-		}
+		// Match lua.c:259 (lua_remove): release fn/argVal temp roots before doCall.
+		c.s.UnpinTemp(mark)
 	}
 	_, ok := c.doCall(progName, fn, args...)
-	return ok
+	return ok, nil
 }
 
-func (c *cliState) doLibrary(progName, spec string) bool {
+func (c *cliState) pushArgs(fn vm.Value) ([]vm.Value, error) {
+	// Match lua.c:251-261 (pushargs): unprotected inside pmain (caught by lua_pcall in main).
+	if err := c.s.PinTemp(fn); err != nil {
+		return nil, err
+	}
+	u := c.s.Unprotected()
+	argVal, gerr := u.GetGlobalMM("arg")
+	if gerr != nil {
+		return nil, gerr
+	}
+	if !argVal.IsTable() {
+		return nil, fmt.Errorf("'arg' is not a table")
+	}
+	if err := c.s.PinTemp(argVal); err != nil {
+		return nil, err
+	}
+	rawLen, lerr := u.TableLen(argVal)
+	if lerr != nil {
+		return nil, lerr
+	}
+	// Match lua.c:255-256: C int truncation of luaL_len and luaL_checkstack(L, n + 3, ...),
+	// accounting for fn and arg held in Go variables instead of on the Lua stack (+2 slots).
+	n := int32(rawLen)
+	if err := c.s.CheckStack(int64(n)+5, "too many arguments to script"); err != nil {
+		return nil, err
+	}
+	if n <= 0 {
+		return nil, nil
+	}
+	argTbl := c.s.AsTable(argVal)
+	args := make([]vm.Value, n)
+	for i := int32(1); i <= n; i++ {
+		args[i-1] = argTbl.RawGetInt(c.s, int64(i))
+	}
+	return args, nil
+}
+
+func (c *cliState) doLibrary(progName, spec string) (bool, error) {
 	globName := spec
 	modName := spec
 	if eq := strings.IndexByte(spec, '='); eq >= 0 {
@@ -352,27 +371,37 @@ func (c *cliState) doLibrary(progName, spec string) bool {
 		// Lua 5.5 lua.c:dolibrary: strip version suffix after '-' from implicit global name.
 		globName = globName[:dash]
 	}
-	reqFn, gerr := c.s.GetGlobalMM("require")
+	// Match lua.c:236-243 (dolibrary): lua_getglobal / lua_setglobal run unprotected inside pmain.
+	u := c.s.Unprotected()
+	reqFn, gerr := u.GetGlobalMM("require")
 	if gerr != nil {
-		lMessage(progName, c.s.FormatError(gerr))
-		return false
+		return false, gerr
 	}
-	res, ok := c.doCall(progName, reqFn, vm.StringValue(c.s.Intern(modName)))
+	module, err := c.s.Intern(modName)
+	if err != nil {
+		return false, err
+	}
+	res, ok := c.doCall(progName, reqFn, vm.StringValue(module))
 	if !ok {
-		return false
+		return false, nil
 	}
 	val := vm.NilValue()
 	if len(res) > 0 {
 		val = res[0]
 	}
-	if serr := c.s.SetGlobalMM(globName, val); serr != nil {
-		lMessage(progName, c.s.FormatError(serr))
-		return false
+	mark := c.s.PinTempMark()
+	if err := c.s.PinTemp(val); err != nil {
+		return false, err
 	}
-	return true
+	if serr := u.SetGlobalMM(globName, val); serr != nil {
+		// Keep val rooted until CallProtected(pmainFn) finishes __close.
+		return false, serr
+	}
+	c.s.UnpinTemp(mark)
+	return true, nil
 }
 
-func (c *cliState) handleLuaInit(progName string) bool {
+func (c *cliState) handleLuaInit(progName string) (bool, error) {
 	name := "LUA_INIT_5_5"
 	val, ok := os.LookupEnv(name)
 	if !ok {
@@ -380,17 +409,17 @@ func (c *cliState) handleLuaInit(progName string) bool {
 		val, ok = os.LookupEnv(name)
 	}
 	if !ok || val == "" {
-		return true
+		return true, nil
 	}
 	if strings.HasPrefix(val, "@") {
 		return c.doChunkFile(progName, val[1:], true, false)
 	}
-	return c.doChunkString(progName, "="+name, val)
+	return c.doChunkString(progName, "="+name, val), nil
 }
 
-func (c *cliState) runArgs(progName string, argv []string, n int) bool {
-	// Match lua.c:runargs: reset warnings off after LUA_INIT before processing CLI options.
-	c.s.SetWarnings(false)
+func (c *cliState) runArgs(progName string, argv []string, n int) (bool, error) {
+	// Match lua.c:runargs (lua.c:358): reset warnings off after LUA_INIT before processing CLI options.
+	c.s.Warning("@off", false)
 	for i := 1; i < n; i++ {
 		arg := argv[i]
 		if !strings.HasPrefix(arg, "-") {
@@ -404,7 +433,7 @@ func (c *cliState) runArgs(progName string, argv []string, n int) bool {
 		}
 		switch arg[1] {
 		case 'W':
-			c.s.SetWarnings(true)
+			c.s.Warning("@on", false)
 		case 'e':
 			chunk := arg[2:]
 			if chunk == "" {
@@ -412,7 +441,7 @@ func (c *cliState) runArgs(progName string, argv []string, n int) bool {
 				chunk = argv[i]
 			}
 			if !c.doChunkString(progName, "=(command line)", chunk) {
-				return false
+				return false, nil
 			}
 		case 'l':
 			spec := arg[2:]
@@ -420,30 +449,46 @@ func (c *cliState) runArgs(progName string, argv []string, n int) bool {
 				i++
 				spec = argv[i]
 			}
-			if !c.doLibrary(progName, spec) {
-				return false
+			ok, err := c.doLibrary(progName, spec)
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				return false, nil
 			}
 		}
 	}
-	return true
+	return true, nil
 }
 
-func getPrompt(s *vm.State, firstLine bool) string {
+func getPrompt(s *vm.State, firstLine bool) (string, error) {
 	name := "_PROMPT2"
 	dflt := ">> "
 	if firstLine {
 		name = "_PROMPT"
 		dflt = "> "
 	}
-	v, err := s.GetGlobalMM(name)
-	if err != nil || v.IsNil() {
-		return dflt
+	// Match lua.c:554-562 (get_prompt): unprotected lua_getglobal + luaL_tolstring inside pmain.
+	u := s.Unprotected()
+	v, err := u.GetGlobalMM(name)
+	if err != nil {
+		return "", err
 	}
-	// Match lua.c:558: use luaL_tolstring (ToStringValue) directly without consulting _G.tostring.
-	if p, serr := s.ToStringValue(v); serr == nil {
-		return p
+	if v.IsNil() {
+		return dflt, nil
 	}
-	return dflt
+	// Match lua.c:559 / lauxlib.c:913-918: keep v rooted across __tostring and on error unwind
+	// until CallProtected(pmainFn) finishes __close; release immediately on success.
+	mark := s.PinTempMark()
+	if err := s.PinTemp(v); err != nil {
+		return "", err
+	}
+	p, serr := u.ToStringValue(v)
+	if serr != nil {
+		return "", serr
+	}
+	s.UnpinTemp(mark)
+	return p, nil
 }
 
 func isIncompleteError(err error) bool {
@@ -467,36 +512,48 @@ func hasLeadingLocalKeyword(line string) bool {
 	return next == ' ' || next == '\t'
 }
 
-func (c *cliState) doREPL(noEnv bool) {
+func (c *cliState) doREPL(noEnv bool) error {
 	s := c.s
+	oldProgName := c.progName
+	// Match lua.c:700-711: clear progname during doREPL; on unprotected error exit,
+	// progname stays empty so main's report omits the program prefix.
+	c.progName = ""
 	input, err := newREPLInput(s)
 	if err != nil {
 		lMessage("", err.Error())
-		return
+		c.progName = oldProgName
+		return nil
 	}
 	if input.editor != nil {
 		defer input.editor.Close()
 	}
 	if !noEnv {
-		if rl, ok := os.LookupEnv("LUA_READLINELIB"); ok && rl != "" {
-			// Match lua.c:531-533: emitted via lua_warning (visible only when warnings are on).
-			s.EmitWarning(fmt.Sprintf("unable to load readline library '%s'", rl))
+		if rl, ok := os.LookupEnv("LUA_READLINELIB"); ok {
+			// Match lua.c:531-533: emitted as 3 lua_warning fragments (visible only when warnings are on).
+			s.Warning("unable to load readline library '", true)
+			s.Warning(rl, true)
+			s.Warning("'", false)
 		}
 	}
 repl:
 	for {
-		line, err := input.readLine(getPrompt(s, true))
+		prompt, perr := getPrompt(s, true)
+		if perr != nil {
+			return perr
+		}
+		line, err := input.readLine(prompt)
 		if errors.Is(err, readline.ErrInterrupt) {
 			continue
 		}
 		if err != nil && line == "" {
 			fmt.Fprintln(os.Stdout)
-			return
+			c.progName = oldProgName
+			return nil
 		}
 		line = strings.TrimRight(line, "\r\n")
 
 		// Match lua.c:611-612 (addreturn): try "return <line>;" in text-only mode first.
-		fn, lerr := s.LoadTextChunk([]byte("return "+line+";"), "=stdin")
+		fn, lerr := s.LoadChunk([]byte("return "+line+";"), "=stdin", vm.LoadOptions{HasMode: true, Mode: "t"})
 		if lerr != nil {
 			// Fall back to statement mode with multi-line continuation on <eof>.
 			buf := line
@@ -504,11 +561,15 @@ repl:
 				fmt.Fprintln(os.Stderr, "warning: locals do not survive across lines in interactive mode")
 			}
 			for {
-				fn, lerr = s.LoadTextChunk([]byte(buf), "=stdin")
+				fn, lerr = s.LoadChunk([]byte(buf), "=stdin", vm.LoadOptions{HasMode: true, Mode: "t"})
 				if lerr == nil || !isIncompleteError(lerr) {
 					break
 				}
-				more, rerr := input.readLine(getPrompt(s, false))
+				prompt2, perr := getPrompt(s, false)
+				if perr != nil {
+					return perr
+				}
+				more, rerr := input.readLine(prompt2)
 				if errors.Is(rerr, readline.ErrInterrupt) {
 					continue repl
 				}
@@ -528,27 +589,84 @@ repl:
 			continue
 		}
 		if len(res) > 0 {
-			func() {
-				refs := make([]int, len(res))
-				for i, v := range res {
-					refs[i] = s.Ref(v)
-				}
-				defer func() {
-					for _, id := range refs {
-						s.Unref(id)
-					}
-				}()
-				printFn, gerr := s.GetGlobalMM("print")
-				if gerr != nil {
-					lMessage("", fmt.Sprintf("error calling 'print' (%s)", luaToStringErr(s, gerr)))
-					return
-				}
-				if _, perr := s.Call(printFn, res...); perr != nil {
-					lMessage("", fmt.Sprintf("error calling 'print' (%s)", luaToStringErr(s, perr)))
-				}
-			}()
+			mark := s.PinTempMark()
+			if err := s.PinTemp(res...); err != nil {
+				return err
+			}
+			// Match lua.c:685: lua_getglobal(L, "print") runs unprotected outside lua_pcall.
+			// On lookup error, keep res rooted until CallProtected(pmainFn) finishes __close.
+			printFn, gerr := s.Unprotected().GetGlobalMM("print")
+			if gerr != nil {
+				return gerr
+			}
+			// Match lua.c:686-688: release caller temp roots before calling print.
+			s.UnpinTemp(mark)
+			if _, perr := s.Call(printFn, res...); perr != nil {
+				lMessage("", fmt.Sprintf("error calling 'print' (%s)", formatLuaError(s, perr, "(null)")))
+			}
 		}
 	}
+}
+
+func (c *cliState) pmain(argv []string, flags cliFlags) (bool, error) {
+	s := c.s
+	progName := c.progName
+	if flags.hasV {
+		fmt.Fprintln(os.Stdout, luaReleaseBanner)
+	}
+
+	if err := createArgTable(s, argv, flags.script); err != nil {
+		return false, err
+	}
+
+	if !flags.hasNoE {
+		ok, err := c.handleLuaInit(progName)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+	}
+
+	optEnd := flags.script
+	if optEnd == 0 {
+		optEnd = len(argv)
+	}
+	if ok, err := c.runArgs(progName, argv, optEnd); err != nil {
+		return false, err
+	} else if !ok {
+		return false, nil
+	}
+
+	if flags.script > 0 {
+		literalFile := flags.script > 1 && argv[flags.script-1] == "--"
+		if ok, err := c.doChunkFile(progName, argv[flags.script], literalFile, true); err != nil {
+			return false, err
+		} else if !ok {
+			return false, nil
+		}
+	}
+
+	if flags.hasI {
+		if err := c.doREPL(flags.hasNoE); err != nil {
+			return false, err
+		}
+	} else if flags.script == 0 && !flags.hasE && !flags.hasV {
+		if isStdinTerminal() {
+			fmt.Fprintln(os.Stdout, luaReleaseBanner)
+			if err := c.doREPL(flags.hasNoE); err != nil {
+				return false, err
+			}
+		} else {
+			// Match lua.c:770: piped stdin with no script reports errors but exits 0.
+			if _, err := c.doChunkFile(progName, "-", false, false); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	return true, nil
 }
 
 func main() {
@@ -564,50 +682,49 @@ func main() {
 		os.Exit(1)
 	}
 
-	c := newCLIState(flags.hasNoE, flags.hasJIT)
+	c, cerr := newCLIState(flags.hasNoE, flags.hasJIT)
+	if cerr != nil {
+		lMessage(progName, cerr.Error())
+		os.Exit(1)
+	}
+	c.progName = progName
 	s := c.s
 
-	if flags.hasV {
-		fmt.Fprintln(os.Stdout, luaReleaseBanner)
+	// Match lua.c:785-792: invoke pmain via CallProtected1 (lua_pcall(L, 2, 1, 0)) passing
+	// (argc, argv) and honoring the returned boolean (including Return hook mutations).
+	var argvToken uint64 = 1
+	if len(argv) > 0 {
+		argvToken = uint64(uintptr(unsafe.Pointer(&argv[0])))
 	}
-
-	createArgTable(s, argv, flags.script)
-
-	if !flags.hasNoE {
-		if !c.handleLuaInit(progName) {
-			s.Close()
-			os.Exit(1)
-		}
-	}
-
-	optEnd := flags.script
-	if optEnd == 0 {
-		optEnd = len(argv)
-	}
-	if !c.runArgs(progName, argv, optEnd) {
+	pmainFn, nerr := s.NewNative(&vm.NativeFunc{
+		Fn: func(_ *vm.State, _ []vm.Value) ([]vm.Value, error) {
+			ok, perr := c.pmain(argv, flags)
+			if perr != nil {
+				return nil, perr
+			}
+			if !ok {
+				return nil, nil
+			}
+			return []vm.Value{vm.BoolValue(true)}, nil
+		},
+	})
+	if nerr != nil {
+		lMessage(c.progName, reportError(s, nerr))
 		s.Close()
 		os.Exit(1)
 	}
-
-	if flags.script > 0 {
-		literalFile := flags.script > 1 && argv[flags.script-1] == "--"
-		if !c.doChunkFile(progName, argv[flags.script], literalFile, true) {
-			s.Close()
-			os.Exit(1)
-		}
+	pmainMark := s.PinTempMark()
+	res, callErr := s.CallProtected1(pmainFn, vm.NilValue(), vm.IntValue(int64(len(argv))), vm.LightUD(argvToken))
+	s.UnpinTemp(pmainMark)
+	if callErr != nil {
+		lMessage(c.progName, reportError(s, callErr))
+		s.Close()
+		os.Exit(1)
 	}
-
-	if flags.hasI {
-		c.doREPL(flags.hasNoE)
-	} else if flags.script == 0 && !flags.hasE && !flags.hasV {
-		if isStdinTerminal() {
-			fmt.Fprintln(os.Stdout, luaReleaseBanner)
-			c.doREPL(flags.hasNoE)
-		} else {
-			// Match lua.c:770: piped stdin with no script reports errors but exits 0.
-			_ = c.doChunkFile(progName, "-", false, false)
-		}
-	}
+	result := !res.IsFalsy()
 
 	s.Close()
+	if !result {
+		os.Exit(1)
+	}
 }

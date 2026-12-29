@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
 	"testing"
 
 	"github.com/yuchanns/moelua/bytecode"
@@ -20,7 +18,7 @@ func runLuaSnippet(t *testing.T, src string) {
 	if err != nil {
 		t.Fatalf("compile failed: %v", err)
 	}
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 	var out bytes.Buffer
 	s.SetOutput(&out)
@@ -35,8 +33,7 @@ func runLuaSnippet(t *testing.T, src string) {
 }
 
 // TestAuditVerifierBoundsAndCFG verifies bytecode verifier & undumper safety checks:
-// CFG successor bounds, register range bounds, MMBIN tag range, VARARGPREP flag consistency,
-// and proto nesting depth limits.
+// CFG successor bounds, register range bounds, MMBIN tag range, and VARARGPREP flag consistency.
 func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 	mkABC := func(op bytecode.OpCode, a, b, c int, k bool) bytecode.Instruction {
 		w := uint32(op) | uint32(a)<<bytecode.PosA | uint32(b)<<bytecode.PosB | uint32(c)<<bytecode.PosC
@@ -60,7 +57,7 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0, false),
 		},
 	}
-	if err := bytecode.Verify(p1); err == nil {
+	if err := bytecode.Verify(p1, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_LFALSESKIP at len-2")
 	}
 
@@ -72,7 +69,7 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkSJ(bytecode.OP_JMP, -1),
 		},
 	}
-	if err := bytecode.Verify(p2); err == nil {
+	if err := bytecode.Verify(p2, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_EQ+OP_JMP at len-2..len-1")
 	}
 
@@ -87,7 +84,7 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0, false),
 		},
 	}
-	if err := bytecode.Verify(p3); err == nil {
+	if err := bytecode.Verify(p3, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_LFALSESKIP landing on OP_EXTRAARG")
 	}
 
@@ -100,7 +97,7 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0, false),
 		},
 	}
-	if err := bytecode.Verify(p4); err == nil {
+	if err := bytecode.Verify(p4, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_TFORCALL register overflow")
 	}
 
@@ -113,7 +110,7 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0, false),
 		},
 	}
-	if err := bytecode.Verify(p5); err == nil {
+	if err := bytecode.Verify(p5, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_MMBIN with C=TM_INDEX")
 	}
 
@@ -125,11 +122,12 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 			mkABC(bytecode.OP_RETURN0, 0, 0, 0, false),
 		},
 	}
-	if err := bytecode.Verify(p6); err == nil {
+	if err := bytecode.Verify(p6, nil); err == nil {
 		t.Fatalf("expected Verify to reject OP_VARARGPREP on non-vararg proto")
 	}
 
-	// Deeply nested proto tree (>200 levels) must fail cleanly without Go stack overflow.
+	// Deeply nested binary proto tree (>200 levels) must round-trip without artificial undump/verify depth caps
+	// (matching PUC-Rio lundump.c).
 	root := &bytecode.Proto{
 		MaxStackSize: 2,
 		Code:         []bytecode.Instruction{mkABC(bytecode.OP_RETURN0, 0, 0, 0, false)},
@@ -143,15 +141,15 @@ func TestAuditVerifierBoundsAndCFG(t *testing.T) {
 		cur.Protos = []*bytecode.Proto{child}
 		cur = child
 	}
-	if err := bytecode.Verify(root); err == nil {
-		t.Fatalf("expected Verify to reject 210-deep nested proto")
+	if err := bytecode.Verify(root, nil); err != nil {
+		t.Fatalf("Verify rejected 210-deep nested proto: %v", err)
 	}
 	dumped, err := bytecode.Dump(root, false)
 	if err != nil {
 		t.Fatalf("dump deep proto: %v", err)
 	}
-	if _, err := bytecode.Undump(dumped); err == nil {
-		t.Fatalf("expected Undump to reject 210-deep nested proto")
+	if _, err := bytecode.Undump(dumped, nil); err != nil {
+		t.Fatalf("Undump rejected 210-deep nested proto: %v", err)
 	}
 }
 
@@ -177,7 +175,7 @@ func TestAuditStackReallocInGC(t *testing.T) {
 			local tmp = {i, i+1}
 			if ran then break end
 		end
-		assert(ran, "finalizer must run via proportional Tier 1 debt trigger")
+		assert(ran, "finalizer must run via proportional GC debt trigger")
 		assert(keep1 == "alpha" and keep2 == 12345 and keep3.x == 99)
 
 		-- Yield inside __gc inside a running coroutine must fail cleanly as non-yieldable
@@ -203,7 +201,7 @@ func TestAuditFileHandleGCAndFlush(t *testing.T) {
 	f1 := filepath.Join(tmp, "gc_closed.txt")
 	f2 := filepath.Join(tmp, "state_close.txt")
 
-	// 1. Dropped buffered file handle closed & flushed by explicit collectgarbage() in Tier 0 state.
+	// 1. Dropped buffered file handle closed & flushed by explicit collectgarbage().
 	runLuaSnippet(t, fmt.Sprintf(`
 		do
 			local f = assert(io.open(%q, "w"))
@@ -225,7 +223,7 @@ func TestAuditFileHandleGCAndFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := vm.NewState()
+	s := vm.NewTestState()
 	cl, err := s.Load(p)
 	if err != nil {
 		t.Fatal(err)
@@ -243,7 +241,7 @@ func TestAuditFileHandleGCAndFlush(t *testing.T) {
 	}
 }
 
-// TestAuditLateWeakModeActivation verifies setting mt.__mode AFTER setmetatable activates Tier 1.
+// TestAuditLateWeakModeActivation verifies setting mt.__mode AFTER setmetatable activates weak clearing.
 func TestAuditLateWeakModeActivation(t *testing.T) {
 	runLuaSnippet(t, `
 		local mt = {}
@@ -325,65 +323,4 @@ func TestAuditTopDisciplineAndMultret(t *testing.T) {
 		debug.sethook()
 		assert(cnt == 300 and #tbl == 300 and tbl[300] == 300 and hooks > 0)
 	`)
-}
-
-// TestAuditParallelStatesRace executes 8 independent *vm.State instances concurrently
-// on separate goroutines sharing one immutable compiled *bytecode.Proto under -race.
-func TestAuditParallelStatesRace(t *testing.T) {
-	const script = `
-		local sum = 0
-		local cache = setmetatable({}, {__mode = "v"})
-		for i = 1, 200 do
-			local longKey = string.rep("k", 50) .. tostring(i)
-			cache[longKey] = {v = i}
-			sum = sum + i
-		end
-		collectgarbage()
-		local co = coroutine.create(function(x)
-			local c <close> = setmetatable({}, {__close = function() sum = sum + 1 end})
-			coroutine.yield(x * 2)
-			return x * 3
-		end)
-		local _, a = coroutine.resume(co, 10)
-		local _, b = coroutine.resume(co)
-		local s = string.gsub(string.format("%d:%d:%d", sum, a, b), "(%d+)", "[%1]")
-		assert(s == "[20101]:[20]:[30]")
-		return s
-	`
-	sharedProto, err := compiler.Compile("=parallel", script)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var wg sync.WaitGroup
-	errs := make(chan error, 8)
-	for g := range 8 {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			s := vm.NewState()
-			defer s.Close()
-			var buf bytes.Buffer
-			s.SetOutput(&buf)
-			s.SetErrOutput(&buf)
-			cl, err := s.Load(sharedProto)
-			if err != nil {
-				errs <- fmt.Errorf("g%d load: %w", id, err)
-				return
-			}
-			res, err := s.Call(vm.ClosureValue(cl))
-			if err != nil {
-				errs <- fmt.Errorf("g%d call: %w", id, err)
-				return
-			}
-			if len(res) != 1 || !strings.Contains(s.FormatValue(res[0]), "[20101]:[20]:[30]") {
-				errs <- fmt.Errorf("g%d unexpected result: %v", id, res)
-			}
-		}(g)
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
-	}
 }

@@ -24,69 +24,22 @@ func (s *State) isMainThread(th *Thread) bool {
 }
 
 func (s *State) ownsThread(th *Thread) bool {
-	return th != nil && th.self != arena.NullRef && s.arena.IsLive(th.self) && arena.AsSmall[Thread](s.arena, th.self) == th
+	return s != nil && s.arena != nil && th != nil && th.self != arena.NullRef &&
+		s.arena.IsLive(th.self) && arena.AsSmall[Thread](s.arena, th.self) == th &&
+		th.hdr.Kind == gcKindThread
 }
 
-func (s *State) setStringMeta(mt *Table) {
-	if mt == nil {
-		s.stringMetaRef = arena.NullRef
-		s.typeMetaRefs[4] = arena.NullRef
-		return
-	}
-	s.stringMetaRef = mt.self
-	s.typeMetaRefs[4] = mt.self
+func (s *State) setStringMetaRef(mtRef arena.ObjRef) {
+	s.stringMetaRef = mtRef
+	s.typeMetaRefs[4] = mtRef
 }
 
 func (s *State) gcNeedsStep() bool { return s.collector.NeedsStep() }
-
-func (s *State) recordNewTableAlloc(_ int64, _ int)      {}
-func (s *State) noteShapeMetaKeyWrite(_ *Table, _ *LuaString) {}
-
-func (s *State) checkPreallocMem(delta int64) error {
-	if s.memLimit > 0 {
-		return s.checkMem(delta)
-	}
-	return nil
-}
-
-func (s *State) checkPreallocMemWithRoots(delta int64, r1, r2, r3 Value) error {
-	if s.memLimit > 0 {
-		return s.checkMemWithRoots(delta, r1, r2, r3)
-	}
-	return nil
-}
-
-func (s *State) tableCreateCheckBytes(nseq, nrec int64) int64 {
-	checkBytes := tablePreallocBytes(nseq, nrec)
-	if OptimizeEnabled && nseq > 0 {
-		// Enforce requested sequence capacity (16B/elem worst case) up front (matching lua_createtable).
-		checkBytes += nseq * 8
-	}
-	return checkBytes
-}
-
-func (s *State) accountTableCreateDebt(_ int64) {}
-
-func (s *State) gmatchPreallocBytes() int64 {
-	return int64(unsafe.Sizeof(ArenaNative{})) + 3*16 + int64(unsafe.Sizeof(Userdata{})) + 2*16
-}
-
-func (s *State) coroWrapPreallocBytes() int64 {
-	return threadInitMemBytes(128, defaultFrameCap) +
-		arenaRoundedBytes(int(unsafe.Sizeof(ArenaNative{}))) +
-		arenaRoundedBytes(int(unsafe.Sizeof(Value{})))
-}
 
 // --- Arena GC write barriers ---
 
 func (s *State) barrierTableVal(t *Table, val Value) {
 	if val.IsGCObject() && t.hdr.IsBlack() {
-		s.barrierBackRef(t.self)
-	}
-}
-
-func (s *State) barrierBackTable(t *Table) {
-	if t.hdr.IsBlack() {
 		s.barrierBackRef(t.self)
 	}
 }
@@ -97,29 +50,17 @@ func (th *Thread) framesLen() int { return th.framesCap }
 func (th *Thread) stackSize() int { return th.stackLen }
 
 func (th *Thread) popTBCAtOrAbove(a *arena.Arena, level int) (int, bool) {
-	if th.tbcLen <= 0 {
+	if int(th.tbclist) < level {
 		return 0, false
 	}
-	idx := int(th.tbcSlice(a)[th.tbcLen-1])
-	if idx < level {
-		return 0, false
-	}
-	th.tbcLen--
-	return idx, true
+	return th.popTBC(a), true
 }
 
-func (th *Thread) topTBCIndex(a *arena.Arena) (int, bool) {
-	if th.tbcLen <= 0 {
+func (th *Thread) topTBCIndex() (int, bool) {
+	if th.tbclist < 0 {
 		return 0, false
 	}
-	return int(th.tbcSlice(a)[th.tbcLen-1]), true
-}
-
-func (th *Thread) callerThread(s *State) *Thread {
-	if th.callerRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Thread](s.arena, th.callerRef)
+	return int(th.tbclist), true
 }
 
 func (th *Thread) setCallerThread(_ *State, c *Thread) {
@@ -129,10 +70,6 @@ func (th *Thread) setCallerThread(_ *State, c *Thread) {
 	}
 	th.callerRef = c.self
 }
-
-func (th *Thread) clearYieldVals() { th.yieldValsLen = 0 }
-func (th *Thread) onSuspend()      {}
-func (th *Thread) onResume()       {}
 
 // --- callFrame accessors ---
 
@@ -149,13 +86,6 @@ func (s *State) setFrameClosure(cf *callFrame, cl *Closure) {
 		return
 	}
 	cf.clRef = cl.self
-}
-
-func (s *State) frameVarargTab(cf *callFrame) *Table {
-	if cf.varargTabRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Table](s.arena, cf.varargTabRef)
 }
 
 func (s *State) setFrameVarargTab(cf *callFrame, t *Table) {
@@ -185,7 +115,7 @@ func (s *State) setClosureUpval(cl *Closure, idx int, uv *Upvalue) {
 	}
 	cl.upvalsSlice(s.arena)[idx] = uvRef
 	if cl.hdr.IsBlack() && uvRef != arena.NullRef {
-		s.collector.Barrier(cl.self, uvRef)
+		s.collector.Barrier(&cl.hdr.GCHeader, uvRef)
 	}
 }
 
@@ -202,136 +132,97 @@ func (s *State) setCrossThreadUpval(uv *Upvalue, val Value) {
 	arena.AsSmall[Thread](s.arena, uv.ownerRef).stackSlice(s.arena)[uv.stackIdx] = val
 }
 
-func (s *State) upvalOwner(uv *Upvalue) *Thread {
-	if uv.ownerRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Thread](s.arena, uv.ownerRef)
-}
-
-//go:noinline
-func (s *State) barrierObjRef(parent, child arena.ObjRef) {
-	s.collector.Barrier(parent, child)
-}
-
 func (s *State) setClosedUpvalVal(uv *Upvalue, val Value) {
 	uv.closed = val
-	if val.tag >= tagFirstGC && uv.hdr.Mark&arena.MarkBlack != 0 {
-		s.barrierObjRef(uv.self, val.Ref())
+	if val.IsGCObject() && uv.hdr.IsBlack() {
+		s.collector.Barrier(&uv.hdr, val.Ref())
 	}
 }
 
-func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, bx int) (*Closure, int64, error) {
+func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, bx int) (*Closure, error) {
 	subRef := bp.sub[bx]
 	subAP := s.asProto(subRef)
 	sbp := s.protos[subAP.protoIdx]
 	sub := sbp.proto
-	if s.memLimit > 0 {
-		estBytes := int64(32 + len(sub.Upvalues)*56)
-		if err := s.checkMem(estBytes); err != nil {
-			return nil, 0, err
-		}
-	}
 	cl, err := s.allocClosure(subAP, sbp, len(sub.Upvalues))
 	if err != nil {
-		return nil, 0, s.memError()
+		return nil, err
 	}
 	upvals := cl.upvalsSlice(s.arena)
 	curUpvals := curCl.upvalsSlice(s.arena)
 	for i, ud := range sub.Upvalues {
+		var uvRef arena.ObjRef
 		if ud.InStack != 0 {
 			uv := th.findOrCreateUpvalPinned(s, base+int(ud.Idx), ClosureValue(cl))
 			if uv == nil {
-				return nil, 0, s.memError()
+				return nil, s.consumeMemErr()
 			}
-			upvals[i] = uv.self
+			uvRef = uv.self
 		} else {
-			upvals[i] = curUpvals[ud.Idx]
+			uvRef = curUpvals[ud.Idx]
+		}
+		upvals[i] = uvRef
+		if cl.hdr.IsBlack() && uvRef != arena.NullRef {
+			s.collector.Barrier(&cl.hdr.GCHeader, uvRef)
 		}
 	}
-	return cl, 0, nil
+	return cl, nil
 }
 
 // --- Dynamic NativeFunc & Userdata helpers ---
 
-func (s *State) allocDynNative(nf *NativeFunc) (Value, error) {
-	return s.allocArenaNative(nf)
-}
-
 func (s *State) nativeUpvalCount(fn Value) int {
-	if fn.IsStaticNative() {
-		nf := lookupStaticNative(fn.staticNativeIdx())
-		if nf == nil {
-			return 0
-		}
-		return max(len(nf.upvals), int(nf.NumUpvals))
-	}
-	if fn.IsDynNative() {
-		an := s.asArenaNative(fn)
-		return max(int(an.nUpvals), int(an.numUpvals))
+	if fn.isDynNative() {
+		return int(s.asArenaNative(fn).nUpvals)
 	}
 	return 0
 }
 
-func (s *State) nativeUpvalGet(fn Value, idx int) (Value, bool) {
-	if !fn.IsDynNative() {
-		return NilValue(), false
-	}
-	ups := s.asArenaNative(fn).upvalsSlice(s.arena)
+func (an *ArenaNative) getUpval(a *arena.Arena, idx int) (Value, bool) {
+	ups := an.upvalsSlice(a)
 	if idx < 0 || idx >= len(ups) {
 		return NilValue(), false
 	}
 	return ups[idx], true
 }
 
-func (s *State) nativeUpvalSet(fn Value, idx int, val Value) bool {
-	if !fn.IsDynNative() {
-		return false
-	}
-	an := s.asArenaNative(fn)
+func (an *ArenaNative) setUpval(s *State, idx int, val Value) bool {
 	ups := an.upvalsSlice(s.arena)
 	if idx < 0 || idx >= len(ups) {
 		return false
 	}
 	ups[idx] = val
 	if val.IsGCObject() && an.hdr.IsBlack() {
-		s.collector.Barrier(an.self, val.Ref())
+		s.collector.Barrier(&an.hdr.GCHeader, val.Ref())
 	}
 	return true
 }
 
-func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
-	if fn.IsDynNative() {
-		return s.asArenaNative(fn).upvalID(s, idx)
+func (s *State) nativeUpvalGet(fn Value, idx int) (Value, bool) {
+	if !fn.isDynNative() {
+		return NilValue(), false
 	}
-	n := s.nativeUpvalCount(fn)
-	sidx := fn.staticNativeIdx()
-	if s.immUpvalTokens == nil {
-		s.immUpvalTokens = make(map[uint32][]uint64)
-	}
-	ids := s.immUpvalTokens[sidx]
-	if len(ids) < n {
-		grown := make([]uint64, n)
-		copy(grown, ids)
-		ids = grown
-		s.immUpvalTokens[sidx] = ids
-	}
-	if ids[idx] == 0 {
-		ids[idx] = globalUpvalTokenID.Add(1)
-	}
-	return ids[idx], nil
+	return s.asArenaNative(fn).getUpval(s.arena, idx)
 }
 
-func (s *State) userdataUValCount(u *Userdata) int { return int(u.nUValues) }
+func (s *State) nativeUpvalSet(fn Value, idx int, val Value) bool {
+	if !fn.isDynNative() {
+		return false
+	}
+	return s.asArenaNative(fn).setUpval(s, idx, val)
+}
 
-func (s *State) userdataUValGet(u *Userdata, idx int) Value {
-	return u.uvalsSlice(s.arena)[idx]
+func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
+	if fn.isDynNative() {
+		return s.asArenaNative(fn).upvalID(s, fn, idx)
+	}
+	return 0, nil
 }
 
 // --- Table, Shape & IC accessors ---
 
 func (t *Table) hasMeta() bool { return t.metaRef != arena.NullRef }
-func (t *Table) hasHash() bool { return t.hashRef != arena.NullRef }
+func (t *Table) hasHash() bool { return t.hdr.Flags&tblFlagHasHash != 0 }
 
 func (ic *ICEntry) hitOwnSlot(t *Table) bool {
 	return ic.kind == icOwnSlot && t.shapeRef == ic.shapeRef
@@ -348,21 +239,10 @@ func (t *Table) shapePtr(a *arena.Arena) *Shape {
 	return arena.AsSmall[Shape](a, t.shapeRef)
 }
 
-func (t *Table) setShape(_ *State, sh *Shape) {
-	if sh == nil {
-		t.shapeRef = arena.NullRef
-		return
-	}
-	t.shapeRef = sh.self
-}
-
-func (t *Table) appendSlotFor(s *State, val Value) bool { return t.appendSlot(s, val) }
-
-func (sh *Shape) lookupKey(s *State, k *LuaString) int32 { return sh.Lookup(s, k) }
 func (sh *Shape) hasMeta() bool { return sh.metaRef != arena.NullRef || sh.isMetaProxy() }
 
 func (s *State) tableHashValAt(t *Table, slot int) Value {
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 	return h.nodesSlice(s.arena)[slot].val
 }
 
@@ -383,16 +263,12 @@ func (ic *ICEntry) setOwnSlotFor(sh *Shape, slot int32, noMeta, protoAbsent bool
 }
 
 func (ic *ICEntry) setEnvSlotFor(s *State, t *Table, slot int32, noMeta bool) {
-	h := arena.AsSmall[tableHash](s.arena, t.hashRef)
+	h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 	ic.setEnvSlot(s.arena, t.self, h.dictGen, slot, noMeta)
 }
 
 func (ic *ICEntry) setProtoValFor(sh *Shape, v Value, epoch uint64, noMeta bool) {
 	ic.setProtoVal(sh.self, v, epoch, noMeta)
-}
-
-func (ic *ICEntry) setAddSlotFor(oldSh, nextSh *Shape, slot int32, epoch uint64, noMeta bool) {
-	ic.setAddSlot(oldSh.self, nextSh.self, slot, epoch, noMeta)
 }
 
 func (ic *ICEntry) tryPolyGetField(s *State, t *Table) (Value, bool) {
@@ -430,28 +306,4 @@ func (ic *ICEntry) tryPolySetField(s *State, t *Table, val Value) bool {
 		}
 	}
 	return false
-}
-
-func (s *State) transitionShapeFor(oldSh *Shape, key *LuaString, tblVal, val Value) (*Shape, error) {
-	return s.shapes.Transition(s, oldSh.self, key, tblVal, val)
-}
-
-func (s *State) checkShapeSlotMem(t *Table, next *Shape, key *LuaString, val Value) error {
-	if s.memLimit > 0 && t.slotsLen == t.slotsCap {
-		if delta := t.slotsGrowthDelta(s); delta > 0 {
-			prevPinned := s.pinnedShapeRef
-			s.pinnedShapeRef = next.self
-			err := s.checkMemWithRoots(delta, TableValue(t), StringValue(key), val)
-			s.pinnedShapeRef = prevPinned
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *State) demoteTableToDict(t *Table, key, val Value) error {
-	if !t.demoteToDict(s, key, val) {
-		return s.ConsumeMemErr()
-	}
-	return nil
 }

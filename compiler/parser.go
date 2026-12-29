@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 	"math"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/bytecode"
 )
@@ -44,14 +45,25 @@ type funcState struct {
 }
 
 func (ls *lexState) enterLevel() {
-	ls.nCcalls++
-	if ls.nCcalls >= ls.maxRecursion {
-		ls.lexError("C stack overflow", 0)
+	*ls.callDepth++
+	if *ls.callDepth >= ls.maxRecursion {
+		ls.handleCallDepthOverflow()
 	}
 }
 
+//go:noinline
+func (ls *lexState) handleCallDepthOverflow() {
+	if ls.recursion != nil {
+		if err := ls.recursion.CheckRecursionOverflow(); err != nil {
+			panic(compilePanic{err: err})
+		}
+		return
+	}
+	panic(compilePanic{err: ErrCStackOverflow})
+}
+
 func (ls *lexState) leaveLevel() {
-	ls.nCcalls--
+	*ls.callDepth--
 }
 
 func (ls *lexState) errorExpected(tok int) {
@@ -122,7 +134,7 @@ func (ls *lexState) codeName(e *expDesc) {
 
 func (fs *funcState) registerLocalVar(varname string) int16 {
 	fs.checkLimit(int(fs.ndebugvars)+1, math.MaxInt16, "local variables")
-	fs.ls.accountMem(32)
+	fs.ls.accountMem(int64(unsafe.Sizeof(bytecode.LocVar{})))
 	fs.f.LocVars = append(fs.f.LocVars, bytecode.LocVar{
 		Name:    varname,
 		StartPC: fs.pc,
@@ -145,9 +157,9 @@ func (ls *lexState) newVarKind(name string, hasName bool, kind uint8) int {
 		charge += int64(len(name))
 	}
 	if !vd.inReg() {
-		charge += 32
+		charge += int64(unsafe.Sizeof(varDesc{}))
 	} else if ls.dyd.actvarN >= len(ls.dyd.actvar) {
-		charge += 40
+		charge += int64(unsafe.Sizeof(varDesc{}))
 	}
 	if charge > 0 {
 		ls.accountMem(charge)
@@ -165,13 +177,20 @@ func (ls *lexState) newLocalVar(name string) int {
 	return ls.newVarKind(name, true, vdkReg)
 }
 
+// newLocalVarLiteral mirrors lparser.c:215-217 (new_localvarliteral): anchors
+// parser-synthesized local names ("(for state)", "self", "(vararg table)") via
+// anchorName before registering the local variable.
+func (ls *lexState) newLocalVarLiteral(name string) int {
+	ls.anchorName(name)
+	return ls.newLocalVar(name)
+}
+
 func (fs *funcState) getLocalVarDesc(vidx int) *varDesc {
 	return &fs.ls.dyd.actvar[fs.firstlocal+vidx]
 }
 
 func (fs *funcState) regLevel(nvar int) uint8 {
 	for nvar > 0 {
-		fs.ls.tickCancel()
 		nvar--
 		vd := fs.getLocalVarDesc(nvar)
 		if vd.inReg() {
@@ -274,7 +293,7 @@ func (fs *funcState) searchUpvalue(name string) int {
 
 func (fs *funcState) allocUpvalue() *bytecode.UpvalDesc {
 	fs.checkLimit(len(fs.f.Upvalues)+1, maxUpval, "upvalues")
-	fs.ls.accountMem(24)
+	fs.ls.accountMem(int64(unsafe.Sizeof(bytecode.UpvalDesc{})))
 	fs.f.Upvalues = append(fs.f.Upvalues, bytecode.UpvalDesc{})
 	return &fs.f.Upvalues[len(fs.f.Upvalues)-1]
 }
@@ -298,7 +317,6 @@ func (fs *funcState) newUpvalue(name string, v *expDesc) int {
 
 func (fs *funcState) searchVar(n string, v *expDesc) int {
 	for i := int(fs.nactvar) - 1; i >= 0; i-- {
-		fs.ls.tickCancel()
 		vd := fs.getLocalVarDesc(i)
 		if vd.isGlobal() {
 			if !vd.hasName { // collective global *
@@ -456,7 +474,6 @@ func (ls *lexState) closeGoto(g int, label *labelDesc, bup bool) {
 
 func (ls *lexState) findLabel(name string, ilb int) *labelDesc {
 	for ; ilb < len(ls.dyd.label); ilb++ {
-		ls.tickCancel()
 		if ls.dyd.label[ilb].name == name {
 			return &ls.dyd.label[ilb]
 		}
@@ -467,7 +484,7 @@ func (ls *lexState) findLabel(name string, ilb int) *labelDesc {
 func (ls *lexState) newLabelEntry(list *[]labelDesc, name string, line, pc int) int {
 	n := len(*list)
 	ls.fs.checkLimit(n+1, math.MaxInt16, "labels/gotos")
-	ls.accountMem(40 + int64(len(name)))
+	ls.accountMem(int64(unsafe.Sizeof(labelDesc{})) + int64(len(name)))
 	*list = append(*list, labelDesc{
 		name:    name,
 		line:    line,
@@ -498,7 +515,6 @@ func (fs *funcState) solveGotos(bl *blockCnt) {
 	outlevel := fs.regLevel(int(bl.nactvar))
 	igt := bl.firstgoto
 	for igt < len(ls.dyd.gt) {
-		ls.tickCancel()
 		gt := &ls.dyd.gt[igt]
 		lb := ls.findLabel(gt.name, bl.firstlabel)
 		if lb != nil {
@@ -560,7 +576,7 @@ func (fs *funcState) leaveBlock() {
 func (ls *lexState) addPrototype() *bytecode.Proto {
 	fs := ls.fs
 	fs.checkLimit(len(fs.f.Protos)+1, bytecode.MaxArgBx, "functions")
-	ls.accountMem(8)
+	ls.accountMem(int64(unsafe.Sizeof((*bytecode.Proto)(nil))))
 	clp := &bytecode.Proto{}
 	fs.f.Protos = append(fs.f.Protos, clp)
 	return clp
@@ -573,7 +589,7 @@ func (ls *lexState) codeClosure(v *expDesc) {
 }
 
 func (ls *lexState) openFunc(fs *funcState, bl *blockCnt) {
-	ls.accountMem(192)
+	ls.accountMem(int64(unsafe.Sizeof(bytecode.Proto{})) + int64(unsafe.Sizeof(funcState{})))
 	f := fs.f
 	fs.prev = ls.fs
 	fs.ls = ls
@@ -607,6 +623,11 @@ func (ls *lexState) closeFunc() {
 	fs.leaveBlock()
 	fs.finish()
 	ls.fs = fs.prev
+	if ls.checkGC != nil {
+		if err := ls.checkGC(); err != nil {
+			panic(compilePanic{err: err})
+		}
+	}
 }
 
 func (ls *lexState) blockFollow(withUntil bool) bool {
@@ -784,7 +805,7 @@ func (ls *lexState) parList() {
 				if ls.t.tok == tkName {
 					ls.newVarKind(ls.strCheckName(), true, rdkVaVar)
 				} else {
-					ls.newLocalVar("(vararg table)")
+					ls.newLocalVarLiteral("(vararg table)")
 				}
 			default:
 				ls.syntaxError("<name> or '...' expected")
@@ -811,7 +832,7 @@ func (ls *lexState) body(e *expDesc, isMethod bool, line int) {
 	ls.openFunc(&newFS, &bl)
 	ls.checkNext('(')
 	if isMethod {
-		ls.newLocalVar("self")
+		ls.newLocalVarLiteral("self")
 		ls.adjustLocalVars(1)
 	}
 	ls.parList()
@@ -919,10 +940,10 @@ func (ls *lexState) simpleExp(v *expDesc) {
 	switch ls.t.tok {
 	case tkFlt:
 		initExp(v, vKFlt, 0)
-		v.nval = ls.t.r
+		v.nval = math.Float64frombits(ls.t.num)
 	case tkInt:
 		initExp(v, vKInt, 0)
-		v.ival = ls.t.i
+		v.ival = int64(ls.t.num)
 	case tkString:
 		codeString(v, ls.t.s)
 	case tkNil:
@@ -1281,8 +1302,8 @@ func (ls *lexState) forBody(base, line, nvars int, isGen bool) {
 func (ls *lexState) forNum(varname string, line int) {
 	fs := ls.fs
 	base := int(fs.freereg)
-	ls.newLocalVar("(for state)")
-	ls.newLocalVar("(for state)")
+	ls.newLocalVarLiteral("(for state)")
+	ls.newLocalVarLiteral("(for state)")
 	ls.newVarKind(varname, true, rdkConst)
 	ls.checkNext('=')
 	ls.exp1()
@@ -1303,9 +1324,9 @@ func (ls *lexState) forList(indexname string) {
 	var e expDesc
 	nvars := 4
 	base := int(fs.freereg)
-	ls.newLocalVar("(for state)")
-	ls.newLocalVar("(for state)")
-	ls.newLocalVar("(for state)")
+	ls.newLocalVarLiteral("(for state)")
+	ls.newLocalVarLiteral("(for state)")
+	ls.newLocalVarLiteral("(for state)")
 	ls.newVarKind(indexname, true, rdkConst)
 	for ls.testNext(',') {
 		ls.newLocalVar(ls.strCheckName())

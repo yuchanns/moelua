@@ -598,9 +598,14 @@ func skipped(engine, program string) string {
 
 func moeLuaRun(opts ...moelua.Option) func(b *testing.B, src string, n int) (string, error) {
 	return func(b *testing.B, src string, n int) (string, error) {
-		s := moelua.New(opts...)
+		s, err := moelua.New(opts...)
+		if err != nil {
+			return "", err
+		}
 		defer s.Close()
-		s.SetGlobal("N", moelua.Int(int64(n)))
+		if err := s.SetGlobal("N", moelua.Int(int64(n))); err != nil {
+			return "", err
+		}
 		if b != nil {
 			b.ResetTimer()
 		}
@@ -659,7 +664,7 @@ func engines() []engine {
 func TestOutputs(t *testing.T) {
 	if _, err := os.Stat(*oLua); err != nil {
 		if _, lookErr := exec.LookPath(*oLua); lookErr != nil {
-			t.Skipf("reference C Lua binary %q not found (run 'make build/lua55_o2' at repo root): %v", *oLua, err)
+			t.Fatalf("reference C Lua binary %q not found (run 'make build/lua55_o2' at repo root): %v", *oLua, err)
 		}
 	}
 	for _, p := range programs() {

@@ -444,9 +444,9 @@ gettabup_have_tv:
 	MOVL	IC_HOLDERREF(DI), CX
 	CMPL	CX, TBL_SELF(SI)
 	JNE	exit_cold
-	MOVL	TBL_HASHREF(SI), CX
-	TESTL	CX, CX
+	TESTB	$(1<<TBL_FLAG_HASH_BIT), TBL_FLAGS(SI)
 	JE	exit_cold
+	MOVL	TBL_STORAGEREF(SI), CX
 	RESOLVE_SMALL(CX, CX, DX)           // CX = *tableHash
 	MOVQ	IC_EPOCH(DI), AX
 	CMPQ	AX, THASH_DICTGEN(CX)
@@ -480,7 +480,7 @@ gettabup_check_own:
 	JNE	exit_cold
 	MOVLQSX	IC_SLOT(DI), CX
 	SHLQ	$4, CX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	gettabup_own_ext
 	LEAQ	TBL_INLINESLOTS(SI), BX
@@ -553,9 +553,9 @@ settabup_have_val:
 	MOVL	IC_HOLDERREF(DI), BX
 	CMPL	BX, TBL_SELF(SI)
 	JNE	exit_cold
-	MOVL	TBL_HASHREF(SI), BX
-	TESTL	BX, BX
+	TESTB	$(1<<TBL_FLAG_HASH_BIT), TBL_FLAGS(SI)
 	JE	exit_cold
+	MOVL	TBL_STORAGEREF(SI), BX
 	RESOLVE_SMALL(BX, BX, DX)           // BX = *tableHash
 	MOVQ	IC_EPOCH(DI), DX
 	CMPQ	DX, THASH_DICTGEN(BX)
@@ -607,7 +607,7 @@ op_GETFIELD:
 	JNE	getfield_proto
 	MOVLQSX	IC_SLOT(DI), CX
 	SHLQ	$4, CX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	getfield_own_ext
 	LEAQ	TBL_INLINESLOTS(SI), BX
@@ -671,7 +671,7 @@ getfield_poly_match:
 	JNE	getfield_poly_proto
 	MOVLQSX	POLY_SLOT(DI), CX
 	SHLQ	$4, CX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	getfield_poly_ext
 	LEAQ	TBL_INLINESLOTS(SI), BX
@@ -753,7 +753,7 @@ self_own:
 	JNE	self_poly
 	MOVLQSX	IC_SLOT(DI), CX
 	SHLQ	$4, CX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	self_own_ext
 	LEAQ	TBL_INLINESLOTS(SI), BX
@@ -811,7 +811,7 @@ self_poly_own:
 	JNE	exit_cold
 	MOVLQSX	POLY_SLOT(DI), CX
 	SHLQ	$4, CX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	self_poly_ext
 	LEAQ	TBL_INLINESLOTS(SI), BX
@@ -873,7 +873,7 @@ setfield_have_val:
 	JNE	setfield_addslot
 	MOVLQSX	IC_SLOT(DI), DX
 	SHLQ	$4, DX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	setfield_own_ext
 	LEAQ	TBL_INLINESLOTS(SI)(DX*1), BX
@@ -928,7 +928,7 @@ setfield_add_epoch_ok:
 	MOVQ	DX, X1
 	MOVQ	BX, DI
 	SHLQ	$4, BX
-	MOVL	TBL_SLOTSREF(SI), DX
+	MOVL	TBL_STORAGEREF(SI), DX
 	TESTL	DX, DX
 	JNE	setfield_add_ext
 	LEAQ	TBL_INLINESLOTS(SI)(BX*1), DX
@@ -970,7 +970,7 @@ setfield_poly_match:
 	JNE	setfield_poly_add
 	MOVLQSX	POLY_SLOT(DI), DX
 	SHLQ	$4, DX
-	MOVL	TBL_SLOTSREF(SI), BX
+	MOVL	TBL_STORAGEREF(SI), BX
 	TESTL	BX, BX
 	JNE	setfield_poly_own_ext
 	LEAQ	TBL_INLINESLOTS(SI)(DX*1), BX
@@ -1014,7 +1014,7 @@ setfield_poly_add_epoch_ok:
 	MOVQ	DX, X1
 	MOVQ	BX, DI
 	SHLQ	$4, BX
-	MOVL	TBL_SLOTSREF(SI), DX
+	MOVL	TBL_STORAGEREF(SI), DX
 	TESTL	DX, DX
 	JNE	setfield_add_ext
 	LEAQ	TBL_INLINESLOTS(SI)(BX*1), DX
@@ -1295,7 +1295,7 @@ settab_maybe_append:
 	JNE	exit_cold                   // idx != n
 	CMPL	DX, TBL_ARRCAP(SI)
 	JAE	exit_cold                   // n >= arrCap
-	CMPL	TBL_HASHREF(SI), $0
+	TESTB	$(1<<TBL_FLAG_HASH_BIT), TBL_FLAGS(SI)
 	JNE	exit_cold
 	CMPL	TBL_METAREF(SI), $0
 	JNE	exit_cold
@@ -2189,7 +2189,7 @@ op_LEN:
 	RESOLVE_SMALL(SI, SI, DX)
 	CMPL	TBL_METAREF(SI), $0
 	JNE	exit_cold
-	CMPL	TBL_HASHREF(SI), $0
+	TESTB	$(1<<TBL_FLAG_HASH_BIT), TBL_FLAGS(SI)
 	JNE	exit_cold
 	MOVBLZX	TBL_ARRKIND(SI), AX
 	SUBL	$ARR_INT, AX
@@ -2207,7 +2207,7 @@ len_check_str:
 	CMPQ	CX, $TAG_STRING
 	JNE	exit_cold
 	RESOLVE_FAST(SI, SI, DX, len_str_large, len_str_ready)
-	MOVL	STR_LEN(SI), AX
+	MOVQ	STR_LEN(SI), AX
 	MOVL	R11, DX
 	SHRL	$7, DX
 	MOVBLZX	DL, DX
@@ -2771,6 +2771,8 @@ op_TAILCALL:
 	MOVQ	(DX)(AX*8), DI              // DI = *boundProto
 	CMPB	BP_ISVARARG(DI), $0
 	JNE	exit_cold
+	CMPQ	BP_ICSLOTS(DI), $0
+	JE	exit_cold
 	// Load current callFrame cf = &frames[curCI]
 	MOVQ	CTX_CI(R15), AX
 	IMULQ	$CF_SIZE, AX
@@ -2780,10 +2782,12 @@ op_TAILCALL:
 	MOVQ	DX, X1                      // save funcIdx
 	DECL	CX                          // nargs = B - 1
 	MOVBLZX	BP_MAXSTACK(DI), BX         // maxStack
-	MOVQ	BX, AX
-	CMPQ	CX, BX
-	CMOVQGT	CX, AX                      // max(nargs, maxStack)
-	LEAQ	(1+STACK_SLACK)(DX)(AX*1), AX // need = funcIdx + 1 + max(nargs, maxStack) + STACK_SLACK
+	MOVL	R11, AX
+	SHRL	$7, AX
+	MOVBLZX	AL, AX                      // a
+	ADDQ	CX, BX                      // nargs + maxStack
+	ADDQ	BX, AX                      // a + nargs + maxStack
+	LEAQ	(2+STACK_SLACK)(DX)(AX*1), AX // need = funcIdx + 2 + a + nargs + maxStack + STACK_SLACK (ldo.c:682)
 	MOVQ	CTX_TH(R15), BX
 	CMPQ	AX, TH_STACKLEN(BX)
 	JG	exit_cold                   // stack growth -> Go
@@ -2890,6 +2894,8 @@ op_CALL:
 	MOVQ	(DI)(DX*8), DI              // DI = *boundProto
 	CMPB	BP_ISVARARG(DI), $0
 	JNE	exit_cold
+	CMPQ	BP_ICSLOTS(DI), $0
+	JE	exit_cold
 	MOVQ	CTX_TH(R15), SI             // SI = *Thread
 	MOVQ	TH_NFRAME(SI), DX           // newCI = th.nframe
 	CMPQ	DX, TH_FRAMESCAP(SI)
@@ -2899,7 +2905,7 @@ op_CALL:
 	INCQ	AX                          // newBase = funcIdx + 1
 	MOVBLZX	BP_MAXSTACK(DI), DX
 	ADDQ	AX, DX                      // frameEnd = newBase + maxStack
-	LEAQ	STACK_SLACK(DX), SI
+	LEAQ	(STACK_SLACK-1)(DX)(CX*1), SI // need = newBase + nargs + maxStack + stackSlack (ldo.c:734; CX = B = nargs+1)
 	MOVQ	CTX_TH(R15), DX             // reload *Thread
 	CMPQ	SI, TH_STACKLEN(DX)
 	JG	exit_cold
@@ -2920,9 +2926,6 @@ op_CALL:
 	MOVUPS	X2, 112(DX)
 	MOVUPS	X2, 128(DX)
 	MOVUPS	X2, 144(DX)
-	MOVUPS	X2, 160(DX)
-	MOVUPS	X2, 176(DX)
-	MOVQ	$0, 192(DX)
 call_nf_clean:
 	// Fill missing params with nil: nargs = B - 1 < nparams
 	DECL	CX                          // nargs = B - 1
@@ -2969,6 +2972,7 @@ call_params_done:
 call_hf_ok:
 	MOVBLZX	BP_MAXSTACK(DI), CX
 	ADDQ	AX, CX                      // frameEnd = newBase + maxStack
+	MOVQ	CX, TH_TOP(DX)
 	CMPQ	CX, TH_HIGHSTACK(DX)
 	JLE	call_hs_ok
 	MOVQ	CX, TH_HIGHSTACK(DX)
@@ -3173,6 +3177,8 @@ ret_check_bp:
 	MOVQ	R10, CTX_CONSTS(R15)
 	MOVQ	CX, CTX_ICSLOTS(R15)
 	MOVQ	DX, CTX_IC(R15)
+	TESTQ	CX, CX
+	JE	exit_reload                 // fixed-buffer caller (no IC slots) -> Go fallback
 	JMP	ret_set_pc
 ret_same_bp:
 	MOVQ	CTX_INSNS(R15), R13

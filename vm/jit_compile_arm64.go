@@ -118,6 +118,10 @@ type a64Baseline struct {
 }
 
 func compileBaselineNative(bp *boundProto, fb *ir.Feedback) (*jitFunc, error) {
+	return compileBaselineNativeWithBudget(bp, fb, nil)
+}
+
+func compileBaselineNativeWithBudget(bp *boundProto, fb *ir.Feedback, canPublish func(regionBytes int64) bool) (*jitFunc, error) {
 	code := bp.proto.Code
 	n := len(code)
 	if n == 0 {
@@ -193,6 +197,9 @@ func compileBaselineNative(bp *boundProto, fb *ir.Feedback) (*jitFunc, error) {
 	bytes, err := c.a.Finish()
 	if err != nil {
 		return nil, err
+	}
+	if canPublish != nil && !canPublish(int64(execmem.RoundUpPage(len(bytes)))) {
+		return nil, fmt.Errorf("jit/arm64: tier-2 memory budget exceeded")
 	}
 	reg, err := execmem.Publish(bytes)
 	if err != nil {
@@ -318,7 +325,7 @@ func (c *a64Baseline) emitResolveFast(ref, dst, tmp arm64.Reg) {
 	c.a.B(lDone)
 	c.a.Bind(lLarge)
 	c.a.ANDImm(tmp, ref, 0x7FFFFFFF)
-	c.a.ADDShift(tmp, tmp, tmp, arm64.ShiftLSL, 1) // idx * 3 (24B slice header = 3*8B)
+	c.a.ADDShift(tmp, tmp, tmp, arm64.ShiftLSL, 1) // idx * 3 (24B span descriptor = 3*8B)
 	c.a.LDR(dst, a64Ctx, jitCtxLargeSpans)
 	c.a.LDRReg(dst, dst, tmp, true)
 	c.a.Bind(lDone)
@@ -978,14 +985,14 @@ func (c *a64Baseline) emitLen(ipc int, w bytecode.Instruction) {
 	c.emitResolveSmall(arm64.X0, arm64.X2, arm64.X3)
 	c.a.LDRW(arm64.X3, arm64.X2, jitTblMetaRef)
 	c.a.CBNZ(arm64.X3, c.cold(ipc))
-	c.a.LDRW(arm64.X3, arm64.X2, jitTblHashRef)
-	c.a.CBNZ(arm64.X3, c.cold(ipc))
+	c.a.LDRB(arm64.X3, arm64.X2, jitTblFlags)
+	c.branchBitSet(arm64.X3, jitTblFlagHashBit, c.cold(ipc))
 	c.a.LDRW(arm64.X0, arm64.X2, jitTblArrLen)
 	c.a.LDRB(arm64.X3, arm64.X2, jitTblArrKind)
 	lStoreLen := c.a.NewLabel()
 	c.a.CMPImm(arm64.X3, uint32(arrGeneric))
 	c.a.BCond(arm64.NE, lStoreLen)
-	// For arrGeneric with hashRef==0: #t == arrLen iff arrLen == 0 || !arr[arrLen-1].IsNil().
+	// For arrGeneric without a hash: #t == arrLen iff arrLen == 0 || !arr[arrLen-1].IsNil().
 	c.a.CBZ(arm64.X0, lStoreLen)
 	c.a.LDRW(arm64.X3, arm64.X2, jitTblArrRef)
 	c.a.CBZ(arm64.X3, c.cold(ipc))
@@ -1003,7 +1010,7 @@ func (c *a64Baseline) emitLen(ipc int, w bytecode.Instruction) {
 	c.a.CMPImm(arm64.X1, uint32(tagString))
 	c.a.BCond(arm64.NE, c.cold(ipc))
 	c.emitResolveFast(arm64.X0, arm64.X2, arm64.X3)
-	c.a.LDRW(arm64.X0, arm64.X2, jitStrLen)
+	c.a.LDR(arm64.X0, arm64.X2, jitStrLen)
 	c.storeReg(w.A(), arm64.X0, arm64.XZR)
 	c.a.Bind(lDone)
 }
@@ -1446,7 +1453,7 @@ func (c *a64Baseline) emitTableSetIdx(ipc int, allowAppend bool) {
 	)
 	// Reject prototype tables (isProto bit 0).
 	c.a.LDRB(arm64.X4, tblReg, jitTblFlags)
-	c.branchBitSet(arm64.X4, 0, c.cold(ipc))
+	c.branchBitSet(arm64.X4, jitTblFlagIsProtoBit, c.cold(ipc))
 
 	c.a.LDRW(arm64.X4, tblReg, jitTblArrLen) // n = arrLen
 	lInBounds := c.a.NewLabel()
@@ -1455,13 +1462,13 @@ func (c *a64Baseline) emitTableSetIdx(ipc int, allowAppend bool) {
 	if !allowAppend {
 		c.a.B(c.cold(ipc))
 	} else {
-		// Append check: idx == n && n < arrCap && hashRef == 0 && metaRef == 0
+		// Append check: idx == n && n < arrCap && !t.hasHash() && metaRef == 0
 		c.a.BCond(arm64.NE, c.cold(ipc))
 		c.a.LDRW(arm64.X5, tblReg, jitTblArrCap)
 		c.a.CMP(arm64.X4, arm64.X5)
 		c.a.BCond(arm64.HS, c.cold(ipc))
-		c.a.LDRW(arm64.X5, tblReg, jitTblHashRef)
-		c.a.CBNZ(arm64.X5, c.cold(ipc))
+		c.a.LDRB(arm64.X5, tblReg, jitTblFlags)
+		c.branchBitSet(arm64.X5, jitTblFlagHashBit, c.cold(ipc))
 		c.a.LDRW(arm64.X5, tblReg, jitTblMetaRef)
 		c.a.CBNZ(arm64.X5, c.cold(ipc))
 		// Validate val type matches arrKind BEFORE bumping arrLen!
@@ -1600,7 +1607,7 @@ func (c *a64Baseline) emitSetTable(ipc int, w bytecode.Instruction) {
 func (c *a64Baseline) emitTableSlotAddr(tblReg, slotReg, dstReg, tmpReg arm64.Reg) {
 	lExt := c.a.NewLabel()
 	lDone := c.a.NewLabel()
-	c.a.LDRW(dstReg, tblReg, jitTblSlotsRef)
+	c.a.LDRW(dstReg, tblReg, jitTblStorageRef)
 	c.a.CBNZ(dstReg, lExt)
 	c.a.ADDImm(dstReg, tblReg, uint32(jitTblInlineSlots))
 	c.a.ADDShift(dstReg, dstReg, slotReg, arm64.ShiftLSL, 4)
@@ -1748,7 +1755,7 @@ func (c *a64Baseline) emitSetField(ipc int, w bytecode.Instruction) {
 	c.a.BCond(arm64.NE, c.cold(ipc))
 	c.emitResolveSmall(arm64.X8, arm64.X2, arm64.X3) // X2 = *Table
 	c.a.LDRB(arm64.X3, arm64.X2, jitTblFlags)
-	c.branchBitSet(arm64.X3, 0, c.cold(ipc)) // reject isProto
+	c.branchBitSet(arm64.X3, jitTblFlagIsProtoBit, c.cold(ipc)) // reject isProto
 
 	c.a.LDRW(arm64.X3, arm64.X2, jitTblShapeRef)
 	c.a.LDRW(arm64.X5, arm64.X4, jitICShapeRef)
@@ -1835,13 +1842,15 @@ func (c *a64Baseline) emitGetTabUp(ipc int, w bytecode.Instruction) {
 	c.a.CMPImm(arm64.X5, uint32(icEnvSlot))
 	c.a.BCond(arm64.NE, lOwn)
 
-	// icEnvSlot: check holderRef == t.self, hashRef != 0, dictGen == ic.epoch
+	// icEnvSlot: check holderRef == t.self, t.hasHash(), dictGen == ic.epoch
 	c.a.LDRW(arm64.X6, arm64.X4, jitICHolderRef)
 	c.a.LDRW(arm64.X7, arm64.X2, jitTblSelf)
 	c.a.CMPW(arm64.X6, arm64.X7)
 	c.a.BCond(arm64.NE, c.cold(ipc))
-	c.a.LDRW(arm64.X6, arm64.X2, jitTblHashRef)
-	c.a.CBZ(arm64.X6, c.cold(ipc))
+	c.a.LDRB(arm64.X6, arm64.X2, jitTblFlags)
+	c.a.TSTImm(arm64.X6, 1<<jitTblFlagHashBit)
+	c.a.BCond(arm64.EQ, c.cold(ipc))
+	c.a.LDRW(arm64.X6, arm64.X2, jitTblStorageRef)
 	c.emitResolveSmall(arm64.X6, arm64.X6, arm64.X7) // *tableHash
 	c.a.LDR(arm64.X7, arm64.X6, jitThashDictGen)
 	c.a.LDR(arm64.X8, arm64.X4, jitICEpoch)
@@ -1890,7 +1899,7 @@ func (c *a64Baseline) emitSetTabUp(ipc int, w bytecode.Instruction) {
 	c.a.BCond(arm64.NE, c.cold(ipc))
 	c.emitResolveSmall(arm64.X8, arm64.X2, arm64.X3) // X2 = *Table
 	c.a.LDRB(arm64.X3, arm64.X2, jitTblFlags)
-	c.branchBitSet(arm64.X3, 0, c.cold(ipc))
+	c.branchBitSet(arm64.X3, jitTblFlagIsProtoBit, c.cold(ipc))
 
 	c.loadRegOrConst(w.K(), w.C(), arm64.X0, arm64.X1)
 	c.a.CMPImm(arm64.X1, uint32(tagNil))
@@ -1903,8 +1912,10 @@ func (c *a64Baseline) emitSetTabUp(ipc int, w bytecode.Instruction) {
 	c.a.LDRW(arm64.X7, arm64.X2, jitTblSelf)
 	c.a.CMPW(arm64.X6, arm64.X7)
 	c.a.BCond(arm64.NE, c.cold(ipc))
-	c.a.LDRW(arm64.X6, arm64.X2, jitTblHashRef)
-	c.a.CBZ(arm64.X6, c.cold(ipc))
+	c.a.LDRB(arm64.X6, arm64.X2, jitTblFlags)
+	c.a.TSTImm(arm64.X6, 1<<jitTblFlagHashBit)
+	c.a.BCond(arm64.EQ, c.cold(ipc))
+	c.a.LDRW(arm64.X6, arm64.X2, jitTblStorageRef)
 	c.emitResolveSmall(arm64.X6, arm64.X6, arm64.X7)
 	c.a.LDR(arm64.X7, arm64.X6, jitThashDictGen)
 	c.a.LDR(arm64.X8, arm64.X4, jitICEpoch)
@@ -1976,8 +1987,8 @@ func (c *a64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	}
 	c.a.ADDImm(arm64.X15, arm64.X14, 1) // newBase = funcIdx + 1
 	c.a.LDRB(arm64.X8, arm64.X10, jitBPMaxStack)
-	c.a.ADD(arm64.X9, arm64.X15, arm64.X8)      // frameEnd = newBase + maxStack
-	c.a.ADDImm(arm64.X11, arm64.X9, stackSlack) // need = frameEnd + stackSlack
+	c.a.ADD(arm64.X9, arm64.X15, arm64.X8)                    // frameEnd = newBase + maxStack
+	c.a.ADDImm(arm64.X11, arm64.X9, uint32(nargs+stackSlack)) // need = newBase + nargs + maxStack + stackSlack (ldo.c:734)
 	c.a.LDR(arm64.X2, arm64.X12, jitThStackLen)
 	c.a.CMP(arm64.X11, arm64.X2)
 	c.a.BCond(arm64.GT, c.cold(ipc))
@@ -1994,10 +2005,12 @@ func (c *a64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.LDRB(arm64.X11, arm64.X4, jitCFDirty)
 	lClean := c.a.NewLabel()
 	c.a.CBZ(arm64.X11, lClean)
-	for off := int32(0); off < 192; off += 16 {
+	for off := int32(0); off+16 <= jitCFSize; off += 16 {
 		c.a.STP(arm64.XZR, arm64.XZR, arm64.X4, off)
 	}
-	c.a.STR(arm64.XZR, arm64.X4, 192)
+	if jitCFSize%16 != 0 {
+		c.a.STR(arm64.XZR, arm64.X4, jitCFSize-8)
+	}
 	c.a.Bind(lClean)
 
 	// Fill missing params with nil if nargs < numParams
@@ -2045,6 +2058,7 @@ func (c *a64Baseline) emitCall(ipc int, w bytecode.Instruction) {
 	c.a.BCond(arm64.LE, lHFOK)
 	c.a.STR(arm64.X2, arm64.X12, jitThHighFrames)
 	c.a.Bind(lHFOK)
+	c.a.STR(arm64.X9, arm64.X12, jitThTop)
 	c.a.LDR(arm64.X3, arm64.X12, jitThHighStack)
 	lHSOK := c.a.NewLabel()
 	c.a.CMP(arm64.X9, arm64.X3)
@@ -2167,10 +2181,8 @@ func (c *a64Baseline) emitTailCall(ipc int, w bytecode.Instruction) {
 	c.a.ADDImm(arm64.X15, arm64.X14, 1) // newBase = funcIdx + 1
 	c.a.LDRB(arm64.X8, arm64.X10, jitBPMaxStack)
 	c.a.MOVZ(arm64.X3, uint16(nargs), 0)
-	c.a.CMP(arm64.X3, arm64.X8)
-	c.a.CSEL(arm64.X9, arm64.X3, arm64.X8, arm64.GT)
-	c.a.ADD(arm64.X9, arm64.X15, arm64.X9)
-	c.a.ADDImm(arm64.X11, arm64.X9, stackSlack)
+	c.a.ADD(arm64.X9, arm64.X15, arm64.X8)                        // newBase + maxStack
+	c.a.ADDImm(arm64.X11, arm64.X9, uint32(1+a+nargs+stackSlack)) // need = funcIdx + 2 + a + nargs + maxStack + stackSlack (ldo.c:682)
 	c.a.LDR(arm64.X12, a64Ctx, jitCtxTh)
 	c.a.LDR(arm64.X2, arm64.X12, jitThStackLen)
 	c.a.CMP(arm64.X11, arm64.X2)

@@ -95,7 +95,10 @@ func getOrCompileSharedTier1(bp *boundProto, enableSIMD bool) (*jitFunc, error) 
 	}
 
 	// Fast path 2: structural fingerprint hit for identical DoString parses across States.
-	canStruct := len(p.Code) <= maxStructuralProtoCodeLen
+	// Skip fixed-buffer ('B') protos because snapshotProtoSig shallow-copies constant/upvalue
+	// strings that alias caller-owned buffers and would pin them after the State closes;
+	// fixed protos still share via the weak *bytecode.Proto map while live.
+	canStruct := !p.IsFixed() && len(p.Code) <= maxStructuralProtoCodeLen
 	var fp [16]byte
 	if canStruct {
 		fp = fingerprintProto(p, enableSIMD)

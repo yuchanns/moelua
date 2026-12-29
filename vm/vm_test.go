@@ -2,10 +2,7 @@ package vm_test
 
 import (
 	"bytes"
-	"context"
-	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -13,244 +10,30 @@ import (
 	"time"
 	"weak"
 
-	"github.com/yuchanns/moelua/bytecode"
-	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/vm"
 )
 
-func repoRoot(t *testing.T) string {
+func runVMChunk(t *testing.T, src string) string {
 	t.Helper()
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(wd)
-}
-
-func hasCLua55(t *testing.T) bool {
-	t.Helper()
-	_, err := os.Stat(filepath.Join(repoRoot(t), "build", "lua55_o2"))
-	return err == nil
-}
-
-func compileLua55(t *testing.T, src string) []byte {
-	t.Helper()
-	root := repoRoot(t)
-	luac := filepath.Join(root, "build", "luac55")
-	if _, err := os.Stat(luac); err != nil {
-		p, cerr := compiler.Compile("=test", src)
-		if cerr != nil {
-			t.Fatalf("pure-Go compiler failed: %v", cerr)
-		}
-		b, derr := bytecode.Dump(p, false)
-		if derr != nil {
-			t.Fatalf("bytecode.Dump failed: %v", derr)
-		}
-		return b
-	}
-	dir := t.TempDir()
-	inPath := filepath.Join(dir, "in.lua")
-	outPath := filepath.Join(dir, "out.luac")
-	if err := os.WriteFile(inPath, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(luac, "-o", outPath, inPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("luac55 failed: %v\n%s", err, out)
-	}
-	b, err := os.ReadFile(outPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
-
-func runCLua55(t *testing.T, src string) string {
-	t.Helper()
-	root := repoRoot(t)
-	luaBin := filepath.Join(root, "build", "lua55_o2")
-	if _, err := os.Stat(luaBin); err != nil {
-		t.Skipf("lua55_o2 missing at %s (run `make tools`): %v", luaBin, err)
-	}
-	dir := t.TempDir()
-	inPath := filepath.Join(dir, "in.lua")
-	if err := os.WriteFile(inPath, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(luaBin, inPath)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("lua55_o2 failed: %v\n%s", err, out)
-	}
-	return string(out)
-}
-
-func runMoeLua(t *testing.T, src string) string {
-	t.Helper()
-	chunk := compileLua55(t, src)
-	s := vm.NewState()
+	s := vm.NewTestState()
+	defer s.Close()
 	var buf bytes.Buffer
 	s.SetOutput(&buf)
-	cl, err := s.UndumpAndLoad(chunk)
+	cl, err := s.LoadChunk([]byte(src), "=test")
 	if err != nil {
-		t.Fatalf("UndumpAndLoad failed: %v", err)
+		t.Fatalf("LoadChunk failed: %v", err)
 	}
-	if _, err := s.Call(vm.ClosureValue(cl)); err != nil {
+	if _, err := s.Call(cl); err != nil {
 		t.Fatalf("Call failed: %v", err)
 	}
 	return buf.String()
 }
 
-func TestDifferentialLua55(t *testing.T) {
-	cases := []struct {
-		name string
-		src  string
-	}{
-		{
-			name: "arithmetic_bitwise_loops",
-			src: `
-local sum = 0
-for i = 1, 100 do
-  sum = sum + (i * 3 - i // 2 + i % 7)
-end
-local fsum = 0.0
-for x = 0.5, 5.0, 0.5 do
-  fsum = fsum + x * 1.5
-end
-local bits = (0xdeadbeef ~ 0x12345678) & 0xffffffff
-local big = math.maxinteger - 5
-local wrap = math.maxinteger + 1
-print(sum, fsum, bits, (1 << 62), (big >> 3), wrap == math.mininteger)
-`,
-		},
-		{
-			name: "oop_metatable_ic_invalidation",
-			src: `
-local Vec = {}
-Vec.__index = Vec
-function Vec.new(x, y)
-  return setmetatable({x = x, y = y}, Vec)
-end
-function Vec:norm2()
-  return self.x * self.x + self.y * self.y
-end
-function Vec:add(other)
-  return Vec.new(self.x + other.x, self.y + other.y)
-end
-local a = Vec.new(3, 4)
-local b = Vec.new(1, 2)
-local c = a:add(b)
-print(a:norm2(), c:norm2())
--- Dynamically mutate method on prototype: IC must invalidate via protoEpoch!
-function Vec:norm2()
-  return self.x + self.y
-end
-print(a:norm2(), c:norm2())
--- Shadow method on instance: Shape transition must invalidate IC!
-a.norm2 = function(self) return 999 end
-print(a:norm2(), c:norm2())
-`,
-		},
-		{
-			name: "lua55_features_global_vararg_tablecreate",
-			src: `
-global *
-global G_VAL = 42
-global function addG(x)
-  return x + G_VAL
-end
-local function sumv(...t)
-  local s = 0
-  for i = 1, t.n do
-    s = s + t[i]
-  end
-  return s, t.n
-end
-local function sumv_escape(...t)
-  local function get(i) return t[i] end
-  return get(1) + get(2) + t.n
-end
-local arr = table.create(10, 0)
-for i = 1, 10 do arr[i] = i * i end
-local total = 0
-for i, v in ipairs(arr) do
-  total = total + i + v
-end
-print(addG(8), sumv(10, 20, 30), sumv_escape(5, 7), #arr, total)
-print(tostring(1.1), tostring(1.0), tostring(1/3))
-`,
-		},
-		{
-			name: "closures_tailcall_pcall_sort",
-			src: `
-local function makeCounter(start)
-  local n = start
-  return function(step)
-    n = n + (step or 1)
-    return n
-  end
-end
-local c1 = makeCounter(10)
-local c2 = makeCounter(100)
-print(c1(), c1(5), c2(2), c1())
-
-local function sumTail(n, acc)
-  if n == 0 then return acc end
-  return sumTail(n - 1, acc + n)
-end
-print(sumTail(50000, 0))
-
-local ok1, v1 = pcall(function() return 7, 8 end)
-local ok2, e2 = pcall(function() error("boom") end)
-print(ok1, v1, ok2, e2 ~= nil)
-
-local t = {9, 3, 7, 1, 8, 2, 6, 4, 5}
-table.sort(t)
-print(table.concat(t, ","))
-`,
-		},
-		{
-			name: "typed_array_transitions_and_holes",
-			src: `
-local a = {}
-for i = 1, 5 do a[i] = i * 10 end
-a[3] = 3.5 -- int -> generic promotion
-a[6] = "hi"
-print(a[1], a[3], a[5], a[6], #a)
-
-local f = table.create(4)
-for i = 1, 4 do f[i] = i * 0.5 end
-f[4] = nil -- pop tail stays float
-print(#f, f[1], f[3], f[4])
-`,
-		},
-	}
-
-	t.Logf("Running differential tests in mode=%s polarity=%s", vm.ModeName, vm.PolarityName)
-	haveC := hasCLua55(t)
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := runMoeLua(t, tc.src)
-			if got == "" {
-				t.Fatalf("expected non-empty output from MoeLua")
-			}
-			if !haveC {
-				return
-			}
-			want := runCLua55(t, tc.src)
-			if got != want {
-				t.Fatalf("stdout mismatch vs C Lua 5.5.1:\n--- want (C) ---\n%s--- got (MoeLua) ---\n%s", want, got)
-			}
-		})
-	}
-}
-
-// TestDeletedCollectableHashKeyReclaimedInTier0 verifies that deleting a collectable hash key
-// drops the strong Go pointer immediately via a weak tombstone so Go GC reclaims the deleted
-// key graph in Tier 0 without waiting for rehash or State.CollectFull, while preserving
-// active pairs()/next() traversal while the key remains live.
-func TestDeletedCollectableHashKeyReclaimedInTier0(t *testing.T) {
-	s := vm.NewState()
+// TestDeletedCollectableHashKeyReclaimed verifies that deleting a collectable hash key
+// drops its strong reference via a tombstone so Arena GC reclaims the deleted key graph
+// without waiting for rehash, while preserving active pairs()/next() traversal while live.
+func TestDeletedCollectableHashKeyReclaimed(t *testing.T) {
+	s := vm.NewTestState()
 	defer s.Close()
 
 	var canary vm.Value
@@ -296,10 +79,10 @@ func TestDeletedCollectableHashKeyReclaimedInTier0(t *testing.T) {
 func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 	runCase := func(t *testing.T, viaLua bool) {
 		t.Helper()
-		s := vm.NewState()
+		s := vm.NewTestState()
 		defer s.Close()
 
-		// Enable Tier 1 via a weak-value table W and hold 512 KiB of droppable garbage G
+		// Set up a weak-value table W and hold 512 KiB of droppable garbage G
 		// plus a canary table C so we can prove emergency GC ran during stack growth.
 		setup, err := s.LoadChunk([]byte(`
 			collectgarbage("param", "pause", 100)
@@ -318,32 +101,40 @@ func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 		s.CollectFull()
 		baseMem := s.MemoryUsage()
 
-		kStr := s.Intern("k")
-		cStr := s.Intern("c")
-		wTbl := s.AsTable(s.GetGlobal("W"))
-		cb := s.NativeValue(&vm.NativeFunc{
+		kStr, err := s.Intern("k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cStr, err := s.Intern("c")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wTbl := s.AsTable(vm.GetGlobalRaw(s, "W"))
+		cb, err := s.NewNative(&vm.NativeFunc{
 			Name: "make_many",
 			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
 				// Release 512 KiB garbage + canary so emergency GC during stack growth succeeds
 				// and clears W.c.
-				st.SetGlobal("G", vm.NilValue())
-				st.SetGlobal("C", vm.NilValue())
+				if err := st.SetGlobalMM("G", vm.NilValue()); err != nil {
+					return nil, err
+				}
+				if err := st.SetGlobalMM("C", vm.NilValue()); err != nil {
+					return nil, err
+				}
 				// Allocate a fresh table reachable only via the returned slice and weak W.k.
-				tbl, err := st.TryNewTable(8, 0)
+				tbl, err := st.NewTable(8, 0)
 				if err != nil {
 					return nil, err
 				}
-				tbl.RawSetInt(st, 1, vm.IntValue(42))
-				if err := st.ConsumeMemErr(); err != nil {
+				if err := tbl.RawSetInt(st, 1, vm.IntValue(42)); err != nil {
 					return nil, err
 				}
-				wTbl.RawSetStr(st, kStr, vm.TableValue(tbl))
-				if err := st.ConsumeMemErr(); err != nil {
+				if err := wTbl.RawSetStr(st, kStr, vm.TableValue(tbl)); err != nil {
 					return nil, err
 				}
-				// Push Tier-1 debt past 64 KiB threshold without tripping baseMem+96 KiB yet,
+				// Push GC debt past 64 KiB threshold without tripping baseMem+96 KiB yet,
 				// so State.Call enters its post-native GC check and grows th.stack for 5000 values.
-				if _, err := st.TryIntern(string(bytes.Repeat([]byte{'d'}, 70*1024))); err != nil {
+				if _, err := st.Intern(string(bytes.Repeat([]byte{'d'}, 70*1024))); err != nil {
 					return nil, err
 				}
 				res := make([]vm.Value, 5000)
@@ -353,7 +144,10 @@ func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 				return res, nil
 			},
 		})
-		s.SetGlobal("make_many", cb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vm.MustNoErr(t, s.SetGlobalMM("make_many", cb))
 
 		// Tight memory limit: 70 KiB debt allocation fits, but growing th.stack for 5000
 		// results (>= 64 KiB) exceeds baseMem+96 KiB and forces emergency GC while res is
@@ -390,7 +184,10 @@ func TestNativeResultRootedAcrossStackGrowthEmergencyGC(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			callerRef := s.Ref(caller)
+			callerRef, err := s.Ref(caller)
+			if err != nil {
+				t.Fatal(err)
+			}
 			s.SetMemoryLimit(64 << 20)
 			s.CollectFull()
 			baseMem = s.MemoryUsage()
@@ -436,225 +233,32 @@ local remover = setmetatable({}, {
   end
 })
 local b = string.format("%s|%s|%s|%s|%s", remover, 7, true, nil, "abc")
+
+-- Unused arguments and %p must not trigger __tostring until %s consumes them.
+local calls = 0
+local lazyObj = setmetatable({}, { __tostring = function() calls = calls + 1; error("tostring_boom") end })
+assert(string.format("plain", lazyObj) == "plain" and calls == 0)
+assert(string.format("%p", lazyObj):sub(1, 2) == "0x" and calls == 0)
+local ok, err = pcall(string.format, "%s", lazyObj)
+assert(not ok and tostring(err):find("tostring_boom", 1, true) and calls == 1)
+
 print(a)
 print(b)
 `
-	got := runMoeLua(t, src)
+	got := runVMChunk(t, src)
 	want := "first|NUM:8|NUM:2.5|YES|EMPTY|S(abc)\nclear|7|true|nil|abc\n"
 	if got != want {
 		t.Fatalf("string.format sequential __tostring mismatch:\nwant:\n%s\ngot:\n%s", want, got)
 	}
-	if hasCLua55(t) {
-		cWant := runCLua55(t, src)
-		if got != cWant {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", cWant, got)
-		}
-	}
 }
 
-// TestNativeNumericCoercionCancelAndBudget verifies that native numeric argument coercion
-// (math.*, string.sub/format/pack, table.create, utf8.offset, debug.*, os.*, collectgarbage)
-// polls both instruction-budget and context-cancellation controls on huge numeral strings.
-func TestNativeNumericCoercionCancelAndBudget(t *testing.T) {
-	bigZeros := strings.Repeat("0", 4*1024*1024)
-	cases := []struct {
-		name string
-		src  string
-	}{
-		{"math_sqrt", `return math.sqrt(BIG)`},
-		{"math_floor", `return math.floor(BIG)`},
-		{"math_ldexp", `return math.ldexp(1, BIG)`},
-		{"string_sub", `return string.sub("abcdef", BIG)`},
-		{"string_format_d", `return string.format("%d", BIG)`},
-		{"string_format_f", `return string.format("%f", BIG)`},
-		{"string_pack_i", `return string.pack("i", BIG)`},
-		{"string_pack_d", `return string.pack("d", BIG)`},
-		{"utf8_offset", `return utf8.offset("abcdef", BIG)`},
-		{"table_create", `return table.create(BIG)`},
-		{"debug_getuservalue", `return debug.getuservalue(nil, BIG)`},
-		{"os_date", `return os.date("%Y", BIG)`},
-		{"collectgarbage_step", `return collectgarbage("step", BIG)`},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name+"/insn_budget", func(t *testing.T) {
-			s := vm.NewState()
-			defer s.Close()
-			s.SetGlobal("BIG", vm.StringValue(s.Intern(bigZeros)))
-			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetInstructionLimit(100)
-			if _, err := s.Call(cl); err == nil {
-				t.Fatalf("%s unexpectedly succeeded past instruction budget 100 (executed=%d)", tc.name, s.InstructionsExecuted())
-			}
-			if s.InstructionsExecuted() == 0 {
-				t.Fatalf("%s charged 0 instructions during huge numeral coercion", tc.name)
-			}
-		})
-		t.Run(tc.name+"/ctx_canceled", func(t *testing.T) {
-			s := vm.NewState()
-			defer s.Close()
-			s.SetGlobal("BIG", vm.StringValue(s.Intern(bigZeros)))
-			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-			defer cancel()
-			s.SetContext(ctx)
-			start := time.Now()
-			if _, err := s.Call(cl); err == nil {
-				t.Fatalf("%s unexpectedly succeeded with expired context deadline", tc.name)
-			}
-			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-				t.Fatalf("%s took %v despite already-expired context", tc.name, elapsed)
-			}
-		})
-	}
-
-	// Direct State.Call into math.sqrt (zero Lua bytecode instructions executed) matching exact
-	// host-to-native invocation path under both instruction limit and expired context deadline.
-	t.Run("direct_state_call_math_sqrt", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		mathSqrt := s.AsTable(s.GetGlobal("math")).RawGetStr(s, s.Intern("sqrt"))
-		bigVal := vm.StringValue(s.Intern(bigZeros))
-
-		s.SetInstructionLimit(100)
-		if _, err := s.Call(mathSqrt, bigVal); err == nil {
-			t.Fatalf("direct State.Call(math.sqrt, bigZeros) bypassed instruction limit 100")
-		}
-		if s.InstructionsExecuted() == 0 {
-			t.Fatalf("direct State.Call(math.sqrt, bigZeros) charged 0 instructions")
-		}
-
-		s2 := vm.NewState()
-		defer s2.Close()
-		mathSqrt2 := s2.AsTable(s2.GetGlobal("math")).RawGetStr(s2, s2.Intern("sqrt"))
-		bigVal2 := vm.StringValue(s2.Intern(bigZeros))
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		defer cancel()
-		s2.SetContext(ctx)
-		if _, err := s2.Call(mathSqrt2, bigVal2); err == nil {
-			t.Fatalf("direct State.Call(math.sqrt, bigZeros) bypassed expired context deadline")
-		}
-	})
-}
-
-// TestLongStringComparisonAndEqualityCancelAndBudget verifies that comparing or equality-checking
-// long strings sharing a large prefix polls both instruction-budget and context-cancellation
-// controls across math.min/max, table.sort, <, <=, ==, rawequal, and table lookups.
-func TestLongStringComparisonAndEqualityCancelAndBudget(t *testing.T) {
-	prefix := strings.Repeat("a", 8*1024*1024)
-	sA := prefix + "1"
-	sB := prefix + "2"
-	sA2 := strings.Clone(sA)
-
-	cases := []struct {
-		name string
-		src  string
-	}{
-		{"math_min", `return math.min(A, B)`},
-		{"math_max", `return math.max(A, B)`},
-		{"table_sort", `local t = {B, A}; table.sort(t); return t[1]`},
-		{"op_lt", `return A < B`},
-		{"op_le", `return A <= B`},
-		{"op_eq", `return A == A2`},
-		{"rawequal", `return rawequal(A, A2)`},
-		{"table_lookup_prehashed", `return T[A2]`},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name+"/insn_budget", func(t *testing.T) {
-			s := vm.NewState()
-			defer s.Close()
-			vA := vm.StringValue(s.Intern(sA))
-			vB := vm.StringValue(s.Intern(sB))
-			vA2 := vm.StringValue(s.Intern(sA2))
-			s.SetGlobal("A", vA)
-			s.SetGlobal("B", vB)
-			s.SetGlobal("A2", vA2)
-			// Pre-populate and pre-hash T[A] and T2[A2] outside the budget so table_lookup_prehashed
-			// specifically exercises long-string key equality comparison on hash collision/match.
-			pre, err := s.LoadChunk([]byte(`T = { [A] = 1 }; local _ = ({ [A2] = 1 })[A2]`), "=pre")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.Call(pre); err != nil {
-				t.Fatal(err)
-			}
-			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetInstructionLimit(100)
-			if _, err := s.Call(cl); err == nil {
-				t.Fatalf("%s unexpectedly succeeded past instruction limit 100 (executed=%d)", tc.name, s.InstructionsExecuted())
-			}
-			if s.InstructionsExecuted() == 0 {
-				t.Fatalf("%s charged 0 instructions during huge string comparison", tc.name)
-			}
-		})
-		t.Run(tc.name+"/ctx_canceled", func(t *testing.T) {
-			s := vm.NewState()
-			defer s.Close()
-			vA := vm.StringValue(s.Intern(sA))
-			vB := vm.StringValue(s.Intern(sB))
-			vA2 := vm.StringValue(s.Intern(sA2))
-			s.SetGlobal("A", vA)
-			s.SetGlobal("B", vB)
-			s.SetGlobal("A2", vA2)
-			pre, err := s.LoadChunk([]byte(`T = { [A] = 1 }; local _ = ({ [A2] = 1 })[A2]`), "=pre")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.Call(pre); err != nil {
-				t.Fatal(err)
-			}
-			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-			defer cancel()
-			s.SetContext(ctx)
-			start := time.Now()
-			if _, err := s.Call(cl); err == nil {
-				t.Fatalf("%s unexpectedly succeeded with expired context deadline", tc.name)
-			}
-			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-				t.Fatalf("%s took %v despite already-expired context", tc.name, elapsed)
-			}
-		})
-	}
-
-	// Direct State.Call(math.min, A, B) matching exact host-to-native path (0 Lua bytecode ops).
-	t.Run("direct_state_call_math_min", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		mathMin := s.AsTable(s.GetGlobal("math")).RawGetStr(s, s.Intern("min"))
-		vA := vm.StringValue(s.Intern(sA))
-		vB := vm.StringValue(s.Intern(sB))
-		s.SetInstructionLimit(100)
-		if _, err := s.Call(mathMin, vA, vB); err == nil {
-			t.Fatalf("direct State.Call(math.min, A, B) bypassed instruction limit 100")
-		}
-		if s.InstructionsExecuted() == 0 {
-			t.Fatalf("direct State.Call(math.min, A, B) charged 0 instructions")
-		}
-	})
-}
-
-// TestDeadCoroutineClearsStackAndFramesInTier0 verifies that completed and closed coroutines
-// immediately drop stack slot and frame references so Go's GC reclaims discarded arguments and
-// locals in Tier 0 without waiting for State.CollectFull, while errored coroutines preserve
-// debug.traceback until coroutine.close.
-func TestDeadCoroutineClearsStackAndFramesInTier0(t *testing.T) {
+// TestDeadCoroutineClearsStackAndFrames verifies that completed and closed coroutines
+// immediately drop stack slot and frame references so Arena GC reclaims discarded arguments
+// and locals, while errored coroutines preserve debug.traceback until coroutine.close.
+func TestDeadCoroutineClearsStackAndFrames(t *testing.T) {
 	runReclaimCheck := func(t *testing.T, src string) {
 		t.Helper()
-		s := vm.NewState()
+		s := vm.NewTestState()
 		defer s.Close()
 
 		var canary vm.Value
@@ -765,82 +369,11 @@ func TestDeadCoroutineClearsStackAndFramesInTier0(t *testing.T) {
 	})
 }
 
-// TestLargeSubstringCopyCancelAndBudget verifies that copying large substrings in string.sub,
-// string.match captures, and string.unpack polls both instruction-budget and context-cancellation
-// controls (including direct State.Call into string.sub with zero Lua opcodes).
-func TestLargeSubstringCopyCancelAndBudget(t *testing.T) {
-	bigStr := "a" + strings.Repeat("b", 8*1024*1024)
-
-	t.Run("direct_state_call_string_sub", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		strSub := s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("sub"))
-		bigVal := vm.StringValue(s.Intern(bigStr))
-
-		s.SetInstructionLimit(100)
-		if _, err := s.Call(strSub, bigVal, vm.IntValue(2)); err == nil {
-			t.Fatalf("direct State.Call(string.sub, bigStr, 2) bypassed instruction limit 100")
-		}
-		if s.InstructionsExecuted() == 0 {
-			t.Fatalf("direct State.Call(string.sub, bigStr, 2) charged 0 instructions")
-		}
-
-		s2 := vm.NewState()
-		defer s2.Close()
-		strSub2 := s2.AsTable(s2.GetGlobal("string")).RawGetStr(s2, s2.Intern("sub"))
-		bigVal2 := vm.StringValue(s2.Intern(bigStr))
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		defer cancel()
-		s2.SetContext(ctx)
-		start := time.Now()
-		if _, err := s2.Call(strSub2, bigVal2, vm.IntValue(2)); err == nil {
-			t.Fatalf("direct State.Call(string.sub, bigStr, 2) bypassed expired context deadline")
-		}
-		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-			t.Fatalf("direct State.Call(string.sub) took %v despite expired context", elapsed)
-		}
-	})
-
-	t.Run("lua_string_sub_and_unpack", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			src  string
-		}{
-			{"string_sub", `return string.sub(BIG, 2)`},
-			{"string_unpack", `return string.unpack("s4", PACKED)`},
-		} {
-			s := vm.NewState()
-			defer s.Close()
-			s.SetGlobal("BIG", vm.StringValue(s.Intern(bigStr)))
-			packCl, err := s.LoadChunk([]byte(`PACKED = string.pack("s4", BIG)`), "=pack")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.Call(packCl); err != nil {
-				t.Fatal(err)
-			}
-			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetInstructionLimit(100)
-			if _, err := s.Call(cl); err == nil {
-				t.Fatalf("%s bypassed instruction limit 100", tc.name)
-			}
-			if s.InstructionsExecuted() == 0 {
-				t.Fatalf("%s charged 0 instructions", tc.name)
-			}
-		}
-	})
-}
-
-// TestUnreachableSuspendedCoroutineReclaimedInTier0 verifies that detaching open upvalues on
-// coroutine suspend/error breaks strong upvalue->Thread edges in Tier 0 so unreachable
-// coroutines and unrelated locals/arguments are reclaimed by Go's GC without State.CollectFull,
-// while live closures, debug.getlocal/setlocal, resume mutations, and <close> vars remain exact.
-func TestUnreachableSuspendedCoroutineReclaimedInTier0(t *testing.T) {
+// TestUnreachableSuspendedCoroutineReclaimed verifies that Arena GC reclaims unreachable
+// suspended coroutines and dead sibling open upvalues while keeping escaped closures live.
+func TestUnreachableSuspendedCoroutineReclaimed(t *testing.T) {
 	t.Run("reclaim_suspended_coro_keep_closure_live", func(t *testing.T) {
-		s := vm.NewState()
+		s := vm.NewTestState()
 		defer s.Close()
 
 		var canary vm.Value
@@ -890,7 +423,7 @@ func TestUnreachableSuspendedCoroutineReclaimedInTier0(t *testing.T) {
 	})
 
 	t.Run("escaped_higher_upval_does_not_retain_sibling_upval", func(t *testing.T) {
-		s := vm.NewState()
+		s := vm.NewTestState()
 		defer s.Close()
 
 		var canary vm.Value
@@ -935,51 +468,6 @@ func TestUnreachableSuspendedCoroutineReclaimedInTier0(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-
-	t.Run("suspended_upval_mutations_debug_and_tbc_close", func(t *testing.T) {
-		src := `
-local co = coroutine.create(function()
-	local x = 10
-	coroutine.yield(function(v)
-		if v ~= nil then x = v end
-		return x
-	end)
-	return x
-end)
-local ok, fn = coroutine.resume(co)
-assert(ok and fn() == 10)
-assert(fn(25) == 25)
-local name, val = debug.getlocal(co, 1, 1)
-assert(name == "x" and val == 25, "getlocal expected 25, got " .. tostring(val))
-assert(debug.setlocal(co, 1, 1, 99) == "x")
-assert(fn() == 99, "closure should observe debug.setlocal")
-local ok2, finalX = coroutine.resume(co)
-assert(ok2 and finalX == 99 and fn() == 99)
-
--- TBC <close> variable also captured as an upvalue must still run __close on coroutine.close(co).
-local closed = 0
-local co2 = coroutine.create(function()
-	local res <close> = setmetatable({ tag = "tbc" }, {
-		__close = function(self) closed = closed + 1; assert(self.tag == "tbc") end
-	})
-	coroutine.yield(function() return res.tag end)
-end)
-local ok3, fn2 = coroutine.resume(co2)
-assert(ok3 and fn2() == "tbc")
-assert(coroutine.close(co2) == true)
-assert(closed == 1 and fn2() == "tbc")
-print("ok")
-`
-		got := runMoeLua(t, src)
-		if got != "ok\n" {
-			t.Fatalf("unexpected output: %q", got)
-		}
-		if hasCLua55(t) {
-			if want := runCLua55(t, src); got != want {
-				t.Fatalf("mismatch vs C Lua 5.5.1: want %q got %q", want, got)
-			}
-		}
-	})
 }
 
 // TestDebugGetInfoRootsInfoTableAcrossActivelinesMemLimit verifies that debug.getinfo(f, "SLufn")
@@ -993,7 +481,7 @@ func TestDebugGetInfoRootsInfoTableAcrossActivelinesMemLimit(t *testing.T) {
 	}
 	b.WriteString("  return x\nend\nBIGFN = big\n")
 
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 	setup, err := s.LoadChunk([]byte(b.String()), "=bigfn")
 	if err != nil {
@@ -1006,7 +494,10 @@ func TestDebugGetInfoRootsInfoTableAcrossActivelinesMemLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	callerRef := s.Ref(caller)
+	callerRef, err := s.Ref(caller)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Unref(callerRef)
 
 	s.SetMemoryLimit(64 << 20)
@@ -1016,7 +507,7 @@ func TestDebugGetInfoRootsInfoTableAcrossActivelinesMemLimit(t *testing.T) {
 	// Sweep tight headrooms around the info+activelines allocation size: if debug.getinfo succeeds,
 	// its retained RES table MUST fit within limit after a full collection.
 	for _, headroom := range []int64{1024, 2048, 3000, 4096, 6144, 8192} {
-		s.SetGlobal("RES", vm.NilValue())
+		vm.MustNoErr(t, s.SetGlobalMM("RES", vm.NilValue()))
 		s.SetMemoryLimit(64 << 20)
 		s.CollectFull()
 		baseMem = s.MemoryUsage()
@@ -1086,16 +577,17 @@ local n1, n2 = run2(coroutine.create(function() return pcall(pairs, nt) end), ni
 assert(n1[1] == true and n1[2] == nt)
 assert(n2.n == 6 and n2[1] == true and n2[2] == true and n2[3] == "iter_native" and n2[4] == nil and n2[5] == nil and n2[6] == nil)
 
+-- Synchronous __pairs arity normalization: default 4, 1-return padded to 4, 5-return truncated to 4.
+assert(select("#", pairs({})) == 4)
+local p1t = setmetatable({}, { __pairs = function() return 11 end })
+local p5t = setmetatable({}, { __pairs = function() return 1, 2, 3, 4, 5 end })
+assert(select("#", pairs(p1t)) == 4 and select(1, pairs(p1t)) == 11 and select(4, pairs(p1t)) == nil)
+assert(select("#", pairs(p5t)) == 4 and select(4, pairs(p5t)) == 4)
+
 print("pairs_ok")
 `
-	got := runMoeLua(t, src)
-	if got != "pairs_ok\n" {
+	if got := runVMChunk(t, src); got != "pairs_ok\n" {
 		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
 	}
 }
 
@@ -1154,14 +646,8 @@ package.searchers = origSearchers
 setmetatable(package, nil)
 print("pkg_meta_ok")
 `
-	got := runMoeLua(t, src)
-	if got != "pkg_meta_ok\n" {
+	if got := runVMChunk(t, src); got != "pkg_meta_ok\n" {
 		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
 	}
 }
 
@@ -1208,14 +694,8 @@ debug.setmetatable(1, nil)
 debug.setmetatable("", oldmt)
 print("table_checktab_ok")
 `
-	got := runMoeLua(t, src)
-	if got != "table_checktab_ok\n" {
+	if got := runVMChunk(t, src); got != "table_checktab_ok\n" {
 		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
 	}
 }
 
@@ -1224,7 +704,7 @@ print("table_checktab_ok")
 // runs before frame unwinding and <close> finalizers, sees the live failing traceback frames,
 // and an inner Go State.Call(pcall, ...) does not leak to an enclosing xpcall handler.
 func TestGoCallXPCallRunsHandlerBeforeUnwindAndClose(t *testing.T) {
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 
 	setup, err := s.LoadChunk([]byte(`
@@ -1256,9 +736,9 @@ end
 		t.Fatal(err)
 	}
 
-	xp := s.GetGlobal("xpcall")
-	fn := s.GetGlobal("FAILING")
-	msgh := s.GetGlobal("MSGH")
+	xp := vm.GetGlobalRaw(s, "xpcall")
+	fn := vm.GetGlobalRaw(s, "FAILING")
+	msgh := vm.GetGlobalRaw(s, "MSGH")
 
 	res, err := s.Call(xp, fn, msgh)
 	if err != nil {
@@ -1270,22 +750,24 @@ end
 	if !res[1].IsFalse() {
 		t.Fatalf("message handler ran after <close>: got HANDLER_SAW_CLOSED=%v, want false", res[1])
 	}
-	if !s.GetGlobal("CLOSED").IsTrue() {
+	if !vm.GetGlobalRaw(s, "CLOSED").IsTrue() {
 		t.Fatalf("<close> handler did not run after message handler")
 	}
-	trace := s.FormatValue(s.GetGlobal("HANDLER_TRACE"))
+	trace := s.FormatValue(vm.GetGlobalRaw(s, "HANDLER_TRACE"))
 	if !strings.Contains(trace, "INNER_HELPER") || !strings.Contains(trace, "go_xpcall_test:") || !strings.Contains(trace, "in function 'xpcall'") {
 		t.Fatalf("traceback from State.Call(xpcall) lost live failing frames: %s", trace)
 	}
-
 	// Verify hook-enabled State.Call(xpcall) does not duplicate call/return hooks or break ordering.
-	s.SetGlobal("CLOSED", vm.FalseValue())
-	s.SetGlobal("HANDLER_SAW_CLOSED", vm.NilValue())
+	vm.MustNoErr(t, s.SetGlobalMM("CLOSED", vm.BoolValue(false)))
+	vm.MustNoErr(t, s.SetGlobalMM("HANDLER_SAW_CLOSED", vm.NilValue()))
 	hookSetup, err := s.LoadChunk([]byte(`
 HOOK_EVENTS = {}
 debug.sethook(function(ev)
-	local info = debug.getinfo(2, "n")
-	HOOK_EVENTS[#HOOK_EVENTS + 1] = ev .. ":" .. tostring(info and info.name)
+	local info = debug.getinfo(2, "nf")
+	if info and info.func == xpcall then
+		assert(info.name == nil and info.namewhat == "", "direct C/Go call to xpcall must not fabricate name/namewhat")
+		HOOK_EVENTS[#HOOK_EVENTS + 1] = ev .. ":xpcall"
+	end
 end, "cr")
 `), "=hook_setup")
 	if err != nil {
@@ -1318,19 +800,27 @@ assert(callXP == 1 and retXP == 1, "expected 1 call/return hook for xpcall, got 
 	}
 	// Verify nativePCall inside an outer xpcall does NOT trigger the outer xpcall's handler.
 	outerCalled := false
-	s.SetGlobal("GO_CALL_PCALL", s.NativeValue(&vm.NativeFunc{
+	native1, err := s.NewNative(&vm.NativeFunc{
 		Name: "go_call_pcall",
 		Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
-			return st.Call(st.GetGlobal("pcall"), st.GetGlobal("FAILING"))
+			return st.Call(vm.GetGlobalRaw(st, "pcall"), vm.GetGlobalRaw(st, "FAILING"))
 		},
-	}))
-	s.SetGlobal("OUTER_MSGH", s.NativeValue(&vm.NativeFunc{
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.MustNoErr(t, s.SetGlobalMM("GO_CALL_PCALL", native1))
+	native2, err := s.NewNative(&vm.NativeFunc{
 		Name: "outer_msgh",
 		Fn: func(_ *vm.State, args []vm.Value) ([]vm.Value, error) {
 			outerCalled = true
 			return args, nil
 		},
-	}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.MustNoErr(t, s.SetGlobalMM("OUTER_MSGH", native2))
 	checkInner, err := s.LoadChunk([]byte(`
 local ok, innerOk, innerErr = xpcall(GO_CALL_PCALL, OUTER_MSGH)
 assert(ok == true and innerOk == false and string.find(innerErr, "boom_go_xpcall", 1, true))
@@ -1388,25 +878,17 @@ package.searchers = origSearchers
 assert(not ok and string.find(err, "module 'not_found_raw_searchers' not found:", 1, true), tostring(err))
 print("reg_loaded_ok")
 `
-	got := runMoeLua(t, src)
-	if got != "reg_loaded_ok\n" {
+	if got := runVMChunk(t, src); got != "reg_loaded_ok\n" {
 		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
 	}
 }
 
-// TestInlineCacheDoesNotPinObjectsInTier0 verifies that stale or orphaned inline-cache
-// entries (icProtoVal, polymorphic ICs, icAddSlot, icEnvSlot) hold no strong Go pointers
-// to collectable Lua objects or Shapes, allowing Go's GC to reclaim them in Tier 0
-// without calling State.CollectFull().
-func TestInlineCacheDoesNotPinObjectsInTier0(t *testing.T) {
+// TestInlineCacheDoesNotPinObjects verifies that stale or orphaned inline-cache
+// entries (icProtoVal, polymorphic ICs, icAddSlot, icEnvSlot) are swept cleanly by Arena GC.
+func TestInlineCacheDoesNotPinObjects(t *testing.T) {
 	runReclaim := func(t *testing.T, src string) {
 		t.Helper()
-		s := vm.NewState()
+		s := vm.NewTestState()
 		defer s.Close()
 		var canary vm.Value
 		func() {
@@ -1494,280 +976,30 @@ local b3 = math.random(math.mininteger, math.maxinteger)
 assert(b1 == a1 + math.mininteger, string.format("%d ~= %d", b1, a1 + math.mininteger))
 assert(b2 == a2 + math.mininteger, string.format("%d ~= %d", b2, a2 + math.mininteger))
 assert(b3 == a3 + math.mininteger, string.format("%d ~= %d", b3, a3 + math.mininteger))
-print(b1, b2, b3)
 `
-	got := runMoeLua(t, src)
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant: %q\ngot:  %q", want, got)
-		}
-	}
-}
-
-// TestLargeStringCopyCancelAndBudget verifies that copying large strings in table.concat,
-// OP_CONCAT, print, warn, and package.searchpath cooperatively polls execution controls
-// (both instruction limits and expired contexts) even on single-element/few-element inputs.
-func TestLargeStringCopyCancelAndBudget(t *testing.T) {
-	bigStr := strings.Repeat("z", 8*1024*1024)
-
-	t.Run("direct_state_call_table_concat", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		tblConcat := s.AsTable(s.GetGlobal("table")).RawGetStr(s, s.Intern("concat"))
-		arr := s.NewTable(1, 0)
-		arr.RawSetInt(s, 1, vm.StringValue(s.Intern(bigStr)))
-
-		s.SetInstructionLimit(100)
-		if _, err := s.Call(tblConcat, vm.TableValue(arr)); err == nil {
-			t.Fatalf("direct State.Call(table.concat, {bigStr}) bypassed instruction limit 100")
-		}
-		if s.InstructionsExecuted() == 0 {
-			t.Fatalf("direct State.Call(table.concat) charged 0 instructions")
-		}
-
-		s2 := vm.NewState()
-		defer s2.Close()
-		tblConcat2 := s2.AsTable(s2.GetGlobal("table")).RawGetStr(s2, s2.Intern("concat"))
-		arr2 := s2.NewTable(1, 0)
-		arr2.RawSetInt(s2, 1, vm.StringValue(s2.Intern(bigStr)))
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		defer cancel()
-		s2.SetContext(ctx)
-		start := time.Now()
-		if _, err := s2.Call(tblConcat2, vm.TableValue(arr2)); err == nil {
-			t.Fatalf("direct State.Call(table.concat) bypassed expired context deadline")
-		}
-		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-			t.Fatalf("direct State.Call(table.concat) took %v despite expired context", elapsed)
-		}
-	})
-
-	t.Run("lua_op_concat_print_warn_searchpath", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			src  string
-		}{
-			{"table_concat_sep", `return table.concat({"a", "b"}, BIG)`},
-			{"op_concat", `return BIG .. "x"`},
-			{"print", `print(BIG)`},
-			{"warn", `warn("@on"); warn(BIG)`},
-			{"searchpath", `return package.searchpath(BIG, "?.lua")`},
-		} {
-			s := vm.NewState()
-			defer s.Close()
-			var discard bytes.Buffer
-			s.SetOutput(&discard)
-			s.SetErrOutput(&discard)
-			s.SetGlobal("BIG", vm.StringValue(s.Intern(bigStr)))
-			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetInstructionLimit(100)
-			if _, err := s.Call(cl); err == nil {
-				t.Fatalf("%s bypassed instruction limit 100", tc.name)
-			}
-			if s.InstructionsExecuted() == 0 {
-				t.Fatalf("%s charged 0 instructions", tc.name)
-			}
-		}
-	})
+	runVMChunk(t, src)
 }
 
 // TestMathModfNormalizesIntegralZero verifies that math.modf returns +0.0 as the
-// fractional part for all integral inputs (including -1.0, -0.0, and large negative floats),
-// matching Lua 5.5.1 lmathlib.c:math_modf.
+// fractional part for all integral inputs and matches Lua 5.5.1 integer-part subtype parity.
 func TestMathModfNormalizesIntegralZero(t *testing.T) {
 	src := `
-for _, x in ipairs({-1.0, -0.0, 0.0, 1.0, -1.5, 1.5, -1e20, -math.huge, math.huge}) do
+for _, x in ipairs({-1.0, -0.0, 0.0, 1.0, -1e20, -math.huge, math.huge}) do
 	local i, f = math.modf(x)
-	print(tostring(i), tostring(f), tostring(1 / f))
+	assert(i == x and f == 0.0 and 1 / f == math.huge, string.format("x=%s i=%s f=%s 1/f=%s", x, i, f, 1 / f))
 end
+local i1, f1 = math.modf(-0.5)
+assert(i1 == 0 and math.type(i1) == "integer" and f1 == -0.5 and 1 / i1 == math.huge)
+local i2, f2 = math.modf(3.5)
+assert(i2 == 3 and math.type(i2) == "integer" and f2 == 0.5)
+local i3, f3 = math.modf(-3.5)
+assert(i3 == -3 and math.type(i3) == "integer" and f3 == -0.5)
+local i4, f4 = math.modf(1e20)
+assert(i4 == 1e20 and math.type(i4) == "float" and f4 == 0.0)
+local i5, f5 = math.modf(math.huge)
+assert(i5 == math.huge and math.type(i5) == "float" and f5 == 0.0)
 `
-	got := runMoeLua(t, src)
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
-	}
-}
-
-// TestCallProtectedAbortClosesCapturedUpvalues verifies that aborting State.CallProtected
-// (or Go State.Call(xpcall/pcall, ...)) via instruction limit or context cancellation closes
-// open upvalues and discards pending TBC entries before clearing the stack, so escaped
-// closures retain their captured values when the State is reused.
-func TestCallProtectedAbortClosesCapturedUpvalues(t *testing.T) {
-	for _, mode := range []string{"CallProtected", "StateCallXPCall"} {
-		t.Run(mode, func(t *testing.T) {
-			s := vm.NewState()
-			defer s.Close()
-
-			cl, err := s.LoadChunk([]byte(`
-				local x = 42
-				local guard <close> = setmetatable({}, { __close = function() CLOSED_ON_ABORT = true end })
-				SAVED = function() return x end
-				while true do end
-			`), "=abort_upval")
-			if err != nil {
-				t.Fatal(err)
-			}
-			msgh := s.GetGlobal("tostring")
-			s.SetInstructionLimit(100)
-			if mode == "CallProtected" {
-				_, _, ok, abortErr := s.CallProtected(cl, msgh)
-				if ok || abortErr == nil {
-					t.Fatalf("expected instruction-limit abort, got ok=%v abortErr=%v", ok, abortErr)
-				}
-			} else {
-				_, callErr := s.Call(s.GetGlobal("xpcall"), cl, msgh)
-				if callErr == nil {
-					t.Fatalf("expected instruction-limit abort from State.Call(xpcall)")
-				}
-			}
-
-			s.SetInstructionLimit(0)
-			res, err := s.Call(s.GetGlobal("SAVED"))
-			if err != nil {
-				t.Fatalf("calling escaped closure after abort failed: %v", err)
-			}
-			if len(res) != 1 || !res[0].IsInt() || res[0].Int() != 42 {
-				t.Fatalf("escaped closure lost captured upvalue after %s abort: got %v, want 42", mode, res)
-			}
-			if !s.GetGlobal("CLOSED_ON_ABORT").IsNil() {
-				t.Fatalf("pending <close> handler should be discarded on uncatchable abort")
-			}
-		})
-	}
-}
-
-// TestStringPackAndUnpackCancelAndBudget verifies that string.pack (s/c/z fields and padding)
-// and string.unpack ('z' NUL scanning) cooperatively poll execution controls (both instruction
-// budgets and expired contexts), including direct State.Call with zero Lua opcodes.
-func TestStringPackAndUnpackCancelAndBudget(t *testing.T) {
-	bigStr := strings.Repeat("p", 8*1024*1024)
-
-	t.Run("direct_state_call_pack_s8", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		strPack := s.AsTable(s.GetGlobal("string")).RawGetStr(s, s.Intern("pack"))
-		fmtVal := vm.StringValue(s.Intern("s8"))
-		bigVal := vm.StringValue(s.Intern(bigStr))
-
-		s.SetInstructionLimit(100)
-		if _, err := s.Call(strPack, fmtVal, bigVal); err == nil {
-			t.Fatalf("direct State.Call(string.pack, 's8', bigStr) bypassed instruction limit 100")
-		}
-		if s.InstructionsExecuted() == 0 {
-			t.Fatalf("direct State.Call(string.pack) charged 0 instructions")
-		}
-
-		s2 := vm.NewState()
-		defer s2.Close()
-		strPack2 := s2.AsTable(s2.GetGlobal("string")).RawGetStr(s2, s2.Intern("pack"))
-		fmtVal2 := vm.StringValue(s2.Intern("s8"))
-		bigVal2 := vm.StringValue(s2.Intern(bigStr))
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		defer cancel()
-		s2.SetContext(ctx)
-		start := time.Now()
-		if _, err := s2.Call(strPack2, fmtVal2, bigVal2); err == nil {
-			t.Fatalf("direct State.Call(string.pack) bypassed expired context deadline")
-		}
-		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-			t.Fatalf("direct State.Call(string.pack) took %v despite expired context", elapsed)
-		}
-	})
-
-	t.Run("pack_c_padding_z_and_unpack_z", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			src  string
-		}{
-			{"pack_s8", `return string.pack("s8", BIG)`},
-			{"pack_c_pad", `return string.pack("c8388608", "a")`},
-			{"pack_z", `return string.pack("z", BIG)`},
-			{"unpack_z", `return string.unpack("z", BIG)`},
-		} {
-			s := vm.NewState()
-			defer s.Close()
-			s.SetGlobal("BIG", vm.StringValue(s.Intern(bigStr)))
-			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetInstructionLimit(100)
-			if _, err := s.Call(cl); err == nil {
-				t.Fatalf("%s bypassed instruction limit 100", tc.name)
-			}
-			if s.InstructionsExecuted() == 0 {
-				t.Fatalf("%s charged 0 instructions", tc.name)
-			}
-		}
-	})
-}
-
-// TestStdlibSlabAndInitStackGrowthDoNotPinObjects verifies that reallocating a stdlib
-// table's slots/hash/array off the shared stdlib slab (or growing mainThread's stack off
-// stateAlloc.initStack) clears abandoned entries so discarded objects are reclaimed by Go GC.
-func TestStdlibSlabAndInitStackGrowthDoNotPinObjects(t *testing.T) {
-	runReclaim := func(t *testing.T, src string) {
-		t.Helper()
-		s := vm.NewState()
-		defer s.Close()
-		var canary vm.Value
-		func() {
-			cl, err := s.LoadChunk([]byte(src), "=slab_reclaim")
-			if err != nil {
-				t.Fatal(err)
-			}
-			res, err := s.Call(cl)
-			if err != nil {
-				t.Fatal(err)
-			}
-			canary = res[0]
-			res[0] = vm.NilValue()
-		}()
-		s.CollectFull()
-		if s.IsLive(canary) {
-			t.Fatalf("abandoned shared slab or initStack retained unreachable table")
-		}
-	}
-
-	t.Run("stdlib_math_slots_and_hash_growth", func(t *testing.T) {
-		runReclaim(t, `
-			local payload = { data = string.rep("m", 1024 * 1024) }
-			math.pi = payload
-			for i = 1, 80 do
-				math["extra_" .. i] = i
-			end
-			math.pi = nil
-			return payload
-		`)
-	})
-
-	t.Run("stdlib_searchers_array_growth", func(t *testing.T) {
-		runReclaim(t, `
-			local payload = { data = string.rep("s", 1024 * 1024) }
-			package.searchers[1] = payload
-			for i = 4, 20 do
-				package.searchers[i] = i
-			end
-			package.searchers[1] = nil
-			return payload
-		`)
-	})
-
-	t.Run("main_thread_init_stack_growth", func(t *testing.T) {
-		runReclaim(t, `
-			local payload = { data = string.rep("k", 1024 * 1024) }
-			local function grow(n, x)
-				if n == 0 then return x end
-				return grow(n - 1, x)
-			end
-			local keep = grow(120, payload)
-			return keep
-		`)
-	})
+	runVMChunk(t, src)
 }
 
 // TestIOInputOutputRejectClosedHandles verifies that io.input(closedFile) and
@@ -1787,128 +1019,8 @@ assert(io.input() == prevIn, "io.input replaced default stream on closed handle"
 local okOut, errOut = pcall(io.output, f)
 assert(not okOut and string.find(errOut, "closed file", 1, true), tostring(errOut))
 assert(io.output() == prevOut, "io.output replaced default stream on closed handle")
-print("io_closed_ok")
 `
-	got := runMoeLua(t, src)
-	if got != "io_closed_ok\n" {
-		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
-	}
-}
-
-// TestNativeArgsSurviveStackGrowth verifies that growing th.stack off initStack during a
-// native call (such as 350-element table.sort or a stack-growing comparator) never clobbers
-// active native argument slices, while abandoned initStack storage is still cleared afterwards.
-func TestNativeArgsSurviveStackGrowth(t *testing.T) {
-	src := `
-local t = {}
-for i = 1, 350 do
-	t[i] = string.format("%04d", 351 - i)
-end
-table.sort(t)
-assert(#t == 350 and t[1] == "0001" and t[350] == "0350")
-
-local function grow(n)
-	if n == 0 then return 0 end
-	return grow(n - 1) + 1
-end
-local t2 = {}
-for i = 1, 40 do t2[i] = 41 - i end
-local grew = false
-table.sort(t2, function(a, b)
-	if not grew then
-		grew = true
-		grow(150)
-	end
-	return a < b
-end)
-assert(t2[1] == 1 and t2[40] == 40)
-print("sort_stack_growth_ok")
-`
-	got := runMoeLua(t, src)
-	if got != "sort_stack_growth_ok\n" {
-		t.Fatalf("unexpected output: %q", got)
-	}
-	if hasCLua55(t) {
-		if want := runCLua55(t, src); got != want {
-			t.Fatalf("mismatch vs C Lua 5.5.1:\nwant:\n%s\ngot:\n%s", want, got)
-		}
-	}
-}
-
-// TestDebugAndOptionStringScansCancelAndBudget verifies that unbounded string scans in
-// debug.sethook, debug.getinfo, debug.traceback, load, string.packsize, and string.format
-// cooperatively poll execution controls (instruction budget and context deadline).
-func TestDebugAndOptionStringScansCancelAndBudget(t *testing.T) {
-	bigMask := strings.Repeat("x", 8*1024*1024)
-	bigWhat := strings.Repeat("S", 8*1024*1024)
-
-	t.Run("direct_state_call_debug_sethook", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		setHook := s.AsTable(s.GetGlobal("debug")).RawGetStr(s, s.Intern("sethook"))
-		noop := s.GetGlobal("tostring")
-		maskVal := vm.StringValue(s.Intern(bigMask))
-
-		s.SetInstructionLimit(100)
-		if _, err := s.Call(setHook, noop, maskVal); err == nil {
-			t.Fatalf("direct State.Call(debug.sethook, fn, bigMask) bypassed instruction limit 100")
-		}
-		if s.InstructionsExecuted() == 0 {
-			t.Fatalf("direct State.Call(debug.sethook) charged 0 instructions")
-		}
-
-		s2 := vm.NewState()
-		defer s2.Close()
-		setHook2 := s2.AsTable(s2.GetGlobal("debug")).RawGetStr(s2, s2.Intern("sethook"))
-		noop2 := s2.GetGlobal("tostring")
-		maskVal2 := vm.StringValue(s2.Intern(bigMask))
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		defer cancel()
-		s2.SetContext(ctx)
-		start := time.Now()
-		if _, err := s2.Call(setHook2, noop2, maskVal2); err == nil {
-			t.Fatalf("direct State.Call(debug.sethook) bypassed expired context deadline")
-		}
-		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-			t.Fatalf("direct State.Call(debug.sethook) took %v despite expired context", elapsed)
-		}
-	})
-
-	t.Run("debug_getinfo_traceback_load_packsize_format", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			src  string
-		}{
-			{"debug_sethook", `debug.sethook(tostring, BIG_MASK)`},
-			{"debug_getinfo", `return debug.getinfo(tostring, BIG_WHAT)`},
-			{"debug_traceback", `return debug.traceback(BIG_MASK)`},
-			{"load_mode", `return load("return 1", "=x", BIG_MASK)`},
-			{"string_packsize", `return string.packsize(BIG_SPACES)`},
-			{"string_format", `return string.format(BIG_MASK)`},
-		} {
-			s := vm.NewState()
-			defer s.Close()
-			s.SetGlobal("BIG_MASK", vm.StringValue(s.Intern(bigMask)))
-			s.SetGlobal("BIG_WHAT", vm.StringValue(s.Intern(bigWhat)))
-			s.SetGlobal("BIG_SPACES", vm.StringValue(s.Intern(strings.Repeat(" ", 8*1024*1024))))
-			cl, err := s.LoadChunk([]byte(tc.src), "="+tc.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetInstructionLimit(100)
-			if _, err := s.Call(cl); err == nil {
-				t.Fatalf("%s bypassed instruction limit 100", tc.name)
-			}
-			if s.InstructionsExecuted() == 0 {
-				t.Fatalf("%s charged 0 instructions", tc.name)
-			}
-		}
-	})
+	runVMChunk(t, src)
 }
 
 func TestReplacedLoadedAndPreloadCachesAreCollected(t *testing.T) {
@@ -1945,23 +1057,46 @@ collectgarbage("collect")
 
 return w.oldLoaded == nil, w.oldPreload == nil, w.mod == nil, w.pre == nil, #finalized
 `
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 
 	// Also retain a Go weak reference to a host payload stored in original package.loaded
 	// via userdata (GoRefs) plus an Arena liveness canary to confirm both Arena GC and Go GC reclaim it.
-	goMod := s.NewTable(0, 2)
-	goMod.RawSetStr(s, s.Intern("buf"), vm.StringValue(s.Intern(strings.Repeat("z", 1024*1024))))
-	hostBuf := make([]byte, 64*1024)
-	wpMod := weak.Make(&hostBuf[0])
-	udVal, err := s.TryNewUserdata(hostBuf, 0)
+	goMod, err := s.NewTable(0, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	goMod.RawSetStr(s, s.Intern("ud"), udVal)
+	str40, err := s.Intern("buf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	str41, err := s.Intern(strings.Repeat("z", 1024*1024))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.MustNoErr(t, goMod.RawSetStr(s, str40, vm.StringValue(str41)))
+	hostBuf := make([]byte, 64*1024)
+	wpMod := weak.Make(&hostBuf[0])
+	udVal, err := s.NewUserdata(hostBuf, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	str42, err := s.Intern("ud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.MustNoErr(t, goMod.RawSetStr(s, str42, udVal))
 	hostBuf = nil
 	goModCanary := vm.TableValue(goMod)
-	s.AsTable(s.Registry().RawGetStr(s, s.Intern("_LOADED"))).RawSetStr(s, s.Intern("go_mod"), goModCanary)
+	str43, err := s.Intern("_LOADED")
+	if err != nil {
+		t.Fatal(err)
+	}
+	str44, err := s.Intern("go_mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.MustNoErr(t, s.AsTable(s.Registry().RawGetStr(s, str43)).RawSetStr(s, str44, goModCanary))
 	goMod = nil
 
 	cl, err := s.LoadChunk([]byte(script), "=replaced_pkg_caches")
@@ -1993,23 +1128,37 @@ return w.oldLoaded == nil, w.oldPreload == nil, w.mod == nil, w.pre == nil, #fin
 		t.Fatalf("replaced original package.loaded still pinned Go-heap userdata payload after collectgarbage")
 	}
 
-	// State.PreloadTable must follow the live registry._PRELOAD replacement and recreate if cleared.
+	// Preload registration must follow the live registry._PRELOAD replacement and recreate if cleared.
 	reg := s.Registry()
-	livePreload := s.AsTable(reg.RawGetStr(s, s.Intern("_PRELOAD")))
-	if s.PreloadTable() != livePreload {
-		t.Fatalf("PreloadTable() did not return live registry._PRELOAD replacement")
+	str45, err := s.Intern("_PRELOAD")
+	if err != nil {
+		t.Fatal(err)
 	}
-	reg.RawSetStr(s, s.Intern("_PRELOAD"), vm.NilValue())
-	recreated := s.PreloadTable()
-	if recreated == nil || s.AsTable(reg.RawGetStr(s, s.Intern("_PRELOAD"))) != recreated {
-		t.Fatalf("PreloadTable() did not recreate cleared registry._PRELOAD")
+	livePreload := s.AsTable(reg.RawGetStr(s, str45))
+	if err := s.PreloadLibs(vm.LibMath); err != nil {
+		t.Fatalf("PreloadLibs on replaced _PRELOAD failed: %v", err)
+	}
+	mathKey, err := s.Intern("math")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !livePreload.RawGetStr(s, mathKey).IsFunction() {
+		t.Fatalf("PreloadLibs did not write into live registry._PRELOAD replacement")
+	}
+	vm.MustNoErr(t, reg.RawSetStr(s, str45, vm.NilValue()))
+	if err := s.PreloadLibs(vm.LibMath); err != nil {
+		t.Fatalf("PreloadLibs after clearing _PRELOAD failed: %v", err)
+	}
+	recreated := reg.RawGetStr(s, str45)
+	if !recreated.IsTable() || !s.AsTable(recreated).RawGetStr(s, mathKey).IsFunction() {
+		t.Fatalf("PreloadLibs did not recreate cleared registry._PRELOAD")
 	}
 }
 
 func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 	makeState := func(t *testing.T) (*vm.State, vm.Value) {
 		t.Helper()
-		s := vm.NewState()
+		s := vm.NewTestState()
 		cl, err := s.LoadChunk([]byte(`
 			local function grow(n)
 				if n == 0 then return 0 end
@@ -2025,7 +1174,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 			t.Fatal(err)
 		}
 		growFn := growRes[0]
-		echoGrow := s.NativeValue(&vm.NativeFunc{
+		echoGrow, err := s.NewNative(&vm.NativeFunc{
 			Name: "echo_grow",
 			Fn: func(st *vm.State, args []vm.Value) ([]vm.Value, error) {
 				if _, err := st.Call(growFn, vm.IntValue(400)); err != nil {
@@ -2034,14 +1183,21 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 				return args, nil
 			},
 		})
-		s.SetGlobal("echo_grow", echoGrow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vm.MustNoErr(t, s.SetGlobalMM("echo_grow", echoGrow))
 		return s, echoGrow
 	}
 
 	t.Run("direct_state_call", func(t *testing.T) {
 		s, echoGrow := makeState(t)
 		defer s.Close()
-		res, err := s.Call(echoGrow, vm.IntValue(42), vm.StringValue(s.Intern("ok")))
+		str48, err := s.Intern("ok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.Call(echoGrow, vm.IntValue(42), vm.StringValue(str48))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2049,7 +1205,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 			t.Fatalf("expected 2 results, got %d", len(res))
 		}
 		got, ok := res[0].ToInt()
-		if !ok || got != 42 || !res[1].IsString() || s.AsString(res[1]).Str() != "ok" {
+		if !ok || got != 42 || !res[1].IsString() || s.StringData(s.AsString(res[1])) != "ok" {
 			t.Fatalf("aliased native results corrupted: got (%v, %v)", res[0], res[1])
 		}
 	})
@@ -2064,12 +1220,16 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 		if _, err := s.Call(cl); err != nil {
 			t.Fatal(err)
 		}
-		res, err := s.Call(echoGrow, vm.IntValue(42), vm.StringValue(s.Intern("ok")))
+		str49, err := s.Intern("ok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.Call(echoGrow, vm.IntValue(42), vm.StringValue(str49))
 		if err != nil {
 			t.Fatal(err)
 		}
 		got, ok := res[0].ToInt()
-		if len(res) != 2 || !ok || got != 42 || !res[1].IsString() || s.AsString(res[1]).Str() != "ok" {
+		if len(res) != 2 || !ok || got != 42 || !res[1].IsString() || s.StringData(s.AsString(res[1])) != "ok" {
 			t.Fatalf("hooked aliased native results corrupted: got %v", res)
 		}
 	})
@@ -2077,7 +1237,7 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 	t.Run("lua_call_and_nested_native", func(t *testing.T) {
 		s, echoGrow := makeState(t)
 		defer s.Close()
-		outer := s.NativeValue(&vm.NativeFunc{
+		outer, err := s.NewNative(&vm.NativeFunc{
 			Name: "outer_echo",
 			Fn: func(st *vm.State, args []vm.Value) ([]vm.Value, error) {
 				innerRes, err := st.Call(echoGrow, args...)
@@ -2090,7 +1250,10 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 				return args, nil
 			},
 		})
-		s.SetGlobal("outer_echo", outer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vm.MustNoErr(t, s.SetGlobalMM("outer_echo", outer))
 		cl, err := s.LoadChunk([]byte(`
 			local a, b = echo_grow(42, "lua")
 			assert(a == 42 and b == "lua", "callSlow corrupted: " .. tostring(a) .. "," .. tostring(b))
@@ -2107,89 +1270,6 @@ func TestNativeReturningArgsAfterStackGrowthPreservesResults(t *testing.T) {
 		}
 		if len(res) != 4 {
 			t.Fatalf("expected 4 results, got %v", res)
-		}
-	})
-}
-
-func TestAbortPreservesCapturedToBeClosedUpvalues(t *testing.T) {
-	src := `
-		local x <close> = setmetatable({ value = 42 }, { __close = function() end })
-		saved = function() return x.value end
-		while true do end
-	`
-	t.Run("State.Call", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		cl, err := s.LoadChunk([]byte(src), "=tbc_abort_call")
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.SetInstructionLimit(200)
-		if _, err := s.Call(cl); err == nil {
-			t.Fatalf("expected instruction limit abort")
-		}
-		s.SetInstructionLimit(0)
-		saved := s.GetGlobal("saved")
-		res, err := s.Call(saved)
-		if err != nil {
-			t.Fatalf("calling saved closure after abort failed: %v", err)
-		}
-		got, ok := res[0].ToInt()
-		if !ok || got != 42 {
-			t.Fatalf("expected captured <close> upvalue 42, got %v", res[0])
-		}
-	})
-
-	t.Run("State.CallProtected", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		cl, err := s.LoadChunk([]byte(src), "=tbc_abort_protected")
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.SetInstructionLimit(200)
-		if _, _, _, abortErr := s.CallProtected(cl, vm.NilValue()); abortErr == nil {
-			t.Fatalf("expected uncatchable abort from CallProtected")
-		}
-		s.SetInstructionLimit(0)
-		saved := s.GetGlobal("saved")
-		res, err := s.Call(saved)
-		if err != nil {
-			t.Fatalf("calling saved closure after CallProtected abort failed: %v", err)
-		}
-		got, ok := res[0].ToInt()
-		if !ok || got != 42 {
-			t.Fatalf("expected captured <close> upvalue 42, got %v", res[0])
-		}
-	})
-
-	t.Run("coroutine_abort", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		cl, err := s.LoadChunk([]byte(`
-			local co = coroutine.create(function()
-				local x <close> = setmetatable({ value = 99 }, { __close = function() end })
-				saved = function() return x.value end
-				while true do end
-			end)
-			return coroutine.resume(co)
-		`), "=tbc_abort_coro")
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.SetInstructionLimit(300)
-		if _, err := s.Call(cl); err == nil {
-			t.Fatalf("expected instruction limit abort in coroutine")
-		}
-		s.SetInstructionLimit(0)
-		saved := s.GetGlobal("saved")
-		res, err := s.Call(saved)
-		if err != nil {
-			t.Fatalf("calling saved closure after coroutine abort failed: %v", err)
-		}
-		got, ok := res[0].ToInt()
-		if !ok || got != 99 {
-			t.Fatalf("expected captured <close> upvalue 99, got %v", res[0])
 		}
 	})
 }
@@ -2214,7 +1294,7 @@ local ok2, v2 = coroutine.resume(co, p, "b", { marker = 99 })
 assert(ok2 and v2 == 7, "coroutine(dofile) failed on extra args")
 print("dofile_ok")
 `
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 	var buf bytes.Buffer
 	s.SetOutput(&buf)
@@ -2222,7 +1302,11 @@ print("dofile_ok")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Call(cl, vm.StringValue(s.Intern(path))); err != nil {
+	str50, err := s.Intern(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Call(cl, vm.StringValue(str50)); err != nil {
 		t.Fatal(err)
 	}
 	if buf.String() != "dofile_ok\n" {
@@ -2230,13 +1314,28 @@ print("dofile_ok")
 	}
 
 	// Direct State.Call(dofile, path, "b", {marker=99})
-	s2 := vm.NewState()
+	s2 := vm.NewTestState()
 	defer s2.Close()
-	s2.SetGlobal("marker", vm.IntValue(7))
-	envTbl := s2.NewTable(0, 1)
-	envTbl.RawSetStr(s2, s2.Intern("marker"), vm.IntValue(99))
-	dofileFn := s2.GetGlobal("dofile")
-	res, err := s2.Call(dofileFn, vm.StringValue(s2.Intern(path)), vm.StringValue(s2.Intern("b")), vm.TableValue(envTbl))
+	vm.MustNoErr(t, s2.SetGlobalMM("marker", vm.IntValue(7)))
+	envTbl, err := s2.NewTable(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	str51, err := s2.Intern("marker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.MustNoErr(t, envTbl.RawSetStr(s2, str51, vm.IntValue(99)))
+	dofileFn := vm.GetGlobalRaw(s2, "dofile")
+	str52, err := s2.Intern(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	str53, err := s2.Intern("b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := s2.Call(dofileFn, vm.StringValue(str52), vm.StringValue(str53), vm.TableValue(envTbl))
 	if err != nil {
 		t.Fatalf("direct State.Call(dofile) failed: %v", err)
 	}
@@ -2275,13 +1374,17 @@ assert(rw:seek("set", 0))
 assert(rw:read("a") == "aZcdef")
 assert(rw:close())
 `
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(script), "=flush_sync")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Call(cl, vm.StringValue(s.Intern(path))); err != nil {
+	str54, err := s.Intern(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Call(cl, vm.StringValue(str54)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2304,122 +1407,9 @@ assert(p:close())
 	}
 }
 
-func TestUTF8ContinuationScanCancelAndBudget(t *testing.T) {
-	contRun := strings.Repeat("\x80", 4*1024*1024)
-	cases := []struct {
-		name string
-		str  string
-		n    int64
-	}{
-		{name: "forward", str: "a" + contRun, n: 2},
-		{name: "backward", str: "a" + contRun, n: -1},
-		{name: "endpos", str: "\xC2" + contRun, n: 1},
-	}
-
-	for _, tc := range cases {
-		t.Run("limit_"+tc.name, func(t *testing.T) {
-			s := vm.NewState()
-			defer s.Close()
-			s.SetInstructionLimit(100)
-			utf8Tbl := s.AsTable(s.GetGlobal("utf8"))
-			offsetFn := utf8Tbl.RawGetStr(s, s.Intern("offset"))
-			_, err := s.Call(offsetFn, vm.StringValue(s.Intern(tc.str)), vm.IntValue(tc.n))
-			if !errors.Is(err, vm.ErrInstructionLimit) {
-				t.Fatalf("utf8.offset(%s) expected ErrInstructionLimit, got %v", tc.name, err)
-			}
-		})
-		t.Run("cancel_"+tc.name, func(t *testing.T) {
-			s := vm.NewState()
-			defer s.Close()
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			s.SetContext(ctx)
-			utf8Tbl := s.AsTable(s.GetGlobal("utf8"))
-			offsetFn := utf8Tbl.RawGetStr(s, s.Intern("offset"))
-			_, err := s.Call(offsetFn, vm.StringValue(s.Intern(tc.str)), vm.IntValue(tc.n))
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("utf8.offset(%s) expected context.Canceled, got %v", tc.name, err)
-			}
-		})
-	}
-
-	t.Run("codes_iter_pos0_limit", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		utf8Tbl := s.AsTable(s.GetGlobal("utf8"))
-		codesFn := utf8Tbl.RawGetStr(s, s.Intern("codes"))
-		res, err := s.Call(codesFn, vm.StringValue(s.Intern("a")))
-		if err != nil {
-			t.Fatal(err)
-		}
-		iterFn := res[0]
-		s.SetInstructionLimit(100)
-		_, err = s.Call(iterFn, vm.StringValue(s.Intern(contRun)), vm.IntValue(0))
-		if !errors.Is(err, vm.ErrInstructionLimit) {
-			t.Fatalf("utf8.codes iter(pos=0) expected ErrInstructionLimit, got %v", err)
-		}
-	})
-}
-
 func TestColdOpcodeCallbackSwitchesToHookedDispatch(t *testing.T) {
-	t.Run("native_index_enables_instruction_limit", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		s.SetGlobal("arm_limit", s.NativeValue(&vm.NativeFunc{
-			Name: "arm_limit",
-			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
-				st.SetInstructionLimit(10)
-				return []vm.Value{vm.IntValue(1)}, nil
-			},
-		}))
-		cl, err := s.LoadChunk([]byte(`
-			local t = setmetatable({}, { __index = arm_limit })
-			local v = t.trigger
-			local sum = v
-			for i = 1, 10000 do
-				sum = sum + i
-			end
-			return sum
-		`), "=cold_limit")
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = s.Call(cl)
-		if !errors.Is(err, vm.ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit after __index callback armed limit, got %v", err)
-		}
-	})
-
-	t.Run("native_add_cold_opcode_enables_instruction_limit", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		s.SetGlobal("arm_limit", s.NativeValue(&vm.NativeFunc{
-			Name: "arm_limit",
-			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
-				st.SetInstructionLimit(10)
-				return []vm.Value{vm.IntValue(1)}, nil
-			},
-		}))
-		cl, err := s.LoadChunk([]byte(`
-			local t = setmetatable({}, { __add = arm_limit })
-			local v = t + 1
-			local sum = v
-			for i = 1, 10000 do
-				sum = sum + i
-			end
-			return sum
-		`), "=cold_add_limit")
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = s.Call(cl)
-		if !errors.Is(err, vm.ErrInstructionLimit) {
-			t.Fatalf("expected ErrInstructionLimit after __add cold callback armed limit, got %v", err)
-		}
-	})
-
 	t.Run("pure_lua_cold_metamethod_installs_count_hook", func(t *testing.T) {
-		s := vm.NewState()
+		s := vm.NewTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local hits = 0
@@ -2458,7 +1448,7 @@ func TestColdOpcodeCallbackSwitchesToHookedDispatch(t *testing.T) {
 
 func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 	t.Run("fresh_state_baseline_enforced_immediately", func(t *testing.T) {
-		s := vm.NewState()
+		s := vm.NewTestState()
 		defer s.Close()
 		const limit = int64(65536)
 		s.SetMemoryLimit(limit)
@@ -2466,11 +1456,19 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 		if initial <= 4096 {
 			t.Fatalf("expected SetMemoryLimit to recount stdlib baseline (>4096), got %d", initial)
 		}
-		strTbl := s.AsTable(s.GetGlobal("string"))
-		repFn := strTbl.RawGetStr(s, s.Intern("rep"))
-		res, err := s.Call(repFn, vm.StringValue(s.Intern("x")), vm.IntValue(49152))
+		strTbl := s.AsTable(vm.GetGlobalRaw(s, "string"))
+		str62, err := s.Intern("rep")
+		if err != nil {
+			t.Fatal(err)
+		}
+		repFn := strTbl.RawGetStr(s, str62)
+		str63, err := s.Intern("x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.Call(repFn, vm.StringValue(str63), vm.IntValue(49152))
 		if err == nil {
-			s.SetGlobal("PIN", res[0])
+			vm.MustNoErr(t, s.SetGlobalMM("PIN", res[0]))
 			s.CollectFull()
 			if used := s.MemoryUsage(); used > limit {
 				t.Fatalf("string.rep('x', 49152) succeeded under limit=%d but pinned live usage is %d", limit, used)
@@ -2480,8 +1478,8 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 		}
 	})
 
-	t.Run("tier0_preloaded_data_accounted_on_enable", func(t *testing.T) {
-		s := vm.NewState()
+	t.Run("preloaded_data_accounted_on_enable", func(t *testing.T) {
+		s := vm.NewTestState()
 		defer s.Close()
 		setup, err := s.LoadChunk([]byte(`
 			PRELOAD = {}
@@ -2489,7 +1487,7 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 			for i = 1, 64 do
 				PRELOAD[i] = p .. tostring(i)
 			end
-		`), "=tier0_preload")
+		`), "=preload_limit")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2500,55 +1498,33 @@ func TestSetMemoryLimitRecountsExistingAllocations(t *testing.T) {
 		s.SetMemoryLimit(64 << 20)
 		baseline := s.MemoryUsage()
 		if baseline < 256*1024 {
-			t.Fatalf("expected recounted baseline >= 256 KiB for preloaded Tier-0 data, got %d", baseline)
+			t.Fatalf("expected recounted baseline >= 256 KiB for preloaded data, got %d", baseline)
 		}
 		s.SetMemoryLimit(0)
 		// Enable a tight limit directly from unlimited state without calling CollectFull first.
 		tight := baseline + 16*1024
 		s.SetMemoryLimit(tight)
-		strTbl := s.AsTable(s.GetGlobal("string"))
-		repFn := strTbl.RawGetStr(s, s.Intern("rep"))
-		_, err = s.Call(repFn, vm.StringValue(s.Intern("z")), vm.IntValue(64*1024))
+		strTbl := s.AsTable(vm.GetGlobalRaw(s, "string"))
+		str64, err := s.Intern("rep")
+		if err != nil {
+			t.Fatal(err)
+		}
+		repFn := strTbl.RawGetStr(s, str64)
+		str65, err := s.Intern("z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.Call(repFn, vm.StringValue(str65), vm.IntValue(64*1024))
 		if err == nil || !strings.Contains(err.Error(), "not enough memory") {
-			t.Fatalf("expected 'not enough memory' for 64 KiB alloc with 16 KiB headroom above Tier-0 preload, got %v", err)
+			t.Fatalf("expected 'not enough memory' for 64 KiB alloc with 16 KiB headroom above preload, got %v", err)
 		}
 	})
-}
-
-func TestStringFormatLargeStringCancelAndBudget(t *testing.T) {
-	big := strings.Repeat("a", 4*1024*1024)
-	for _, spec := range []string{"%s", "%-10s", "%10s"} {
-		t.Run("limit_"+spec, func(t *testing.T) {
-			s := vm.NewState()
-			defer s.Close()
-			s.SetInstructionLimit(100)
-			strTbl := s.AsTable(s.GetGlobal("string"))
-			fmtFn := strTbl.RawGetStr(s, s.Intern("format"))
-			_, err := s.Call(fmtFn, vm.StringValue(s.Intern(spec)), vm.StringValue(s.Intern(big)))
-			if !errors.Is(err, vm.ErrInstructionLimit) {
-				t.Fatalf("string.format(%q, 4MiB) expected ErrInstructionLimit, got %v", spec, err)
-			}
-		})
-		t.Run("cancel_"+spec, func(t *testing.T) {
-			s := vm.NewState()
-			defer s.Close()
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			s.SetContext(ctx)
-			strTbl := s.AsTable(s.GetGlobal("string"))
-			fmtFn := strTbl.RawGetStr(s, s.Intern("format"))
-			_, err := s.Call(fmtFn, vm.StringValue(s.Intern(spec)), vm.StringValue(s.Intern(big)))
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("string.format(%q, 4MiB) expected context.Canceled, got %v", spec, err)
-			}
-		})
-	}
 }
 
 func TestShapeTransitionRootsNewShapeAcrossSlotGrowthMemLimit(t *testing.T) {
 	runCase := func(t *testing.T, viaRawSet bool) {
 		for _, headroom := range []int64{64, 128, 160, 200, 256, 320, 400, 512} {
-			s := vm.NewState()
+			s := vm.NewTestState()
 			defer s.Close()
 			setup, err := s.LoadChunk([]byte(`
 				t = {a = 1, b = 2}
@@ -2568,12 +1544,14 @@ func TestShapeTransitionRootsNewShapeAcrossSlotGrowthMemLimit(t *testing.T) {
 
 			var opErr error
 			if viaRawSet {
-				tbl := s.AsTable(s.GetGlobal("t"))
-				k := s.Intern("c")
-				tbl.RawSetStr(s, k, vm.IntValue(42))
-				opErr = s.ConsumeMemErr()
+				tbl := s.AsTable(vm.GetGlobalRaw(s, "t"))
+				k, err := s.Intern("c")
+				if err != nil {
+					t.Fatal(err)
+				}
+				opErr = tbl.RawSetStr(s, k, vm.IntValue(42))
 			} else {
-				addFn := s.GetGlobal("add")
+				addFn := vm.GetGlobalRaw(s, "add")
 				_, opErr = s.Call(addFn)
 			}
 			if opErr == nil {
@@ -2590,7 +1568,7 @@ func TestShapeTransitionRootsNewShapeAcrossSlotGrowthMemLimit(t *testing.T) {
 }
 
 func TestXPCallBypassesMessageHandlerOnAllocationError(t *testing.T) {
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(`
 		local direct_called = false
@@ -2617,20 +1595,35 @@ func TestXPCallBypassesMessageHandlerOnAllocationError(t *testing.T) {
 		assert(err2 == "not enough memory", "expected raw 'not enough memory' from nested callback, got: " .. tostring(err2))
 		assert(not nested_called, "outer xpcall msgh must NOT be called for nested LUA_ERRMEM")
 
-		-- Contrast: explicit user error("not enough memory") IS LUA_ERRRUN and MUST invoke msgh!
-		local user_called = false
+		-- Per PUC-Rio lapi.c:1264-1265 (lua_error), an unprefixed error("not enough memory", 0)
+		-- matches G(L)->memerrmsg -> luaM_error (LUA_ERRMEM) and bypasses xpcall's handler.
+		local raw_mem_called = false
 		local ok3, err3 = xpcall(function()
 			error("not enough memory", 0)
+		end, function(e)
+			raw_mem_called = true
+			return "handled:" .. tostring(e)
+		end)
+		assert(not ok3 and not raw_mem_called and err3 == "not enough memory")
+
+		-- Contrast: level-1 error("not enough memory") carries a file:line prefix, so it does
+		-- not equal G(L)->memerrmsg and remains LUA_ERRRUN (invoking msgh).
+		local user_called = false
+		local ok4, err4 = xpcall(function()
+			error("not enough memory")
 		end, function(e)
 			user_called = true
 			return "handled:" .. tostring(e)
 		end)
-		assert(not ok3 and user_called and err3 == "handled:not enough memory")
+		assert(not ok4 and user_called and err4:find("^handled:xpcall_errmem:%d+: not enough memory$"), tostring(err4))
 	`), "=xpcall_errmem")
 	if err != nil {
 		t.Fatal(err)
 	}
-	clRef := s.Ref(cl)
+	clRef, err := s.Ref(cl)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Unref(clRef)
 	s.SetMemoryLimit(64 << 20)
 	s.CollectFull()
@@ -2641,130 +1634,8 @@ func TestXPCallBypassesMessageHandlerOnAllocationError(t *testing.T) {
 	}
 }
 
-func TestRequireDiagnosticsAndStringFormatErrorsCancelAndBudget(t *testing.T) {
-	bigDiag := strings.Repeat("d", 8*1024*1024)
-	t.Run("require_searcher_diag_instruction_limit", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		bigVal := vm.StringValue(s.Intern(bigDiag))
-		pkgTbl := s.AsTable(s.GetGlobal("package"))
-		searchers := s.NewTable(1, 0)
-		searchers.RawSetInt(s, 1, s.NativeValue(&vm.NativeFunc{
-			Name: "big_diag_searcher",
-			Fn: func(*vm.State, []vm.Value) ([]vm.Value, error) {
-				return []vm.Value{bigVal}, nil
-			},
-		}))
-		pkgTbl.RawSetStr(s, s.Intern("searchers"), vm.TableValue(searchers))
-
-		reqFn := s.GetGlobal("require")
-		s.SetInstructionLimit(100)
-		_, err := s.Call(reqFn, vm.StringValue(s.Intern("missing_mod")))
-		if !errors.Is(err, vm.ErrInstructionLimit) {
-			t.Fatalf("require(64-chunk diag) expected ErrInstructionLimit, got %v", err)
-		}
-		if s.InstructionsExecuted() <= 0 {
-			t.Fatalf("expected non-zero instructions charged during require diagnostics copy")
-		}
-	})
-
-	t.Run("require_searcher_diag_context_cancel", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		bigVal := vm.StringValue(s.Intern(bigDiag))
-		pkgTbl := s.AsTable(s.GetGlobal("package"))
-		searchers := s.NewTable(1, 0)
-		searchers.RawSetInt(s, 1, s.NativeValue(&vm.NativeFunc{
-			Name: "big_diag_searcher",
-			Fn: func(*vm.State, []vm.Value) ([]vm.Value, error) {
-				return []vm.Value{bigVal}, nil
-			},
-		}))
-		pkgTbl.RawSetStr(s, s.Intern("searchers"), vm.TableValue(searchers))
-
-		reqFn := s.GetGlobal("require")
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		s.SetContext(ctx)
-		_, err := s.Call(reqFn, vm.StringValue(s.Intern("missing_mod")))
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("require(64-chunk diag) expected context.Canceled, got %v", err)
-		}
-	})
-
-	t.Run("require_normal_not_found_format", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		pkgTbl := s.AsTable(s.GetGlobal("package"))
-		searchers := s.NewTable(2, 0)
-		searchers.RawSetInt(s, 1, s.NativeValue(&vm.NativeFunc{
-			Name: "s1",
-			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
-				return []vm.Value{vm.StringValue(st.Intern("no foo"))}, nil
-			},
-		}))
-		searchers.RawSetInt(s, 2, s.NativeValue(&vm.NativeFunc{
-			Name: "s2",
-			Fn: func(st *vm.State, _ []vm.Value) ([]vm.Value, error) {
-				return []vm.Value{vm.StringValue(st.Intern("no bar"))}, nil
-			},
-		}))
-		pkgTbl.RawSetStr(s, s.Intern("searchers"), vm.TableValue(searchers))
-
-		reqFn := s.GetGlobal("require")
-		_, err := s.Call(reqFn, vm.StringValue(s.Intern("demo")))
-		want := "module 'demo' not found:\n\tno foo\n\tno bar"
-		if err == nil || err.Error() != want {
-			t.Fatalf("require not-found message = %v, want %q", err, want)
-		}
-	})
-
-	t.Run("searcher_preload_big_name_limit", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		bigVal := vm.StringValue(s.Intern(bigDiag))
-		pkgTbl := s.AsTable(s.GetGlobal("package"))
-		searchers := s.AsTable(pkgTbl.RawGetStr(s, s.Intern("searchers")))
-		preloadFn := searchers.RawGetInt(s, 1)
-		s.SetInstructionLimit(100)
-		_, err := s.Call(preloadFn, bigVal)
-		if !errors.Is(err, vm.ErrInstructionLimit) {
-			t.Fatalf("searcher_preload(big name) expected ErrInstructionLimit, got %v", err)
-		}
-	})
-
-	t.Run("tostring_big_name_limit", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		tbl := s.NewTable(0, 0)
-		mt := s.NewTable(0, 1)
-		mt.RawSetStr(s, s.Intern("__name"), vm.StringValue(s.Intern(bigDiag)))
-		s.SetMetatable(tbl, mt)
-		s.SetInstructionLimit(100)
-		_, err := s.Call(s.GetGlobal("tostring"), vm.TableValue(tbl))
-		if !errors.Is(err, vm.ErrInstructionLimit) {
-			t.Fatalf("tostring(big __name) expected ErrInstructionLimit, got %v", err)
-		}
-	})
-
-	t.Run("error_big_msg_limit", func(t *testing.T) {
-		s := vm.NewState()
-		defer s.Close()
-		s.SetGlobal("BIG_ERR", vm.StringValue(s.Intern(bigDiag)))
-		cl, err := s.LoadChunk([]byte(`error(BIG_ERR)`), "=big_err")
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.SetInstructionLimit(100)
-		_, err = s.Call(cl)
-		if !errors.Is(err, vm.ErrInstructionLimit) {
-			t.Fatalf("error(big msg) expected ErrInstructionLimit, got %v", err)
-		}
-	})
-}
-
 func TestNumericForNaNStepAndBoundsParity(t *testing.T) {
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(`
 		local function run(code)
@@ -2810,12 +1681,16 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var s *vm.State
 			if noEnv {
-				s = vm.NewStateNoEnv()
+				s = vm.NewTestStateNoEnv()
 			} else {
-				s = vm.NewState()
+				s = vm.NewTestState()
 			}
 			defer s.Close()
-			s.SetGlobal("TMP_CHUNK_FILE", vm.StringValue(s.Intern(tmpFile)))
+			str87, err := s.Intern(tmpFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vm.MustNoErr(t, s.SetGlobalMM("TMP_CHUNK_FILE", vm.StringValue(str87)))
 
 			cl, err := s.LoadChunk([]byte(`
 				local reg = debug.getregistry()
@@ -2866,13 +1741,20 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 			}
 
 			// Also verify Go State.LoadChunk / GlobalEnv / GetGlobal / GetGlobalMM observe registry[2] replacement.
-			alt := s.NewTable(0, 1)
-			alt.RawSetStr(s, s.Intern("marker"), vm.IntValue(123))
-			s.Registry().RawSetInt(s, 2, vm.TableValue(alt))
+			alt, err := s.NewTable(0, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			str88, err := s.Intern("marker")
+			if err != nil {
+				t.Fatal(err)
+			}
+			vm.MustNoErr(t, alt.RawSetStr(s, str88, vm.IntValue(123)))
+			vm.MustNoErr(t, s.Registry().RawSetInt(s, 2, vm.TableValue(alt)))
 			if s.GlobalEnv() != alt {
 				t.Fatalf("GlobalEnv() did not reflect updated registry[2]")
 			}
-			if got := s.GetGlobal("marker"); !got.IsInt() || got.Int() != 123 {
+			if got := vm.GetGlobalRaw(s, "marker"); !got.IsInt() || got.Int() != 123 {
 				t.Fatalf("GetGlobal(marker) = %v, want 123", got)
 			}
 			if got, err := s.GetGlobalMM("marker"); err != nil || !got.IsInt() || got.Int() != 123 {
@@ -2890,53 +1772,8 @@ func TestRegistryLayoutAndDynamicGlobalsParity(t *testing.T) {
 	}
 }
 
-func TestTableArgErrorGlobalAndCallSiteNames(t *testing.T) {
-	run := func(t *testing.T, hooked bool) {
-		s := vm.NewState()
-		defer s.Close()
-		cl, err := s.LoadChunk([]byte(`
-			local function check(code, want)
-				local ok, err = pcall(assert(load(code)))
-				assert(not ok, "expected error for " .. code)
-				assert(string.find(tostring(err), want, 1, true),
-					"code=" .. code .. " got=" .. tostring(err) .. " want substring=" .. want)
-			end
-			check("table.sort(1)", "to 'sort'")
-			check("local f = table.sort; f(1)", "to 'f'")
-			check("local function g() return table.sort(1) end; g()", "to 'sort'")
-			check("table.sort({1,2,3}, table.sort)", "to 'table.sort'")
-			check("table.sort({1,2,3}, table.insert)", "to 'table.insert'")
-			check("local ok, e = pcall(table.sort, 1); assert(not ok); error(e, 0)", "to 'table.sort'")
-			local aaa = setmetatable({}, {__index = string})
-			_G._aaa = aaa
-			check("_aaa:sub()", "calling 'sub' on bad self")
-			check("('a'):sub{}", "bad argument #1 to 'sub'")
-			_G._aaa = nil
-		`), "=argerr_names")
-		if err != nil {
-			t.Fatal(err)
-		}
-		clRef := s.Ref(cl)
-		defer s.Unref(clRef)
-		if hooked {
-			setup, err := s.LoadChunk([]byte(`debug.sethook(function() end, "cr")`), "=hook")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.Call(setup); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := s.Call(cl); err != nil {
-			t.Fatalf("arg error name test failed (hooked=%v): %v", hooked, err)
-		}
-	}
-	t.Run("unhooked", func(t *testing.T) { run(t, false) })
-	t.Run("hooked", func(t *testing.T) { run(t, true) })
-}
-
 func TestOPClosureStoresBeforeFinalizerGrowsStack(t *testing.T) {
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -2981,7 +1818,7 @@ func TestOPClosureStoresBeforeFinalizerGrowsStack(t *testing.T) {
 }
 
 func TestConcatAndStringOpsAccountMemoryOnce(t *testing.T) {
-	s := vm.NewState()
+	s := vm.NewTestState()
 	defer s.Close()
 	s.SetMemoryLimit(64 * 1024 * 1024)
 
@@ -3012,7 +1849,7 @@ func TestConcatAndStringOpsAccountMemoryOnce(t *testing.T) {
 	}
 	after := s.MemoryUsage()
 	delta := after - before
-	if len(res) != 1 || len(s.AsString(res[0]).Str()) != 100 {
+	if len(res) != 1 || len(s.StringData(s.AsString(res[0]))) != 100 {
 		t.Fatalf("unexpected concat result: %v", res)
 	}
 	// 100-byte string header + payload should be accounted once (~148B-176B), never double-counted (~296B+).

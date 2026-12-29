@@ -234,19 +234,25 @@ func TestCLIFlagsREPLAndStdinParity(t *testing.T) {
 		}
 	})
 
-	// 10. Script argument forwarding honors __len metamethod on `arg` (lua.c:pushargs).
+	// 10. Script argument forwarding honors __len, C int truncation, and luaL_checkstack(n+3) (lua.c:pushargs).
 	t.Run("script_args_honor_arg_len_metamethod", func(t *testing.T) {
 		dir := t.TempDir()
 		script := filepath.Join(dir, "echoargs.lua")
 		if err := os.WriteFile(script, []byte(`print(select("#", ...), ...)`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		out, stderr, err := run(dir, "", nil, "-e", `setmetatable(arg, {__len = function() return 1 end})`, script, "first", "second")
+		out, stderr, err := run(dir, "", nil, "-e", `setmetatable(arg, {__len = function() return (1<<32) + 1 end})`, script, "first", "second")
 		if err != nil {
 			t.Fatalf("err=%v stderr=%s", err, stderr)
 		}
 		if strings.TrimSpace(out) != "1\tfirst" {
 			t.Fatalf("expected '1\\tfirst', got %q", out)
+		}
+		if _, stderr, err := run(dir, "return\n", nil, "-E", "-e", `setmetatable(arg, {__len = function() return 999991 end})`, "-"); err != nil {
+			t.Fatalf("999991 args failed: err=%v stderr=%q", err, stderr)
+		}
+		if _, stderr, err := run(dir, "return\n", nil, "-E", "-e", `setmetatable(arg, {__len = function() return 999992 end})`, "-"); err == nil || !strings.Contains(stderr, "stack overflow (too many arguments to script)") {
+			t.Fatalf("999992 args want stack overflow (too many arguments to script), got err=%v stderr=%q", err, stderr)
 		}
 	})
 
@@ -368,12 +374,16 @@ func TestCLIFlagsREPLAndStdinParity(t *testing.T) {
 			t.Fatalf("expected '(error object is a table value)' with stack traceback, got stderr=%q", stderr)
 		}
 
-		_, stderr2, err2 := run("", "", nil, "-E", "-e", `error(setmetatable({}, {__tostring=function() return {} end}))`)
-		if err2 == nil {
-			t.Fatalf("expected error exit for non-string __tostring result")
+		for _, expr := range []string{`return {}`, `return 123`} {
+			_, stderr2, err2 := run("", "", nil, "-E", "-e", `error(setmetatable({}, {__tostring=function() `+expr+` end}))`)
+			if err2 == nil || !strings.HasSuffix(stderr2, "(error object is a table value)\nstack traceback:\n\t[C]: in global 'error'\n\t(command line):1: in main chunk\n\t[C]: in ?\n") {
+				t.Fatalf("expr=%s: unexpected stderr=%q err=%v", expr, stderr2, err2)
+			}
 		}
-		if !strings.Contains(stderr2, "(error object is a table value)") || !strings.Contains(stderr2, "stack traceback:") {
-			t.Fatalf("expected '(error object is a table value)' with stack traceback, got stderr=%q", stderr2)
+		_, stderr3, err3 := run("", "", nil, "-E", "-e", `error(setmetatable({}, {__tostring=function() error("boom") end}))`)
+		wantThrow := "(command line):1: boom\nstack traceback:\n\t[C]: in global 'error'\n\t(command line):1: in function <(command line):1>\n\t[C]: in ?\n\t[C]: in global 'error'\n\t(command line):1: in main chunk\n\t[C]: in ?\n"
+		if err3 == nil || !strings.HasSuffix(stderr3, wantThrow) {
+			t.Fatalf("unexpected __tostring throw traceback:\ngot: %q\nwant suffix: %q", stderr3, wantThrow)
 		}
 	})
 
@@ -433,17 +443,6 @@ func TestCLIFlagsREPLAndStdinParity(t *testing.T) {
 		}
 		if strings.Contains(stderr, "stack traceback:") {
 			t.Fatalf("expected NO stack traceback when __tostring returns string, got stderr=%q", stderr)
-		}
-	})
-
-	// 21. __tostring returning a number does NOT qualify as LUA_TSTRING; falls back with traceback (lua.c:msghandler).
-	t.Run("msgh_tostring_number_falls_back_with_traceback", func(t *testing.T) {
-		_, stderr, err := run("", "", nil, "-E", "-e", `error(setmetatable({}, {__tostring=function() return 123 end}))`)
-		if err == nil {
-			t.Fatalf("expected non-zero exit")
-		}
-		if !strings.Contains(stderr, "(error object is a table value)") || !strings.Contains(stderr, "stack traceback:") {
-			t.Fatalf("expected '(error object is a table value)' with stack traceback, got stderr=%q", stderr)
 		}
 	})
 
@@ -703,11 +702,34 @@ func TestCLILua55ParityAuditRegressions(t *testing.T) {
 		if errTB == nil {
 			t.Fatalf("expected error exit")
 		}
-		if strings.Contains(stderrTB, "(cli)") || strings.Contains(stderrTB, "xpcall") {
-			t.Fatalf("traceback must not contain internal (cli)/xpcall frames:\n%s", stderrTB)
+		wantTB := "(command line):1: boom\nstack traceback:\n\t[C]: in global 'error'\n\t(command line):1: in main chunk\n\t[C]: in ?\n"
+		if !strings.HasSuffix(stderrTB, wantTB) {
+			t.Fatalf("unexpected CLI traceback:\ngot: %q\nwant suffix: %q", stderrTB, wantTB)
 		}
-		if !strings.Contains(stderrTB, "[C]: in global 'error'") || !strings.Contains(stderrTB, "[C]: in ?") {
-			t.Fatalf("expected [C]: in global 'error' and [C]: in ? in traceback:\n%s", stderrTB)
+	})
+
+	// 14. CLI pmain C-call depth matches lua.c (-e 196 ok / 197 fail; script load 195 ok / 196 fail).
+	t.Run("pmain_cstack_budget", func(t *testing.T) {
+		parens := func(n int) string { return "return " + strings.Repeat("(", n) + "1" + strings.Repeat(")", n) }
+		if _, stderr, err := run("", nil, "-E", "-e", parens(196)); err != nil {
+			t.Fatalf("-e 196 failed: err=%v stderr=%q", err, stderr)
+		}
+		if _, stderr, err := run("", nil, "-E", "-e", parens(197)); err == nil || !strings.Contains(stderr, "C stack overflow") {
+			t.Fatalf("-e 197 want C stack overflow, got err=%v stderr=%q", err, stderr)
+		}
+		out, stderr, err := run("", nil, "-E", "-e", `
+			local function p(n) return "return " .. string.rep("(", n) .. "1" .. string.rep(")", n) end
+			local f1, e1 = load(p(195))
+			local f2, e2 = load(p(196))
+			local ok, f3, e3 = pcall(load, p(194))
+			local ok2, f4, e4 = pcall(load, p(195))
+			print(f1 ~= nil, e1, f2 == nil, e2 and e2:match("[^\n]*"), ok and f3 ~= nil, ok2 and f4 == nil and e4 == "C stack overflow")
+		`)
+		if err != nil {
+			t.Fatalf("script load boundary failed: err=%v stderr=%q", err, stderr)
+		}
+		if strings.TrimSpace(out) != "true\tnil\ttrue\tC stack overflow\ttrue\ttrue" {
+			t.Fatalf("unexpected CLI load boundary output: %q", out)
 		}
 	})
 }
