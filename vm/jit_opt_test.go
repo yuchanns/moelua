@@ -18,7 +18,7 @@ func runLua3Way(t *testing.T, name, src string) {
 		t.Fatalf("%s compile: %v", name, err)
 	}
 	runMode := func(jit, simd bool) (string, error) {
-		s := vm.NewState()
+		s := vm.NewTestState()
 		defer s.Close()
 		if jit {
 			s.SetJITEnabled(true)

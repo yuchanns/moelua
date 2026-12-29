@@ -7,7 +7,7 @@ import (
 )
 
 func TestRealCallFramesAndProtectedHookParity(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 
 	tmpDir := t.TempDir()
@@ -32,8 +32,8 @@ func TestRealCallFramesAndProtectedHookParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetGlobal("DF1", StringValue(ls1))
-	s.SetGlobal("DF2", StringValue(ls2))
+	MustNoErr(t, s.SetGlobalMM("DF1", StringValue(ls1)))
+	MustNoErr(t, s.SetGlobalMM("DF2", StringValue(ls2)))
 
 	auditDoString(t, s, `
 		-- 1. Real native frames in dead errored coroutines

@@ -125,8 +125,8 @@ func (sh *Shape) buildIndexLazy(s *State) {
 	sh.indexMask = uint8(mask)
 }
 
-// Lookup returns the slot index for short-string key k, or -1 if absent.
-func (sh *Shape) Lookup(s *State, k *LuaString) int32 {
+// lookup returns the slot index for short-string key k, or -1 if absent.
+func (sh *Shape) lookup(s *State, k *LuaString) int32 {
 	if sh == nil || sh.length == 0 || k == nil {
 		return -1
 	}
@@ -155,7 +155,7 @@ func (sh *Shape) Lookup(s *State, k *LuaString) int32 {
 		if sh.lookupHits == 2 {
 			sh.buildIndexLazy(s)
 			if sh.indexRef != arena.NullRef {
-				return sh.Lookup(s, k)
+				return sh.lookup(s, k)
 			}
 		}
 	}
@@ -172,9 +172,9 @@ func (sh *Shape) Lookup(s *State, k *LuaString) int32 {
 	return -1
 }
 
-// KeyAt returns the short-string Value at property slot (0 <= slot < sh.length)
+// keyAt returns the short-string Value at property slot (0 <= slot < sh.length)
 // by walking the immutable Shape parent chain without allocating.
-func (sh *Shape) KeyAt(a *arena.Arena, slot int) Value {
+func (sh *Shape) keyAt(a *arena.Arena, slot int) Value {
 	if sh == nil || slot < 0 || slot >= int(sh.length) {
 		return NilValue()
 	}
@@ -190,9 +190,9 @@ func (sh *Shape) KeyAt(a *arena.Arena, slot int) Value {
 	return NilValue()
 }
 
-// FillKeys populates dst[:sh.length] with the ordered short-string Values of this shape
+// fillKeys populates dst[:sh.length] with the ordered short-string Values of this shape
 // (slot 0..length-1) without heap allocation when cap(dst) >= sh.length.
-func (sh *Shape) FillKeys(a *arena.Arena, dst []Value) []Value {
+func (sh *Shape) fillKeys(a *arena.Arena, dst []Value) []Value {
 	if sh == nil || sh.length == 0 {
 		return dst[:0]
 	}
@@ -211,14 +211,6 @@ func (sh *Shape) FillKeys(a *arena.Arena, dst []Value) []Value {
 		cur = arena.AsSmall[Shape](a, cur.parentRef)
 	}
 	return out
-}
-
-// Keys returns the ordered short-string Values of this shape (slot 0..length-1).
-func (sh *Shape) Keys(a *arena.Arena) []Value {
-	if sh == nil || sh.length == 0 {
-		return nil
-	}
-	return sh.FillKeys(a, nil)
 }
 
 // shapeRegistry holds pure noscan Arena ObjRef handles for a State's Shape graph
@@ -989,7 +981,7 @@ func (sr *shapeRegistry) allocMetaChainInTx(s *State, tx *arena.ReserveTx, curRe
 //go:noinline
 func (sr *shapeRegistry) withMetaSlow(s *State, shRef, metaRef arena.ObjRef, metaProxy bool, key, initRootKey Value, initKnownSlot int, rootObj, metaRoot Value) (arena.ObjRef, bool) {
 	var keysBuf [maxShapeProps]Value
-	keys := arena.AsSmall[Shape](s.arena, shRef).FillKeys(s.arena, keysBuf[:0])
+	keys := arena.AsSmall[Shape](s.arena, shRef).fillKeys(s.arena, keysBuf[:0])
 
 	var tx arena.ReserveTx
 	var curRef arena.ObjRef

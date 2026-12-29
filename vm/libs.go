@@ -96,7 +96,7 @@ func (s *State) OpenSelectedLibs(load, preload LibMask) error {
 		preload &^= LibBaseFile
 	}
 	if s.memExceeded {
-		return s.ConsumeMemErr()
+		return s.consumeMemErr()
 	}
 	b := s.enterHostBoundary()
 	if err := s.openSelectedLibs(load, preload); err != nil {
@@ -104,15 +104,6 @@ func (s *State) OpenSelectedLibs(load, preload LibMask) error {
 	}
 	b.restore()
 	return nil
-}
-
-// OpenLibs opens the selected standard libraries on s via unified luaL_openselectedlibs(L, mask, 0)
-// semantics: retrieves/creates registry._PRELOAD, then opens each selected library via
-// luaL_requiref in linit.c order using normal table access. Upgrading LibPackageSafe to
-// LibPackage upgrades in place atomically (including the final global binding) when
-// registry._LOADED.package still holds the safe package table.
-func (s *State) OpenLibs(mask LibMask) error {
-	return s.OpenSelectedLibs(mask, 0)
 }
 
 func (s *State) openSelectedLibs(load, preload LibMask) error {
@@ -222,18 +213,18 @@ func (s *State) openPackageViaRequire(allowOS bool) error {
 	return err
 }
 
-func (s *State) initTableLibAtomic(initFn func() *Table) (*Table, error) {
+func (s *State) initTableLibAtomic(initFn func() (*Table, error)) (*Table, error) {
 	nativesCP := s.natives.checkpoint()
-	tbl := initFn()
+	tbl, err := initFn()
 	if s.collector == nil {
 		return nil, ErrStateClosed
 	}
-	if s.memExceeded || tbl == nil {
+	if err != nil || s.memExceeded || s.closeSelfPending {
 		s.rollbackNatives(nativesCP)
-		if err := s.ConsumeMemErr(); err != nil {
-			return nil, err
+		if merr := s.consumeMemErr(); err == nil {
+			err = merr
 		}
-		return nil, s.memError()
+		return nil, err
 	}
 	return tbl, nil
 }
@@ -360,7 +351,7 @@ func (s *State) PreloadLibs(mask LibMask) error {
 		mask &^= LibBaseFile
 	}
 	if s.memExceeded {
-		return s.ConsumeMemErr()
+		return s.consumeMemErr()
 	}
 	// Fast path: unlimited heap and neither registry nor _PRELOAD has a metatable, so no
 	// metamethods or emergency-GC finalizers can run.
@@ -383,8 +374,7 @@ func (s *State) setPreloadRaw(preloadTbl *Table, name string, nf *NativeFunc) er
 		if _, hit := preloadTbl.trySetExistingStr(s, ls, val); hit {
 			return nil
 		}
-		preloadTbl.RawSetStr(s, ls, val)
-		return s.ConsumeMemErr()
+		return preloadTbl.RawSetStr(s, ls, val)
 	}
 	return s.rawSetStrVal(preloadTbl, name, val)
 }
@@ -440,7 +430,7 @@ func (s *State) SetPreload(name string, loader *NativeFunc) error {
 		return fmt.Errorf("moelua: registry unavailable")
 	}
 	if s.memExceeded {
-		return s.ConsumeMemErr()
+		return s.consumeMemErr()
 	}
 	if preloadTbl, ok := s.rawPreloadTable(reg); ok {
 		preloadVal := TableValue(preloadTbl)
@@ -462,8 +452,7 @@ func (s *State) SetPreload(name string, loader *NativeFunc) error {
 				if ierr != nil {
 					return ierr
 				}
-				preloadTbl.RawSetStr(s, ls, val)
-				return s.ConsumeMemErr()
+				return preloadTbl.RawSetStr(s, ls, val)
 			}
 			return s.tableSetField(preloadVal, name, val)
 		}
@@ -557,17 +546,18 @@ func (s *State) checkNoEnv() (bool, error) {
 
 // getSubTable mirrors PUC-Rio lauxlib.c:luaL_getsubtable(L, idx, fname).
 func (s *State) getSubTable(obj Value, name string, nrec int) (Value, error) {
-	v, _, err := s.getSubTableStatus(obj, name, nrec)
+	v, _, err := s.getSubTableStatus(obj, name, nrec, false)
 	return v, err
 }
 
 // getSubTableStatus mirrors PUC-Rio lauxlib.c:luaL_getsubtable(L, idx, fname):
 // reads obj[name] via normal metamethod-aware access; if the result is a table,
 // returns (tblVal, true, nil); otherwise allocates a fresh empty table (with optional
-// record capacity hint nrec), assigns obj[name] = tblVal via normal metamethod-aware
-// access, and returns the live slot Value (preserving any debug.setlocal replacement
-// performed during __gc or __newindex) along with (false, nil).
-func (s *State) getSubTableStatus(obj Value, name string, nrec int) (Value, bool, error) {
+// record capacity hint nrec, or an unshaped dict-mode empty table when dict is true),
+// assigns obj[name] = tblVal via normal metamethod-aware access, and returns the live
+// slot Value (preserving any debug.setlocal replacement performed during __gc or
+// __newindex) along with (false, nil).
+func (s *State) getSubTableStatus(obj Value, name string, nrec int, dict bool) (Value, bool, error) {
 	var ls *LuaString
 	if obj.IsTable() && len(name) <= maxShortStringLen {
 		if found, _ := s.intern.findShort(name, true); found != nil {
@@ -616,7 +606,15 @@ create:
 	if err := s.PinTemp(obj, StringValue(ls)); err != nil {
 		return NilValue(), false, err
 	}
-	t, err := s.NewTable(0, nrec)
+	var (
+		t   *Table
+		err error
+	)
+	if dict {
+		t, err = s.newEmptyDictTable()
+	} else {
+		t, err = s.NewTable(0, nrec)
+	}
 	if err != nil {
 		return NilValue(), false, err
 	}
@@ -636,8 +634,7 @@ create:
 		return NilValue(), false, err
 	}
 	if obj.IsTable() && !s.asTable(obj).hasMeta() {
-		s.asTable(obj).RawSetStr(s, ls, tVal)
-		if err := s.ConsumeMemErr(); err != nil {
+		if err := s.asTable(obj).RawSetStr(s, ls, tVal); err != nil {
 			return NilValue(), false, err
 		}
 		return tVal, false, nil
@@ -762,7 +759,7 @@ func (s *State) requireLibDynamic(name string, dyn requireLoader, global bool, p
 
 func (s *State) requireLibWith(name string, staticLoader *NativeFunc, dynLoader requireLoader, global bool, preLoaded *Table) (Value, bool, error) {
 	if s.memExceeded {
-		return NilValue(), false, s.ConsumeMemErr()
+		return NilValue(), false, s.consumeMemErr()
 	}
 	var loadedVal Value
 	if preLoaded != nil {
@@ -989,7 +986,7 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 		return nil, false, fmt.Errorf("moelua: registry unavailable")
 	}
 	if s.memExceeded {
-		return nil, false, s.ConsumeMemErr()
+		return nil, false, s.consumeMemErr()
 	}
 	if !reg.hasMeta() {
 		var shortKey *LuaString
@@ -1028,8 +1025,12 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 				}
 				if !s.gcNeedsCheck() {
 					s.gcCheckArmed = false
-					mt.RawSetStr(s, nameKey, StringValue(key))
-					reg.RawSetStr(s, key, TableValue(mt))
+					if err := mt.RawSetStr(s, nameKey, StringValue(key)); err != nil {
+						return nil, false, err
+					}
+					if err := reg.RawSetStr(s, key, TableValue(mt)); err != nil {
+						return nil, false, err
+					}
 					return mt, true, nil
 				}
 			}
@@ -1106,8 +1107,7 @@ func (s *State) finishNewMetatable(reg *Table, key *LuaString, mt *Table) (*Tabl
 	if err := s.PinTemp(StringValue(nameKey)); err != nil {
 		return nil, err
 	}
-	mt.RawSetStr(s, nameKey, keyVal)
-	if err := s.ConsumeMemErr(); err != nil {
+	if err := mt.RawSetStr(s, nameKey, keyVal); err != nil {
 		return nil, err
 	}
 	if err := s.tableSetStr(TableValue(reg), key, mtVal); err != nil {
@@ -1269,10 +1269,10 @@ func (s *State) openBaseLib(includeFile bool) (Value, error) {
 	}
 	// Match lbaselib.c:534-549: luaL_setfuncs writes false placeholders for _G and _VERSION
 	// before assigning the real global table and version string.
-	if err := s.tableSetField(envVal, "_G", FalseValue()); err != nil {
+	if err := s.tableSetField(envVal, "_G", BoolValue(false)); err != nil {
 		return NilValue(), err
 	}
-	if err := s.tableSetField(envVal, "_VERSION", FalseValue()); err != nil {
+	if err := s.tableSetField(envVal, "_VERSION", BoolValue(false)); err != nil {
 		return NilValue(), err
 	}
 	if err := s.tableSetField(envVal, "_G", envVal); err != nil {
@@ -1311,79 +1311,67 @@ func (s *State) openBaseFileLib() error {
 	return nil
 }
 
-func (s *State) initMathLib() *Table {
+func (s *State) initMathLib() (*Table, error) {
 	mathTbl, err := s.NewTable(0, 32)
 	if err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	if err := s.PinTemp(TableValue(mathTbl)); err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
 	str4, err := s.Intern("pi")
 	if err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
-	mathTbl.RawSetStr(s, str4, FloatValue(math.Pi))
-	if s.memExceeded {
-		return nil
+	if err := mathTbl.RawSetStr(s, str4, FloatValue(math.Pi)); err != nil {
+		return nil, err
 	}
 	str5, err := s.Intern("huge")
 	if err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
-	mathTbl.RawSetStr(s, str5, FloatValue(math.Inf(1)))
-	if s.memExceeded {
-		return nil
+	if err := mathTbl.RawSetStr(s, str5, FloatValue(math.Inf(1))); err != nil {
+		return nil, err
 	}
 	str6, err := s.Intern("maxinteger")
 	if err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
-	mathTbl.RawSetStr(s, str6, IntValue(math.MaxInt64))
-	if s.memExceeded {
-		return nil
+	if err := mathTbl.RawSetStr(s, str6, IntValue(math.MaxInt64)); err != nil {
+		return nil, err
 	}
 	str7, err := s.Intern("mininteger")
 	if err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
-	mathTbl.RawSetStr(s, str7, IntValue(math.MinInt64))
-	if s.memExceeded {
-		return nil
+	if err := mathTbl.RawSetStr(s, str7, IntValue(math.MinInt64)); err != nil {
+		return nil, err
 	}
-	s.registerStaticFuncs(mathTbl, stdMathFuncs[:])
-	if s.memExceeded {
-		return nil
+	if err := s.registerStaticFuncs(mathTbl, stdMathFuncs[:]); err != nil {
+		return nil, err
 	}
-	return mathTbl
+	return mathTbl, nil
 }
 
-func (s *State) initTableLib() *Table {
+func (s *State) initTableLib() (*Table, error) {
 	tableTbl, err := s.NewTable(0, 12)
 	if err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	if err := s.PinTemp(TableValue(tableTbl)); err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
-	s.registerStaticFuncs(tableTbl, stdTableFuncs[:])
-	s.allocStaticNative(&bufBoxCloseDesc)
-	if s.memExceeded {
-		return nil
+	if err := s.registerStaticFuncs(tableTbl, stdTableFuncs[:]); err != nil {
+		return nil, err
 	}
-	return tableTbl
+	if _, err := s.staticNative(&bufBoxCloseDesc); err != nil {
+		return nil, err
+	}
+	return tableTbl, nil
 }
 
 func (s *State) openStringLib() (*Table, error) {
@@ -1412,10 +1400,11 @@ func (s *State) openStringLib() (*Table, error) {
 		return nil, s.finishLibOpenErr(err, nativesCP, canRollbackNatives)
 	}
 
-	s.registerStaticFuncs(strTbl, stdStringFuncs[:])
-	s.allocStaticNative(&bufBoxCloseDesc)
-	if s.memExceeded {
-		return fail(nil)
+	if err := s.registerStaticFuncs(strTbl, stdStringFuncs[:]); err != nil {
+		return fail(err)
+	}
+	if _, err := s.staticNative(&bufBoxCloseDesc); err != nil {
+		return fail(err)
 	}
 
 	strMeta, err := s.NewTable(0, 12)
@@ -1434,43 +1423,43 @@ func (s *State) openStringLib() (*Table, error) {
 			return fail(err)
 		}
 	}
-	strMeta.RawSetStr(s, s.intern.tms[TMIndex], strTblVal)
-	if s.memExceeded {
-		return fail(nil)
+	if err := strMeta.RawSetStr(s, s.intern.tms[TMIndex], strTblVal); err != nil {
+		return fail(err)
 	}
-	s.initStringArithMetamethods(strMeta)
-	if s.memExceeded {
-		return fail(nil)
+	if err := s.registerStaticFuncs(strMeta, stdStringMetaFuncs[:]); err != nil {
+		return fail(err)
 	}
 	strMeta.markProto(s)
-	s.setStringMeta(strMeta)
+	s.setStringMetaRef(strMeta.self)
 	return strTbl, nil
 }
 
-func (s *State) initUTF8Lib() *Table {
+func (s *State) initUTF8Lib() (*Table, error) {
 	utf8Tbl, err := s.NewTable(0, 8)
 	if err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	if err := s.PinTemp(TableValue(utf8Tbl)); err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
 	if err := s.rawSetStrStr(utf8Tbl, "charpattern", luastdlib.CharPattern); err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
-	s.registerStaticFuncs(utf8Tbl, stdUTF8Funcs[:])
-	s.allocStaticNative(utf8CodesStrictIter)
-	s.allocStaticNative(utf8CodesLaxIter)
-	s.allocStaticNative(&bufBoxCloseDesc)
-	if s.memExceeded {
-		return nil
+	if err := s.registerStaticFuncs(utf8Tbl, stdUTF8Funcs[:]); err != nil {
+		return nil, err
 	}
-	return utf8Tbl
+	if _, err := s.staticNative(utf8CodesStrictIter); err != nil {
+		return nil, err
+	}
+	if _, err := s.staticNative(utf8CodesLaxIter); err != nil {
+		return nil, err
+	}
+	if _, err := s.staticNative(&bufBoxCloseDesc); err != nil {
+		return nil, err
+	}
+	return utf8Tbl, nil
 }
 
 func (s *State) newPkgClosure(nf *NativeFunc, pkgVal Value) (Value, error) {
@@ -1479,25 +1468,15 @@ func (s *State) newPkgClosure(nf *NativeFunc, pkgVal Value) (Value, error) {
 	return s.allocStaticClosureWithUpvals(nf, upvals[:])
 }
 
-// finishLibOpenErr finalizes a library open or upgrade error: if a callback closed State
-// it returns ErrStateClosed (or the existing error) without touching freed tables or
-// natives; otherwise it resolves any pending memory error and rolls back unpublished
-// static natives when canRollbackNatives is true.
+// finishLibOpenErr finalizes a non-nil library open or upgrade error: if a callback
+// closed State it returns err without touching freed tables or natives; otherwise it
+// clears any pending memory error and rolls back unpublished static natives when
+// canRollbackNatives is true, preserving the primary err.
 func (s *State) finishLibOpenErr(err error, nativesCP nativeRegistryCheckpoint, canRollbackNatives bool) error {
 	if s.collector == nil {
-		if err == nil {
-			return ErrStateClosed
-		}
 		return err
 	}
-	if err == nil {
-		err = s.ConsumeMemErr()
-	} else {
-		_ = s.ConsumeMemErr()
-	}
-	if err == nil {
-		err = s.memError()
-	}
+	_ = s.consumeMemErr()
 	if canRollbackNatives {
 		s.rollbackNatives(nativesCP)
 	}
@@ -1554,8 +1533,7 @@ func (s *State) openPackageLib(allowOS bool) (*Table, error) {
 	if err != nil {
 		return fail(err)
 	}
-	searchers.RawSetInt(s, 1, searcherPreload)
-	if err := s.ConsumeMemErr(); err != nil {
+	if err := searchers.RawSetInt(s, 1, searcherPreload); err != nil {
 		return fail(err)
 	}
 	if allowOS {
@@ -1563,28 +1541,24 @@ func (s *State) openPackageLib(allowOS bool) (*Table, error) {
 		if err != nil {
 			return fail(err)
 		}
-		searchers.RawSetInt(s, 2, sLua)
-		if err := s.ConsumeMemErr(); err != nil {
+		if err := searchers.RawSetInt(s, 2, sLua); err != nil {
 			return fail(err)
 		}
 		sC, err := s.newPkgClosure(stdSearcherC, pkgVal)
 		if err != nil {
 			return fail(err)
 		}
-		searchers.RawSetInt(s, 3, sC)
-		if err := s.ConsumeMemErr(); err != nil {
+		if err := searchers.RawSetInt(s, 3, sC); err != nil {
 			return fail(err)
 		}
 		sCRoot, err := s.newPkgClosure(stdSearcherCRoot, pkgVal)
 		if err != nil {
 			return fail(err)
 		}
-		searchers.RawSetInt(s, 4, sCRoot)
-		if err := s.ConsumeMemErr(); err != nil {
+		if err := searchers.RawSetInt(s, 4, sCRoot); err != nil {
 			return fail(err)
 		}
-		s.registerStaticFuncs(pkg, stdPackageOSFuncs[:])
-		if err := s.ConsumeMemErr(); err != nil {
+		if err := s.registerStaticFuncs(pkg, stdPackageOSFuncs[:]); err != nil {
 			return fail(err)
 		}
 	}
@@ -1682,8 +1656,7 @@ func (s *State) openPackageLib(allowOS bool) (*Table, error) {
 func (s *State) bindPackageGlobal(pkgNameLS *LuaString, pkgVal Value) error {
 	envVal := s.globalEnvValue()
 	if envVal.IsTable() && !s.asTable(envVal).hasMeta() {
-		s.asTable(envVal).RawSetStr(s, pkgNameLS, pkgVal)
-		return s.ConsumeMemErr()
+		return s.asTable(envVal).RawSetStr(s, pkgNameLS, pkgVal)
 	}
 	return s.tableSetStr(envVal, pkgNameLS, pkgVal)
 }
@@ -1810,7 +1783,7 @@ func (s *State) upgradePackageLibAndBindGlobal(pkg *Table, pkgNameLS *LuaString)
 
 	fail := func(err error) error {
 		if s.collector == nil {
-			return s.finishLibOpenErr(err, nativesCP, false)
+			return err
 		}
 		err = s.finishLibOpenErr(err, nativesCP, canRollbackNatives)
 		// If a reentrant upgrade already committed pkg to Full during _G["package"] write,
@@ -1819,10 +1792,11 @@ func (s *State) upgradePackageLibAndBindGlobal(pkg *Table, pkgNameLS *LuaString)
 			return err
 		}
 		pkg.hdr.Flags &^= tblFlagPkgUpgrading
+		// Best-effort rollback: preserve the primary failure err rather than replacing it
+		// with any secondary rollback error while restoring pre-existing package fields.
 		restoreField := func(name string, prev Value) {
 			if k, ok := s.LookupString(name); ok {
-				pkg.RawSetStr(s, k, prev)
-				_ = s.ConsumeMemErr()
+				_ = pkg.RawSetStr(s, k, prev)
 			}
 		}
 		if wroteSearchers {
@@ -1839,7 +1813,8 @@ func (s *State) upgradePackageLibAndBindGlobal(pkg *Table, pkgNameLS *LuaString)
 				return false
 			}
 			// Compact out only the OS searchers added by this call so pre-existing
-			// and callback-registered searchers remain contiguous.
+			// and callback-registered searchers remain contiguous. Secondary rollback
+			// errors are intentionally ignored so the primary failure err is returned.
 			n := searchers.Len(s)
 			write := int64(1)
 			for read := int64(1); read <= n; read++ {
@@ -1848,20 +1823,19 @@ func (s *State) upgradePackageLibAndBindGlobal(pkg *Table, pkgNameLS *LuaString)
 					continue
 				}
 				if write != read {
-					searchers.RawSetInt(s, write, v)
+					_ = searchers.RawSetInt(s, write, v)
 				}
 				write++
 			}
 			for k := write; k <= n; k++ {
-				searchers.RawSetInt(s, k, NilValue())
+				_ = searchers.RawSetInt(s, k, NilValue())
 			}
 			for j := range addedOS {
 				idx := osStartIdx + j
 				if idx > n && isAdded(searchers.RawGetInt(s, idx)) {
-					searchers.RawSetInt(s, idx, NilValue())
+					_ = searchers.RawSetInt(s, idx, NilValue())
 				}
 			}
-			_ = s.ConsumeMemErr()
 		}
 		if wrotePath {
 			restoreField("path", prevPath)
@@ -1873,8 +1847,7 @@ func (s *State) upgradePackageLibAndBindGlobal(pkg *Table, pkgNameLS *LuaString)
 	}
 
 	if pkgEnv.pathKey != nil {
-		pkg.RawSetStr(s, pkgEnv.pathKey, StringValue(pkgEnv.pathVal))
-		if err := s.ConsumeMemErr(); err != nil {
+		if err := pkg.RawSetStr(s, pkgEnv.pathKey, StringValue(pkgEnv.pathVal)); err != nil {
 			return fail(err)
 		}
 		wrotePath = true
@@ -1908,9 +1881,9 @@ func (s *State) upgradePackageLibAndBindGlobal(pkg *Table, pkgNameLS *LuaString)
 			s.UnpinTemp(sMark)
 			return fail(err)
 		}
-		searchers.RawSetInt(s, 1, searcherPreload)
+		err = searchers.RawSetInt(s, 1, searcherPreload)
 		s.UnpinTemp(pMark)
-		if err := s.ConsumeMemErr(); err != nil {
+		if err != nil {
 			s.UnpinTemp(sMark)
 			return fail(err)
 		}
@@ -1925,8 +1898,7 @@ func (s *State) upgradePackageLibAndBindGlobal(pkg *Table, pkgNameLS *LuaString)
 	}
 
 	if pkgEnv.cpathKey != nil {
-		pkg.RawSetStr(s, pkgEnv.cpathKey, StringValue(pkgEnv.cpathVal))
-		if err := s.ConsumeMemErr(); err != nil {
+		if err := pkg.RawSetStr(s, pkgEnv.cpathKey, StringValue(pkgEnv.cpathVal)); err != nil {
 			return fail(err)
 		}
 	} else if err := s.rawSetStrStr(pkg, "cpath", defaultLuaCPath); err != nil {
@@ -1939,31 +1911,31 @@ func (s *State) upgradePackageLibAndBindGlobal(pkg *Table, pkgNameLS *LuaString)
 		if err != nil {
 			return fail(err)
 		}
+		var setErr error
 		if !envPlain {
 			// Pin across _G["package"] callback so addedFns identity stays live for rollback.
 			if err := s.PinTemp(fn); err != nil {
 				return fail(err)
 			}
-			searchers.RawSetInt(s, osStartIdx+addedOS, fn)
+			setErr = searchers.RawSetInt(s, osStartIdx+addedOS, fn)
 		} else if pinEach {
 			fnMark := s.PinTempMark()
 			if err := s.PinTemp(fn); err != nil {
 				s.UnpinTemp(fnMark)
 				return fail(err)
 			}
-			searchers.RawSetInt(s, osStartIdx+addedOS, fn)
+			setErr = searchers.RawSetInt(s, osStartIdx+addedOS, fn)
 			s.UnpinTemp(fnMark)
 		} else {
-			searchers.RawSetInt(s, osStartIdx+addedOS, fn)
+			setErr = searchers.RawSetInt(s, osStartIdx+addedOS, fn)
 		}
 		addedFns[addedOS] = fn
 		addedOS++
-		if err := s.ConsumeMemErr(); err != nil {
-			return fail(err)
+		if setErr != nil {
+			return fail(setErr)
 		}
 	}
-	s.registerStaticFuncs(pkg, stdPackageOSFuncs[:])
-	if err := s.ConsumeMemErr(); err != nil {
+	if err := s.registerStaticFuncs(pkg, stdPackageOSFuncs[:]); err != nil {
 		return fail(err)
 	}
 
@@ -1976,8 +1948,7 @@ func (s *State) upgradePackageLibAndBindGlobal(pkg *Table, pkgNameLS *LuaString)
 			return fail(err)
 		}
 	} else {
-		s.asTable(envVal).RawSetStr(s, pkgNameLS, pkgVal)
-		if err := s.ConsumeMemErr(); err != nil {
+		if err := s.asTable(envVal).RawSetStr(s, pkgNameLS, pkgVal); err != nil {
 			return fail(err)
 		}
 	}

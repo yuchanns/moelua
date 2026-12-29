@@ -245,7 +245,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 			return nil, ierr
 		}
 		strVal = StringValue(ls)
-		str = ls.Str()
+		str = ls.inlineStr()
 		if s.allocCanFail() {
 			if err := s.PinTemp(strVal); err != nil {
 				return nil, err
@@ -261,7 +261,7 @@ func nativeStringGMatch(s *State, args []Value) ([]Value, error) {
 			return nil, ierr
 		}
 		patVal = StringValue(ls)
-		pat = ls.Str()
+		pat = ls.inlineStr()
 		if s.allocCanFail() {
 			if err := s.PinTemp(patVal); err != nil {
 				return nil, err
@@ -1359,7 +1359,7 @@ func (s *State) dumpToLimitedBuf(p *bytecode.Proto, strip bool, w *limitedString
 			return w.buf.syncTemp(s)
 		}
 	}
-	return bytecode.DumpToWithLimit(w, p, strip, checkDumpMem)
+	return bytecode.DumpTo(w, p, strip, checkDumpMem)
 }
 
 // Dump serializes Lua function value fn into PUC-Rio Lua 5.5.1 binary bytecode format
@@ -1468,7 +1468,7 @@ func (s *State) DumpTo(w io.Writer, fn Value, strip bool) error {
 	} else {
 		dst = &stateDumpWriter{s: s, w: w}
 	}
-	return bytecode.DumpToWithLimit(dst, p, strip, checkDumpMem)
+	return bytecode.DumpTo(dst, p, strip, checkDumpMem)
 }
 
 func nativeStringDump(s *State, args []Value) ([]Value, error) {

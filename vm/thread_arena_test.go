@@ -8,7 +8,7 @@ import (
 )
 
 func TestDeferredStackFreesScopedPerThread(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 
 	var (
@@ -17,15 +17,15 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 		parentCoro       *Thread
 	)
 
-	s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "inner_native", Fn: func(s *State, args []Value) ([]Value, error) {
+	MustNoErr(t, s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "inner_native", Fn: func(s *State, args []Value) ([]Value, error) {
 		innerRan = true
 		if len(args) != 1 {
 			t.Errorf("inner_native: got %d args, want 1", len(args))
 		}
 		return []Value{IntValue(999)}, nil
-	}})
+	}}))
 
-	s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "outer_native", Fn: func(s *State, args []Value) ([]Value, error) {
+	MustNoErr(t, s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "outer_native", Fn: func(s *State, args []Value) ([]Value, error) {
 		if len(args) != 6 {
 			t.Fatalf("outer_native: got %d args, want 6", len(args))
 		}
@@ -82,7 +82,7 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 			}
 		}
 		return args[:3], nil
-	}})
+	}}))
 
 	cl, err := s.LoadChunk([]byte(`
 		local function grow(n)
@@ -134,8 +134,8 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 	)
 	shrunkBytes := stackBytesForSlots(40 + stackSlack)
 	_, shrunkSlot := arena.SizeClassFor(shrunkBytes)
-	s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "nested_inner", Fn: func(s *State, args []Value) ([]Value, error) {
-		mustNoErr(t, s.RestartGC())
+	MustNoErr(t, s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "nested_inner", Fn: func(s *State, args []Value) ([]Value, error) {
+		MustNoErr(t, s.RestartGC())
 		th := s.cur()
 		if th.deferredStacks != arena.NullRef || th.stackLen < 1024 {
 			t.Errorf("pre-shrink state invalid: deferred=%v stackLen=%d", th.deferredStacks, th.stackLen)
@@ -155,10 +155,10 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 		}
 		// Return borrowed args aliasing preShrinkRef; s.Call must detach before handing to Go.
 		return args, nil
-	}})
-	s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "nested_outer", Fn: func(s *State, args []Value) ([]Value, error) {
+	}}))
+	MustNoErr(t, s.registerStaticFunc(s.GlobalEnv(), &NativeFunc{Name: "nested_outer", Fn: func(s *State, args []Value) ([]Value, error) {
 		th := s.cur()
-		res, err := s.Call(s.GetGlobal("nested_inner"), IntValue(11), IntValue(42))
+		res, err := s.Call(GetGlobalRaw(s, "nested_inner"), IntValue(11), IntValue(42))
 		if err != nil {
 			return nil, err
 		}
@@ -170,7 +170,7 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 			return nil, s.Error(IntValue(77))
 		}
 		return res, nil
-	}})
+	}}))
 	// Pre-warm one shrunk-class slab page (keep 1 slot live so the page stays resident)
 	// so Arena.allocPage is not charged against the tight limit.
 	warmKeep, err := s.arena.Alloc(shrunkBytes)
@@ -185,7 +185,7 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 	s.arena.Free(warmFree)
 	for _, script := range []string{`local a, b = nested_outer(55); assert(a == 11 and b == 42)`, `local ok, e = pcall(nested_outer, -1); assert(not ok and e == 77)`} {
 		// Keep automatic steps from shrinking the pre-grown stack before nested_inner runs.
-		mustNoErr(t, s.StopGC())
+		MustNoErr(t, s.StopGC())
 		if err := s.mainThread().ensureStack(s, 1024); err != nil {
 			t.Fatal(err)
 		}
@@ -208,7 +208,7 @@ func TestDeferredStackFreesScopedPerThread(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i := int64(1); i <= 1024; i++ {
-			tbl.RawSetInt(s, i, IntValue(9001))
+			MustNoErr(t, tbl.RawSetInt(s, i, IntValue(9001)))
 		}
 		if len(savedInner) != 2 || savedInner[0] != IntValue(11) || savedInner[1] != IntValue(42) {
 			t.Fatalf("%s corrupted Go-saved nested Call result: %v", script, savedInner)
@@ -260,7 +260,7 @@ func TestOpenUpvalTwupsZeroAllocAndResurrection(t *testing.T) {
 			t.Fatalf("runs=%d allocs=%v", runs, n)
 		}
 	}
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 	runMemLimitLua(t, s, "twups_resurrect", `local saved, get, set
 		local co = coroutine.create(function() local v={1}; get,set=function() return v end,function(x) v=x end; coroutine.yield() end)
@@ -272,7 +272,7 @@ func TestOpenUpvalTwupsZeroAllocAndResurrection(t *testing.T) {
 }
 
 func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 
 	fn, err := s.LoadChunk([]byte(`return 1`), "=tiny_coro")
@@ -346,7 +346,7 @@ func TestThreadAllocMemoryLimitAccountsArenaSizeClasses(t *testing.T) {
 }
 
 func TestDeadCoroutineReleasesAuxiliaryArenaBuffers(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -435,7 +435,7 @@ func TestDeadCoroutineReleasesAuxiliaryArenaBuffers(t *testing.T) {
 // across gaps exceeding 65535 stack slots and confirms active-thread stack shrinking
 // preserves live TBC deltas while reclaiming oversized stack memory.
 func TestInStackTBCDeltaChainDummyNodesAndShrink(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 
 	th := s.mainThread()
@@ -489,7 +489,7 @@ func TestInStackTBCDeltaChainDummyNodesAndShrink(t *testing.T) {
 }
 
 func TestCheckStackGrowAndOverflow(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 
 	th := s.mainThread()

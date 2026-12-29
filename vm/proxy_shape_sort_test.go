@@ -12,7 +12,7 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 		if !OptimizeEnabled {
 			t.Skip("shape optimization disabled in faithful mode")
 		}
-		s := NewState()
+		s := NewTestState()
 		defer s.Close()
 
 		cl, err := s.LoadChunk([]byte(`
@@ -64,7 +64,7 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 	})
 
 	t.Run("in_place_proxy_mt_index_mutation_invalidates_and_isolates_instances", func(t *testing.T) {
-		s := NewState()
+		s := NewTestState()
 		defer s.Close()
 
 		// Critical soundness test: mutate mt1.__index = Other, then read t2.m BEFORE t1.m.
@@ -114,7 +114,7 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 	})
 
 	t.Run("in_place_proxy_mt_newindex_and_setmetatable_and_rawset", func(t *testing.T) {
-		s := NewState()
+		s := NewTestState()
 		defer s.Close()
 
 		cl, err := s.LoadChunk([]byte(`
@@ -164,7 +164,7 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 	})
 
 	t.Run("proxy_shape_gc_reclaims_wrapper_mt_and_poison_oom_safe", func(t *testing.T) {
-		s := NewState()
+		s := NewTestState()
 		defer s.Close()
 
 		proto, err := s.NewTable(0, 1)
@@ -175,12 +175,12 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		proto.RawSetStr(s, str1, IntValue(7))
+		MustNoErr(t, proto.RawSetStr(s, str1, IntValue(7)))
 		str2, err := s.intern.Intern("PROTO")
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.GlobalEnv().RawSetStr(s, str2, TableValue(proto))
+		MustNoErr(t, s.GlobalEnv().RawSetStr(s, str2, TableValue(proto)))
 
 		mt, err := s.NewTable(0, 1)
 		if err != nil {
@@ -190,7 +190,7 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mt.RawSetStr(s, str3, TableValue(proto))
+		MustNoErr(t, mt.RawSetStr(s, str3, TableValue(proto)))
 		mtRef := mt.self
 		obj, err := s.NewTable(0, 1)
 		if err != nil {
@@ -200,8 +200,8 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj.RawSetStr(s, str4, IntValue(1))
-		s.SetMetatable(obj, mt)
+		MustNoErr(t, obj.RawSetStr(s, str4, IntValue(1)))
+		s.setMetatable(obj, mt)
 		mt = nil
 		obj = nil
 
@@ -244,7 +244,7 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 	})
 
 	t.Run("clearing_proxy_index_releases_prototype_for_weak_tables_without_reaccessing_instances", func(t *testing.T) {
-		s := NewState()
+		s := NewTestState()
 		defer s.Close()
 
 		cl, err := s.LoadChunk([]byte(`
@@ -286,7 +286,7 @@ func TestProxyIndexMetatableShapeSharingAndPoisoning(t *testing.T) {
 }
 
 func TestTableSortCustomComparatorAndSetTabUpIC(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 
 	cl, err := s.LoadChunk([]byte(`
@@ -367,10 +367,10 @@ func TestTableSortCustomComparatorAndSetTabUpIC(t *testing.T) {
 }
 
 func TestTableSortAuxSortParity(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 
-	sortFn, err := s.GetField(s.GetGlobal("table"), "sort")
+	sortFn, err := s.GetField(GetGlobalRaw(s, "table"), "sort")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,14 +389,14 @@ func TestTableSortAuxSortParity(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i, v := range vals {
-			tf.RawSetInt(s, int64(i+1), FloatValue(v))
-			tg.RawSetInt(s, int64(i+1), FloatValue(v))
+			MustNoErr(t, tf.RawSetInt(s, int64(i+1), FloatValue(v)))
+			MustNoErr(t, tg.RawSetInt(s, int64(i+1), FloatValue(v)))
 		}
 		if OptimizeEnabled && tf.arrKind != arrFloat {
 			t.Fatalf("%s: expected arrFloat before sort, got %v", name, tf.arrKind)
 		}
-		tg.RawSetInt(s, int64(len(vals)+1), StringValue(demoteStr))
-		tg.RawSetInt(s, int64(len(vals)+1), NilValue())
+		MustNoErr(t, tg.RawSetInt(s, int64(len(vals)+1), StringValue(demoteStr)))
+		MustNoErr(t, tg.RawSetInt(s, int64(len(vals)+1), NilValue()))
 		if tg.arrKind != arrGeneric {
 			t.Fatalf("%s: expected arrGeneric demoted table, got %v", name, tg.arrKind)
 		}
@@ -465,7 +465,7 @@ func TestTableSortAuxSortParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, v := range []int64{3, 1, 2} {
-		proto.RawSetInt(s, int64(i+1), IntValue(v))
+		MustNoErr(t, proto.RawSetInt(s, int64(i+1), IntValue(v)))
 	}
 	mt, err := s.NewTable(0, 1)
 	if err != nil {
@@ -475,12 +475,12 @@ func TestTableSortAuxSortParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mt.RawSet(s, StringValue(idxKey), TableValue(proto))
+	MustNoErr(t, mt.RawSet(s, StringValue(idxKey), TableValue(proto)))
 	child, err := s.NewTable(0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetMetatable(child, mt)
+	s.setMetatable(child, mt)
 	if v, err := s.tableGetInt(TableValue(child), 1); err != nil || v.Int() != 3 {
 		t.Fatalf("child[1] before sort = %v, err=%v", v, err)
 	}
@@ -507,12 +507,12 @@ func TestTableSortAuxSortParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, v := range []float64{3.0, 1.0, 4.0, 2.0} {
-		tfDemote.RawSetInt(s, int64(i+1), FloatValue(v))
+		MustNoErr(t, tfDemote.RawSetInt(s, int64(i+1), FloatValue(v)))
 	}
 	if OptimizeEnabled && tfDemote.arrKind != arrFloat {
 		t.Fatalf("expected arrFloat before custom sort, got %v", tfDemote.arrKind)
 	}
-	s.SetGlobal("tfDemote", TableValue(tfDemote))
+	MustNoErr(t, s.SetGlobalMM("tfDemote", TableValue(tfDemote)))
 
 	// 4. Lua-level PUC-Rio 5.5.1 parity: exact comparison/proxy order, j<i invalid order,
 	//    error priority, string table-like sort, debug.setlocal live slot 2, and HookMaskRet

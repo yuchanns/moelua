@@ -29,14 +29,9 @@ func (s *State) ownsThread(th *Thread) bool {
 		th.hdr.Kind == gcKindThread
 }
 
-func (s *State) setStringMeta(mt *Table) {
-	if mt == nil {
-		s.stringMetaRef = arena.NullRef
-		s.typeMetaRefs[4] = arena.NullRef
-		return
-	}
-	s.stringMetaRef = mt.self
-	s.typeMetaRefs[4] = mt.self
+func (s *State) setStringMetaRef(mtRef arena.ObjRef) {
+	s.stringMetaRef = mtRef
+	s.typeMetaRefs[4] = mtRef
 }
 
 func (s *State) gcNeedsStep() bool { return s.collector.NeedsStep() }
@@ -68,13 +63,6 @@ func (th *Thread) topTBCIndex() (int, bool) {
 	return int(th.tbclist), true
 }
 
-func (th *Thread) callerThread(s *State) *Thread {
-	if th.callerRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Thread](s.arena, th.callerRef)
-}
-
 func (th *Thread) setCallerThread(_ *State, c *Thread) {
 	if c == nil {
 		th.callerRef = arena.NullRef
@@ -98,13 +86,6 @@ func (s *State) setFrameClosure(cf *callFrame, cl *Closure) {
 		return
 	}
 	cf.clRef = cl.self
-}
-
-func (s *State) frameVarargTab(cf *callFrame) *Table {
-	if cf.varargTabRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Table](s.arena, cf.varargTabRef)
 }
 
 func (s *State) setFrameVarargTab(cf *callFrame, t *Table) {
@@ -151,13 +132,6 @@ func (s *State) setCrossThreadUpval(uv *Upvalue, val Value) {
 	arena.AsSmall[Thread](s.arena, uv.ownerRef).stackSlice(s.arena)[uv.stackIdx] = val
 }
 
-func (s *State) upvalOwner(uv *Upvalue) *Thread {
-	if uv.ownerRef == arena.NullRef {
-		return nil
-	}
-	return arena.AsSmall[Thread](s.arena, uv.ownerRef)
-}
-
 func (s *State) setClosedUpvalVal(uv *Upvalue, val Value) {
 	uv.closed = val
 	if val.IsGCObject() && uv.hdr.IsBlack() {
@@ -181,7 +155,7 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 		if ud.InStack != 0 {
 			uv := th.findOrCreateUpvalPinned(s, base+int(ud.Idx), ClosureValue(cl))
 			if uv == nil {
-				return nil, s.ConsumeMemErr()
+				return nil, s.consumeMemErr()
 			}
 			uvRef = uv.self
 		} else {
@@ -198,7 +172,7 @@ func (s *State) newSubClosure(th *Thread, bp *boundProto, curCl *Closure, base, 
 // --- Dynamic NativeFunc & Userdata helpers ---
 
 func (s *State) nativeUpvalCount(fn Value) int {
-	if fn.IsDynNative() {
+	if fn.isDynNative() {
 		return int(s.asArenaNative(fn).nUpvals)
 	}
 	return 0
@@ -225,21 +199,21 @@ func (an *ArenaNative) setUpval(s *State, idx int, val Value) bool {
 }
 
 func (s *State) nativeUpvalGet(fn Value, idx int) (Value, bool) {
-	if !fn.IsDynNative() {
+	if !fn.isDynNative() {
 		return NilValue(), false
 	}
 	return s.asArenaNative(fn).getUpval(s.arena, idx)
 }
 
 func (s *State) nativeUpvalSet(fn Value, idx int, val Value) bool {
-	if !fn.IsDynNative() {
+	if !fn.isDynNative() {
 		return false
 	}
 	return s.asArenaNative(fn).setUpval(s, idx, val)
 }
 
 func (s *State) nativeUpvalID(fn Value, idx int) (uint64, error) {
-	if fn.IsDynNative() {
+	if fn.isDynNative() {
 		return s.asArenaNative(fn).upvalID(s, fn, idx)
 	}
 	return 0, nil
@@ -265,8 +239,7 @@ func (t *Table) shapePtr(a *arena.Arena) *Shape {
 	return arena.AsSmall[Shape](a, t.shapeRef)
 }
 
-func (sh *Shape) lookupKey(s *State, k *LuaString) int32 { return sh.Lookup(s, k) }
-func (sh *Shape) hasMeta() bool                          { return sh.metaRef != arena.NullRef || sh.isMetaProxy() }
+func (sh *Shape) hasMeta() bool { return sh.metaRef != arena.NullRef || sh.isMetaProxy() }
 
 func (s *State) tableHashValAt(t *Table, slot int) Value {
 	h := arena.AsSmall[tableHash](s.arena, t.storageRef)

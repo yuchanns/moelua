@@ -70,7 +70,7 @@ func compileRefWithLuac55(t *testing.T, src string) *bytecode.Proto {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := bytecode.Undump(data)
+	p, err := bytecode.Undump(data, nil)
 	if err != nil {
 		t.Fatalf("Undump luac55 output failed: %v", err)
 	}
@@ -110,7 +110,7 @@ func loadCheckInLua55(t *testing.T, proto *bytecode.Proto) {
 	if err != nil {
 		t.Fatalf("Dump failed: %v", err)
 	}
-	if _, err := bytecode.Undump(dumped); err != nil {
+	if _, err := bytecode.Undump(dumped, nil); err != nil {
 		t.Fatalf("Undump round-trip failed: %v", err)
 	}
 	chunkFile := filepath.Join(t.TempDir(), "chunk.luac")
@@ -243,7 +243,7 @@ func TestBenchScriptsCompileVerifyAndExecute(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Compile failed: %v", err)
 			}
-			if err := bytecode.Verify(proto); err != nil {
+			if err := bytecode.Verify(proto, nil); err != nil {
 				t.Fatalf("Verify failed: %v", err)
 			}
 
@@ -291,7 +291,7 @@ func TestOfficialLua55TestesCompileAndVerify(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Compile(%s) failed: %v", name, err)
 			}
-			if err := bytecode.Verify(proto); err != nil {
+			if err := bytecode.Verify(proto, nil); err != nil {
 				t.Fatalf("Verify(%s) failed: %v", name, err)
 			}
 			// Verify dumped chunk loads cleanly in both Go Undump and C lua55_o2!
@@ -307,7 +307,7 @@ func TestOfficialLua55TestesCompileAndVerify(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			refProto, err := bytecode.Undump(refData)
+			refProto, err := bytecode.Undump(refData, nil)
 			if err != nil {
 				t.Fatalf("Undump ref %s failed: %v", name, err)
 			}

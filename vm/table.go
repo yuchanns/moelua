@@ -34,9 +34,9 @@ const (
 // hashNode is a 40-byte noscan Brent chained hash slot stored inside State.arena.
 // Node states mirror PUC-Rio Lua 5.5.1 lobject.h:Node:
 //   - Virgin free slot: key.IsNil() && val.IsNil() && next == 0
-//   - Live entry:       !key.IsNil() && !key.IsDeadKey() && !val.IsNil()
-//   - Deleted tombstone:!key.IsNil() && !key.IsDeadKey() && val.IsNil()
-//   - Dead GC key:      key.IsDeadKey() && val.IsNil() (key.bits preserves original ObjRef)
+//   - Live entry:       !key.IsNil() && key.tag != tagDeadKey && !val.IsNil()
+//   - Deleted tombstone:!key.IsNil() && key.tag != tagDeadKey && val.IsNil()
+//   - Dead GC key:      key.tag == tagDeadKey && val.IsNil() (key.bits preserves original ObjRef)
 type hashNode struct {
 	key  Value // 16B
 	val  Value // 16B
@@ -160,10 +160,6 @@ func (t *Table) setArrFloatAt(a *arena.Arena, idx uint64, v float64) {
 	*(*float64)(unsafe.Add(a.PtrFast(t.arrRef), uintptr(idx)*8)) = v
 }
 
-func (t *Table) arrBoolSlice(a *arena.Arena) []bool {
-	return arena.SliceFast[bool](a, t.arrRef, 0, int(t.arrLen))
-}
-
 func (t *Table) arrBoolAt(a *arena.Arena, idx uint64) bool {
 	return *(*bool)(unsafe.Add(a.PtrFast(t.arrRef), uintptr(idx)))
 }
@@ -242,6 +238,14 @@ func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 	if nrec < 0 {
 		nrec = 0
 	}
+	if OptimizeEnabled && nseq == 0 && nrec <= len(Table{}.inlineSlots) && !s.allocCanFail() {
+		t := s.newSmallRecordTable()
+		if t == nil {
+			return nil, s.memError()
+		}
+		s.armGCCheck()
+		return t, nil
+	}
 	if int64(nrec) > maxHashSize || int64(nseq) > maxArrSize {
 		return nil, fmt.Errorf("table overflow")
 	}
@@ -258,6 +262,20 @@ func (s *State) NewTable(nseq, nrec int) (*Table, error) {
 		s.armGCCheck()
 	}
 	return t, err
+}
+
+// newEmptyDictTable allocates an empty dict-mode table (no Shape) for internal maps
+// with non-string keys and self-metatables (such as registry._HOOKKEY).
+func (s *State) newEmptyDictTable() (*Table, error) {
+	t, err := s.NewTable(0, 0)
+	if err != nil {
+		return nil, err
+	}
+	if OptimizeEnabled {
+		t.shapeRef = arena.NullRef
+		t.slotsCap = 0
+	}
+	return t, nil
 }
 
 //go:noinline
@@ -346,14 +364,14 @@ func (s *State) newTableInTx(tx *arena.ReserveTx, nseq, nrec int) (*Table, error
 		} else {
 			t.shapeRef = arena.NullRef
 			if !t.setNodeVectorInTx(s, tx, hashSizeFor(int64(nrec))) {
-				return nil, s.ConsumeMemErr()
+				return nil, s.consumeMemErr()
 			}
 		}
 		return t, nil
 	}
 	if nrec > 0 {
 		if !t.setNodeVectorInTx(s, tx, hashSizeFor(int64(nrec))) {
-			return nil, s.ConsumeMemErr()
+			return nil, s.consumeMemErr()
 		}
 	}
 	return t, nil
@@ -374,8 +392,8 @@ func (s *State) newSmallRecordTable() *Table {
 	return t
 }
 
-// NewDictTable allocates a table directly in dict mode (ideal for _ENV / globals).
-func (s *State) NewDictTable(nrec int) *Table {
+// newDictTable allocates a table directly in dict mode (ideal for _ENV / globals).
+func (s *State) newDictTable(nrec int) *Table {
 	if nrec < 16 {
 		nrec = 16
 	}
@@ -438,12 +456,6 @@ func (s *State) tableBarrier(t *Table, v Value) {
 	}
 }
 
-func (s *State) tableBarrierRef(t *Table, ref arena.ObjRef) {
-	if ref != arena.NullRef && t.hdr.IsBlack() {
-		s.barrierBackRef(t.self)
-	}
-}
-
 // pureIndexProxyProto returns the target prototype table when mt is an unmutated
 // single-entry {__index = protoTable} metatable whose prototype is not proxy-poisoned.
 // Sharing Shapes on the target prototype prevents per-instance metatable wrappers
@@ -489,9 +501,9 @@ func (s *State) onProtoMutate(t *Table) {
 	s.protoEpoch++
 }
 
-// SetMetatable sets t's metatable, updating Shape (in opt mode), tmFlags, proto flags,
+// setMetatable sets t's metatable, updating Shape (in opt mode), tmFlags, proto flags,
 // write barriers, and Collector finalizer registration.
-func (s *State) SetMetatable(t, mt *Table) {
+func (s *State) setMetatable(t, mt *Table) {
 	var mtRef arena.ObjRef
 	var shapeMetaRef arena.ObjRef
 	var shapeMetaProxy bool
@@ -741,7 +753,7 @@ func (t *Table) putGenericArrAt(a *arena.Arena, idx uint32, val Value) {
 // rehash mirrors PUC-Rio Lua 5.5.1 ltable.c rehash: recomputes optimal array size (>= 1/3
 // non-nil occupancy via arrayXhash) and hash capacity (1 << ceilLog2 with +25% deleted slack),
 // migrates entries across array/shape/hash atomically, and inserts the new non-nil (key, val) entry.
-func (t *Table) rehash(s *State, key, val Value) bool {
+func (t *Table) rehash(s *State, key, val Value) {
 	var ct tableCounters
 	ct.total = 1 // extra key being inserted
 	if key.IsInt() {
@@ -771,9 +783,9 @@ func (t *Table) rehash(s *State, key, val Value) bool {
 	newHashCap, ok := hashCapWithSlack(needHash, ct.deleted)
 	if !ok {
 		s.memExceeded = true
-		return false
+		return
 	}
-	return t.resizeTable(s, recomputeArr, newArrCap, newHashCap, demoteShape, key, val)
+	_ = t.resizeTable(s, recomputeArr, newArrCap, newHashCap, demoteShape, key, val)
 }
 
 func (t *Table) resizeTable(s *State, recomputeArr bool, newArrCap uint32, newHashCap int, demoteShape bool, key, val Value) bool {
@@ -1086,18 +1098,18 @@ func (t *Table) resizeArray(s *State, newArrCap uint32) error {
 		oldHashLen = arena.AsSmall[tableHash](s.arena, t.storageRef).size()
 	}
 	if !t.resizeTable(s, true, newArrCap, oldHashLen, false, NilValue(), NilValue()) {
-		return s.ConsumeMemErr()
+		return s.consumeMemErr()
 	}
 	return nil
 }
 
-func (t *Table) insertNewKey(s *State, key, val Value) bool {
+func (t *Table) insertNewKey(s *State, key, val Value) {
 	if t.hasHash() {
 		if _, ok := arena.AsSmall[tableHash](s.arena, t.storageRef).insertKey(s, t, key, val); ok {
-			return true
+			return
 		}
 	}
-	return t.rehash(s, key, val)
+	t.rehash(s, key, val)
 }
 
 // hashFloat mirrors PUC-Rio Lua 5.5.1 ltable.c:l_hashfloat.
@@ -1362,20 +1374,28 @@ func (t *Table) storeNode(s *State, nd *hashNode, val Value) {
 }
 
 func (t *Table) hashSetChecked(s *State, key, val Value) error {
+	if t.isProto() {
+		s.onProtoMutate(t)
+	}
 	if t.hasHash() {
 		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 		if slot, ok := h.findSlot(s, key, false); ok {
 			t.storeNode(s, &h.nodesSlice(s.arena)[slot], val)
-			return nil
+			return s.consumeMemErr()
 		}
 	}
 	if val.IsNil() {
-		return nil
+		return s.consumeMemErr()
 	}
-	if !t.insertNewKey(s, key, val) {
-		return s.memError()
+	if OptimizeEnabled && t.shapeRef != arena.NullRef {
+		if !t.demoteToDict(s, key, val) {
+			return s.consumeMemErr()
+		}
+		t.insertKeyChecked(s, key, val)
+		return s.consumeMemErr()
 	}
-	return nil
+	t.insertNewKey(s, key, val)
+	return s.consumeMemErr()
 }
 
 // moveSlotsToHash is called after the new hash has been installed. The
@@ -1839,7 +1859,7 @@ func (t *Table) RawGetStr(s *State, k *LuaString) Value {
 				return NilValue()
 			}
 		}
-		if idx := arena.AsSmall[Shape](s.arena, ref).Lookup(s, k); idx >= 0 {
+		if idx := arena.AsSmall[Shape](s.arena, ref).lookup(s, k); idx >= 0 {
 			return t.slotAt(s.arena, int(idx))
 		}
 		return NilValue()
@@ -1915,51 +1935,51 @@ func (t *Table) rawSetHashStr(s *State, k *LuaString, val Value) {
 	t.insertNewKey(s, StringValue(k), val)
 }
 
-// RawSetStr stores a LuaString key -> val.
-func (t *Table) RawSetStr(s *State, k *LuaString, val Value) {
+// RawSetStr stores a LuaString key -> val and returns any memory/close error directly.
+func (t *Table) RawSetStr(s *State, k *LuaString, val Value) error {
 	if !k.IsShort() {
-		t.rawSetNonShortStr(s, k, val)
-		return
+		return t.rawSetNonShortStr(s, k, val)
 	}
 	t.beforeSetStr(s, k, val)
 	if OptimizeEnabled && t.shapeRef != arena.NullRef {
 		sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
-		if idx := sh.Lookup(s, k); idx >= 0 {
+		if idx := sh.lookup(s, k); idx >= 0 {
 			*t.slotPtr(s.arena, int(idx)) = val
 			s.tableBarrier(t, val)
-			return
+			return s.consumeMemErr()
 		}
 		if val.IsNil() {
-			return
+			return s.consumeMemErr()
 		}
 		t.setAbsentShortStr(s, sh, k, val)
-		return
+		return s.consumeMemErr()
 	}
 	t.rawSetHashStr(s, k, val)
+	return s.consumeMemErr()
 }
 
 //go:noinline
-func (t *Table) rawSetNonShortStr(s *State, k *LuaString, val Value) {
+func (t *Table) rawSetNonShortStr(s *State, k *LuaString, val Value) error {
 	if k.Len <= maxShortStringLen {
 		var ok bool
 		k, ok = s.normalizeShortStrForSet(t, k, val)
 		if !ok {
-			return
+			return s.consumeMemErr()
 		}
-		t.RawSetStr(s, k, val)
-		return
+		return t.RawSetStr(s, k, val)
 	}
 	t.beforeSetStr(s, k, val)
 	if OptimizeEnabled && t.shapeRef != arena.NullRef {
 		if val.IsNil() {
-			return
+			return s.consumeMemErr()
 		}
 		if t.demoteToDict(s, StringValue(k), val) {
 			t.insertKeyChecked(s, StringValue(k), val)
 		}
-		return
+		return s.consumeMemErr()
 	}
 	t.rawSetHashStr(s, k, val)
+	return s.consumeMemErr()
 }
 
 // rawGetIntDense reads 0-based dense array element off of kind from base = a.PtrFast(ref)
@@ -2104,11 +2124,85 @@ func (t *Table) writeGenericInCap(s *State, idx int64, val Value) {
 	s.tableBarrier(t, val)
 }
 
-// RawSetInt sets integer key i -> val.
-func (t *Table) RawSetInt(s *State, i int64, val Value) {
+func (t *Table) rawSetTypedInBounds(base unsafe.Pointer, idx uint64, val Value) bool {
+	switch t.arrKind {
+	case arrInt:
+		if val.tag == tagInt {
+			*(*uint64)(unsafe.Add(base, uintptr(idx)*8)) = val.bits
+			return true
+		}
+	case arrFloat:
+		if val.tag == tagFloat {
+			*(*uint64)(unsafe.Add(base, uintptr(idx)*8)) = val.bits
+			return true
+		}
+	case arrBool:
+		if val.IsBool() {
+			*(*bool)(unsafe.Add(base, uintptr(idx))) = val.IsTrue()
+			return true
+		}
+	}
+	return false
+}
+
+// RawSetInt sets integer key i -> val and returns any memory/close error directly.
+func (t *Table) RawSetInt(s *State, i int64, val Value) error {
 	if t.isProto() {
 		s.onProtoMutate(t)
 	}
+	if OptimizeEnabled && i >= 1 {
+		idx := uint64(i - 1)
+		n := uint64(t.arrLen)
+		if idx < n {
+			base := s.arena.PtrFast(t.arrRef)
+			if t.arrKind == arrGeneric {
+				*(*Value)(unsafe.Add(base, uintptr(idx)*unsafe.Sizeof(Value{}))) = val
+				s.tableBarrier(t, val)
+				return s.consumeMemErr()
+			}
+			if t.rawSetTypedInBounds(base, idx, val) {
+				return s.consumeMemErr()
+			}
+		} else if idx == n && !val.IsNil() {
+			if idx < uint64(t.arrCap) {
+				switch t.arrKind {
+				case arrInt:
+					if val.IsInt() {
+						t.arrLen = uint32(n + 1)
+						t.setArrIntAt(s.arena, idx, val.Int())
+						return s.consumeMemErr()
+					}
+				case arrGeneric:
+					t.arrLen = uint32(n + 1)
+					*t.arrValPtr(s.arena, idx) = val
+					s.tableBarrier(t, val)
+					return s.consumeMemErr()
+				}
+			} else if n == 1 && t.arrKind == arrInt && val.IsInt() && !t.hasHash() {
+				// Arena's minimum 16-byte slab slot already holds 2 int64s.
+				t.arrLen = 2
+				t.arrCap = 2
+				t.setArrIntAt(s.arena, 1, val.Int())
+				return s.consumeMemErr()
+			}
+		}
+	}
+	t.rawSetIntSlow(s, i, val)
+	return s.consumeMemErr()
+}
+
+//go:noinline
+func (s *State) allocTableArrSlow(t *Table, size int, val Value) (arena.ObjRef, error) {
+	return s.allocArenaRootedSlow(size, false, TableValue(t), val, NilValue(), nil)
+}
+
+//go:noinline
+func (s *State) reallocTableArrSlow(t *Table, oldUsed, newSize int, val Value) (arena.ObjRef, error) {
+	return s.reallocArenaRootedSlow(t.arrRef, oldUsed, newSize, false, TableValue(t), val, NilValue(), nil)
+}
+
+//go:noinline
+func (t *Table) rawSetIntSlow(s *State, i int64, val Value) {
 	if t.hasHash() && (i < 1 || uint64(i-1) >= uint64(t.arrCap)) {
 		h := arena.AsSmall[tableHash](s.arena, t.storageRef)
 		if slot, ok := h.findIntSlot(s.arena, i); ok {
@@ -2139,7 +2233,15 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					default:
 						elemSize, kind = 16, arrGeneric
 					}
-					aref, err := s.allocArenaWithRoots(elemSize, false, TableValue(t), val, NilValue())
+					var (
+						aref arena.ObjRef
+						err  error
+					)
+					if !s.allocCanFail() {
+						aref, err = s.arena.Alloc(elemSize)
+					} else {
+						aref, err = s.allocTableArrSlow(t, elemSize, val)
+					}
 					if err != nil {
 						s.memExceeded = true
 						return
@@ -2164,10 +2266,6 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 			case arrInt:
 				n := int64(t.arrLen)
 				if idx < n {
-					if val.IsInt() {
-						t.setArrIntAt(s.arena, uint64(idx), val.Int())
-						return
-					}
 					if val.IsNil() && idx == n-1 {
 						t.arrLen = uint32(n - 1)
 						return
@@ -2183,26 +2281,22 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					return
 				}
 				if idx == n && val.IsInt() {
-					if uint32(n) < t.arrCap {
-						t.arrLen = uint32(n + 1)
-						t.setArrIntAt(s.arena, uint64(idx), val.Int())
-						return
-					}
 					if !t.hasHash() {
 						ncU64 := nextPow2ArrCap(uint32(n + 1))
-						if ncU64 == 2 {
-							// Arena's minimum 16-byte slab slot already holds 2 int64s.
-							t.arrLen = 2
-							t.arrCap = 2
-							t.setArrIntAt(s.arena, 1, val.Int())
-							return
-						}
 						if ncU64 > uint64(arena.MaxAllocSize/8) {
 							s.memExceeded = true
 							return
 						}
 						nc := int(ncU64)
-						newRef, err := s.reallocArenaWithRoots(t.arrRef, int(n)*8, nc*8, false, TableValue(t), val, NilValue())
+						var (
+							newRef arena.ObjRef
+							err    error
+						)
+						if !s.allocCanFail() {
+							newRef, err = s.arena.Realloc(t.arrRef, int(n)*8, nc*8, false)
+						} else {
+							newRef, err = s.reallocTableArrSlow(t, int(n)*8, nc*8, val)
+						}
 						if err != nil {
 							s.memExceeded = true
 							return
@@ -2223,10 +2317,6 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 			case arrFloat:
 				n := int64(t.arrLen)
 				if idx < n {
-					if val.IsFloat() {
-						t.setArrFloatAt(s.arena, uint64(idx), val.Float())
-						return
-					}
 					if val.IsNil() && idx == n-1 {
 						t.arrLen = uint32(n - 1)
 						return
@@ -2261,7 +2351,15 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 							return
 						}
 						nc := int(ncU64)
-						newRef, err := s.reallocArenaWithRoots(t.arrRef, int(n)*8, nc*8, false, TableValue(t), val, NilValue())
+						var (
+							newRef arena.ObjRef
+							err    error
+						)
+						if !s.allocCanFail() {
+							newRef, err = s.arena.Realloc(t.arrRef, int(n)*8, nc*8, false)
+						} else {
+							newRef, err = s.reallocTableArrSlow(t, int(n)*8, nc*8, val)
+						}
 						if err != nil {
 							s.memExceeded = true
 							return
@@ -2282,10 +2380,6 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 			case arrBool:
 				n := int64(t.arrLen)
 				if idx < n {
-					if val.IsBool() {
-						t.setArrBoolAt(s.arena, uint64(idx), val.IsTrue())
-						return
-					}
 					if val.IsNil() && idx == n-1 {
 						t.arrLen = uint32(n - 1)
 						return
@@ -2320,7 +2414,15 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 							return
 						}
 						nc := int(ncU64)
-						newRef, err := s.reallocArenaWithRoots(t.arrRef, int(n), nc, false, TableValue(t), val, NilValue())
+						var (
+							newRef arena.ObjRef
+							err    error
+						)
+						if !s.allocCanFail() {
+							newRef, err = s.arena.Realloc(t.arrRef, int(n), nc, false)
+						} else {
+							newRef, err = s.reallocTableArrSlow(t, int(n), nc, val)
+						}
 						if err != nil {
 							s.memExceeded = true
 							return
@@ -2339,41 +2441,36 @@ func (t *Table) RawSetInt(s *State, i int64, val Value) {
 					return
 				}
 			case arrGeneric:
-				n := int64(t.arrLen)
-				if idx < n {
-					*t.arrValPtr(s.arena, uint64(idx)) = val
-					s.tableBarrier(t, val)
-					return
-				}
 				if val.IsNil() {
 					return
 				}
-				if idx == n && !t.hasHash() {
-					if idx < int64(t.arrCap) {
-						t.arrLen = uint32(n + 1)
-						*t.arrValPtr(s.arena, uint64(idx)) = val
-						s.tableBarrier(t, val)
+				n := int64(t.arrLen)
+				if idx == n && !t.hasHash() && n > 0 && t.arrGenericAllNonNil(s.arena) {
+					ncU64 := nextPow2ArrCap(uint32(n + 1))
+					if ncU64 > uint64(arena.MaxAllocSize/int(unsafe.Sizeof(Value{}))) {
+						s.memExceeded = true
 						return
 					}
-					if n > 0 && t.arrGenericAllNonNil(s.arena) {
-						ncU64 := nextPow2ArrCap(uint32(n + 1))
-						if ncU64 > uint64(arena.MaxAllocSize/int(unsafe.Sizeof(Value{}))) {
-							s.memExceeded = true
-							return
-						}
-						nc := int(ncU64)
-						newRef, err := s.reallocArenaWithRoots(t.arrRef, int(n)*int(unsafe.Sizeof(Value{})), nc*int(unsafe.Sizeof(Value{})), false, TableValue(t), val, NilValue())
-						if err != nil {
-							s.memExceeded = true
-							return
-						}
-						t.arrRef = newRef
-						t.arrLen = uint32(n + 1)
-						t.arrCap = uint32(nc)
-						*t.arrValPtr(s.arena, uint64(idx)) = val
-						s.tableBarrier(t, val)
+					nc := int(ncU64)
+					var (
+						newRef arena.ObjRef
+						err    error
+					)
+					if !s.allocCanFail() {
+						newRef, err = s.arena.Realloc(t.arrRef, int(n)*int(unsafe.Sizeof(Value{})), nc*int(unsafe.Sizeof(Value{})), false)
+					} else {
+						newRef, err = s.reallocTableArrSlow(t, int(n)*int(unsafe.Sizeof(Value{})), nc*int(unsafe.Sizeof(Value{})), val)
+					}
+					if err != nil {
+						s.memExceeded = true
 						return
 					}
+					t.arrRef = newRef
+					t.arrLen = uint32(n + 1)
+					t.arrCap = uint32(nc)
+					*t.arrValPtr(s.arena, uint64(idx)) = val
+					s.tableBarrier(t, val)
+					return
 				}
 				if idx < int64(t.arrCap) {
 					t.writeGenericInCap(s, idx, val)
@@ -2422,7 +2519,7 @@ func (t *Table) RawGet(s *State, key Value) Value {
 		if math.IsNaN(f) {
 			return NilValue()
 		}
-		if i, ok := FloatToIntExact(f); ok {
+		if i, ok := floatToIntExact(f); ok {
 			return t.RawGetInt(s, i)
 		}
 		if t.hasHash() {
@@ -2457,7 +2554,7 @@ func (t *Table) trySetExistingStr(s *State, k *LuaString, val Value) (int, bool)
 			}
 		}
 		sh := arena.AsSmall[Shape](s.arena, t.shapeRef)
-		idx := sh.Lookup(s, k)
+		idx := sh.lookup(s, k)
 		if idx < 0 {
 			return -1, false
 		}
@@ -2485,15 +2582,30 @@ func (t *Table) trySetExistingStr(s *State, k *LuaString, val Value) (int, bool)
 }
 
 // trySetExistingInt updates an existing non-nil integer key in place in a single lookup.
-// On hit with an array promotion OOM it sets s.memExceeded and still returns true.
+// On hit with an array promotion OOM or pending coroutine close, it leaves the deferred
+// error state on s so callers report it via s.consumeMemErr().
 func (t *Table) trySetExistingInt(s *State, i int64, val Value) bool {
 	if i >= 1 {
 		idx := uint64(i - 1)
 		if idx < uint64(t.arrLen) {
-			if (!OptimizeEnabled || t.arrKind == arrGeneric) && t.arrValPtr(s.arena, idx).IsNil() {
-				return false
+			if !OptimizeEnabled || t.arrKind == arrGeneric {
+				p := t.arrValPtr(s.arena, idx)
+				if p.IsNil() {
+					return false
+				}
+				if t.isProto() {
+					s.onProtoMutate(t)
+				}
+				*p = val
+				s.tableBarrier(t, val)
+				return true
 			}
-			t.RawSetInt(s, i, val)
+			if t.isProto() {
+				s.onProtoMutate(t)
+			}
+			if !t.rawSetTypedInBounds(s.arena.PtrFast(t.arrRef), idx, val) {
+				t.rawSetIntSlow(s, i, val)
+			}
 			return true
 		}
 		if idx < uint64(t.arrCap) {
@@ -2542,6 +2654,7 @@ func (t *Table) trySetExistingHash(s *State, key, val Value) bool {
 // trySetExisting mirrors PUC-Rio luaV_fastset (hres == HOK): in a single lookup,
 // updates key in place if it already exists with a non-nil value and returns true.
 // Returns false when the key is absent, currently nil, or invalid (nil/NaN).
+// Callers check s.consumeMemErr() on true to report any deferred allocation or close error.
 func (t *Table) trySetExisting(s *State, key, val Value) bool {
 	switch {
 	case key.IsInt():
@@ -2554,68 +2667,34 @@ func (t *Table) trySetExisting(s *State, key, val Value) bool {
 		if math.IsNaN(f) {
 			return false
 		}
-		if i, ok := FloatToIntExact(f); ok {
+		if i, ok := floatToIntExact(f); ok {
 			return t.trySetExistingInt(s, i, val)
 		}
-		return t.trySetExistingHash(s, key, val)
 	case key.IsNil():
 		return false
-	default:
-		return t.trySetExistingHash(s, key, val)
 	}
+	return t.trySetExistingHash(s, key, val)
 }
 
 // RawSet sets any Lua Value key -> val (returns error on nil/NaN key or memory limit exceeded).
 func (t *Table) RawSet(s *State, key, val Value) error {
 	switch {
 	case key.IsInt():
-		t.RawSetInt(s, key.Int(), val)
-		return s.ConsumeMemErr()
+		return t.RawSetInt(s, key.Int(), val)
 	case key.IsString():
-		ls := s.asString(key)
-		t.RawSetStr(s, ls, val)
-		return s.ConsumeMemErr()
+		return t.RawSetStr(s, s.asString(key), val)
 	case key.IsFloat():
 		f := key.Float()
 		if math.IsNaN(f) {
 			return fmt.Errorf("table index is NaN")
 		}
-		if i, ok := FloatToIntExact(f); ok {
-			t.RawSetInt(s, i, val)
-			return s.ConsumeMemErr()
+		if i, ok := floatToIntExact(f); ok {
+			return t.RawSetInt(s, i, val)
 		}
-		if t.isProto() {
-			s.onProtoMutate(t)
-		}
-		if OptimizeEnabled && t.shapeRef != arena.NullRef {
-			if val.IsNil() {
-				return nil
-			}
-			if !t.demoteToDict(s, key, val) {
-				return s.ConsumeMemErr()
-			}
-			t.insertKeyChecked(s, key, val)
-			return nil
-		}
-		return t.hashSetChecked(s, key, val)
 	case key.IsNil():
 		return fmt.Errorf("table index is nil")
-	default:
-		if t.isProto() {
-			s.onProtoMutate(t)
-		}
-		if OptimizeEnabled && t.shapeRef != arena.NullRef {
-			if val.IsNil() {
-				return nil
-			}
-			if !t.demoteToDict(s, key, val) {
-				return s.ConsumeMemErr()
-			}
-			t.insertKeyChecked(s, key, val)
-			return nil
-		}
-		return t.hashSetChecked(s, key, val)
 	}
+	return t.hashSetChecked(s, key, val)
 }
 
 // Len computes Lua's raw #t (border search across dense array + hash part).
@@ -2716,7 +2795,7 @@ func (t *Table) Next(s *State, key Value) (Value, Value, error) {
 					goto hashNext
 				}
 			}
-			if slot := arena.AsSmall[Shape](s.arena, t.shapeRef).Lookup(s, ls); slot >= 0 {
+			if slot := arena.AsSmall[Shape](s.arena, t.shapeRef).lookup(s, ls); slot >= 0 {
 				startPhase = 1
 				startIdx = int(slot) + 1
 				found = true
@@ -2753,7 +2832,7 @@ func (t *Table) Next(s *State, key Value) (Value, Value, error) {
 				limit := min(int(sh.length), len(slots))
 				for idx := startIdx; idx < limit; idx++ {
 					if !slots[idx].IsNil() {
-						if kv := sh.KeyAt(s.arena, idx); !kv.IsNil() {
+						if kv := sh.keyAt(s.arena, idx); !kv.IsNil() {
 							return kv, slots[idx], nil
 						}
 					}

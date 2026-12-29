@@ -105,31 +105,30 @@ var stdDebugFuncs = [...]NativeFunc{
 	{Name: "debug", Fn: nativeDebugDebug},
 }
 
-func (s *State) initDebugLib() *Table {
+func (s *State) initDebugLib() (*Table, error) {
 	dbg, err := s.NewTable(0, 16)
 	if err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
 	if err := s.PinTemp(TableValue(dbg)); err != nil {
-		s.memExceeded = true
-		return nil
+		return nil, err
 	}
-
-	s.registerStaticFuncs(dbg, stdDebugFuncs[:])
-	if s.memExceeded {
-		return nil
+	if err := s.registerStaticFuncs(dbg, stdDebugFuncs[:]); err != nil {
+		return nil, err
 	}
-	return dbg
+	return dbg, nil
 }
 
 // getOrCreateHookTable returns registry._HOOKKEY via normal metamethod-aware table access,
 // leaves the live slot Value pushed on the active frameNative stack (matching ldblib.c:382-394),
 // and lazily initializes a weak-key self-metatable via normal field assignment ONLY when newly created.
 func (s *State) getOrCreateHookTable() (Value, error) {
-	htVal, existed, err := s.getSubTableStatus(TableValue(s.registry()), "_HOOKKEY", 4)
+	// Allocate newly created _HOOKKEY directly in dict mode (no Shape): it stores
+	// thread keys (which always demote to dict) and sets itself as metatable, so
+	// avoiding Shape keeps lua_setmetatable(ht, ht) zero-alloc like PUC-Rio lapi.c.
+	htVal, existed, err := s.getSubTableStatus(TableValue(s.registry()), "_HOOKKEY", 0, true)
 	if err != nil {
 		return NilValue(), err
 	}
@@ -184,8 +183,9 @@ func (s *State) getOrCreateHookTable() (Value, error) {
 		htVal = pushedTh.stackSlice(s.arena)[htSlot]
 	}
 	if htVal.IsTable() {
-		ht := s.asTable(htVal)
-		s.SetMetatable(ht, ht)
+		if err := s.SetMetatableOf(htVal, s.asTable(htVal)); err != nil {
+			return NilValue(), err
+		}
 	}
 	return htVal, nil
 }
@@ -1162,8 +1162,7 @@ type activeLineTableSink struct {
 }
 
 func (a activeLineTableSink) onLine(ln int) error {
-	a.tbl.RawSetInt(a.s, int64(ln), TrueValue())
-	return a.s.ConsumeMemErr()
+	return a.tbl.RawSetInt(a.s, int64(ln), BoolValue(true))
 }
 
 // forEachActiveLine walks p's instruction line table incrementally in O(len(LineInfo))
@@ -2231,7 +2230,7 @@ func nativeDebugUpvalueID(s *State, args []Value) ([]Value, error) {
 	if !ok {
 		return []Value{NilValue()}, nil
 	}
-	return []Value{LightUDTokenValue(tok)}, nil
+	return []Value{lightUDTokenValue(tok)}, nil
 }
 
 func nativeDebugUpvalueJoin(s *State, args []Value) ([]Value, error) {
@@ -2305,8 +2304,7 @@ func nativeDebugSetMetatable(s *State, args []Value) ([]Value, error) {
 		}
 		mt = s.asTable(args[1])
 	}
-	s.setMetatableOf(args[0], mt)
-	if err := s.ConsumeMemErr(); err != nil {
+	if err := s.SetMetatableOf(args[0], mt); err != nil {
 		return nil, err
 	}
 	return []Value{args[0]}, nil
@@ -2329,7 +2327,7 @@ func nativeDebugGetUserValue(s *State, args []Value) ([]Value, error) {
 	if !ok {
 		return []Value{NilValue()}, nil
 	}
-	return []Value{val, TrueValue()}, nil
+	return []Value{val, BoolValue(true)}, nil
 }
 
 func nativeDebugSetUserValue(s *State, args []Value) ([]Value, error) {
@@ -2710,7 +2708,7 @@ func (s *State) GetFuncUpvalue(fn Value, index int) (string, Value, bool, error)
 	if index > s.closureUpvalCount(cl) {
 		return "", NilValue(), false, nil
 	}
-	return s.closureUpvalName(cl, index-1), s.closureUpval(cl, index-1).Get(s), true, nil
+	return s.closureUpvalName(cl, index-1), s.closureUpval(cl, index-1).get(s), true, nil
 }
 
 // SetFuncUpvalue writes the 1-based upvalue of a Lua closure or C/Go closure with GC write
@@ -2733,7 +2731,7 @@ func (s *State) SetFuncUpvalue(fn Value, index int, val Value) (string, bool, er
 	if index > s.closureUpvalCount(cl) {
 		return "", false, nil
 	}
-	s.closureUpval(cl, index-1).Set(s, val)
+	s.closureUpval(cl, index-1).set(s, val)
 	s.protoEpoch++
 	return s.closureUpvalName(cl, index-1), true, nil
 }
@@ -2868,7 +2866,7 @@ func nativeDebugSetHook(s *State, args []Value) ([]Value, error) {
 		return nil, nil
 	}
 	// Mark Lua hookf active; registry._HOOKKEY[th] is the sole source of truth for the callback.
-	th.hook = TrueValue()
+	th.hook = BoolValue(true)
 	th.hookMask = mask
 	th.baseHookCount = count
 	th.hookCount = count
@@ -2986,7 +2984,7 @@ func nativeDebugDebug(s *State, _ []Value) ([]Value, error) {
 		if line == "cont" {
 			return nil, nil
 		}
-		fn, err := s.LoadTextChunk([]byte(line), "=(debug command)")
+		fn, err := s.LoadChunk([]byte(line), "=(debug command)", LoadOptions{HasMode: true, Mode: "t"})
 		if s.IsClosed() || s.closeDeferred {
 			return nil, ErrStateClosed
 		}

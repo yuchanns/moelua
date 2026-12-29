@@ -17,18 +17,30 @@ func compileChunk(b *testing.B, src string) *bytecode.Proto {
 	return p
 }
 
+func newBenchState(b *testing.B) *vm.State {
+	b.Helper()
+	s, err := vm.NewStateWithLibs(vm.LibAll, false, 0, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	return s
+}
+
 // Class (d): Go-host embedding microbenchmarks
 func BenchmarkNewState(b *testing.B) {
 	b.ReportAllocs()
 	for range b.N {
-		s := vm.NewState()
+		s, err := vm.NewStateWithLibs(vm.LibAll, false, 0, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
 		_ = s
 	}
 }
 
 func BenchmarkGoCallLua(b *testing.B) {
 	proto := compileChunk(b, `return function(a, b) return a * 3 + b end`)
-	s := vm.NewState()
+	s := newBenchState(b)
 	cl, err := s.Load(proto)
 	if err != nil {
 		b.Fatal(err)
@@ -50,7 +62,7 @@ func BenchmarkGoCallLua(b *testing.B) {
 
 func BenchmarkGoCallLua1(b *testing.B) {
 	proto := compileChunk(b, `return function(a, b) return a * 3 + b end`)
-	s := vm.NewState()
+	s := newBenchState(b)
 	cl, err := s.Load(proto)
 	if err != nil {
 		b.Fatal(err)
@@ -80,7 +92,7 @@ return function(n)
   return acc
 end
 `)
-	s := vm.NewState()
+	s := newBenchState(b)
 	native1, err := s.NewNative(&vm.NativeFunc{
 		Name: "host_add",
 		Fn: func(_ *vm.State, args []vm.Value) ([]vm.Value, error) {
@@ -90,7 +102,9 @@ end
 	if err != nil {
 		b.Fatal(err)
 	}
-	s.SetGlobal("host_add", native1)
+	if err := s.SetGlobalMM("host_add", native1); err != nil {
+		b.Fatal(err)
+	}
 	cl, err := s.Load(proto)
 	if err != nil {
 		b.Fatal(err)
@@ -121,7 +135,7 @@ return function(n)
   return acc
 end
 `)
-	s := vm.NewState()
+	s := newBenchState(b)
 	native2, err := s.NewNative(&vm.NativeFunc{
 		Name: "host_add",
 		FastFn: func(_ *vm.State, args []vm.Value) (vm.Value, error) {
@@ -131,7 +145,9 @@ end
 	if err != nil {
 		b.Fatal(err)
 	}
-	s.SetGlobal("host_add", native2)
+	if err := s.SetGlobalMM("host_add", native2); err != nil {
+		b.Fatal(err)
+	}
 	cl, err := s.Load(proto)
 	if err != nil {
 		b.Fatal(err)

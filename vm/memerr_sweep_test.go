@@ -146,7 +146,7 @@ func TestMemErrSweepVM(t *testing.T) {
 			sawOK := false
 			sawOOM := false
 			for _, delta := range deltas {
-				s := NewState()
+				s := NewTestState()
 				src := fmt.Sprintf(`
 					%s
 					_sentinel = 1
@@ -174,11 +174,11 @@ func TestMemErrSweepVM(t *testing.T) {
 				limit := base + delta
 				s.SetMemoryLimit(limit)
 
-				runFn := s.GetGlobal("_run")
+				runFn := GetGlobalRaw(s, "_run")
 				res, callErr := s.Call(runFn)
 
 				// 1. Never leak deferred memory error after a call.
-				if leaked := s.ConsumeMemErr(); leaked != nil {
+				if leaked := s.consumeMemErr(); leaked != nil {
 					s.Close()
 					t.Fatalf("delta=%d: leaked VM error: %v", delta, leaked)
 				}
@@ -188,8 +188,7 @@ func TestMemErrSweepVM(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				s.GlobalEnv().RawSetStr(s, str1, IntValue(2))
-				if err := s.ConsumeMemErr(); err != nil {
+				if err := s.GlobalEnv().RawSetStr(s, str1, IntValue(2)); err != nil {
 					s.Close()
 					t.Fatalf("delta=%d: spurious error on no-alloc write after callErr=%v: %v", delta, callErr, err)
 				}
@@ -220,7 +219,7 @@ func TestMemErrSweepVM(t *testing.T) {
 					}
 					if tc.check != "" {
 						s.SetMemoryLimit(0)
-						if _, verr := s.Call(s.GetGlobal("_verify"), val); verr != nil {
+						if _, verr := s.Call(GetGlobalRaw(s, "_verify"), val); verr != nil {
 							s.Close()
 							t.Fatalf("delta=%d: invariant check failed on success: %v", delta, verr)
 						}
@@ -242,13 +241,13 @@ func TestMemErrSweepVM(t *testing.T) {
 // under tight memory limits never corrupt package.searchers or leak memExceeded.
 func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 	for _, delta := range []int64{0, 16, 48, 96, 160, 256, 512, 2048} {
-		s := NewState()
+		s := NewTestState()
 		s.CollectFull()
 		str2, err := s.Intern("searchers")
 		if err != nil {
 			t.Fatal(err)
 		}
-		origSearchers := s.AsTable(s.AsTable(s.GetGlobal("package")).RawGetStr(s, str2))
+		origSearchers := s.AsTable(s.AsTable(GetGlobalRaw(s, "package")).RawGetStr(s, str2))
 		origLen := origSearchers.Len(s)
 		origVals := make([]Value, origLen)
 		for i := int64(1); i <= origLen; i++ {
@@ -257,7 +256,7 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 
 		s.SetMemoryLimit(s.MemoryUsage() + delta)
 		addErr := s.AddFS(fstest.MapFS{"m.lua": {Data: []byte("return 1")}})
-		if leaked := s.ConsumeMemErr(); leaked != nil {
+		if leaked := s.consumeMemErr(); leaked != nil {
 			s.Close()
 			t.Fatalf("AddFS delta=%d leaked mem error: %v", delta, leaked)
 		}
@@ -296,7 +295,7 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 		beforeLen := origSearchers.Len(s)
 		nf := &NativeFunc{Name: "custom_searcher", Fn: func(*State, []Value) ([]Value, error) { return nil, nil }}
 		_ = s.AddSearcher(nf)
-		if leaked := s.ConsumeMemErr(); leaked != nil {
+		if leaked := s.consumeMemErr(); leaked != nil {
 			s.Close()
 			t.Fatalf("AddSearcher delta=%d leaked mem error: %v", delta, leaked)
 		}
@@ -322,10 +321,9 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i := int64(1); i <= 3; i++ {
-			arr.RawSetInt(s, i, IntValue(i*10))
-		}
-		if err := s.ConsumeMemErr(); err != nil {
-			t.Fatal(err)
+			if err := arr.RawSetInt(s, i, IntValue(i*10)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if arr.arrKind != arrInt || arr.arrCap < 4 {
 			t.Fatalf("expected arrInt cap>=4, got kind=%d cap=%d", arr.arrKind, arr.arrCap)
@@ -360,7 +358,7 @@ func TestMemErrAddFSAndAddSearcherPreservesSearchers(t *testing.T) {
 // collection even when memLimit == 0 (matching PUC-Rio Lua 5.5.1).
 func TestGCDebtAutoStepWithoutMemLimit(t *testing.T) {
 	t.Run("table_growth", func(t *testing.T) {
-		s := NewState()
+		s := NewTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local fired = false
@@ -384,7 +382,7 @@ func TestGCDebtAutoStepWithoutMemLimit(t *testing.T) {
 	})
 
 	t.Run("slow_concat", func(t *testing.T) {
-		s := NewState()
+		s := NewTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local obj = setmetatable({}, {__concat = function() return 1 end})
@@ -419,7 +417,7 @@ func TestGCDebtAutoStepWithoutMemLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		s := NewState()
+		s := NewTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(fmt.Sprintf(`
 			local f = assert(io.open(%q, "r"))
@@ -442,7 +440,7 @@ func TestGCDebtAutoStepWithoutMemLimit(t *testing.T) {
 	})
 
 	t.Run("vararg_and_thread", func(t *testing.T) {
-		s := NewState()
+		s := NewTestState()
 		defer s.Close()
 		cl, err := s.LoadChunk([]byte(`
 			local function mk(...t) return t end
@@ -467,7 +465,7 @@ func TestGCDebtAutoStepWithoutMemLimit(t *testing.T) {
 // TestConcatFastPathRespectsTempBytes verifies that OP_CONCAT fast path accounts for
 // active compiler tempBytes when checking memLimit (Track 2 P2-5 regression).
 func TestConcatFastPathRespectsTempBytes(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 	const limit = int64(2_000_000)
 	s.SetMemoryLimit(limit)
@@ -505,7 +503,7 @@ func TestConcatFastPathRespectsTempBytes(t *testing.T) {
 // TestPackAndVarargHashAccounting verifies that table.pack and named vararg tables
 // do not under-account their hash part in either optimization or faithful mode (Track 2 P2-7).
 func TestPackAndVarargHashAccounting(t *testing.T) {
-	s := NewState()
+	s := NewTestState()
 	defer s.Close()
 	cl, err := s.LoadChunk([]byte(`
 		local function mk(...t) return t end
@@ -568,8 +566,7 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		s.SetGlobal("ud", ud)
-		return s.ConsumeMemErr()
+		return s.SetGlobalMM("ud", ud)
 	})
 	if err != nil {
 		t.Fatalf("BuildTemplate(rich): %v", err)
@@ -626,15 +623,15 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 	if _, err := (*Template)(nil).Clone(false, 0, nil); err == nil {
 		t.Fatalf("(*Template)(nil).Clone succeeded")
 	}
-	cs := NewState()
+	cs := NewTestState()
 	cs.Close()
 	for name, err := range map[string]error{
-		"OpenLibs":        cs.OpenLibs(LibBase),
-		"PreloadLibs":     cs.PreloadLibs(LibMath),
-		"SetNoEnv":        cs.SetNoEnv(),
-		"ApplyPackageEnv": cs.ApplyPackageEnv(),
-		"AddFS":           cs.AddFS(fstest.MapFS{}),
-		"AddSearcher":     cs.AddSearcher(&NativeFunc{Name: "x"}),
+		"OpenSelectedLibs": cs.OpenSelectedLibs(LibBase, 0),
+		"PreloadLibs":      cs.PreloadLibs(LibMath),
+		"SetNoEnv":         cs.SetNoEnv(),
+		"ApplyPackageEnv":  cs.ApplyPackageEnv(),
+		"AddFS":            cs.AddFS(fstest.MapFS{}),
+		"AddSearcher":      cs.AddSearcher(&NativeFunc{Name: "x"}),
 	} {
 		if !errors.Is(err, ErrStateClosed) {
 			t.Fatalf("closed %s = %v, want ErrStateClosed", name, err)
@@ -672,14 +669,14 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 		if tc.preOpen != 0 {
-			if err := ref.OpenLibs(tc.preOpen); err != nil {
+			if err := ref.OpenSelectedLibs(tc.preOpen, 0); err != nil {
 				ref.Close()
 				t.Fatal(err)
 			}
 		}
 		ref.CollectFull()
 		before := ref.MemoryUsage()
-		if err := ref.OpenLibs(tc.mask); err != nil {
+		if err := ref.OpenSelectedLibs(tc.mask, 0); err != nil {
 			ref.Close()
 			t.Fatal(err)
 		}
@@ -695,7 +692,7 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 		if tc.preOpen != 0 {
-			if err := retry.OpenLibs(tc.preOpen); err != nil {
+			if err := retry.OpenSelectedLibs(tc.preOpen, 0); err != nil {
 				retry.Close()
 				t.Fatal(err)
 			}
@@ -706,7 +703,7 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 		for i := range 3 {
 			retry.CollectFull()
 			retry.SetMemoryLimit(retry.MemoryUsage() + margin)
-			err := retry.OpenLibs(tc.mask)
+			err := retry.OpenSelectedLibs(tc.mask, 0)
 			retry.SetMemoryLimit(0)
 			if err == nil {
 				if i == 0 {
@@ -722,7 +719,7 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 			oomAttempts++
 			retry.CollectFull()
 		}
-		if err := retry.OpenLibs(tc.mask); err != nil {
+		if err := retry.OpenSelectedLibs(tc.mask, 0); err != nil {
 			retry.Close()
 			t.Fatalf("%s retry OpenLibs: %v", tc.name, err)
 		}

@@ -86,7 +86,7 @@ func collectJITFeedback(s *State, cl *Closure, bp *boundProto, regs *[256]Value,
 			if uv == nil {
 				continue
 			}
-			v := uv.Get(s)
+			v := uv.get(s)
 			upvalVals[i] = v
 			if v.IsTable() {
 				t := s.asTable(v)

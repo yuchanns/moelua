@@ -389,9 +389,6 @@ func (a *Arena) SetLimit(limit int64) {
 	a.limit = limit
 }
 
-// Limit returns the configured hard byte cap (0 if unlimited).
-func (a *Arena) Limit() int64 { return a.limit }
-
 // AllocBytes returns the exact number of live bytes currently allocated in the Arena.
 func (a *Arena) AllocBytes() int64 { return a.allocBytes }
 
