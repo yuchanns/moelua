@@ -691,10 +691,7 @@ func (sc *CloseScope) Close(err error) error {
 		}
 	}
 	if th.closeSelfPending {
-		if err != nil {
-			return err
-		}
-		return errCoroCloseSelf
+		return err
 	}
 	topTBC := int(th.tbclist)
 	if nToClose <= 0 || minSlot < fBase || topTBC < minSlot {

@@ -1835,8 +1835,9 @@ func (p *tempPin) unpin(s *State) {
 // custom-resource buffer owned by a spilled luaL_Buffer UBox userdata (lauxlib.c:474-536).
 // Kept separate from stack-allocated luaBufBox so unboxed fast paths stay 0-alloc.
 type luaBufBoxState struct {
-	temp tempMemTracker
-	ext  arena.ExternalBuf
+	temp  tempMemTracker
+	ext   arena.ExternalBuf
+	freed bool
 }
 
 func (bs *luaBufBoxState) freeExt(s *State) {
@@ -1851,6 +1852,7 @@ func (bs *luaBufBoxState) freeExt(s *State) {
 }
 
 func (bs *luaBufBoxState) free(s *State) {
+	bs.freed = true
 	bs.freeExt(s)
 	if bs.temp.held != 0 {
 		bs.temp.release(s)
@@ -1863,6 +1865,7 @@ var bufBoxCloseDesc = NativeFunc{
 }
 
 func (s *State) freeBufBoxTemp(u *Userdata) {
+	u.hdr.Flags |= udFlagBufBoxClosed
 	if held := int64(u.dataRef); held != 0 {
 		s.mem.SubExternalTemporary(held)
 		u.dataRef = 0
@@ -2072,6 +2075,7 @@ type luaBufBox struct {
 	bufCap     int
 	slot       int
 	logicalCap int
+	boxGen     uint32
 	extraSlots uint8
 	hasSlot    bool
 	onBox      bool
@@ -2253,7 +2257,7 @@ func (b *luaBufBox) failStdlib(s *State, err error) error {
 // cannot skip logical growth), migrating cleanly to a Go heap slice and releasing b.bufRef
 // when exceeding arena.MaxSmallSize.
 func (b *luaBufBox) growScratch(s *State, wantCap, minNeed, curLen int) []byte {
-	if b.noScratch || s.memLimit != 0 || b.udRef == arena.NullRef {
+	if b.noScratch || s.memLimit != 0 || s.hasMemResource || b.udRef == arena.NullRef {
 		return nil
 	}
 	if minNeed <= arena.MaxSmallSize {
@@ -2340,6 +2344,10 @@ func (b *luaBufBox) exposeAddValSlot(s *State, addVal Value) {
 		return
 	}
 	boxSlot := b.slot + int(b.extraSlots)
+	// Never overwrite a newer occupied slot (e.g. CloseScope.ToClose or a second Buffer) above boxSlot.
+	if th.top > boxSlot+1 {
+		return
+	}
 	if boxSlot+2 > th.stackLen {
 		if err := th.ensureStackWithRoots2(s, boxSlot+2, addVal, NilValue(), nil); err != nil {
 			return
@@ -2363,11 +2371,11 @@ func (b *luaBufBox) popAddValSlot(s *State) {
 		return
 	}
 	boxSlot := b.slot + int(b.extraSlots)
-	st := th.stackSlice(s.arena)
-	if boxSlot+1 < len(st) {
-		st[boxSlot+1] = NilValue()
-	}
 	if th.top == boxSlot+2 {
+		st := th.stackSlice(s.arena)
+		if boxSlot+1 < len(st) {
+			st[boxSlot+1] = NilValue()
+		}
 		th.top = boxSlot + 1
 	}
 }
@@ -2410,9 +2418,11 @@ func (b *luaBufBox) growMin(s *State, newCap, minNeed, curLen int, r1, r2 Value)
 						}
 					}
 					b.slot = th.top
+					st := th.stackSlice(s.arena)
 					if b.extraSlots > 0 {
-						fillNil(th.stackSlice(s.arena)[b.slot : b.slot+int(b.extraSlots)])
+						fillNil(st[b.slot : b.slot+int(b.extraSlots)])
 					}
+					st[b.slot+int(b.extraSlots)] = lightUDTokenValue((uint64(th.nframe) << 32) | uint64(b.slot+1))
 					th.top = b.slot + need
 					th.noteStack(th.top)
 					b.hasSlot = true
@@ -2431,11 +2441,13 @@ func (b *luaBufBox) growMin(s *State, newCap, minNeed, curLen int, r1, r2 Value)
 		}
 		if b.hasSlot {
 			var (
-				udVal   Value
-				u       *Userdata
-				err     error
-				pin     tempPin
-				havePin bool
+				udVal    Value
+				u        *Userdata
+				udRef    arena.ObjRef
+				boxState *luaBufBoxState
+				err      error
+				pin      tempPin
+				havePin  bool
 			)
 			if !s.allocCanFail() {
 				var ref arena.ObjRef
@@ -2450,7 +2462,7 @@ func (b *luaBufBox) growMin(s *State, newCap, minNeed, curLen int, r1, r2 Value)
 				u.self = ref
 				u.hdr.Flags |= udFlagInternal | udFlagBufBox
 				udVal = userdataValue(u)
-				b.udRef = ref
+				udRef = ref
 			} else if !s.hasMemResource {
 				pin = s.pinTempValues(r1, r2, NilValue())
 				havePin = true
@@ -2464,7 +2476,7 @@ func (b *luaBufBox) growMin(s *State, newCap, minNeed, curLen int, r1, r2 Value)
 				}
 				u = s.asUserdata(udVal)
 				u.hdr.Flags |= udFlagInternal | udFlagBufBox
-				b.udRef = u.self
+				udRef = u.self
 			} else {
 				pin = s.pinTempValues(r1, r2, NilValue())
 				havePin = true
@@ -2479,8 +2491,10 @@ func (b *luaBufBox) growMin(s *State, newCap, minNeed, curLen int, r1, r2 Value)
 				}
 				u = s.asUserdata(udVal)
 				u.hdr.Flags |= udFlagInternal
-				b.state = bs
+				boxState = bs
 			}
+			gen := s.nextBufBoxGen()
+			u.boxGen = gen
 			th := s.cur()
 			boxSlot := b.slot + int(b.extraSlots)
 			reg := s.registry()
@@ -2569,6 +2583,9 @@ func (b *luaBufBox) growMin(s *State, newCap, minNeed, curLen int, r1, r2 Value)
 				return nil, s.nonClosableTempErr()
 			}
 			th.linkTBC(s.arena, boxSlot)
+			b.udRef = udRef
+			b.state = boxState
+			b.boxGen = gen
 			b.tbcArmed = true
 			b.closeUnmod = b.noScratch && s.isBufBoxCloseVal(closeTM)
 		} else {
@@ -2580,6 +2597,96 @@ func (b *luaBufBox) growMin(s *State, newCap, minNeed, curLen int, r1, r2 Value)
 		u := arena.AsSmall[Userdata](s.arena, b.udRef)
 		held := int64(u.dataRef)
 		delta := int64(newCap) - held
+		if s.hasMemResource {
+			if s.memLimit > 0 {
+				metaCost, ok := s.goRefs.AllocCost()
+				if !ok {
+					if !addValOnStack {
+						b.exposeAddValSlot(s, r2)
+					}
+					return nil, s.memError()
+				}
+				need := metaCost
+				if delta > 0 {
+					need += delta
+				}
+				if need > 0 {
+					var rootBuf [2]Value
+					var roots []Value
+					if r1.IsGCObject() {
+						rootBuf[0] = r1
+						roots = rootBuf[:1]
+					}
+					if r2.IsGCObject() {
+						rootBuf[len(roots)] = r2
+						roots = rootBuf[:len(roots)+1]
+					}
+					if err := s.checkMemWithRoots(need, roots); err != nil {
+						if !addValOnStack {
+							b.exposeAddValSlot(s, r2)
+						}
+						return nil, err
+					}
+					if s.IsClosed() {
+						return nil, ErrStateClosed
+					}
+				}
+			}
+			// Keep r1/r2 rooted across s.goRefs.Alloc in case its slow path still triggers
+			// an emergency GC (e.g. after a finalizer changed MemoryLimit or GoRefs grew).
+			pin := s.pinTempValues(r1, r2, NilValue())
+			bs := &luaBufBoxState{temp: tempMemTracker{external: true}}
+			nextBuf, err := s.arena.ReallocExternal(&bs.ext, newCap, 0)
+			if err != nil {
+				pin.unpin(s)
+				if !addValOnStack {
+					b.exposeAddValSlot(s, r2)
+				}
+				return nil, s.memError()
+			}
+			h, herr := s.goRefs.Alloc(bs)
+			pin.unpin(s)
+			if herr != nil {
+				bs.freeExt(s)
+				if !addValOnStack {
+					b.exposeAddValSlot(s, r2)
+				}
+				return nil, s.memError()
+			}
+			if s.IsClosed() {
+				bs.freeExt(s)
+				return nil, ErrStateClosed
+			}
+			bs.temp.held = held
+			if !bs.temp.setNoGC(s, int64(newCap)) {
+				s.goRefs.Free(h)
+				bs.freeExt(s)
+				if !addValOnStack {
+					b.exposeAddValSlot(s, r2)
+				}
+				return nil, s.memError()
+			}
+			u = arena.AsSmall[Userdata](s.arena, b.udRef)
+			var out []byte
+			if b.bufRef != arena.NullRef {
+				if curLen > 0 {
+					copy(nextBuf[:curLen], s.arena.Bytes(b.bufRef, b.bufCap)[:curLen])
+				}
+				b.freeScratchBuf(s)
+				out = nextBuf[:curLen:newCap]
+			} else {
+				out = nextBuf[:0:newCap]
+			}
+			u.hdr.Flags &^= udFlagBufBox
+			u.dataRef = h
+			b.udRef = arena.NullRef
+			b.state = bs
+			b.logicalCap = newCap
+			if addValOnStack {
+				b.popAddValSlot(s)
+			}
+			return out, nil
+		}
 		if delta > 0 {
 			if s.memLimit > 0 {
 				var rootBuf [2]Value
@@ -2669,6 +2776,9 @@ func (b *luaBufBox) prepare(s *State, curLen, extra int, r1, r2 Value) ([]byte, 
 	}
 	if capNow-curLen >= extra {
 		if b.bufRef != arena.NullRef && curLen+extra > b.bufCap {
+			if s.hasMemResource {
+				return b.growMin(s, capNow, curLen+extra, curLen, r1, r2)
+			}
 			return b.growScratch(s, capNow, curLen+extra, curLen), nil
 		}
 		return nil, nil
@@ -2703,6 +2813,9 @@ func (b *luaBufBox) prepareStepwise(s *State, curLen, addLen int, r1, r2 Value) 
 	}
 	if capNow-curLen >= addLen {
 		if b.bufRef != arena.NullRef && curLen+addLen > b.bufCap {
+			if s.hasMemResource {
+				return b.growMin(s, capNow, curLen+addLen, curLen, r1, r2)
+			}
 			return b.growScratch(s, capNow, curLen+addLen, curLen), nil
 		}
 		return nil, nil
@@ -2843,7 +2956,7 @@ func (b *luaBufBox) pushResultSlow(s *State, resVal Value) (Value, error) {
 		if !b.tryFastCloseUnmodified(s) {
 			if hasNativeFrame && !s.IsClosed() && !th.closeSelfPending {
 				boxSlot := b.slot + int(b.extraSlots)
-				if int(th.tbclist) >= boxSlot {
+				if int(th.tbclist) == boxSlot {
 					// Match lauxlib.c:640-641: push resVal onto the active frame stack
 					// at boxSlot+1 BEFORE non-yieldable lua_closeslot so __close sees
 					// and can mutate the result slot via debug.getlocal/setlocal.
@@ -3357,6 +3470,7 @@ func (s *State) releaseResources() {
 	s.closeJIT()
 	s.natives = nativeRegistry{}
 	s.pins.clear(s.arena)
+	s.tempRootsReservePow = 0
 	s.tempRoots.clear(s.arena)
 	s.gcRoot = nil
 	s.twups = arena.NullRef

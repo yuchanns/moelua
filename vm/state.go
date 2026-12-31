@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -121,6 +122,14 @@ func (u *Upvalue) unlinkOpen(a *arena.Arena) {
 func (s *State) newUpvalTokenID() uint64 {
 	s.lastUpvalTokenID++
 	return s.lastUpvalTokenID
+}
+
+func (s *State) nextBufBoxGen() uint32 {
+	s.nextCloseSlotSeq++
+	if uint32(s.nextCloseSlotSeq) == 0 {
+		s.nextCloseSlotSeq++
+	}
+	return uint32(s.nextCloseSlotSeq)
 }
 
 func (u *Upvalue) tokenID(s *State) uint64 {
@@ -389,22 +398,23 @@ type State struct {
 	closeDeferred       bool
 	extraMemBytes       int64
 
-	pins             pinTable      // noscan Arena-backed persistent host pins (State.Ref / moelua.Pin)
-	tempRoots        tempRootStack // inline 8-slot noscan temp roots with budgeted Arena overflow
-	nextCloseScopeID uint64
-	nextCloseSlotSeq uint64
-	typeMetaRefs     [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
-	applyEnvInSetup  bool            // cold template-setup flag (uses 4B pad before shapes)
-	shapes           shapeRegistry
-	stringMetaRef    arena.ObjRef
-	stdRefs          [3]arena.ObjRef // latest std stream userdata refs (setup-free template fast path)
-	protoEpoch       uint64
-	nextDictGen      uint64
-	lastUpvalTokenID uint64
-	gcSavedTop       int
-	rng              [4]uint64    // Lua 5.5 xoshiro256** PRNG state
-	childExecDepth   atomic.Int32 // >0 while os.execute child process is running (ignores CLI SIGINT)
-	closeSelfCount   uint32       // count of Threads currently marked closeSelfPending (O(1) fast-path guard)
+	pins                pinTable      // noscan Arena-backed persistent host pins (State.Ref / moelua.Pin)
+	tempRoots           tempRootStack // inline 8-slot noscan temp roots with budgeted Arena overflow
+	nextCloseScopeID    uint64
+	nextCloseSlotSeq    uint64
+	typeMetaRefs        [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
+	applyEnvInSetup     bool            // cold template-setup flag (uses 4B pad before shapes)
+	tempRootsReservePow uint8           // log2 floor for ReserveTempRoots (uses 2nd byte of same 4B pad; +0 B on State)
+	shapes              shapeRegistry
+	stringMetaRef       arena.ObjRef
+	stdRefs             [3]arena.ObjRef // latest std stream userdata refs (setup-free template fast path)
+	protoEpoch          uint64
+	nextDictGen         uint64
+	lastUpvalTokenID    uint64
+	gcSavedTop          int
+	rng                 [4]uint64    // Lua 5.5 xoshiro256** PRNG state
+	childExecDepth      atomic.Int32 // >0 while os.execute child process is running (ignores CLI SIGINT)
+	closeSelfCount      uint32       // count of Threads currently marked closeSelfPending (O(1) fast-path guard)
 }
 
 // Fast per-State Arena dereference helpers.
@@ -636,9 +646,138 @@ func (s *State) IsLive(v Value) bool {
 	return s.arena.IsLive(v.Ref())
 }
 
-// newBootstrapStateWithLibs builds a fresh State from scratch with the selected stdlibs;
-// used once to construct a reusable Template snapshot.
-func newBootstrapStateWithLibs(mask LibMask, memLimit int64, memRes MemoryResource) (*State, error) {
+// LuaVersionNum is the Lua 5.5 version number (matching lua.h LUA_VERSION_NUM = 505).
+const LuaVersionNum = 505
+
+// RawLen returns the raw length of v without invoking __len metamethods (matching
+// PUC-Rio lua_rawlen): byte length for strings, raw sequence length for tables, and 0
+// for all other types (including Go-managed userdata).
+func (s *State) RawLen(v Value) int64 {
+	if s == nil || s.IsClosed() {
+		return 0
+	}
+	switch {
+	case v.IsString():
+		return int64(s.asString(v).Len)
+	case v.IsTable():
+		return s.asTable(v).Len(s)
+	default:
+		return 0
+	}
+}
+
+// ValuePointer returns an opaque non-zero identifier for reference/collectable values
+// (tables, functions, threads, full/light userdata, strings) and 0 for nil, booleans,
+// and numbers (matching PUC-Rio lua_topointer).
+func (s *State) ValuePointer(v Value) uintptr {
+	if s == nil || s.IsClosed() {
+		return 0
+	}
+	return s.valueAddr(v)
+}
+
+// NumberToString formats a Lua number (int or float) into its canonical Lua 5.5.1 string
+// representation without mutating any value or converting numeric strings (matching PUC-Rio
+// lua_numbertocstring). Returns ("", false) for non-numbers.
+func (s *State) NumberToString(v Value) (string, bool) {
+	if v.IsInt() {
+		return strconv.FormatInt(v.Int(), 10), true
+	}
+	if v.IsFloat() {
+		return FormatFloat(v.Float()), true
+	}
+	return "", false
+}
+
+// GetSubTable ensures obj[name] holds a table using metamethod-aware access (matching
+// PUC-Rio luaL_getsubtable). If obj[name] is already a table, it returns (tbl, true, nil);
+// otherwise it creates a new empty table, assigns obj[name] = tbl, and returns (tbl, false, nil).
+func (s *State) GetSubTable(obj Value, name string) (*Table, bool, error) {
+	if s.IsClosed() {
+		return nil, false, ErrStateClosed
+	}
+	b := s.enterHostBoundary()
+	v, existed, err := s.getSubTableStatus(obj, name, 0, false)
+	if err != nil {
+		return nil, false, b.fail(s, err)
+	}
+	b.restore()
+	if !v.IsTable() {
+		return nil, existed, fmt.Errorf("moelua: GetSubTable %q did not yield a table", name)
+	}
+	return s.asTable(v), existed, nil
+}
+
+// NativeReg describes one entry for State.SetFuncs (matching PUC-Rio luaL_Reg).
+// When Fn is nil, SetFuncs assigns false as a placeholder value.
+type NativeReg struct {
+	Name string
+	Fn   *NativeFunc
+}
+
+// SetFuncs registers all entries in regs into t using metamethod-aware field assignment,
+// binding upvals as shared Lua upvalues on each non-nil function (matching PUC-Rio luaL_setfuncs).
+func (s *State) SetFuncs(t *Table, regs []NativeReg, upvals ...Value) error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	if t == nil {
+		return fmt.Errorf("moelua: SetFuncs requires a non-nil table")
+	}
+	if len(upvals) > MaxNativeUpvals {
+		return fmt.Errorf("too many upvalues (%d > %d)", len(upvals), MaxNativeUpvals)
+	}
+	tVal := TableValue(t)
+	mark := s.PinTempMark()
+	defer s.UnpinTemp(mark)
+	if len(upvals) == 0 {
+		if err := s.PinTemp(tVal); err != nil {
+			return err
+		}
+	} else if len(upvals) <= 7 {
+		var roots [8]Value
+		roots[0] = tVal
+		copy(roots[1:], upvals)
+		if err := s.PinTemp(roots[:1+len(upvals)]...); err != nil {
+			return err
+		}
+	} else {
+		roots := make([]Value, 1+len(upvals))
+		roots[0] = tVal
+		copy(roots[1:], upvals)
+		if err := s.PinTemp(roots...); err != nil {
+			return err
+		}
+	}
+	entryMark := s.PinTempMark()
+	for _, r := range regs {
+		s.UnpinTemp(entryMark)
+		var val Value
+		if r.Fn == nil {
+			val = BoolValue(false)
+		} else {
+			var err error
+			val, err = s.NewNativeWithUpvals(r.Fn, upvals)
+			if err != nil {
+				return err
+			}
+			if err := s.GCCheckHostVal(val); err != nil {
+				return err
+			}
+			if err := s.PinTemp(val); err != nil {
+				return err
+			}
+		}
+		if err := s.SetField(tVal, r.Name, val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// newBootstrapStateWithLibsSeed builds a fresh State from scratch with the selected stdlibs;
+// used once to construct a reusable Template snapshot or a custom-seeded State.
+func newBootstrapStateWithLibsSeed(mask LibMask, memLimit int64, memRes MemoryResource, seed uint32, hasSeed bool) (*State, error) {
 	a := arena.NewWithResource(memRes)
 	goRefs := arena.NewGoRefs()
 	boot := arena.NewWithResource(memRes)
@@ -668,7 +807,7 @@ func newBootstrapStateWithLibs(mask LibMask, memLimit int64, memRes MemoryResour
 	goRefs.BindLedger(&s.mem)
 	boot.BindLedger(&s.mem)
 	s.mem.BindEmergencyGC(s)
-	if err := s.intern.initBootstrap(boot, &s.mem); err != nil {
+	if err := s.intern.initBootstrapSeed(boot, &s.mem, seed, hasSeed); err != nil {
 		s.Close()
 		if isMemError(err) {
 			return nil, newOutOfMemoryError()
@@ -1175,12 +1314,10 @@ func (s *State) Error(v Value) error {
 	if s.isMemErrString(v) {
 		return s.memError()
 	}
-	return &LuaError{
-		Val:    v,
-		msg:    s.FormatValue(v),
-		hasMsg: true,
-		kind:   ErrorRuntime,
-	}
+	return s.materializeLuaError(&LuaError{
+		Val:  v,
+		kind: ErrorRuntime,
+	})
 }
 
 //go:noinline
@@ -2164,6 +2301,10 @@ func (s *State) materializeLuaError(err error) error {
 				return s.memError()
 			}
 		}
+		le.owner = s
+		if le.Val.IsGCObject() && !le.Val.IsString() && s.collector != nil {
+			le.errToken = s.collector.TrackLive(le.Val.Ref())
+		}
 		if !le.hasMsg {
 			le.msg = s.FormatValue(le.Val)
 			le.hasMsg = true
@@ -2177,26 +2318,51 @@ func (s *State) FormatError(err error) string {
 	if err == nil {
 		return ""
 	}
-	if le, ok := err.(*LuaError); ok {
+	var le *LuaError
+	if errors.As(err, &le) {
 		if le.kind == ErrorMemory {
 			return "not enough memory"
 		}
 		v := le.Val
+		valLiveInState := func() bool {
+			if s == nil || s.IsClosed() || le.owner != s {
+				return false
+			}
+			if !v.IsGCObject() {
+				return true
+			}
+			if v.IsString() {
+				return s.arena.IsLive(v.Ref())
+			}
+			return le.errToken.Alive() && s.arena.IsLive(v.Ref())
+		}
 		if v.IsString() {
 			if le.hasMsg {
 				return le.msg
 			}
-			return strings.Clone(s.strVal(v))
+			if valLiveInState() {
+				return strings.Clone(s.strVal(v))
+			}
+			return le.Error()
 		}
 		if v.IsNumber() {
-			return s.FormatValue(v)
+			return formatValueNoState(v)
 		}
-		if tm := s.getTMByObj(v, TMToString); !tm.IsNil() {
-			th := s.cur()
-			res, terr := s.callOnThreadMode(th, tm, []Value{v}, true)
-			if terr == nil && len(res) > 0 && res[0].IsString() {
-				return strings.Clone(s.strVal(res[0]))
+		if valLiveInState() {
+			mark := s.PinTempMark()
+			pinErr := s.PinTemp(v)
+			if pinErr == nil {
+				if tm := s.getTMByObj(v, TMToString); !tm.IsNil() {
+					th := s.cur()
+					res, terr := s.callOnThreadMode(th, tm, []Value{v}, true)
+					if terr == nil && len(res) > 0 && res[0].IsString() {
+						out := strings.Clone(s.strVal(res[0]))
+						s.UnpinTemp(mark)
+						return out
+					}
+				}
 			}
+			s.UnpinTemp(mark)
 		}
 		return fmt.Sprintf("error object is a %s value", v.TypeName())
 	}
@@ -3682,29 +3848,41 @@ type Unprotected struct {
 func (s *State) Unprotected() Unprotected { return Unprotected{s: s} }
 
 // GetGlobalMM retrieves a global honoring `__index` without closing pending `<close>` on error.
-func (u Unprotected) GetGlobalMM(name string) (Value, error) { return u.s.getGlobalMM(name) }
+func (u Unprotected) GetGlobalMM(name string) (Value, error) {
+	v, err := u.s.getGlobalMM(name)
+	return v, u.s.materializeLuaError(err)
+}
 
 // SetGlobalMM assigns a global honoring `__newindex` without closing pending `<close>` on error.
-func (u Unprotected) SetGlobalMM(name string, val Value) error { return u.s.setGlobalMM(name, val) }
+func (u Unprotected) SetGlobalMM(name string, val Value) error {
+	return u.s.materializeLuaError(u.s.setGlobalMM(name, val))
+}
 
 // TableLen evaluates `#v` honoring `__len` without closing pending `<close>` on error.
-func (u Unprotected) TableLen(v Value) (int64, error) { return u.s.tableLen(v) }
+func (u Unprotected) TableLen(v Value) (int64, error) {
+	n, err := u.s.tableLen(v)
+	return n, u.s.materializeLuaError(err)
+}
 
 // ToStringValue formats v into an owned Go string honoring __tostring/__name without closing pending `<close>` on error.
-func (u Unprotected) ToStringValue(v Value) (string, error) { return u.s.toStringValue(v) }
+func (u Unprotected) ToStringValue(v Value) (string, error) {
+	s, err := u.s.toStringValue(v)
+	return s, u.s.materializeLuaError(err)
+}
 
 // CallToStringMeta invokes v's `__tostring` metamethod via a single-result unprotected call
 // (matching lauxlib.c:luaL_callmeta(L, obj, "__tostring")); ok reports whether the metafield existed.
 func (u Unprotected) CallToStringMeta(v Value) (Value, bool, error) {
 	res, _, ok, err := u.s.callToStringMetaSlot(v, -1)
-	return res, ok, err
+	return res, ok, u.s.materializeLuaError(err)
 }
 
 // Traceback builds a Lua 5.5.1 stack traceback using a real luaL_Buffer on the active
 // native frame without wrapping registry lookups in a host boundary (matching
 // luaL_traceback called from a C message handler in lua.c:152).
 func (u Unprotected) Traceback(th *Thread, msg string, hasMsg bool, level int) (Value, error) {
-	return u.s.tracebackValue(th, msg, hasMsg, level)
+	v, err := u.s.tracebackValue(th, msg, hasMsg, level)
+	return v, u.s.materializeLuaError(err)
 }
 
 type hostBoundary struct {
@@ -3753,7 +3931,16 @@ func (b hostBoundary) fail(s *State, err error) error {
 //
 //go:noinline
 func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entryDepth int, err error) error {
-	if err == nil || s.collector == nil || s.closeDeferred || errors.Is(err, errYieldSentinel) || errors.Is(err, errCoroCloseSelf) {
+	if err == nil || s.collector == nil || s.closeDeferred || errors.Is(err, errYieldSentinel) {
+		return err
+	}
+	if errors.Is(err, errCoroCloseSelf) {
+		s.unwindFramesTo(th, entryDepth)
+		s.nCcalls = savedNCcalls
+		if !th.hasTBCAtOrAbove(closeLevel) {
+			th.closeUpvals(s, closeLevel)
+			th.clearCallTop(s, closeLevel, entryDepth)
+		}
 		return err
 	}
 	// Materialize and root the error value BEFORE unwinding frames so VM errors retain
@@ -3765,8 +3952,10 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 	if th.closeSelfPending {
 		s.unwindFramesTo(th, entryDepth)
 		s.nCcalls = savedNCcalls
-		th.closeUpvals(s, closeLevel)
-		th.clearCallTop(s, closeLevel, entryDepth)
+		if !th.hasTBCAtOrAbove(closeLevel) {
+			th.closeUpvals(s, closeLevel)
+			th.clearCallTop(s, closeLevel, entryDepth)
+		}
 		return errCoroCloseSelf
 	}
 
@@ -3781,9 +3970,11 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 		}
 		p.applyCloseResult(closeRes)
 		if th.closeSelfPending {
-			th.closeUpvals(s, closeLevel)
 			s.unwindFramesTo(th, entryDepth)
-			th.clearCallTop(s, closeLevel, entryDepth)
+			if !th.hasTBCAtOrAbove(closeLevel) {
+				th.closeUpvals(s, closeLevel)
+				th.clearCallTop(s, closeLevel, entryDepth)
+			}
 			return errCoroCloseSelf
 		}
 	} else if th.openUpval != arena.NullRef {
@@ -3875,6 +4066,254 @@ func (s *State) CallProtected1WithHostHandler[H any](fn Value, msgh func(H, Valu
 		h = hostMsgHandler[H](msgh)
 	}
 	_, first, err := s.callProtected(fn, NilValue(), h, true, args)
+	return first, err
+}
+
+func (s *State) validateCallThread(co *Thread) error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	if co == nil {
+		return fmt.Errorf("moelua: cannot call on nil thread")
+	}
+	if !s.ownsThread(co) {
+		return fmt.Errorf("moelua: cannot call on thread belonging to another State")
+	}
+	if co.closing {
+		return fmt.Errorf("moelua: cannot call on closing thread")
+	}
+	switch co.status {
+	case ThreadOK, ThreadNormal:
+		return nil
+	case ThreadDead:
+		if co.errStatus == closeOK {
+			return nil
+		}
+		return fmt.Errorf("moelua: cannot call on dead thread with pending error")
+	case ThreadSuspended:
+		return fmt.Errorf("moelua: cannot call on suspended thread")
+	default:
+		return fmt.Errorf("moelua: cannot call on %s thread", co.StatusString(s))
+	}
+}
+
+// pinParentForThreadSwitch keeps parent rooted while s.curRef temporarily switches to co.
+// Uses the zero-alloc tempRoots fast path whenever headroom exists; on spill it roots
+// parent, co, fn, msgh, and args atomically before allocating so emergency GC cannot
+// sweep co before s.setCur(co).
+func (s *State) pinParentForThreadSwitch(parent, co *Thread, fn, msgh Value, args []Value) (int, error) {
+	if parent == nil || parent.self == s.mainThreadRef {
+		return s.PinTempMark(), nil
+	}
+	if mark, ok := s.tryPinTempNoAlloc(parent.self, arena.NullRef, arena.NullRef); ok {
+		return mark, nil
+	}
+	mark := s.PinTempMark()
+	if len(args) == 0 {
+		if err := s.PinTemp(ThreadValue(parent), ThreadValue(co), fn, msgh); err != nil {
+			s.UnpinTemp(mark)
+			return 0, err
+		}
+		return mark, nil
+	}
+	all := make([]Value, 0, 4+len(args))
+	all = append(all, ThreadValue(parent), ThreadValue(co), fn, msgh)
+	all = append(all, args...)
+	if err := s.PinTemp(all...); err != nil {
+		s.UnpinTemp(mark)
+		return 0, err
+	}
+	return mark, nil
+}
+
+// CallOnThread invokes fn(args...) on co (matching PUC-Rio lua_call on an arbitrary thread).
+func (s *State) CallOnThread(co *Thread, fn Value, args ...Value) ([]Value, error) {
+	if err := s.validateCallThread(co); err != nil {
+		return nil, err
+	}
+	parent := s.cur()
+	if co == parent && co.status == ThreadOK {
+		return s.callOnThreadMode(co, fn, args, true)
+	}
+	mark, err := s.pinParentForThreadSwitch(parent, co, fn, NilValue(), args)
+	if err != nil {
+		return nil, err
+	}
+	prevStatus := co.status
+	parentPrevStatus := parent.status
+	parentHadFrames := parent != nil && parent != co && parent.nframe > 0
+	isTopLevelHostCall := co.nframe == 0 && co.callerRef == arena.NullRef
+	if parentHadFrames {
+		parent.status = ThreadNormal
+	}
+	if prevStatus != ThreadNormal {
+		co.status = ThreadOK
+	}
+	s.setCur(co)
+	selfClosed := false
+	defer func() {
+		if s.collector != nil {
+			if !selfClosed && co.status == ThreadOK {
+				co.status = prevStatus
+			}
+			if parentHadFrames {
+				parent.status = parentPrevStatus
+			}
+			s.setCur(parent)
+			s.UnpinTemp(mark)
+		}
+	}()
+	res, callErr := s.callOnThreadMode(co, fn, args, true)
+	if errors.Is(callErr, errCoroCloseSelf) && isTopLevelHostCall {
+		selfClosed = true
+		closeRes := s.finishHostSelfClose(co)
+		if s.collector == nil {
+			return nil, ErrStateClosed
+		}
+		if closeRes.hasErr() {
+			return nil, s.closeErrToLuaError(closeRes)
+		}
+		return nil, nil
+	}
+	return res, callErr
+}
+
+// Call1OnThread invokes fn(args...) on co and returns its first result (or NilValue if none).
+func (s *State) Call1OnThread(co *Thread, fn Value, args ...Value) (Value, error) {
+	if err := s.validateCallThread(co); err != nil {
+		return NilValue(), err
+	}
+	parent := s.cur()
+	if co == parent && co.status == ThreadOK {
+		return s.call1OnThreadMode(co, fn, args, true)
+	}
+	mark, err := s.pinParentForThreadSwitch(parent, co, fn, NilValue(), args)
+	if err != nil {
+		return NilValue(), err
+	}
+	prevStatus := co.status
+	parentPrevStatus := parent.status
+	parentHadFrames := parent != nil && parent != co && parent.nframe > 0
+	isTopLevelHostCall := co.nframe == 0 && co.callerRef == arena.NullRef
+	if parentHadFrames {
+		parent.status = ThreadNormal
+	}
+	if prevStatus != ThreadNormal {
+		co.status = ThreadOK
+	}
+	s.setCur(co)
+	selfClosed := false
+	defer func() {
+		if s.collector != nil {
+			if !selfClosed && co.status == ThreadOK {
+				co.status = prevStatus
+			}
+			if parentHadFrames {
+				parent.status = parentPrevStatus
+			}
+			s.setCur(parent)
+			s.UnpinTemp(mark)
+		}
+	}()
+	val, callErr := s.call1OnThreadMode(co, fn, args, true)
+	if errors.Is(callErr, errCoroCloseSelf) && isTopLevelHostCall {
+		selfClosed = true
+		closeRes := s.finishHostSelfClose(co)
+		if s.collector == nil {
+			return NilValue(), ErrStateClosed
+		}
+		if closeRes.hasErr() {
+			return NilValue(), s.closeErrToLuaError(closeRes)
+		}
+		return NilValue(), nil
+	}
+	return val, callErr
+}
+
+func (s *State) callProtectedOnThread(co *Thread, fn Value, msgh Value, goMsgh protectedMsgHandler, single bool, args []Value) ([]Value, Value, error) {
+	if err := s.validateCallThread(co); err != nil {
+		return nil, NilValue(), err
+	}
+	parent := s.cur()
+	if co == parent && co.status == ThreadOK {
+		return s.callProtected(fn, msgh, goMsgh, single, args)
+	}
+	mark, err := s.pinParentForThreadSwitch(parent, co, fn, msgh, args)
+	if err != nil {
+		return nil, NilValue(), s.wrapProtectedErr(err)
+	}
+	prevStatus := co.status
+	parentPrevStatus := parent.status
+	parentHadFrames := parent != nil && parent != co && parent.nframe > 0
+	isTopLevelHostCall := co.nframe == 0 && co.callerRef == arena.NullRef
+	if parentHadFrames {
+		parent.status = ThreadNormal
+	}
+	if prevStatus != ThreadNormal {
+		co.status = ThreadOK
+	}
+	s.setCur(co)
+	selfClosed := false
+	defer func() {
+		if s.collector != nil {
+			if !selfClosed && co.status == ThreadOK {
+				co.status = prevStatus
+			}
+			if parentHadFrames {
+				parent.status = parentPrevStatus
+			}
+			s.setCur(parent)
+			s.UnpinTemp(mark)
+		}
+	}()
+	res, first, callErr := s.callProtected(fn, msgh, goMsgh, single, args)
+	if errors.Is(callErr, errCoroCloseSelf) && isTopLevelHostCall {
+		selfClosed = true
+		closeRes := s.finishHostSelfClose(co)
+		if s.collector == nil {
+			return nil, NilValue(), ErrStateClosed
+		}
+		if closeRes.hasErr() {
+			return nil, NilValue(), s.wrapProtectedErr(s.closeErrToLuaError(closeRes))
+		}
+		return nil, NilValue(), nil
+	}
+	return res, first, callErr
+}
+
+// CallProtectedOnThread invokes fn(args...) in protected mode on co with optional Lua
+// message handler msgh (matching PUC-Rio lua_pcall(co, nargs, LUA_MULTRET, ef)).
+func (s *State) CallProtectedOnThread(co *Thread, fn Value, msgh Value, args ...Value) ([]Value, error) {
+	res, _, err := s.callProtectedOnThread(co, fn, msgh, nil, false, args)
+	return res, err
+}
+
+// CallProtected1OnThread invokes fn(args...) in protected mode on co with optional Lua
+// message handler msgh and returns its first result.
+func (s *State) CallProtected1OnThread(co *Thread, fn Value, msgh Value, args ...Value) (Value, error) {
+	_, first, err := s.callProtectedOnThread(co, fn, msgh, nil, true, args)
+	return first, err
+}
+
+// CallProtectedOnThreadWithOwnerHandler invokes fn(args...) in protected mode on co with an
+// optional typed owner message handler.
+func (s *State) CallProtectedOnThreadWithOwnerHandler[H any](co *Thread, fn Value, msgh func(H, Value) (Value, error), args ...Value) ([]Value, error) {
+	var h protectedMsgHandler
+	if msgh != nil {
+		h = ownerMsgHandler[H](msgh)
+	}
+	res, _, err := s.callProtectedOnThread(co, fn, NilValue(), h, false, args)
+	return res, err
+}
+
+// CallProtected1OnThreadWithOwnerHandler invokes fn(args...) in protected mode on co with an
+// optional typed owner message handler and returns its first result.
+func (s *State) CallProtected1OnThreadWithOwnerHandler[H any](co *Thread, fn Value, msgh func(H, Value) (Value, error), args ...Value) (Value, error) {
+	var h protectedMsgHandler
+	if msgh != nil {
+		h = ownerMsgHandler[H](msgh)
+	}
+	_, first, err := s.callProtectedOnThread(co, fn, NilValue(), h, true, args)
 	return first, err
 }
 
@@ -4057,6 +4496,11 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 	}
 	if err != nil {
 		if errors.Is(err, errCoroCloseSelf) {
+			if th.hasTBCAtOrAbove(base) {
+				s.unwindFramesTo(th, entryDepth)
+			} else {
+				clearTop()
+			}
 			return nil, NilValue(), err
 		}
 		discardFrame()
@@ -4078,6 +4522,11 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 		}
 		if runErr != nil {
 			if errors.Is(runErr, errCoroCloseSelf) {
+				if th.hasTBCAtOrAbove(base) {
+					s.unwindFramesTo(th, entryDepth)
+				} else {
+					clearTop()
+				}
 				return nil, NilValue(), runErr
 			}
 			discardFrame()
@@ -4260,11 +4709,13 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 				return
 			}
 			s.unwindFramesTo(th, entryDepth)
-			st := th.stackSlice(s.arena)
-			if end := min(max(cleanupEnd, th.top), len(st)); base < end {
-				fillNil(st[base:end])
+			if !errors.Is(err, errCoroCloseSelf) || !th.hasTBCAtOrAbove(base) {
+				st := th.stackSlice(s.arena)
+				if end := min(max(cleanupEnd, th.top), len(st)); base < end {
+					fillNil(st[base:end])
+				}
+				th.top = savedTop
 			}
-			th.top = savedTop
 			if err != nil && th.nframe == 0 && !th.inErrHandler {
 				th.shrinkStack(s)
 			}
@@ -4620,21 +5071,23 @@ func (s *State) call1FastNative(th *Thread, fn Value, nf *NativeFunc, args []Val
 		if th.nframe > entryDepth {
 			s.unwindFramesTo(th, entryDepth)
 		}
-		st := th.stackSlice(s.arena)
-		if end := min(max(cleanupEnd, th.top, th.highStack), len(st)); base < end {
-			fillNil(st[base:end])
-		}
-		if th.highStack > base {
-			th.highStack = base
-		}
-		if hf := th.highFrames; hf > entryDepth {
-			if hf > entryDepth+1 || th.framesSlice(s.arena)[entryDepth].dirty {
-				fs := th.framesSlice(s.arena)
-				clear(fs[entryDepth:min(hf, len(fs))])
+		if !errors.Is(err, errCoroCloseSelf) || !th.hasTBCAtOrAbove(base) {
+			st := th.stackSlice(s.arena)
+			if end := min(max(cleanupEnd, th.top, th.highStack), len(st)); base < end {
+				fillNil(st[base:end])
 			}
-			th.highFrames = entryDepth
+			if th.highStack > base {
+				th.highStack = base
+			}
+			if hf := th.highFrames; hf > entryDepth {
+				if hf > entryDepth+1 || th.framesSlice(s.arena)[entryDepth].dirty {
+					fs := th.framesSlice(s.arena)
+					clear(fs[entryDepth:min(hf, len(fs))])
+				}
+				th.highFrames = entryDepth
+			}
+			th.top = savedTop
 		}
-		th.top = savedTop
 		if err != nil && th.nframe == 0 && !th.inErrHandler {
 			th.shrinkStack(s)
 		}

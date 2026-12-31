@@ -170,7 +170,7 @@ func TestLoadHeaderModesEnvAndCallbacks(t *testing.T) {
 	sc2 := mustNewState(t)
 	outerCh, _ := mustCompileDump(t, "=outer", `return load("return 1")`, false)
 	outerFn := mustV(sc2.Load(outerCh))
-	sc2.Raw().SetCompiler(func(name, src string) (*bytecode.Proto, error) { sc2.Close(); return compiler.Compile(name, src) })
+	moelua.SetCompilerForTest(sc2, func(name, src string) (*bytecode.Proto, error) { sc2.Close(); return compiler.Compile(name, src) })
 	if _, err := sc2.Call(outerFn); !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("Lua load SetCompiler close err = %v, want ErrStateClosed", err)
 	}
@@ -191,7 +191,7 @@ func TestFixedBufferModeB(t *testing.T) {
 		_ = s.CollectGarbage()
 		_ = s.CollectGarbage()
 		cycle := func() (int64, int64, int) {
-			before, beforeRefs := s.MemoryUsage(), s.Raw().ArenaStats().GoRefsLive
+			before, beforeRefs := s.MemoryUsage(), moelua.ArenaStatsForTest(s).GoRefsLive
 			pin, err := s.Pin(mustV(s.LoadBytes("=fixed", data, moelua.WithLoadMode(mode))))
 			mustOK(t, err)
 			_ = s.CollectGarbage()
@@ -204,7 +204,7 @@ func TestFixedBufferModeB(t *testing.T) {
 			_ = s.SetGlobal("Y", moelua.Nil())
 			_ = s.CollectGarbage()
 			_ = s.CollectGarbage()
-			return delta, s.MemoryUsage() - before, s.Raw().ArenaStats().GoRefsLive - beforeRefs
+			return delta, s.MemoryUsage() - before, moelua.ArenaStatsForTest(s).GoRefsLive - beforeRefs
 		}
 		d1, _, _ := cycle()
 		_, leak, refLeak := cycle()
@@ -260,9 +260,9 @@ func TestFixedBufferModeB(t *testing.T) {
 	loopInner := mustV(s.Call1(mustV(s.LoadBytes("=loop", loopBin, moelua.WithLoadMode("B")))))
 	var intr atomic.Bool
 	intr.Store(true)
-	s.Raw().SetInterruptFlag(&intr)
+	s.SetInterruptFlag(&intr)
 	_, intrErr := s.Call1(loopInner)
-	s.Raw().SetInterruptFlag(nil)
+	s.SetInterruptFlag(nil)
 	if intrErr == nil || !strings.Contains(intrErr.Error(), "interrupted!") || intr.Load() {
 		t.Fatalf("fixed 'B' interrupt = (err=%v, flag=%t), want (interrupted!, false)", intrErr, intr.Load())
 	}

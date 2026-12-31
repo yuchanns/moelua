@@ -11,7 +11,6 @@ import (
 
 	"github.com/yuchanns/moelua"
 	"github.com/yuchanns/moelua/compiler"
-	"github.com/yuchanns/moelua/vm"
 )
 
 func prefixHandler(prefix string) moelua.MessageHandler {
@@ -44,7 +43,7 @@ func TestErrorKindClassification(t *testing.T) {
 	assertErrorKind(t, "Compile syntax", err, moelua.ErrorSyntax)
 	_, err = moelua.LoadChunk([]byte("\x1bLuaBAD"))
 	assertErrorKind(t, "LoadChunk corrupt binary", err, moelua.ErrorSyntax)
-	_, err = s.Raw().LoadChunk([]byte("\x1bLua"), "=bin", vm.LoadOptions{HasMode: true, Mode: "t"})
+	_, err = s.LoadBytes("=bin", []byte("\x1bLua"), moelua.WithLoadMode("t"))
 	assertErrorKind(t, "LoadChunk binary mode", err, moelua.ErrorSyntax)
 	if !strings.Contains(err.Error(), "binary chunk") {
 		t.Fatalf("LoadChunk binary mode err = %v, want mode mismatch", err)
@@ -549,8 +548,8 @@ func TestCallProtectedAndMessageHandler(t *testing.T) {
 		if id == 2 {
 			st.Close()
 		}
-		if st.Raw() == nil {
-			t.Errorf("finalizer %d observed nil Raw() during reentrant Close", id)
+		if st.IsClosed() {
+			t.Errorf("finalizer %d observed IsClosed() during reentrant Close", id)
 		}
 		return nil, nil
 	}); err != nil {
@@ -564,8 +563,8 @@ func TestCallProtectedAndMessageHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 	sClosed.Close()
-	if sClosed.Raw() != nil || len(finOrder) != 2 || finOrder[0] != 2 || finOrder[1] != 1 {
-		t.Fatalf("reentrant Close: raw=%v finOrder=%v, want (nil, [2 1])", sClosed.Raw(), finOrder)
+	if !sClosed.IsClosed() || len(finOrder) != 2 || finOrder[0] != 2 || finOrder[1] != 1 {
+		t.Fatalf("reentrant Close: closed=%v finOrder=%v, want (true, [2 1])", sClosed.IsClosed(), finOrder)
 	}
 	if _, err := sClosed.CallProtected1WithHandler(moelua.Nil(), nil); !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("closed CallProtected1WithHandler = %v, want ErrStateClosed", err)

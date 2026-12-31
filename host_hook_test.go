@@ -1112,7 +1112,7 @@ func TestHostHookPUCComplianceAndLifecycle(t *testing.T) {
 	}
 	s2 := mustNewState(t)
 	defer s2.Close()
-	if _, _, _, err := s2.Raw().GetLocal(co.Raw(), 0, 1); err == nil {
+	if _, _, _, err := moelua.GetLocalCrossStateForTest(s2, co, 0, 1); err == nil {
 		t.Fatal("expected cross-State vm.State.GetLocal error")
 	}
 	s.Close()

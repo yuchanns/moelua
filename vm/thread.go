@@ -1835,7 +1835,7 @@ func (th *Thread) Status() ThreadStatus {
 	return th.status
 }
 
-// StatusString returns the Lua 5.5 coroutine.status(co) string.
+// StatusString returns the Lua 5.5 coroutine.status(co) string (matching lcorolib.c:128-147).
 func (th *Thread) StatusString(s *State) string {
 	if th.self == s.curRef {
 		return "running"
@@ -1845,18 +1845,22 @@ func (th *Thread) StatusString(s *State) string {
 		return "normal"
 	case ThreadDead:
 		return "dead"
-	default:
-		if th.nframe == 0 && th.status == ThreadOK {
-			if th.self == s.mainThreadRef {
-				return "dead"
-			}
+	case ThreadSuspended:
+		return "suspended"
+	default: // ThreadOK
+		if th.nframe > 0 {
+			return "normal"
+		}
+		if th.self == s.mainThreadRef {
+			return "dead"
+		}
+		if th.top > 0 {
 			stack := th.stackSlice(s.arena)
 			if len(stack) > 0 && !stack[0].IsNil() {
 				return "suspended"
 			}
-			return "dead"
 		}
-		return "suspended"
+		return "dead"
 	}
 }
 

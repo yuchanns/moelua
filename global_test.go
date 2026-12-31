@@ -196,7 +196,7 @@ func TestGlobalMetamethodRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := strings.Repeat("uninterned-global-key-", 8)
-	mark := s.Raw().PinTempMark()
+	mark := s.PinTempMark()
 	if err := s.SetGlobal(key, value.Value()); err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func TestGlobalMetamethodRoots(t *testing.T) {
 	if !ok || gotKey != key {
 		t.Fatalf("collected getter key: %v, %v", got, err)
 	}
-	if depth := s.Raw().PinTempMark(); depth != mark {
+	if depth := s.PinTempMark(); depth != mark {
 		t.Fatalf("temporary roots leaked: %d != %d", depth, mark)
 	}
 }

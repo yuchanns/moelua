@@ -96,6 +96,7 @@ func cleanupFileInner(fi *fileInner) {
 
 type luaFile struct {
 	f            *os.File
+	customIn     io.Reader
 	r            *bufio.Reader
 	w            *bufio.Writer
 	inner        *fileInner
@@ -106,6 +107,23 @@ type luaFile struct {
 	bufMode      uint8
 	closed       bool
 	isStd        bool
+}
+
+func (lf *luaFile) isOpen() bool {
+	return lf != nil && !lf.closed && (lf.f != nil || lf.customIn != nil)
+}
+
+func (lf *luaFile) inputReader(s *State) io.Reader {
+	if lf.customIn != nil {
+		if isMemoryReader(lf.customIn) {
+			return lf.customIn
+		}
+		// Reuse stateCloseReader both to stop immediately when a Read callback closes s
+		// and to hide external *bufio.Reader from bufio.NewReaderSize (without latching EOF
+		// across separate io.read / ReadStdinLine calls on persistent stdin streams).
+		return &stateCloseReader{r: lf.customIn, s: s, noLatchEOF: true}
+	}
+	return lf.f
 }
 
 // closedLuaFile and unopenedLuaFile are immutable sentinels shared by file Userdata
@@ -125,7 +143,7 @@ const (
 )
 
 func (lf *luaFile) memBytes() int64 {
-	if lf == nil || lf.closed || lf.f == nil {
+	if !lf.isOpen() {
 		return 0
 	}
 	var n int64
@@ -151,7 +169,7 @@ func (s *State) ensureFileReader(lf *luaFile) (*bufio.Reader, error) {
 			return nil, err
 		}
 	}
-	lf.r = bufio.NewReaderSize(lf.f, defaultBufSize)
+	lf.r = bufio.NewReaderSize(lf.inputReader(s), defaultBufSize)
 	s.addExtraMem(int64(lf.r.Size()), true)
 	return lf.r, nil
 }
@@ -174,6 +192,9 @@ func (lf *luaFile) flushWriter() error {
 		}
 		return nil
 	}
+	if lf.customIn != nil {
+		return nil
+	}
 	if lf.w != nil {
 		err := lf.w.Flush()
 		if err != nil {
@@ -185,7 +206,7 @@ func (lf *luaFile) flushWriter() error {
 }
 
 func (lf *luaFile) closeFile() error {
-	if lf.closed || lf.f == nil {
+	if !lf.isOpen() {
 		return fmt.Errorf("attempt to use a closed file")
 	}
 	if lf.isStd {
@@ -603,11 +624,24 @@ func (s *State) stdFile(idx int) *luaFile {
 	return s.stdFiles[idx]
 }
 
-func (s *State) stdinFile() (*luaFile, bool) {
-	if s.stdFiles[0] == nil {
-		return nil, false
+// SetInput redirects io.stdin, default io.read/io.lines, loadfile() from stdin,
+// debug.debug(), and StdinReader/ReadStdinLine to r. Passing nil restores os.Stdin.
+// Child processes (os.execute, io.popen) inherit r directly when r is an *os.File;
+// non-*os.File Go io.Reader values use /dev/null for child stdin to avoid deadlocks,
+// concurrent reader races, and pre-draining host streams.
+func (s *State) SetInput(r io.Reader) {
+	if s == nil || s.IsClosed() {
+		return
 	}
-	return s.stdFiles[0], true
+	lf := s.stdFile(0)
+	lf.customIn = r
+	if r != nil && lf.w != nil {
+		s.subExtraMem(int64(lf.w.Size()))
+		lf.w = nil
+	}
+	if lf.r != nil {
+		lf.r.Reset(lf.inputReader(s))
+	}
 }
 
 type errReader struct {
@@ -640,9 +674,10 @@ func wrapStreamReadErr(err error) error {
 // immediately if a Read callback closes the State or reaches io.EOF (matching lauxlib.c:764-767
 // so canonical-mode TTY/PTY inputs do not wait for another EOF after the first).
 type stateCloseReader struct {
-	r   io.Reader
-	s   *State
-	eof bool
+	r          io.Reader
+	s          *State
+	eof        bool
+	noLatchEOF bool
 }
 
 func (cr *stateCloseReader) Read(p []byte) (int, error) {
@@ -656,7 +691,7 @@ func (cr *stateCloseReader) Read(p []byte) (int, error) {
 	if cr.s.isClosedOrClosing() {
 		return 0, ErrStateClosed
 	}
-	if errors.Is(err, io.EOF) {
+	if !cr.noLatchEOF && errors.Is(err, io.EOF) {
 		cr.eof = true
 	}
 	return n, err
@@ -972,13 +1007,14 @@ func (r *luaFuncReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// LoadOptions configures chunk loading mode and environment binding.
+// LoadOptions configures chunk loading mode, environment binding, and file-header stripping.
 // The zero value accepts both text and binary chunks ("bt") and binds the State's global _ENV.
 type LoadOptions struct {
-	Mode    string
-	HasMode bool
-	Env     Value
-	HasEnv  bool
+	Mode        string
+	HasMode     bool
+	Env         Value
+	HasEnv      bool
+	StripHeader bool
 }
 
 func resolveLoadOptions(opts []LoadOptions) LoadOptions {
@@ -2017,8 +2053,8 @@ func (s *State) LoadChunkString(src, chunkName string, opts ...LoadOptions) (Val
 	return v, nil
 }
 
-// LoadChunkReader streams a text or binary Lua 5.5.1 chunk from r without stripping
-// UTF-8 BOM or leading '#' lines (matching PUC-Rio lua_load), honoring optional LoadOptions.
+// LoadChunkReader streams a text or binary Lua 5.5.1 chunk from r (matching PUC-Rio lua_load,
+// or luaL_loadfilex when LoadOptions.StripHeader is true), honoring optional LoadOptions.
 func (s *State) LoadChunkReader(r io.Reader, chunkName string, opts ...LoadOptions) (Value, error) {
 	if s.IsClosed() {
 		return NilValue(), ErrStateClosed
@@ -2033,10 +2069,10 @@ func (s *State) LoadChunkReader(r io.Reader, chunkName string, opts ...LoadOptio
 	)
 	if opt.HasEnv && opt.Env.IsGCObject() {
 		envPin := s.pinTempValues(opt.Env, NilValue(), NilValue())
-		v, err = s.loadChunkReader(r, chunkName, opt.Mode, opt.Env, true, false, false)
+		v, err = s.loadChunkReader(r, chunkName, opt.Mode, opt.Env, true, opt.StripHeader, false)
 		envPin.unpin(s)
 	} else {
-		v, err = s.loadChunkReader(r, chunkName, opt.Mode, opt.Env, opt.HasEnv, false, false)
+		v, err = s.loadChunkReader(r, chunkName, opt.Mode, opt.Env, opt.HasEnv, opt.StripHeader, false)
 	}
 	if err != nil {
 		return v, s.materializeLuaError(err)
@@ -2046,18 +2082,10 @@ func (s *State) LoadChunkReader(r io.Reader, chunkName string, opts ...LoadOptio
 
 // LoadFileReader streams a Lua 5.5.1 file or stdin chunk from r, stripping an optional
 // UTF-8 BOM and initial '#' comment line per PUC-Rio lauxlib.c:luaL_loadfilex.
-func (s *State) LoadFileReader(r io.Reader, chunkName string) (Value, error) {
-	if s.IsClosed() {
-		return NilValue(), ErrStateClosed
-	}
-	if r == nil {
-		return NilValue(), WrapFileError(fmt.Errorf("cannot read %s: nil reader", chunkName))
-	}
-	v, err := s.loadChunkReader(r, chunkName, "bt", NilValue(), false, true, false)
-	if err != nil {
-		return v, s.materializeLuaError(err)
-	}
-	return v, nil
+func (s *State) LoadFileReader(r io.Reader, chunkName string, opts ...LoadOptions) (Value, error) {
+	opt := resolveLoadOptions(opts)
+	opt.StripHeader = true
+	return s.LoadChunkReader(r, chunkName, opt)
 }
 
 // prepareFileLoad mirrors lauxlib.c:821-835 (luaL_loadfilex): interns and roots the
@@ -2849,7 +2877,7 @@ func (s *State) checkFileArg(v Value, fromFrame, requireOpen bool) (*luaFile, bo
 		}
 		return nil, plain, s.typeArgErr(1, "FILE*", v, true)
 	}
-	if requireOpen && (lf.closed || lf.f == nil) {
+	if requireOpen && !lf.isOpen() {
 		return nil, plain, fmt.Errorf("attempt to use a closed file")
 	}
 	return lf, plain, nil
@@ -2897,17 +2925,81 @@ func formatOSErr(err error) string {
 	return err.Error()
 }
 
-func ioFail(s *State, err error) ([]Value, error) {
+func osErrReason(err error) string {
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Err.Error()
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		return le.Err.Error()
+	}
+	return err.Error()
+}
+
+func fileResult(s *State, err error, filename string) ([]Value, error) {
+	if err == nil {
+		return []Value{BoolValue(true)}, nil
+	}
 	code := int64(1)
 	var errno syscall.Errno
 	if errors.As(err, &errno) && errno != 0 {
 		code = int64(errno)
 	}
-	ls, ierr := s.Intern(formatOSErr(err))
+	var msg string
+	if filename != "" {
+		msg = filename + ": " + osErrReason(err)
+	} else {
+		msg = formatOSErr(err)
+	}
+	ls, ierr := s.Intern(msg)
 	if ierr != nil {
 		return nil, ierr
 	}
 	return []Value{NilValue(), StringValue(ls), IntValue(code)}, nil
+}
+
+func ioFail(s *State, err error) ([]Value, error) {
+	return fileResult(s, err, "")
+}
+
+// FileResult formats an OS/file operation error using Lua 5.5.1's standard io/os return
+// convention (matching PUC-Rio luaL_fileresult): [true] when err == nil, or
+// [nil, msg, errno] when err != nil.
+func (s *State) FileResult(err error, filename string) ([]Value, error) {
+	if s.IsClosed() {
+		return nil, ErrStateClosed
+	}
+	res, ferr := fileResult(s, err, filename)
+	if ferr != nil {
+		return nil, ferr
+	}
+	if len(res) >= 2 && res[1].IsString() {
+		if gerr := s.GCCheckHostVal(res[1]); gerr != nil {
+			return nil, gerr
+		}
+	}
+	return res, nil
+}
+
+// ExecResult formats a process execution error using Lua 5.5.1's standard os.execute /
+// pclose return convention (matching PUC-Rio luaL_execresult): [true, "exit", 0] on
+// success, [nil, "exit"|"signal", code] for *exec.ExitError, or [nil, msg, errno] for
+// OS spawn errors.
+func (s *State) ExecResult(err error) ([]Value, error) {
+	if s.IsClosed() {
+		return nil, ErrStateClosed
+	}
+	res, ferr := execResult(s, err)
+	if ferr != nil {
+		return nil, ferr
+	}
+	if len(res) >= 2 && res[1].IsString() {
+		if gerr := s.GCCheckHostVal(res[1]); gerr != nil {
+			return nil, gerr
+		}
+	}
+	return res, nil
 }
 
 func isValidIOMode(mode string) bool {
@@ -3065,7 +3157,7 @@ func (s *State) defaultIOFile(key, what string) (*luaFile, Value, error) {
 		return nil, NilValue(), err
 	}
 	lf, ok := s.asLuaFile(v)
-	if !ok || lf.closed || lf.f == nil {
+	if !ok || !lf.isOpen() {
 		return nil, NilValue(), fmt.Errorf("default %s file is closed", what)
 	}
 	return lf, v, nil
@@ -3271,7 +3363,18 @@ func shellCommand(cmdStr string) *exec.Cmd {
 }
 
 func (s *State) inheritedStdStreams(cmd *exec.Cmd) {
-	cmd.Stdin = os.Stdin
+	if lf := s.stdFiles[0]; lf != nil && lf.customIn != nil {
+		if f, ok := lf.customIn.(*os.File); ok {
+			if lf.r != nil && lf.r.Buffered() > 0 {
+				if _, err := f.Seek(-int64(lf.r.Buffered()), io.SeekCurrent); err == nil {
+					lf.r.Reset(f)
+				}
+			}
+			cmd.Stdin = f
+		}
+	} else {
+		cmd.Stdin = os.Stdin
+	}
 	if s.out != nil {
 		cmd.Stdout = s.out
 	} else {
@@ -3294,7 +3397,8 @@ func execResult(s *State, err error) ([]Value, error) {
 		}
 		return []Value{BoolValue(true), StringValue(str8), IntValue(0)}, nil
 	}
-	if ee, ok := err.(*exec.ExitError); ok {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
 		kind, code := execExitInfo(ee)
 		str9, err := s.Intern(kind)
 		if err != nil {
@@ -3302,11 +3406,7 @@ func execResult(s *State, err error) ([]Value, error) {
 		}
 		return []Value{NilValue(), StringValue(str9), IntValue(code)}, nil
 	}
-	str10, err := s.Intern("exit")
-	if err != nil {
-		return nil, err
-	}
-	return []Value{NilValue(), StringValue(str10), IntValue(1)}, nil
+	return fileResult(s, err, "")
 }
 
 func validPopenMode(mode string) bool {
@@ -3411,7 +3511,7 @@ func nativeFileToString(s *State, args []Value) ([]Value, error) {
 		}
 		return []Value{StringValue(str11)}, nil
 	}
-	if lf.f == nil {
+	if lf.f == nil && lf.customIn == nil {
 		strNull, err := s.Intern("file (0x0)")
 		if err != nil {
 			return nil, err
@@ -3481,7 +3581,7 @@ func (s *State) auxClose(fileVal Value, fromFrame, wantResult bool) ([]Value, er
 	if err != nil {
 		return nil, err
 	}
-	if lf.closed || lf.f == nil {
+	if !lf.isOpen() {
 		return nil, fmt.Errorf("attempt to use a closed file")
 	}
 	// If the registry had no metatable before the check above, no Lua callback could run
@@ -3581,7 +3681,7 @@ func nativeFileGCClose(s *State, args []Value) ([]Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	if lf.closed || lf.f == nil {
+	if !lf.isOpen() {
 		return nil, nil
 	}
 	if plain {
@@ -3600,7 +3700,7 @@ func flushFileResult(s *State, lf *luaFile) ([]Value, error) {
 	if err := lf.flushWriter(); err != nil {
 		return ioFail(s, err)
 	}
-	if lf.r != nil {
+	if lf.r != nil && lf.customIn == nil {
 		// Synchronize the underlying fd offset with the logical reader position
 		// and invalidate buffered read-ahead bytes on seekable streams (matching
 		// POSIX fflush on seekable input streams). Non-seekable streams (pipes/stdin)
@@ -3636,6 +3736,23 @@ func nativeFileSetvbuf(s *State, args []Value) ([]Value, error) {
 	sz := int64(4096)
 	if v > 0 {
 		sz = v
+	}
+	if lf.customIn != nil {
+		if modeIdx != 0 && sz > math.MaxInt {
+			if s.memLimit > 0 {
+				return nil, s.memError()
+			}
+			return nil, s.badArgErr(3, "buffer size too large")
+		}
+		switch modeIdx {
+		case 0:
+			lf.bufMode = bufModeNo
+		case 1:
+			lf.bufMode = bufModeFull
+		case 2:
+			lf.bufMode = bufModeLine
+		}
+		return []Value{BoolValue(true)}, nil
 	}
 	if err := lf.flushWriter(); err != nil {
 		return ioFail(s, err)
@@ -3702,6 +3819,9 @@ func nativeFileSeek(s *State, args []Value) ([]Value, error) {
 	if err := lf.flushWriter(); err != nil {
 		return ioFail(s, err)
 	}
+	if lf.customIn != nil {
+		return ioFail(s, syscall.ESPIPE)
+	}
 	whence := io.SeekCurrent
 	switch whenceIdx {
 	case 0:
@@ -3727,15 +3847,22 @@ func nativeFileSeek(s *State, args []Value) ([]Value, error) {
 }
 
 // ReadStdinLine reads one line from the State's original io.stdin reader (used by REPLs
-// so interactive command reading shares buffering with io.stdin / default stdin reads
-// without being redirected when Lua code calls io.input(file)).
+// and debug.debug() so interactive command reading shares buffering with io.stdin / default
+// stdin reads without being redirected when Lua code calls io.input(file)). Works even when
+// LibIO has not been opened.
 func (s *State) ReadStdinLine() (string, error) {
-	if lf, ok := s.stdinFile(); ok && !lf.closed && lf.f != nil {
+	if s == nil || s.isClosedOrClosing() {
+		return "", ErrStateClosed
+	}
+	if lf := s.stdFile(0); lf.isOpen() {
 		r, err := s.ensureFileReader(lf)
 		if err != nil {
 			return "", err
 		}
 		frag, rerr := r.ReadSlice('\n')
+		if errors.Is(rerr, ErrStateClosed) || s.isClosedOrClosing() {
+			return "", ErrStateClosed
+		}
 		if rerr == nil || errors.Is(rerr, io.EOF) {
 			if len(frag) == 0 {
 				return "", rerr
@@ -3754,6 +3881,9 @@ func (s *State) ReadStdinLine() (string, error) {
 		b := tempByteBuf{temp: &temp}
 		defer b.release(s)
 		rerr = readLineSpill(s, r, frag, &b)
+		if errors.Is(rerr, ErrStateClosed) || s.isClosedOrClosing() {
+			return "", ErrStateClosed
+		}
 		if isMemError(rerr) {
 			return "", rerr
 		}
@@ -3767,9 +3897,13 @@ func (s *State) ReadStdinLine() (string, error) {
 
 // StdinReader returns the buffered io.Reader backing the State's original io.stdin
 // so streaming script loads (`loadfile()`, `moelua -`) share buffering with earlier
-// `io.read` calls without draining all of stdin into memory up front.
+// `io.read` calls without draining all of stdin into memory up front. Works even when
+// LibIO has not been opened.
 func (s *State) StdinReader() io.Reader {
-	if lf, ok := s.stdinFile(); ok && !lf.closed && lf.f != nil {
+	if s == nil || s.IsClosed() {
+		return bytes.NewReader(nil)
+	}
+	if lf := s.stdFile(0); lf.isOpen() {
 		r, err := s.ensureFileReader(lf)
 		if err != nil {
 			return errReader{err: err}
@@ -3784,14 +3918,27 @@ type ioReadErr struct{ err error }
 
 func (e ioReadErr) Error() string { return e.err.Error() }
 
+func wrapIOReadErr(s *State, err error) error {
+	if errors.Is(err, ErrStateClosed) || s.isClosedOrClosing() {
+		return ErrStateClosed
+	}
+	if isMemError(err) {
+		return err
+	}
+	return ioReadErr{err}
+}
+
 // readLineSpill continues reading a line that overflowed bufio.Reader's buffer into b,
-// returning nil, io.EOF, a VM memory error, or the underlying I/O error.
+// returning nil, io.EOF, ErrStateClosed, a VM memory error, or the underlying I/O error.
 func readLineSpill(s *State, r *bufio.Reader, firstFrag []byte, b *tempByteBuf) error {
 	if merr := b.appendBytes(s, firstFrag, 8192); merr != nil {
 		return merr
 	}
 	for {
 		frag, err := r.ReadSlice('\n')
+		if errors.Is(err, ErrStateClosed) || s.isClosedOrClosing() {
+			return ErrStateClosed
+		}
 		if len(frag) > 0 {
 			if merr := b.appendBytes(s, frag, 8192); merr != nil {
 				return merr
@@ -3812,6 +3959,9 @@ func readLineSpill(s *State, r *bufio.Reader, firstFrag []byte, b *tempByteBuf) 
 // State.mem.Temporary across s.Intern.
 func readLineValue(s *State, r *bufio.Reader, keepNL bool) (Value, bool, error) {
 	frag, err := r.ReadSlice('\n')
+	if errors.Is(err, ErrStateClosed) || s.isClosedOrClosing() {
+		return NilValue(), false, ErrStateClosed
+	}
 	if err == nil || errors.Is(err, io.EOF) {
 		if len(frag) == 0 && errors.Is(err, io.EOF) {
 			return NilValue(), false, nil
@@ -3826,7 +3976,7 @@ func readLineValue(s *State, r *bufio.Reader, keepNL bool) (Value, bool, error) 
 		return StringValue(ls), true, nil
 	}
 	if !errors.Is(err, bufio.ErrBufferFull) {
-		return NilValue(), false, ioReadErr{err}
+		return NilValue(), false, wrapIOReadErr(s, err)
 	}
 	var temp tempMemTracker
 	b := tempByteBuf{
@@ -3835,10 +3985,10 @@ func readLineValue(s *State, r *bufio.Reader, keepNL bool) (Value, bool, error) 
 	}
 	defer b.release(s)
 	if rerr := readLineSpill(s, r, frag, &b); rerr != nil && !errors.Is(rerr, io.EOF) {
-		if isMemError(rerr) {
-			return NilValue(), false, rerr
-		}
-		return NilValue(), false, ioReadErr{rerr}
+		return NilValue(), false, wrapIOReadErr(s, rerr)
+	}
+	if s.isClosedOrClosing() {
+		return NilValue(), false, ErrStateClosed
 	}
 	out := b.buf
 	if !keepNL && len(out) > 0 && out[len(out)-1] == '\n' {
@@ -3856,6 +4006,9 @@ func readLineValue(s *State, r *bufio.Reader, keepNL bool) (Value, bool, error) 
 // tracked in State.mem.Temporary across s.Intern for larger streams.
 func readAllValue(s *State, r *bufio.Reader) (Value, error) {
 	peek, err := r.Peek(r.Size())
+	if errors.Is(err, ErrStateClosed) || s.isClosedOrClosing() {
+		return NilValue(), ErrStateClosed
+	}
 	if errors.Is(err, io.EOF) {
 		ls, ierr := s.Intern(unsafe.String(unsafe.SliceData(peek), len(peek)))
 		if ierr != nil {
@@ -3870,7 +4023,7 @@ func readAllValue(s *State, r *bufio.Reader) (Value, error) {
 		if len(peek) > 0 {
 			_, _ = r.Discard(len(peek))
 		}
-		return NilValue(), ioReadErr{err}
+		return NilValue(), wrapIOReadErr(s, err)
 	}
 	var temp tempMemTracker
 	b := tempByteBuf{
@@ -3883,10 +4036,10 @@ func readAllValue(s *State, r *bufio.Reader) (Value, error) {
 	}
 	_, _ = r.Discard(len(peek))
 	if rerr := b.readFrom(s, r, -1, max(r.Size(), 4096)); rerr != nil {
-		if isMemError(rerr) {
-			return NilValue(), rerr
-		}
-		return NilValue(), ioReadErr{rerr}
+		return NilValue(), wrapIOReadErr(s, rerr)
+	}
+	if s.isClosedOrClosing() {
+		return NilValue(), ErrStateClosed
 	}
 	ls, ierr := s.Intern(unsafe.String(unsafe.SliceData(b.buf), len(b.buf)))
 	if ierr != nil {
@@ -3898,11 +4051,14 @@ func readAllValue(s *State, r *bufio.Reader) (Value, error) {
 func readFixedBytes(s *State, r *bufio.Reader, n int64) (Value, bool, error) {
 	if n <= int64(r.Size()) {
 		peek, err := r.Peek(int(n))
+		if errors.Is(err, ErrStateClosed) || s.isClosedOrClosing() {
+			return NilValue(), false, ErrStateClosed
+		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			if len(peek) > 0 {
 				_, _ = r.Discard(len(peek))
 			}
-			return NilValue(), false, ioReadErr{err}
+			return NilValue(), false, wrapIOReadErr(s, err)
 		}
 		if len(peek) == 0 {
 			return NilValue(), false, nil
@@ -3921,10 +4077,10 @@ func readFixedBytes(s *State, r *bufio.Reader, n int64) (Value, bool, error) {
 	}
 	defer b.release(s)
 	if rerr := b.readFrom(s, r, n, min(int(n), 32768)); rerr != nil {
-		if isMemError(rerr) {
-			return NilValue(), false, rerr
-		}
-		return NilValue(), false, ioReadErr{rerr}
+		return NilValue(), false, wrapIOReadErr(s, rerr)
+	}
+	if s.isClosedOrClosing() {
+		return NilValue(), false, ErrStateClosed
 	}
 	if len(b.buf) == 0 {
 		return NilValue(), false, nil
@@ -3948,11 +4104,14 @@ func readOneItem(s *State, lf *luaFile, fmtArg Value, argNum int) (Value, bool, 
 		}
 		if n == 0 {
 			_, err := r.Peek(1)
+			if errors.Is(err, ErrStateClosed) || s.isClosedOrClosing() {
+				return NilValue(), false, ErrStateClosed
+			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {
 					return NilValue(), false, nil
 				}
-				return NilValue(), false, ioReadErr{err}
+				return NilValue(), false, wrapIOReadErr(s, err)
 			}
 			str13, err := s.Intern("")
 			if err != nil {
@@ -4017,7 +4176,7 @@ func readLuaNumber(s *State, r *bufio.Reader) (Value, bool, error) {
 		b, err := r.ReadByte()
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				return NilValue(), false, ioReadErr{err}
+				return NilValue(), false, wrapIOReadErr(s, err)
 			}
 			return NilValue(), false, nil
 		}
@@ -4095,7 +4254,7 @@ func readLuaNumber(s *State, r *bufio.Reader) (Value, bool, error) {
 			_ = r.UnreadByte()
 		}
 		if readErr != nil {
-			return NilValue(), false, ioReadErr{readErr}
+			return NilValue(), false, wrapIOReadErr(s, readErr)
 		}
 		return NilValue(), false, nil
 	}
@@ -4107,7 +4266,7 @@ func readLuaNumber(s *State, r *bufio.Reader) (Value, bool, error) {
 				_ = r.UnreadByte()
 			}
 			if readErr != nil {
-				return NilValue(), false, ioReadErr{readErr}
+				return NilValue(), false, wrapIOReadErr(s, readErr)
 			}
 			return NilValue(), false, nil
 		}
@@ -4125,7 +4284,7 @@ func readLuaNumber(s *State, r *bufio.Reader) (Value, bool, error) {
 					_ = r.UnreadByte()
 				}
 				if readErr != nil {
-					return NilValue(), false, ioReadErr{readErr}
+					return NilValue(), false, wrapIOReadErr(s, readErr)
 				}
 				return NilValue(), false, nil
 			}
@@ -4135,7 +4294,10 @@ func readLuaNumber(s *State, r *bufio.Reader) (Value, bool, error) {
 		_ = r.UnreadByte()
 	}
 	if readErr != nil {
-		return NilValue(), false, ioReadErr{readErr}
+		return NilValue(), false, wrapIOReadErr(s, readErr)
+	}
+	if s.isClosedOrClosing() {
+		return NilValue(), false, ErrStateClosed
 	}
 	if count == 0 || overflow {
 		return NilValue(), false, nil
@@ -4199,7 +4361,7 @@ func fileRead(s *State, lf *luaFile, fmts []Value, argBase int) ([]Value, error)
 	written := 0
 	okRet := false
 	defer func() {
-		if okRet {
+		if okRet && !s.IsClosed() {
 			if written > 0 {
 				fillNil(th.stackSlice(s.arena)[baseTop : baseTop+written])
 			}
@@ -4209,6 +4371,9 @@ func fileRead(s *State, lf *luaFile, fmts []Value, argBase int) ([]Value, error)
 	for i, f := range fmts {
 		v, ok, err := readOneItem(s, lf, f, argBase+i)
 		if err != nil {
+			if errors.Is(err, ErrStateClosed) || s.isClosedOrClosing() {
+				return nil, ErrStateClosed
+			}
 			if re, ok := err.(ioReadErr); ok {
 				okRet = true
 				return ioFail(s, re.err)
@@ -4253,7 +4418,9 @@ func fileWrite(s *State, lf *luaFile, fileVal Value, vals []Value, argBase int) 
 		}
 		var n int
 		var err error
-		if lf.w == nil {
+		if lf.customIn != nil {
+			err = syscall.EBADF
+		} else if lf.w == nil {
 			n, err = lf.f.WriteString(str)
 		} else {
 			n, err = lf.w.WriteString(str)
@@ -4311,7 +4478,7 @@ func nativeLinesIter(s *State, _ []Value) ([]Value, error) {
 	curAutoClose := !uvs[2].IsFalsy()
 	curFmts := uvs[3:]
 	lf, ok := s.asLuaFile(curFileVal)
-	if !ok || lf.closed || lf.f == nil {
+	if !ok || !lf.isOpen() {
 		return nil, fmt.Errorf("file is already closed")
 	}
 	res, err := fileRead(s, lf, curFmts, 2)

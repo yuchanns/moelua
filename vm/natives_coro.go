@@ -46,15 +46,114 @@ func (s *State) newThreadWithFn(fn Value) (*Thread, error) {
 	return co, nil
 }
 
-// NewThread creates a new suspended coroutine ready to run fn (matching coroutine.create / lstate.c:283).
-func (s *State) NewThread(fn Value) (*Thread, error) {
-	if !fn.IsFunction() {
+// NewThread creates a new Lua thread (matching PUC-Rio lua_newthread / coroutine.create).
+// When called with no arguments, it creates an empty thread with status ThreadOK and an empty
+// stack (StatusString reports "dead" until called via CallOnThread / CallProtectedOnThread).
+// When fn is provided (extra elements beyond the first are ignored), fn must be a Lua or Go
+// function and is pushed onto slot 0 so the thread is ready for Resume.
+func (s *State) NewThread(fn ...Value) (*Thread, error) {
+	if s.IsClosed() {
+		return nil, ErrStateClosed
+	}
+	if len(fn) == 0 {
+		if err := s.gcCheckAtCur(); err != nil {
+			return nil, err
+		}
+		return s.newThreadWithRoot(defaultStackSlots, defaultFrameCap, NilValue())
+	}
+	entry := fn[0]
+	if !entry.IsFunction() {
 		return nil, fmt.Errorf("bad argument #1 to 'NewThread' (function expected)")
 	}
-	if err := s.gcCheckWithVal(fn); err != nil {
+	if err := s.gcCheckWithVal(entry); err != nil {
 		return nil, err
 	}
-	return s.newThreadWithFn(fn)
+	return s.newThreadWithFn(entry)
+}
+
+// ThreadStackValues returns a snapshot of the live Lua values on co's active stack frame
+// (matching PUC-Rio lua_gettop(co) + lua_xmove inspection across all thread lifecycles):
+//   - Empty thread (NewThread()): empty
+//   - Fresh unstarted coroutine (NewThread(fn)): [fn]
+//   - Suspended / running / normal / unclosed errored dead thread with active frames:
+//     all visible live slots on the top frame (plus any off-stack dead error such as OOM)
+//   - Dead thread with pending error and no frames: [errVal]
+//   - Dead thread (normal return or closed): empty
+func (s *State) ThreadStackValues(co *Thread) ([]Value, error) {
+	if s.IsClosed() {
+		return nil, ErrStateClosed
+	}
+	if co == nil {
+		return nil, fmt.Errorf("moelua: nil thread")
+	}
+	if !s.ownsThread(co) {
+		return nil, fmt.Errorf("moelua: thread belongs to another State")
+	}
+	var extraErr Value
+	hasExtraErr := false
+	if co.status == ThreadDead {
+		st, ev := co.deadError(s)
+		if st == closeOK {
+			return nil, nil
+		}
+		if !co.errOnStack || co.nframe == 0 {
+			extraErr = ev
+			hasExtraErr = true
+		}
+	}
+	if co.nframe > 0 {
+		if cfIdx := s.visibleFrameAt(co, 0); cfIdx >= 0 {
+			frames := co.framesSlice(s.arena)
+			base := frames[cfIdx].base
+			rawEnd, sentinel := frameVisibleBounds(co, frames, cfIdx)
+			stack := co.stackSlice(s.arena)
+			if rawEnd > len(stack) {
+				rawEnd = len(stack)
+			}
+			n := 0
+			if rawEnd > base {
+				n = rawEnd - base
+				if sentinel >= base && sentinel < rawEnd {
+					n--
+				}
+			}
+			total := n
+			if hasExtraErr {
+				total++
+			}
+			if total == 0 {
+				return nil, nil
+			}
+			out := make([]Value, 0, total)
+			if sentinel >= base && sentinel < rawEnd {
+				out = append(out, stack[base:sentinel]...)
+				out = append(out, stack[sentinel+1:rawEnd]...)
+			} else if rawEnd > base {
+				out = append(out, stack[base:rawEnd]...)
+			}
+			if hasExtraErr {
+				out = append(out, extraErr)
+			}
+			return out, nil
+		}
+	}
+	if hasExtraErr {
+		return []Value{extraErr}, nil
+	}
+	top := co.top
+	if top <= 0 {
+		return nil, nil
+	}
+	stack := co.stackSlice(s.arena)
+	if top > len(stack) {
+		top = len(stack)
+	}
+	if top <= 0 {
+		return nil, nil
+	}
+	out := make([]Value, top)
+	copy(out, stack[:top])
+	return out, nil
 }
 
 // Resume resumes co with args. It returns (results, yielded, err):
@@ -101,6 +200,9 @@ func (s *State) CloseThread(co *Thread) error {
 	}
 	if !s.ownsThread(co) {
 		return fmt.Errorf("cannot close thread belonging to another State")
+	}
+	if co.status == ThreadNormal && !s.isMainThread(co) {
+		return fmt.Errorf("cannot close a normal coroutine")
 	}
 	switch co.StatusString(s) {
 	case "normal":
@@ -319,9 +421,10 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 	}
 	if co.status == ThreadOK && co.nframe == 0 {
 		stack := co.stackSlice(s.arena)
-		if len(stack) == 0 || stack[0].IsNil() {
+		if co.top == 0 || len(stack) == 0 || stack[0].IsNil() {
 			s.popResumeCallerArgs(parent, mode)
-			co.status = ThreadDead
+			// Match ldo.c:975-976 (resume_error): leave co.status == ThreadOK so empty
+			// lua_newthread threads remain usable for CallOnThread / CallProtectedOnThread.
 			co.clearDeadRefs(s)
 			return s.resumeFailMsg("cannot resume dead coroutine", mode)
 		}
@@ -752,6 +855,39 @@ func (s *State) failResume(co *Thread, err error, mode resumeMode) (bool, []Valu
 	return s.resumeFailVal(ev, mode)
 }
 
+func (s *State) finishHostSelfClose(co *Thread) closeSyncResult {
+	liveNCcalls := int(co.closeSelfNCcalls)
+	savedNCcalls := s.nCcalls
+	s.clearCloseSelf(co)
+	co.closing = true
+	co.hookYielded = false
+	s.discardAllThreadCallDepth(co)
+	s.freeThreadContsFrom(co, 0)
+	s.freeThreadCloseSlotsAtOrAbove(co, 0)
+	co.nframe = 0
+	co.clearCloseScope()
+	co.errFuncSlot = 0
+	if liveNCcalls > 0 {
+		s.nCcalls = liveNCcalls
+	}
+	co.nny++
+	closeRes := co.closeAllSync(s, 0, closeOK, NilValue())
+	s.nCcalls = savedNCcalls
+	if s.collector == nil {
+		return closeRes
+	}
+	co.nny--
+	co.closing = false
+	// Match PUC-Rio lstate.c:315-338 (lua_closethread inside top-level lua_pcall(co)):
+	// thread returns to clean LUA_OK with empty stack.
+	co.status = ThreadOK
+	co.clearDeadRefs(s)
+	co.errStatus = closeOK
+	co.errOnStack = false
+	co.errObj = NilValue()
+	return closeRes
+}
+
 func (s *State) finishCoroCloseSelf(co *Thread, mode resumeMode) (bool, []Value, error) {
 	liveNCcalls := int(co.closeSelfNCcalls)
 	s.clearCloseSelf(co)
@@ -1031,6 +1167,9 @@ func nativeCoroClose(s *State, args []Value) ([]Value, error) {
 			return nil, err
 		}
 		co = s.asThread(coVal)
+	}
+	if co.status == ThreadNormal && !s.isMainThread(co) {
+		return nil, fmt.Errorf("cannot close a normal coroutine")
 	}
 	status := co.StatusString(s)
 	switch status {

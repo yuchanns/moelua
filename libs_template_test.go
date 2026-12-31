@@ -1112,11 +1112,11 @@ func TestHostAuxHelpersGlobalsRegistryTracebackMeta(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DoStringNamed("=tb_active.lua", `
+	if _, err := s.DoString(`
 		local function inner() local v = capture_tb(); return v end
 		local function outer() local v = inner(); return v end
 		outer()
-	`); err != nil {
+	`, "=tb_active.lua"); err != nil {
 		t.Fatalf("active Traceback script failed: %v", err)
 	}
 	if !strings.Contains(activeTB, "from-go\nstack traceback:") || !strings.Contains(activeTB, "inner") || !strings.Contains(activeTB, "outer") {
@@ -1851,14 +1851,13 @@ func TestInitTemplateMemoryAndRegistrationErrors(t *testing.T) {
 			t.Fatalf("escaped succeeded setup State = %v, want ErrStateClosed", err)
 		}
 		s := mustNewTemplateState(t, tmpl)
-		r := s.Raw()
-		r.SetHost("other")
-		r.Close()
-		if len(seen) != 2 || seen[0] != s || seen[1] != s || s.Raw() != nil {
-			t.Fatalf("SetHost+Raw().Close() saw %d states (match=%v, raw=%v)", len(seen), len(seen) == 2 && seen[0] == s && seen[1] == s, s.Raw() != nil)
+		s.SetExtra("other")
+		s.vm.Close()
+		if len(seen) != 2 || seen[0] != s || seen[1] != s || !s.IsClosed() {
+			t.Fatalf("SetExtra+vm.Close() saw %d states (match=%v, closed=%v)", len(seen), len(seen) == 2 && seen[0] == s && seen[1] == s, s.IsClosed())
 		}
 		if _, err := s.GetGlobal("x"); !errors.Is(err, ErrStateClosed) {
-			t.Fatalf("State after SetHost+Raw().Close() = %v, want ErrStateClosed", err)
+			t.Fatalf("State after SetExtra+vm.Close() = %v, want ErrStateClosed", err)
 		}
 
 		// Go __gc callbacks invoked when Template.NewState fails during env setup must reuse a
@@ -1867,8 +1866,8 @@ func TestInitTemplateMemoryAndRegistrationErrors(t *testing.T) {
 		t.Setenv("LUA_PATH_5_5", strings.Repeat("x", 81920))
 		_, err = tmpl.NewState(WithMemoryLimit(65536))
 		assertErrMemory(t, err, "Template.NewState env OOM with __gc")
-		if len(seen) != 2 || seen[0] != seen[1] || seen[0].Raw() != nil {
-			t.Fatalf("clone env-OOM __gc saw %d states (same=%v, raw=%v)", len(seen), len(seen) == 2 && seen[0] == seen[1], len(seen) > 0 && seen[0].Raw() != nil)
+		if len(seen) != 2 || seen[0] != seen[1] || !seen[0].IsClosed() {
+			t.Fatalf("clone env-OOM __gc saw %d states (same=%v, closed=%v)", len(seen), len(seen) == 2 && seen[0] == seen[1], len(seen) > 0 && seen[0].IsClosed())
 		}
 		if _, err := seen[0].GetGlobal("x"); !errors.Is(err, ErrStateClosed) {
 			t.Fatalf("leaked __gc State after failed clone = %v, want ErrStateClosed", err)
@@ -1894,12 +1893,12 @@ func TestInitTemplateMemoryAndRegistrationErrors(t *testing.T) {
 		}
 
 		noPkg := mustNew(t, WithLibs(LibNone))
-		beforeNoPkg := noPkg.Raw().ArenaStats()
+		beforeNoPkg := noPkg.vm.ArenaStats()
 		if noPkg.AddFS(vfs) == nil || noPkg.AddSearcher("s", noop) == nil {
 			noPkg.Close()
 			t.Fatalf("AddFS/AddSearcher without package succeeded")
 		}
-		if after := noPkg.Raw().ArenaStats(); after.GoRefsLive != beforeNoPkg.GoRefsLive || after.LiveObjects != beforeNoPkg.LiveObjects {
+		if after := noPkg.vm.ArenaStats(); after.GoRefsLive != beforeNoPkg.GoRefsLive || after.LiveObjects != beforeNoPkg.LiveObjects {
 			noPkg.Close()
 			t.Fatalf("failed AddFS/AddSearcher leaked objects: %+v -> %+v", beforeNoPkg, after)
 		}
@@ -1924,12 +1923,12 @@ func TestInitTemplateMemoryAndRegistrationErrors(t *testing.T) {
 			s.Close()
 			t.Fatal(err)
 		}
-		beforeBroken := s.Raw().ArenaStats()
+		beforeBroken := s.vm.ArenaStats()
 		if s.AddFS(vfs) == nil || s.AddSearcher("s", noop) == nil {
 			s.Close()
 			t.Fatalf("AddFS/AddSearcher on broken searchers succeeded")
 		}
-		if s.Raw().ArenaStats().GoRefsLive != beforeBroken.GoRefsLive {
+		if s.vm.ArenaStats().GoRefsLive != beforeBroken.GoRefsLive {
 			s.Close()
 			t.Fatalf("broken searchers AddFS/AddSearcher leaked GoRefs")
 		}

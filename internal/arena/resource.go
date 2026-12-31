@@ -59,13 +59,36 @@ const (
 )
 
 type arenaResState struct {
-	slots           []resSlot  // 1-based (slots[0] unused sentinel for Go default heap)
-	pageOwned       []ownedBuf // mirrors len/cap of Arena.pages
-	largeOwned      []ownedBuf // mirrors len/cap of Arena.largeSpans
-	sharedSlabOwned ownedBuf   // active cloned flatSlab while sharedSlabPages > 0
-	curID           uint32     // 0 = Go default heap; >= 1 = active custom MemoryResource
-	freeHead        uint32     // head of retired/reusable resSlot free list
-	totalOwned      uint32     // total live blocks across all custom resource slots
+	slots           []resSlot    // 1-based (slots[0] unused sentinel for Go default heap)
+	pageOwned       []ownedBuf   // mirrors len/cap of Arena.pages
+	largeOwned      []ownedBuf   // mirrors len/cap of Arena.largeSpans
+	sharedSlabOwned ownedBuf     // active cloned flatSlab while sharedSlabPages > 0
+	extHead         *ExternalBuf // intrusive list of live custom-resource ExternalBufs
+	curID           uint32       // 0 = Go default heap; >= 1 = active custom MemoryResource
+	freeHead        uint32       // head of retired/reusable resSlot free list
+	totalOwned      uint32       // total live blocks across all custom resource slots
+}
+
+func (r *arenaResState) linkExternal(ext *ExternalBuf) {
+	ext.prevExt = nil
+	ext.nextExt = r.extHead
+	if r.extHead != nil {
+		r.extHead.prevExt = ext
+	}
+	r.extHead = ext
+}
+
+func (r *arenaResState) unlinkExternal(ext *ExternalBuf) {
+	if ext.prevExt != nil {
+		ext.prevExt.nextExt = ext.nextExt
+	} else if r.extHead == ext {
+		r.extHead = ext.nextExt
+	}
+	if ext.nextExt != nil {
+		ext.nextExt.prevExt = ext.prevExt
+	}
+	ext.prevExt = nil
+	ext.nextExt = nil
 }
 
 func (r *arenaResState) metaBytes() int64 {
@@ -475,7 +498,9 @@ func (a *Arena) freeOwnedBuf(owned ownedBuf) int64 {
 type ExternalBuf struct {
 	buf     []byte
 	res     MemoryResource // fallback owner if Arena.Close() ran before FreeExternal
-	ownerID uint32         // Arena.res slot ID (0 = inactive / Go default heap)
+	prevExt *ExternalBuf
+	nextExt *ExternalBuf
+	ownerID uint32 // Arena.res slot ID (0 = inactive / Go default heap)
 }
 
 // Active reports whether e currently owns a live custom-MemoryResource block.
@@ -515,6 +540,7 @@ func (a *Arena) ReallocExternal(ext *ExternalBuf, newSize, copyLen int) ([]byte,
 		a.res.slots[curID].liveCnt++
 		a.res.totalOwned++
 		*ext = ExternalBuf{buf: buf, res: res, ownerID: curID}
+		a.res.linkExternal(ext)
 		return buf, nil
 	}
 	if ext.ownerID == curID {
@@ -546,8 +572,13 @@ func (a *Arena) ReallocExternal(ext *ExternalBuf, newSize, copyLen int) ([]byte,
 	if curID != 0 {
 		a.res.slots[curID].liveCnt++
 		a.res.totalOwned++
-		*ext = ExternalBuf{buf: next, res: curRes, ownerID: curID}
+		ext.buf = next
+		ext.res = curRes
+		ext.ownerID = curID
 	} else {
+		if a.res != nil {
+			a.res.unlinkExternal(ext)
+		}
 		*ext = ExternalBuf{}
 	}
 	if dropped := a.freeOwnedBuf(ownedBuf{buf: old.buf, ownerID: old.ownerID}); dropped > 0 && a.ledger != nil {
@@ -560,6 +591,9 @@ func (a *Arena) ReallocExternal(ext *ExternalBuf, newSize, copyLen int) ([]byte,
 func (a *Arena) FreeExternal(ext *ExternalBuf) {
 	if ext == nil || ext.ownerID == 0 {
 		return
+	}
+	if a != nil && a.res != nil {
+		a.res.unlinkExternal(ext)
 	}
 	old := *ext
 	*ext = ExternalBuf{}

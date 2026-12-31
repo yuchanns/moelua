@@ -379,9 +379,12 @@ var fixedErrMsgs = [...]string{
 	"variable '?' got a non-closable value",
 }
 
-func (si *stringInterner) initBootstrap(boot *arena.Arena, ledger *arena.Ledger) error {
+func (si *stringInterner) initBootstrapSeed(boot *arena.Arena, ledger *arena.Ledger, seed uint32, hasSeed bool) error {
+	if !hasSeed {
+		seed = newStrSeed()
+	}
 	*si = stringInterner{
-		seed:        newStrSeed(),
+		seed:        seed,
 		nextID:      1,
 		frozenArena: boot,
 		arena:       boot,

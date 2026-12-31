@@ -5,12 +5,22 @@ import (
 	"io"
 	"io/fs"
 	"strings"
+	"sync/atomic"
 
 	"github.com/yuchanns/moelua/bytecode"
 	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/internal/arena"
 	"github.com/yuchanns/moelua/vm"
 )
+
+// LuaVersionNum is the Lua 5.5 numeric version constant (matching lua.h LUA_VERSION_NUM = 505).
+const LuaVersionNum = vm.LuaVersionNum
+
+// Version returns Lua 5.5's numeric version (505, matching PUC-Rio lua_version).
+func Version() float64 { return float64(LuaVersionNum) }
+
+// ErrBufferClosed is returned when operations are attempted on a finished or closed Buffer.
+var ErrBufferClosed = vm.ErrBufferClosed
 
 // ErrStateClosed is returned when operations are attempted on a nil or closed State/Table.
 var ErrStateClosed = vm.ErrStateClosed
@@ -201,50 +211,104 @@ type preloadSpec struct {
 	loader GoFunc
 }
 
+type optionKind uint8
+
+const (
+	optionInput optionKind = iota + 1
+	optionExtra
+	optionSeed
+	optionOutput
+	optionErrorOutput
+	optionWarnings
+	optionWarnFunc
+	optionMemoryLimit
+	optionMemoryResource
+	optionFS
+	optionNoEnv
+	optionLibs
+	optionPreloadLibs
+	optionPreload
+	optionJIT
+)
+
 // Option configures a newly created State or Template.
-type Option func(*stateConfig)
+type Option struct {
+	kind optionKind
+	flag bool
+	u32  uint32
+	i64  int64
+	str  string
+	val  any
+}
 
 type stateConfig struct {
+	in          io.Reader
 	out         io.Writer
 	errOut      io.Writer
 	memRes      MemoryResource
 	fsList      []fs.FS
 	preloads    []preloadSpec
 	warnFn      WarnFunc
+	extra       any
 	memLimit    int64
 	libs        LibMask
 	preloadLibs LibMask
+	seed        uint32
 	hasLibs     bool
 	noEnv       bool
 	jit         bool
+	hasIn       bool
 	hasErrOut   bool
 	hasWarnings bool
 	warnings    bool
 	hasWarnFn   bool
+	hasExtra    bool
+	hasSeed     bool
+}
+
+// WithInput redirects io.stdin, default io.read/io.lines, loadfile() from stdin,
+// debug.debug(), and StdinReader/ReadStdinLine to r. Passing nil keeps os.Stdin.
+// Child processes (os.execute, io.popen) inherit r directly when r is an *os.File;
+// non-*os.File Go io.Reader values use /dev/null for child stdin to avoid deadlocks,
+// concurrent reader races, and pre-draining host streams. When passed to NewTemplate,
+// r is active only during setup and is not retained by the resulting Template.
+func WithInput(r io.Reader) Option {
+	return Option{kind: optionInput, val: r}
+}
+
+// WithExtra attaches an arbitrary Go host context value to the State (analogous to
+// PUC-Rio lua_getextraspace). Retrieve it via State.Extra[T](). When passed to NewTemplate,
+// v is active only during setup and is not retained by the resulting Template.
+func WithExtra(v any) Option {
+	return Option{kind: optionExtra, val: v}
+}
+
+// WithSeed configures the initial per-State or per-Template string hash seed (analogous to
+// PUC-Rio Lua 5.5 lua_newstate(f, ud, seed)). When passed to New, both stdlib and dynamic
+// strings share the exact seed; when passed to NewTemplate, all cloned States inherit the
+// Template's seed automatically. Passing a conflicting WithSeed to Template.NewState is
+// rejected so a single State never mixes two string hash seeds. When omitted, each State
+// receives an independent random seed.
+func WithSeed(seed uint32) Option {
+	return Option{kind: optionSeed, u32: seed}
 }
 
 // WithOutput redirects Lua print() output to w.
 func WithOutput(w io.Writer) Option {
-	return func(c *stateConfig) { c.out = w }
+	return Option{kind: optionOutput, val: w}
 }
 
 // WithErrorOutput redirects default warning, debug.debug(), and child-process stderr output
 // to w. Passing nil silences default error output via io.Discard (without disabling a custom
 // WarnFunc); omitting this option keeps os.Stderr.
 func WithErrorOutput(w io.Writer) Option {
-	return func(c *stateConfig) {
-		c.hasErrOut = true
-		c.errOut = w
-	}
+	return Option{kind: optionErrorOutput, val: w}
 }
 
 // WithWarnings configures whether the default Lua warning handler starts enabled
 // (default true, matching PUC-Rio luaL_newstate).
 func WithWarnings(on bool) Option {
-	return func(c *stateConfig) {
-		c.hasWarnings = true
-		c.warnings = on
-	}
+	return Option{kind: optionWarnings, flag: on}
 }
 
 // WithWarnFunc installs a custom Lua warning callback on the constructed State (analogous
@@ -252,10 +316,7 @@ func WithWarnings(on bool) Option {
 // setup and is not retained by the resulting Template; pass WithWarnFunc to Template.NewState
 // to install a callback on cloned States.
 func WithWarnFunc(fn WarnFunc) Option {
-	return func(c *stateConfig) {
-		c.hasWarnFn = true
-		c.warnFn = fn
-	}
+	return Option{kind: optionWarnFunc, val: fn}
 }
 
 // WithMemoryLimit sets a per-State VM-accounted memory cap in bytes (<= 0 disables the cap).
@@ -265,7 +326,7 @@ func WithWarnFunc(fn WarnFunc) Option {
 // (without running __gc finalizers mid-allocation) before raising a recoverable Lua
 // "not enough memory" error. It is a soft VM-level resource guard rather than an OS RSS cgroup.
 func WithMemoryLimit(bytes int64) Option {
-	return func(c *stateConfig) { c.memLimit = bytes }
+	return Option{kind: optionMemoryLimit, i64: bytes}
 }
 
 // WithMemoryResource configures a custom per-State MemoryResource supplying backing byte
@@ -276,31 +337,26 @@ func WithMemoryLimit(bytes int64) Option {
 // Template.NewState, shared immutable Template data is excluded and only per-State clone
 // and runtime blocks are allocated from res.
 func WithMemoryResource(res MemoryResource) Option {
-	return func(c *stateConfig) { c.memRes = res }
+	return Option{kind: optionMemoryResource, val: res}
 }
 
 // WithFS registers an io/fs.FS (such as embed.FS or os.DirFS) as a Lua require() module searcher
 // right after package.preload and before OS filesystem searchers. Multiple WithFS options are
 // searched in registration order. Requires LibPackage or LibPackageSafe to be enabled.
 func WithFS(fsys fs.FS) Option {
-	return func(c *stateConfig) {
-		c.fsList = append(c.fsList, fsys)
-	}
+	return Option{kind: optionFS, val: fsys}
 }
 
 // WithNoEnv ignores LUA_PATH/LUA_CPATH environment variables (equivalent to lua -E).
 func WithNoEnv() Option {
-	return func(c *stateConfig) { c.noEnv = true }
+	return Option{kind: optionNoEnv}
 }
 
 // WithLibs selects which Lua 5.5.1 standard libraries are opened in the State or Template
 // (defaults to LibAll when omitted). Combine library flags with bitwise OR, e.g.
 // WithLibs(LibSafe | LibPackageSafe) for a sandbox with require() over Preload/WithFS.
 func WithLibs(mask LibMask) Option {
-	return func(c *stateConfig) {
-		c.hasLibs = true
-		c.libs = mask
-	}
+	return Option{kind: optionLibs, u32: uint32(mask)}
 }
 
 // WithPreloadLibs registers lazy loaders for the selected Lua 5.5.1 standard libraries into
@@ -308,17 +364,13 @@ func WithLibs(mask LibMask) Option {
 // luaL_openselectedlibs(L, load, preload). Libraries already opened via WithLibs are skipped,
 // and explicit WithPreload entries override WithPreloadLibs for the same module name.
 func WithPreloadLibs(mask LibMask) Option {
-	return func(c *stateConfig) {
-		c.preloadLibs |= mask
-	}
+	return Option{kind: optionPreloadLibs, u32: uint32(mask)}
 }
 
 // WithPreload registers a Go module loader into package.preload[name] on the created
 // State or Template so Lua require(name) loads it lazily. May be passed multiple times.
 func WithPreload(name string, loader GoFunc) Option {
-	return func(c *stateConfig) {
-		c.preloads = append(c.preloads, preloadSpec{name: name, loader: loader})
-	}
+	return Option{kind: optionPreload, str: name, val: loader}
 }
 
 // WithJIT opts this State into the optional native JIT execution tier on supported
@@ -327,7 +379,7 @@ func WithPreload(name string, loader GoFunc) Option {
 // unsupported platforms, -tags moeluanojit builds, or OS sandboxes that deny PROT_EXEC,
 // WithJIT gracefully falls back to the interpreter.
 func WithJIT() Option {
-	return func(c *stateConfig) { c.jit = true }
+	return Option{kind: optionJIT}
 }
 
 // JITSupported reports whether the current build/platform supports the optional JIT tier.
@@ -346,7 +398,6 @@ func newNativeGoFunc(name string, fn GoFunc) *vm.NativeFunc {
 }
 
 func bindState(raw *vm.State, st *State) {
-	raw.SetHost(st)
 	raw.BindOwner(arena.RootOwnerToken{}, st, &st.vm)
 }
 
@@ -360,6 +411,9 @@ func wrapVMState(raw *vm.State) *State {
 }
 
 func applyStateIOConfig(raw *vm.State, cfg *stateConfig) {
+	if cfg.hasIn {
+		raw.SetInput(cfg.in)
+	}
 	if cfg.out != nil {
 		raw.SetOutput(cfg.out)
 	}
@@ -372,13 +426,13 @@ func applyStateIOConfig(raw *vm.State, cfg *stateConfig) {
 	if cfg.hasWarnFn {
 		raw.SetWarnFunc(cfg.warnFn)
 	}
+	if cfg.hasExtra {
+		raw.SetHost(cfg.extra)
+	}
 }
 
 func applyStateConfig(st *State, cfg *stateConfig, loadMask LibMask, openLibsNow bool) error {
 	raw := st.vm
-	if !openLibsNow {
-		applyStateIOConfig(raw, cfg)
-	}
 	if openLibsNow {
 		if cfg.hasLibs || cfg.preloadLibs != 0 {
 			if err := raw.OpenSelectedLibs(loadMask, cfg.preloadLibs); err != nil {
@@ -415,17 +469,50 @@ func applyStateConfig(st *State, cfg *stateConfig, loadMask LibMask, openLibsNow
 	return nil
 }
 
-func applyOptions(opts []Option) *stateConfig {
-	if len(opts) == 0 {
-		return nil
-	}
-	cfg := new(stateConfig)
+func applyOptions(c *stateConfig, opts []Option) {
 	for _, opt := range opts {
-		if opt != nil {
-			opt(cfg)
+		switch opt.kind {
+		case optionInput:
+			c.hasIn = true
+			c.in, _ = opt.val.(io.Reader)
+		case optionExtra:
+			c.hasExtra = true
+			c.extra = opt.val
+		case optionSeed:
+			c.hasSeed = true
+			c.seed = opt.u32
+		case optionOutput:
+			c.out, _ = opt.val.(io.Writer)
+		case optionErrorOutput:
+			c.hasErrOut = true
+			c.errOut, _ = opt.val.(io.Writer)
+		case optionWarnings:
+			c.hasWarnings = true
+			c.warnings = opt.flag
+		case optionWarnFunc:
+			c.hasWarnFn = true
+			c.warnFn, _ = opt.val.(WarnFunc)
+		case optionMemoryLimit:
+			c.memLimit = opt.i64
+		case optionMemoryResource:
+			c.memRes, _ = opt.val.(MemoryResource)
+		case optionFS:
+			fsys, _ := opt.val.(fs.FS)
+			c.fsList = append(c.fsList, fsys)
+		case optionNoEnv:
+			c.noEnv = true
+		case optionLibs:
+			c.hasLibs = true
+			c.libs = LibMask(opt.u32)
+		case optionPreloadLibs:
+			c.preloadLibs |= LibMask(opt.u32)
+		case optionPreload:
+			loader, _ := opt.val.(GoFunc)
+			c.preloads = append(c.preloads, preloadSpec{name: opt.str, loader: loader})
+		case optionJIT:
+			c.jit = true
 		}
 	}
-	return cfg
 }
 
 // New creates a new Lua 5.5.1 State cloned rapidly from a compacted stdlib template.
@@ -433,23 +520,37 @@ func applyOptions(opts []Option) *stateConfig {
 // Any WithMemoryLimit cap is enforced across per-State clone allocations and option setup;
 // on failure any partially initialized State is closed before returning the error.
 func New(opts ...Option) (*State, error) {
-	cfg := applyOptions(opts)
+	var cfgBuf stateConfig
+	var cfg *stateConfig
+	if len(opts) > 0 {
+		applyOptions(&cfgBuf, opts)
+		cfg = &cfgBuf
+	}
 	mask := LibAll
 	var noEnv bool
 	var memLimit int64
 	var memRes MemoryResource
+	var seed uint32
+	var hasSeed bool
 	if cfg != nil {
 		if cfg.hasLibs {
 			mask = cfg.libs
 		}
-		noEnv, memLimit, memRes = cfg.noEnv, cfg.memLimit, cfg.memRes
+		noEnv, memLimit, memRes, seed, hasSeed = cfg.noEnv, cfg.memLimit, cfg.memRes, cfg.seed, cfg.hasSeed
 	}
-	raw, err := vm.NewStateWithLibs(mask, noEnv, memLimit, memRes)
+	raw, err := vm.NewStateDetachedWithLibs(mask, memLimit, memRes, seed, hasSeed)
 	if err != nil {
 		return nil, err
 	}
 	st := &State{vm: raw}
 	bindState(raw, st)
+	if cfg != nil {
+		applyStateIOConfig(raw, cfg)
+	}
+	if err := raw.InitCloneEnv(noEnv); err != nil {
+		st.Close()
+		return nil, err
+	}
 	if cfg != nil {
 		if err := applyStateConfig(st, cfg, mask, false); err != nil {
 			st.Close()
@@ -487,20 +588,31 @@ type Template struct {
 // active cloned cur *State (e.g. globals, tables, or cur.Upvalue(n)), or capture Go strings
 // and materialize them on demand with cur.NewString.
 func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) {
-	var cfg stateConfig
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
+	var cfgBuf stateConfig
+	var cfg *stateConfig
+	if len(opts) > 0 {
+		applyOptions(&cfgBuf, opts)
+		cfg = &cfgBuf
 	}
 	mask := LibAll
-	if cfg.hasLibs {
-		mask = cfg.libs
+	var noEnv bool
+	var memLimit int64
+	var memRes MemoryResource
+	var seed uint32
+	var hasSeed bool
+	if cfg != nil {
+		if cfg.hasLibs {
+			mask = cfg.libs
+		}
+		noEnv, memLimit, memRes, seed, hasSeed = cfg.noEnv, cfg.memLimit, cfg.memRes, cfg.seed, cfg.hasSeed
 	}
-	rawTmpl, err := vm.BuildTemplate(mask, cfg.memLimit, cfg.memRes, func(raw *vm.State) error {
+	rawTmpl, err := vm.BuildTemplateWithSeed(mask, memLimit, memRes, seed, hasSeed, func(raw *vm.State) error {
 		st := &State{vm: raw}
 		bindState(raw, st)
-		if cfg.noEnv {
+		if cfg != nil {
+			applyStateIOConfig(raw, cfg)
+		}
+		if noEnv {
 			if err := raw.SetNoEnv(); err != nil {
 				return err
 			}
@@ -509,8 +621,10 @@ func NewTemplate(setup func(s *State) error, opts ...Option) (*Template, error) 
 				return err
 			}
 		}
-		if err := applyStateConfig(st, &cfg, mask, false); err != nil {
-			return err
+		if cfg != nil {
+			if err := applyStateConfig(st, cfg, mask, false); err != nil {
+				return err
+			}
 		}
 		if setup != nil {
 			return setup(st)
@@ -534,14 +648,21 @@ func (t *Template) NewState(opts ...Option) (*State, error) {
 	if t == nil || t.raw == nil {
 		return nil, fmt.Errorf("moelua: nil template")
 	}
-	cfg := applyOptions(opts)
+	var cfgBuf stateConfig
+	var cfg *stateConfig
+	if len(opts) > 0 {
+		applyOptions(&cfgBuf, opts)
+		cfg = &cfgBuf
+	}
 	var noEnv bool
 	var memLimit int64
 	var memRes MemoryResource
+	var seed uint32
+	var hasSeed bool
 	if cfg != nil {
-		noEnv, memLimit, memRes = cfg.noEnv, cfg.memLimit, cfg.memRes
+		noEnv, memLimit, memRes, seed, hasSeed = cfg.noEnv, cfg.memLimit, cfg.memRes, cfg.seed, cfg.hasSeed
 	}
-	raw, err := t.raw.CloneDetached(memLimit, memRes)
+	raw, err := t.raw.CloneDetachedWithSeed(memLimit, memRes, seed, hasSeed)
 	if err != nil {
 		return nil, err
 	}
@@ -576,12 +697,46 @@ func (s *State) JITEnabled() bool {
 	return s.vm.JITEnabled()
 }
 
-// Raw returns the underlying *vm.State for advanced low-level integration (nil if closed).
-func (s *State) Raw() *vm.State {
-	if !s.ready() {
-		return nil
+// IsClosed reports whether s is nil or has been closed.
+func (s *State) IsClosed() bool {
+	return !s.ready() || s.vm.IsClosed()
+}
+
+// SetExtra attaches an arbitrary Go host context value to s (analogous to PUC-Rio
+// lua_getextraspace). Passing nil clears the attached value.
+func (s *State) SetExtra(v any) {
+	if s.ready() {
+		s.vm.SetHost(v)
 	}
-	return s.vm
+}
+
+// Extra returns the Go host context value attached via WithExtra or SetExtra if present
+// and assignable to T (analogous to PUC-Rio lua_getextraspace).
+func (s *State) Extra[T any]() (T, bool) {
+	var zero T
+	if !s.ready() {
+		return zero, false
+	}
+	return s.vm.Host[T]()
+}
+
+// SetInterruptFlag binds an atomic interrupt flag polled by the Lua interpreter loop
+// (pass nil to clear). Setting the flag to true interrupts running Lua code with an
+// "interrupted!" error at the next safe execution point.
+func (s *State) SetInterruptFlag(flag *atomic.Bool) {
+	if s.ready() {
+		s.vm.SetInterruptFlag(flag)
+	}
+}
+
+// InChildExec reports whether s is currently waiting on a child process spawned by
+// os.execute (used by interactive signal handlers to avoid interrupting the parent while
+// a child owns the foreground terminal).
+func (s *State) InChildExec() bool {
+	if !s.ready() {
+		return false
+	}
+	return s.vm.InChildExec()
 }
 
 // Close runs all remaining __gc finalizers in strict LIFO order and flushes/closes
@@ -596,6 +751,38 @@ func (s *State) Close() {
 	if raw.IsClosed() {
 		s.vm = nil
 	}
+}
+
+// SetInput redirects io.stdin, default io.read/io.lines, loadfile() from stdin,
+// debug.debug(), and StdinReader/ReadStdinLine to r. Passing nil restores os.Stdin.
+// Child processes (os.execute, io.popen) inherit r directly when r is an *os.File;
+// non-*os.File Go io.Reader values use /dev/null for child stdin to avoid deadlocks,
+// concurrent reader races, and pre-draining host streams.
+func (s *State) SetInput(r io.Reader) {
+	if s.ready() {
+		s.vm.SetInput(r)
+	}
+}
+
+// StdinReader returns the buffered io.Reader backing s's original io.stdin stream so
+// streaming loaders (such as LoadReader with WithLoadFileHeader for `moelua -`) share
+// buffering with earlier io.read calls without draining stdin ahead of time. Works even
+// when LibIO has not been opened.
+func (s *State) StdinReader() io.Reader {
+	if !s.ready() {
+		return strings.NewReader("")
+	}
+	return s.vm.StdinReader()
+}
+
+// ReadStdinLine reads one line from s's original io.stdin buffered reader (used by REPLs
+// so interactive input shares buffering with io.stdin without being redirected when Lua
+// calls io.input(file)).
+func (s *State) ReadStdinLine() (string, error) {
+	if !s.ready() {
+		return "", ErrStateClosed
+	}
+	return s.vm.ReadStdinLine()
 }
 
 // SetOutput redirects print() output.
@@ -933,15 +1120,6 @@ func (c *Chunk) DumpTo(w io.Writer, strip bool) error {
 		return fmt.Errorf("moelua: nil chunk")
 	}
 	return bytecode.DumpTo(w, c.proto, strip, nil)
-}
-
-// Proto returns the underlying *bytecode.Proto for read-only inspection.
-// Callers must not mutate the returned prototype while any State may load or run it.
-func (c *Chunk) Proto() *bytecode.Proto {
-	if c == nil {
-		return nil
-	}
-	return c.proto
 }
 
 // Value is a tagged Lua 5.5 value.
@@ -1394,6 +1572,44 @@ func (h *Handle) Release() {
 	}
 }
 
+// PinTempMark returns the current depth of s's transient GC root stack.
+// Pair with UnpinTemp(mark) to release temporary roots pushed via PinTemp.
+func (s *State) PinTempMark() int {
+	if !s.ready() {
+		return 0
+	}
+	return s.vm.PinTempMark()
+}
+
+// PinTemp pushes one or more GC-managed Values onto s's linear transient root stack
+// atomically so an emergency GC triggered while growing the stack still traces every
+// operand. Non-GC immediate values (nil, bool, int, float, light userdata, frozen strings)
+// are skipped. Always pair with PinTempMark and defer UnpinTemp(mark).
+func (s *State) PinTemp(vals ...Value) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.PinTemp(vals...)
+}
+
+// UnpinTemp restores s's transient GC root stack to mark.
+func (s *State) UnpinTemp(mark int) {
+	if s.ready() {
+		s.vm.UnpinTemp(mark)
+	}
+}
+
+// ReserveTempRoots pre-allocates capacity for at least extra additional transient GC roots
+// above the current depth so loops pushing temporary roots avoid repeated Arena spill churn
+// and pre-flight memory checks. Reserved capacity stays warm across nested UnpinTemp calls;
+// pass extra <= 0 to release the reservation and shrink back when depth permits.
+func (s *State) ReserveTempRoots(extra int) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	return s.vm.ReserveTempRoots(extra)
+}
+
 // CloseSlot identifies an active to-be-closed resource slot registered in a CloseScope.
 type CloseSlot = vm.CloseSlot
 
@@ -1582,6 +1798,7 @@ type loadOptionKind uint8
 const (
 	loadOptionMode loadOptionKind = iota + 1
 	loadOptionEnv
+	loadOptionFileHeader
 )
 
 // LoadOption configures State chunk loading (Load, LoadBytes, LoadString, LoadReader, LoadFile,
@@ -1608,6 +1825,13 @@ func WithLoadEnv(env Value) LoadOption {
 	return LoadOption{kind: loadOptionEnv, env: env}
 }
 
+// WithLoadFileHeader configures LoadReader and DoReader to strip an optional UTF-8 BOM and
+// initial '#' comment line before parsing or undumping (matching PUC-Rio lauxlib.c:luaL_loadfilex
+// on an open stream or stdin). LoadFile and DoFile always strip file headers regardless of this option.
+func WithLoadFileHeader() LoadOption {
+	return LoadOption{kind: loadOptionFileHeader}
+}
+
 func applyLoadOptions(opts []LoadOption) vm.LoadOptions {
 	var cfg vm.LoadOptions
 	for _, opt := range opts {
@@ -1618,6 +1842,8 @@ func applyLoadOptions(opts []LoadOption) vm.LoadOptions {
 		case loadOptionEnv:
 			cfg.Env = opt.env
 			cfg.HasEnv = true
+		case loadOptionFileHeader:
+			cfg.StripHeader = true
 		}
 	}
 	return cfg
@@ -1654,6 +1880,9 @@ func (s *State) Load(chunk *Chunk, opts ...LoadOption) (Value, error) {
 		cfg := applyLoadOptions(opts)
 		if cfg.HasMode {
 			return vm.NilValue(), fmt.Errorf("moelua: WithLoadMode is not supported on pre-compiled *Chunk")
+		}
+		if cfg.StripHeader {
+			return vm.NilValue(), fmt.Errorf("moelua: WithLoadFileHeader is not supported on pre-compiled *Chunk")
 		}
 		if cfg.HasEnv {
 			cl, err = s.vm.LoadWithEnv(chunk.proto, cfg.Env)
@@ -1695,8 +1924,10 @@ func (s *State) LoadString(chunkName, src string, opts ...LoadOption) (Value, er
 }
 
 // LoadReader streams a Lua 5.5.1 text or binary chunk from r without stripping UTF-8 BOM
-// or leading '#' comment lines (matching PUC-Rio lua_load). Use WithLoadMode to restrict
-// formats and WithLoadEnv to bind a custom _ENV.
+// or leading '#' comment lines by default (matching PUC-Rio lua_load). Pass WithLoadFileHeader()
+// to strip an optional UTF-8 BOM and initial '#' comment line (matching lauxlib.c:luaL_loadfilex
+// on an open stream or stdin), WithLoadMode to restrict formats, and WithLoadEnv to bind a
+// custom _ENV.
 func (s *State) LoadReader(chunkName string, r io.Reader, opts ...LoadOption) (Value, error) {
 	if !s.ready() {
 		return vm.NilValue(), ErrStateClosed
@@ -1747,6 +1978,248 @@ func (s *State) ToString(v Value) (string, bool) {
 		return "", false
 	}
 	return strings.Clone(s.vm.StringData(s.vm.AsString(v))), true
+}
+
+// StringView returns a zero-copy read-only Go string view into a Lua string Value's backing
+// bytes, or ("", false) if v is not a string or s is closed.
+//
+// Lifetime: the returned string aliases Arena-managed memory and is valid ONLY while v
+// remains live (reachable in Lua or pinned) and s remains open. Do not retain it past a GC
+// cycle that could collect v or past State.Close(); use ToString when an owned copy is needed.
+func (s *State) StringView(v Value) (string, bool) {
+	if !s.ready() || !v.IsString() {
+		return "", false
+	}
+	return s.vm.StringData(s.vm.AsString(v)), true
+}
+
+// NumberToString formats a Lua number (int or float) into its canonical Lua 5.5.1 string
+// representation without mutating any value or converting numeric strings (analogous to
+// PUC-Rio lua_numbertocstring). Returns ("", false) for non-numbers.
+func (s *State) NumberToString(v Value) (string, bool) {
+	if !s.ready() {
+		return "", false
+	}
+	return s.vm.NumberToString(v)
+}
+
+// RawLen returns the raw length of v without invoking __len metamethods (analogous to
+// PUC-Rio lua_rawlen): byte length for strings, raw sequence length for tables, and 0 for
+// all other types (including Go-managed userdata) or a closed State.
+func (s *State) RawLen(v Value) int64 {
+	if !s.ready() {
+		return 0
+	}
+	return s.vm.RawLen(v)
+}
+
+// Pointer returns an opaque non-zero identifier for reference/collectable Lua values
+// (tables, functions, threads, full/light userdata, strings) and 0 for nil, booleans,
+// numbers, or a closed State (analogous to PUC-Rio lua_topointer).
+func (s *State) Pointer(v Value) uintptr {
+	if !s.ready() {
+		return 0
+	}
+	return s.vm.ValuePointer(v)
+}
+
+// FormatError formats an error returned by MoeLua (including *LuaError carrying non-string
+// Lua Values) into a readable string.
+func (s *State) FormatError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if !s.ready() {
+		return err.Error()
+	}
+	return s.vm.FormatError(err)
+}
+
+// Buffer is a memory-accounted incremental Lua string builder backed by the VM's
+// luaL_Buffer box lifecycle (analogous to PUC-Rio lauxlib.h luaL_Buffer).
+// It implements io.Writer, io.StringWriter, io.ByteWriter, and io.Closer.
+type Buffer = vm.Buffer
+
+// NewBuffer creates a new incremental Lua string Buffer bound to s (analogous to
+// luaL_buffinit / luaL_buffinitsize). When size is provided (extra elements beyond the
+// first are ignored), the buffer is pre-sized for size[0] bytes and spills immediately
+// into a budgeted _UBOX* box if size[0] exceeds 1024 B; otherwise it starts unboxed inline.
+func (s *State) NewBuffer(size ...int) (*Buffer, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	return s.vm.NewBuffer(size...)
+}
+
+// Gsub returns a Lua string Value with every non-overlapping literal occurrence of pattern
+// in str replaced by repl (analogous to PUC-Rio luaL_gsub). When pattern is empty, str is
+// returned verbatim.
+func (s *State) Gsub(str, pattern, repl string) (Value, error) {
+	if !s.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return s.vm.Gsub(str, pattern, repl)
+}
+
+// FileResult formats an OS/file operation result using Lua 5.5.1's standard io/os return
+// convention (analogous to PUC-Rio luaL_fileresult): [true] when err == nil, or
+// [nil, msg, errno] when err != nil.
+func (s *State) FileResult(err error, filename string) ([]Value, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	return s.vm.FileResult(err, filename)
+}
+
+// ExecResult formats a process execution result using Lua 5.5.1's standard os.execute /
+// pclose return convention (analogous to PUC-Rio luaL_execresult): [true, "exit", 0] on
+// success, [nil, "exit"|"signal", code] for *exec.ExitError, or [nil, msg, errno] for
+// OS spawn errors.
+func (s *State) ExecResult(err error) ([]Value, error) {
+	if !s.ready() {
+		return nil, ErrStateClosed
+	}
+	return s.vm.ExecResult(err)
+}
+
+// GetSubTable ensures obj[name] holds a table using metamethod-aware access (analogous to
+// PUC-Rio luaL_getsubtable). If obj[name] is already a table, it returns (tbl, true, nil);
+// otherwise it allocates a new empty table, assigns obj[name] = tbl, and returns
+// (tbl, false, nil).
+func (s *State) GetSubTable(obj Value, name string) (*Table, bool, error) {
+	if !s.ready() {
+		return nil, false, ErrStateClosed
+	}
+	raw, existed, err := s.vm.GetSubTable(obj, name)
+	if err != nil {
+		return nil, false, err
+	}
+	return &Table{state: s, raw: raw}, existed, nil
+}
+
+// FuncReg describes one entry for State.SetFuncs (analogous to PUC-Rio luaL_Reg).
+// Populate either Fn or Fn1 (not both). Leaving both nil assigns false as a placeholder
+// value (matching luaL_setfuncs with l->func == NULL).
+type FuncReg struct {
+	Name string
+	Fn   GoFunc
+	Fn1  GoFunc1
+}
+
+// SetFuncs registers every entry in funcs into t using metamethod-aware field assignment,
+// binding upvals as shared Lua upvalues on each non-nil function (analogous to PUC-Rio
+// luaL_setfuncs).
+func (s *State) SetFuncs(t *Table, funcs []FuncReg, upvals ...Value) error {
+	if !s.ready() {
+		return ErrStateClosed
+	}
+	if !t.ready() {
+		return ErrStateClosed
+	}
+	if t.state != s {
+		return fmt.Errorf("moelua: table belongs to another State")
+	}
+	regs := make([]vm.NativeReg, len(funcs))
+	for i, f := range funcs {
+		if f.Fn != nil && f.Fn1 != nil {
+			return fmt.Errorf("moelua: FuncReg %q cannot set both Fn and Fn1", f.Name)
+		}
+		var nf *vm.NativeFunc
+		if f.Fn != nil {
+			nf = newNativeGoFunc(f.Name, f.Fn)
+		} else if f.Fn1 != nil {
+			fn1 := f.Fn1
+			nf = &vm.NativeFunc{
+				Name:        f.Name,
+				Collectable: true,
+				FastFn: func(raw *vm.State, args []vm.Value) (vm.Value, error) {
+					return fn1(wrapVMState(raw), args)
+				},
+			}
+		}
+		regs[i] = vm.NativeReg{Name: f.Name, Fn: nf}
+	}
+	return s.vm.SetFuncs(t.raw, regs, upvals...)
+}
+
+// Unprotected exposes metamethod-invoking host operations that propagate Lua errors
+// directly to an enclosing CallProtected boundary without prematurely closing <close>
+// variables (matching PUC-Rio lua_getglobal, lua_setglobal, lua_len, luaL_tolstring,
+// luaL_callmeta, and luaL_traceback inside a protected C entry such as pmain or a
+// MessageHandler). Callers must return any non-nil error directly to the enclosing
+// protected call without continuing Lua execution.
+type Unprotected struct {
+	state *State
+}
+
+// Unprotected returns an unprotected operations view for callbacks running inside
+// CallProtected that propagate errors directly to the enclosing protected boundary.
+func (s *State) Unprotected() Unprotected { return Unprotected{state: s} }
+
+// GetGlobal retrieves a global honoring __index without closing pending <close> on error.
+func (u Unprotected) GetGlobal(name string) (Value, error) {
+	if !u.state.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return u.state.vm.Unprotected().GetGlobalMM(name)
+}
+
+// SetGlobal assigns a global honoring __newindex without closing pending <close> on error.
+func (u Unprotected) SetGlobal(name string, val Value) error {
+	if !u.state.ready() {
+		return ErrStateClosed
+	}
+	return u.state.vm.Unprotected().SetGlobalMM(name, val)
+}
+
+// LenInt evaluates #v honoring __len without closing pending <close> on error.
+func (u Unprotected) LenInt(v Value) (int64, error) {
+	if !u.state.ready() {
+		return 0, ErrStateClosed
+	}
+	return u.state.vm.Unprotected().TableLen(v)
+}
+
+// ToStringValue formats v into an owned Go string honoring __tostring/__name without
+// closing pending <close> on error.
+func (u Unprotected) ToStringValue(v Value) (string, error) {
+	if !u.state.ready() {
+		return "", ErrStateClosed
+	}
+	return u.state.vm.Unprotected().ToStringValue(v)
+}
+
+// CallToStringMeta invokes v's __tostring metamethod via a single-result unprotected call
+// (matching lauxlib.c:luaL_callmeta(L, obj, "__tostring")).
+func (u Unprotected) CallToStringMeta(v Value) (Value, bool, error) {
+	if !u.state.ready() {
+		return vm.NilValue(), false, ErrStateClosed
+	}
+	return u.state.vm.Unprotected().CallToStringMeta(v)
+}
+
+// Traceback builds a Lua 5.5.1 stack traceback Value for th (or the active thread when
+// th is nil) without wrapping registry lookups in a host boundary (matching luaL_traceback
+// invoked from a C message handler). When msg is provided (extra elements beyond the first
+// are ignored), msg[0] is prepended before the traceback.
+func (u Unprotected) Traceback(th *Thread, level int, msg ...string) (Value, error) {
+	if !u.state.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	var rawTh *vm.Thread
+	if th != nil {
+		if !th.ready() {
+			return vm.NilValue(), ErrStateClosed
+		}
+		if th.state != u.state {
+			return vm.NilValue(), fmt.Errorf("moelua: thread belongs to another State")
+		}
+		rawTh = th.raw
+	}
+	if len(msg) > 0 {
+		return u.state.vm.Unprotected().Traceback(rawTh, msg[0], true, level)
+	}
+	return u.state.vm.Unprotected().Traceback(rawTh, "", false, level)
 }
 
 // ToNumber converts a number or numeric Lua string to float64 (analogous to PUC-Rio lua_tonumberx).
@@ -2025,17 +2498,17 @@ func (s *State) CallProtected1WithHandler(fn Value, msgh MessageHandler, args ..
 
 // DoString compiles and executes a Lua 5.5.1 text source snippet (text-only mode "t",
 // without stripping UTF-8 BOM or leading '#' lines, matching PUC-Rio luaL_loadstring).
-func (s *State) DoString(src string) ([]Value, error) {
-	return s.DoStringNamed("=(dostring)", src)
-}
-
-// DoStringNamed compiles and executes a Lua 5.5.1 text source snippet with a custom chunk name
-// (text-only mode "t", without stripping UTF-8 BOM or leading '#' lines).
-func (s *State) DoStringNamed(name, src string) ([]Value, error) {
+// When name is provided (extra elements beyond the first are ignored), name[0] is used as
+// the chunk name; otherwise "=(dostring)" is used.
+func (s *State) DoString(src string, name ...string) ([]Value, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
-	fn, err := s.finishLoad(s.vm.LoadChunkString(src, name, vm.LoadOptions{HasMode: true, Mode: "t"}))
+	chunkName := "=(dostring)"
+	if len(name) > 0 {
+		chunkName = name[0]
+	}
+	fn, err := s.finishLoad(s.vm.LoadChunkString(src, chunkName, vm.LoadOptions{HasMode: true, Mode: "t"}))
 	if err != nil {
 		return nil, err
 	}
@@ -2043,7 +2516,8 @@ func (s *State) DoStringNamed(name, src string) ([]Value, error) {
 }
 
 // DoReader streams and executes a Lua 5.5.1 text or binary chunk from r without stripping
-// UTF-8 BOM or leading '#' lines (matching PUC-Rio lua_load). Supports WithLoadMode and WithLoadEnv.
+// UTF-8 BOM or leading '#' lines by default (matching PUC-Rio lua_load). Supports
+// WithLoadFileHeader, WithLoadMode, and WithLoadEnv.
 func (s *State) DoReader(chunkName string, r io.Reader, opts ...LoadOption) ([]Value, error) {
 	fn, err := s.LoadReader(chunkName, r, opts...)
 	if err != nil {
@@ -2114,14 +2588,6 @@ func (t *Table) Value() Value {
 		return vm.NilValue()
 	}
 	return vm.TableValue(t.raw)
-}
-
-// Raw returns the underlying *vm.Table (nil if t is nil or its State is closed).
-func (t *Table) Raw() *vm.Table {
-	if !t.ready() {
-		return nil
-	}
-	return t.raw
 }
 
 // Len returns the raw sequence length (#t).
@@ -2321,17 +2787,29 @@ func (th *Thread) ready() bool {
 	return th != nil && th.raw != nil && th.state.ready()
 }
 
-// NewThread creates a new suspended coroutine ready to execute fn (analogous to coroutine.create).
-func (s *State) NewThread(fn Value) (*Thread, error) {
+// NewThread creates a new Lua thread (analogous to PUC-Rio lua_newthread / coroutine.create).
+// When called with no arguments, it creates an empty thread with status ThreadOK and an empty
+// stack (StatusString reports "dead" until executed via Thread.Call or Thread.CallProtected*).
+// When fn is provided (extra elements beyond the first are ignored), fn must be a Lua or Go
+// function and is pushed onto slot 0 so the thread is ready for Resume.
+func (s *State) NewThread(fn ...Value) (*Thread, error) {
 	if !s.ready() {
 		return nil, ErrStateClosed
 	}
+	if len(fn) == 0 {
+		raw, err := s.vm.NewThread()
+		if err != nil {
+			return nil, err
+		}
+		return &Thread{state: s, raw: raw}, nil
+	}
+	entry := fn[0]
 	mark := s.vm.PinTempMark()
 	defer s.vm.UnpinTemp(mark)
-	if err := s.vm.PinTemp(fn); err != nil {
+	if err := s.vm.PinTemp(entry); err != nil {
 		return nil, err
 	}
-	raw, err := s.vm.NewThread(fn)
+	raw, err := s.vm.NewThread(entry)
 	if err != nil {
 		return nil, err
 	}
@@ -2359,14 +2837,6 @@ func (th *Thread) Value() Value {
 		return vm.NilValue()
 	}
 	return vm.ThreadValue(th.raw)
-}
-
-// Raw returns the underlying *vm.Thread (nil if th is nil or its State is closed).
-func (th *Thread) Raw() *vm.Thread {
-	if !th.ready() {
-		return nil
-	}
-	return th.raw
 }
 
 // Status returns the internal ThreadStatus of th (ThreadDead if nil or closed).

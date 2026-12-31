@@ -1,10 +1,9 @@
 package vm
 
 import (
-	"bufio"
+	"errors"
 	"fmt"
 	"math"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -3028,7 +3027,6 @@ func (s *State) writeDebugErr(err error) bool {
 
 // nativeDebugDebug implements Lua 5.5 debug.debug() interactive prompt (main.lua:284).
 func nativeDebugDebug(s *State, _ []Value) ([]Value, error) {
-	sc := bufio.NewScanner(os.Stdin)
 	for {
 		if s.IsClosed() || s.closeDeferred {
 			return nil, ErrStateClosed
@@ -3037,10 +3035,18 @@ func nativeDebugDebug(s *State, _ []Value) ([]Value, error) {
 		if s.IsClosed() || s.closeDeferred {
 			return nil, ErrStateClosed
 		}
-		if !sc.Scan() {
+		raw, rerr := s.ReadStdinLine()
+		if errors.Is(rerr, ErrStateClosed) || s.isClosedOrClosing() {
+			return nil, ErrStateClosed
+		}
+		if isMemError(rerr) {
+			return nil, rerr
+		}
+		if raw == "" && rerr != nil {
 			return nil, nil
 		}
-		line := sc.Text()
+		line := strings.TrimSuffix(raw, "\n")
+		line = strings.TrimSuffix(line, "\r")
 		if line == "cont" {
 			return nil, nil
 		}

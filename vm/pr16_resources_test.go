@@ -219,9 +219,7 @@ func TestPR16TemporaryAndHostResourceBudgets(t *testing.T) {
 		_ = pw.Close()
 	}()
 	rs := NewTestState()
-	if lf, ok := rs.stdinFile(); ok {
-		lf.f = pr
-	}
+	rs.stdFile(0).f = pr
 	rs.StdinReader()
 	rs.CollectFull()
 	rs.SetMemoryLimit(rs.MemoryUsage())

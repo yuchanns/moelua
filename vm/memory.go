@@ -476,6 +476,9 @@ func (b *tempByteBuf) readFrom(s *State, r io.Reader, limit int64, initCap int) 
 		}
 		cur := len(b.buf)
 		n, err := r.Read(b.buf[cur : cur+want])
+		if errors.Is(err, ErrStateClosed) || s.isClosedOrClosing() {
+			return ErrStateClosed
+		}
 		if n > 0 {
 			b.buf = b.buf[:cur+n]
 			if limit >= 0 {

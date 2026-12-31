@@ -325,11 +325,21 @@ func (t *tempRootStack) clear(a *arena.Arena) {
 	*t = tempRootStack{}
 }
 
+func (s *State) tempRootsReserveCap() int {
+	if s.tempRootsReservePow == 0 {
+		return 0
+	}
+	if s.tempRootsReservePow >= 31 {
+		return maxTempRootsCap
+	}
+	return min(1<<s.tempRootsReservePow, maxTempRootsCap)
+}
+
 func (t *tempRootStack) shrink(s *State) {
 	if t.ref == arena.NullRef {
 		return
 	}
-	n := int(t.len)
+	n := max(int(t.len), s.tempRootsReserveCap())
 	if n > int(t.cap)>>2 {
 		return
 	}
@@ -341,7 +351,7 @@ func (t *tempRootStack) shrink(s *State) {
 	if targetSlot >= s.arena.SlotSize(t.ref) {
 		return
 	}
-	newRef, ok := s.tryReallocArenaNoGC(t.ref, n*tempRootElemBytes, targetCap*tempRootElemBytes, false)
+	newRef, ok := s.tryReallocArenaNoGC(t.ref, int(t.len)*tempRootElemBytes, targetCap*tempRootElemBytes, false)
 	if !ok {
 		return
 	}
@@ -511,13 +521,92 @@ func (s *State) pinTempSlow(vals []Value) error {
 	return nil
 }
 
+// ReserveTempRoots pre-allocates capacity for at least extra additional transient GC roots
+// above the current depth so subsequent PinTemp calls avoid repeated inline/Arena spill churn
+// and pre-flight memory checks. Reserved capacity stays warm across nested UnpinTemp calls;
+// pass extra <= 0 to release any active reservation and shrink back when depth permits.
+func (s *State) ReserveTempRoots(extra int) error {
+	if s.IsClosed() {
+		return ErrStateClosed
+	}
+	t := &s.tempRoots
+	if extra <= 0 {
+		s.tempRootsReservePow = 0
+		if t.ref != arena.NullRef {
+			if int(t.len) <= len(t.inline) {
+				s.unpinTempShrinkToInline(int(t.len))
+			} else {
+				t.shrink(s)
+			}
+		}
+		return nil
+	}
+	n := int(t.len)
+	if extra > maxTempRootsCap-n {
+		return s.memError()
+	}
+	target := n + extra
+	if t.ref == arena.NullRef && target <= len(t.inline) {
+		return nil
+	}
+	pow := uint8(bits.Len(uint(target - 1)))
+	if t.ref != arena.NullRef && target <= int(t.cap) {
+		if pow > s.tempRootsReservePow {
+			s.tempRootsReservePow = pow
+		}
+		return nil
+	}
+	newCap := initTempRootsCap
+	if t.ref != arena.NullRef {
+		newCap = int(t.cap)
+	}
+	for newCap < target {
+		if newCap > maxTempRootsCap/2 {
+			newCap = maxTempRootsCap
+			break
+		}
+		newCap *= 2
+	}
+	var (
+		newRef  arena.ObjRef
+		err     error
+		oldSlot int64
+	)
+	if t.ref == arena.NullRef {
+		newRef, err = s.allocArenaWithRootSlice(newCap*tempRootElemBytes, false, NilValue(), NilValue(), NilValue(), nil)
+	} else {
+		oldSlot = int64(s.arena.SlotSize(t.ref))
+		newRef, err = s.reallocArenaWithRootSlice(t.ref, n*tempRootElemBytes, newCap*tempRootElemBytes, false, NilValue(), NilValue(), NilValue(), nil)
+	}
+	if err != nil {
+		return err
+	}
+	if s.collector != nil {
+		if delta := int64(s.arena.SlotSize(newRef)) - oldSlot; delta != 0 {
+			s.collector.AdjustDebt(-delta)
+		}
+	}
+	actualCap := int32(min(s.arena.SlotSize(newRef)/tempRootElemBytes, maxTempRootsCap))
+	if t.ref == arena.NullRef && n > 0 {
+		slots := arena.SliceFast[arena.ObjRef](s.arena, newRef, 0, int(actualCap))
+		copy(slots[:n], t.inline[:n])
+	}
+	t.ref = newRef
+	t.cap = actualCap
+	if pow > s.tempRootsReservePow {
+		s.tempRootsReservePow = pow
+	}
+	return nil
+}
+
 // UnpinTemp restores the transient GC root stack to mark, immediately releasing any
-// spilled Arena backing once active depth drops back within the inline fast path.
+// spilled Arena backing once active depth drops back within the inline fast path
+// (unless kept warm by ReserveTempRoots).
 func (s *State) UnpinTemp(mark int) {
 	if mark < 0 || mark > int(s.tempRoots.len) {
 		return
 	}
-	if s.tempRoots.ref != arena.NullRef && mark <= len(s.tempRoots.inline) {
+	if s.tempRoots.ref != arena.NullRef && mark <= len(s.tempRoots.inline) && s.tempRootsReservePow == 0 {
 		s.unpinTempShrinkToInline(mark)
 		return
 	}
