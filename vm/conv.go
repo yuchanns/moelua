@@ -230,8 +230,32 @@ func (s *State) ToStringValue(v Value) (string, error) {
 
 // --- Active native argument resolution ---
 
+// sliceSlotBase reports whether slice lies within backing[minIdx:] and returns its
+// starting index in backing. Only compares uintptr addresses (never casts back to pointer).
+//
+//go:noinline
+func sliceSlotBase(slice, backing []Value, minIdx int) (int, bool) {
+	n := len(backing)
+	if len(slice) == 0 || minIdx < 0 || minIdx >= n {
+		return 0, false
+	}
+	p := uintptr(unsafe.Pointer(unsafe.SliceData(slice)))
+	start := uintptr(unsafe.Pointer(&backing[minIdx]))
+	elem := unsafe.Sizeof(Value{})
+	end := start + uintptr(n-minIdx)*elem
+	if p < start || p >= end || (p-start)%elem != 0 {
+		return 0, false
+	}
+	base := minIdx + int((p-start)/elem)
+	if base+len(slice) > n {
+		return 0, false
+	}
+	return base, true
+}
+
 // argsAreCurrentFrame reports whether args is backed by the currently active native frame's
-// live stack (or a retired stack deferred while this native frame is active).
+// live stack at or above cf.base (or a retired stack deferred while this frame is active),
+// returning the owning Thread and args's starting stack slot index.
 func (s *State) argsAreCurrentFrame(args []Value) (*Thread, int, bool) {
 	if len(args) == 0 {
 		return nil, 0, false
@@ -246,36 +270,42 @@ func (s *State) argsAreCurrentFrame(args []Value) (*Thread, int, bool) {
 		return nil, 0, false
 	}
 	st := th.stackSlice(s.arena)
-	if cf.base >= 0 && cf.base < len(st) && unsafe.SliceData(args) == &st[cf.base] {
-		return th, cf.base, true
+	if cf.base >= 0 && cf.base < len(st) {
+		if unsafe.SliceData(args) == &st[cf.base] && len(args) <= len(st)-cf.base {
+			return th, cf.base, true
+		}
+		if base, ok := sliceSlotBase(args, st, cf.base); ok {
+			return th, base, true
+		}
 	}
-	if th.deferredStacks != arena.NullRef && th.argsInDeferred(s.arena, cf.base, args) {
-		return th, cf.base, true
+	if th.deferredStacks != arena.NullRef {
+		if base, ok := th.argsInDeferred(s.arena, cf.base, args); ok {
+			return th, base, true
+		}
 	}
 	return nil, 0, false
 }
 
 type argSlot struct {
 	val     Value
+	slot    int
 	present bool
-	inFrame bool
 }
 
 // hostArgSlot resolves 1-based argument arg in args once, checking whether args belongs
 // to the active native frame so host Check/Opt methods pick up live slot updates without
-// redundant frame checks or clobbering enclosing frames on synthetic slices.
+// redundant frame checks or clobbering enclosing frames or preceding TBC slots.
 func (s *State) hostArgSlot(args []Value, arg int) argSlot {
 	if arg < 1 || arg > len(args) {
-		return argSlot{val: NilValue()}
+		return argSlot{val: NilValue(), slot: -1}
 	}
 	idx := arg - 1
 	if th, base, ok := s.argsAreCurrentFrame(args); ok {
 		if slot := base + idx; slot >= base && slot < th.top {
-			return argSlot{val: th.stackSlice(s.arena)[slot], present: true, inFrame: true}
+			return argSlot{val: th.stackSlice(s.arena)[slot], slot: slot, present: true}
 		}
-		return argSlot{val: args[idx], present: true, inFrame: true}
 	}
-	return argSlot{val: args[idx], present: true}
+	return argSlot{val: args[idx], slot: -1, present: true}
 }
 
 // LiveArg returns the live value at 0-based index idx in args, re-reading the active native
@@ -627,7 +657,7 @@ func (s *State) stdlibArgSlot(args []Value, idx int) argSlot {
 	if idx < 0 || idx >= len(args) {
 		return argSlot{val: NilValue()}
 	}
-	return argSlot{val: s.nativeArgSlot(idx, args[idx]), present: true, inFrame: true}
+	return argSlot{val: s.nativeArgSlot(idx, args[idx]), present: true}
 }
 
 func (s *State) checkAnySlot(slot argSlot, argNum int, target errTarget) (Value, error) {
@@ -771,7 +801,7 @@ func (s *State) firstStringArg(args []Value) (strArg, error) {
 	if len(args) == 0 {
 		return strArg{}, s.typeArgErr(1, "string", NilValue(), false)
 	}
-	return s.resolveStringArg(args[0], 0, true, errPushFrame, NilValue(), NilValue())
+	return s.resolveStringArg(args[0], 0, errPushFrame, NilValue(), NilValue())
 }
 
 func (s *State) checkStringArgRes(args []Value, idx int) (strArg, error) {
@@ -779,7 +809,7 @@ func (s *State) checkStringArgRes(args []Value, idx int) (strArg, error) {
 	if !slot.present {
 		return strArg{}, s.typeArgErr(idx+1, "string", NilValue(), false)
 	}
-	return s.resolveStringArg(slot.val, idx, true, errPushFrame, NilValue(), NilValue())
+	return s.resolveStringArg(slot.val, idx, errPushFrame, NilValue(), NilValue())
 }
 
 func (s *State) checkStringArg(args []Value, idx int) (string, error) {
@@ -871,7 +901,7 @@ func (s *State) CheckString(args []Value, arg int) (string, error) {
 	if !slot.present {
 		return "", s.typeArgErrMode(arg, "string", NilValue(), false, errReturnOnly)
 	}
-	res, err := s.resolveStringArg(slot.val, arg-1, slot.inFrame, errReturnOnly, NilValue(), NilValue())
+	res, err := s.resolveStringArgAt(slot.val, arg, slot.slot, errReturnOnly, NilValue(), NilValue())
 	if err != nil {
 		return "", err
 	}
@@ -888,7 +918,7 @@ func (s *State) OptString(args []Value, arg int, def string) (string, error) {
 	if !slot.present || slot.val.IsNil() {
 		return def, nil
 	}
-	res, err := s.resolveStringArg(slot.val, arg-1, slot.inFrame, errReturnOnly, NilValue(), NilValue())
+	res, err := s.resolveStringArgAt(slot.val, arg, slot.slot, errReturnOnly, NilValue(), NilValue())
 	if err != nil {
 		return "", err
 	}
@@ -906,7 +936,7 @@ func (s *State) CheckOption(args []Value, arg int, options []string) (int, error
 	if !slot.present {
 		return -1, s.typeArgErrMode(arg, "string", NilValue(), false, errReturnOnly)
 	}
-	res, err := s.resolveStringArg(slot.val, arg-1, slot.inFrame, errReturnOnly, NilValue(), NilValue())
+	res, err := s.resolveStringArgAt(slot.val, arg, slot.slot, errReturnOnly, NilValue(), NilValue())
 	if err != nil {
 		return -1, err
 	}
@@ -922,7 +952,7 @@ func (s *State) OptOption(args []Value, arg int, def string, options []string) (
 	slot := s.hostArgSlot(args, arg)
 	str := def
 	if slot.present && !slot.val.IsNil() {
-		res, err := s.resolveStringArg(slot.val, arg-1, slot.inFrame, errReturnOnly, NilValue(), NilValue())
+		res, err := s.resolveStringArgAt(slot.val, arg, slot.slot, errReturnOnly, NilValue(), NilValue())
 		if err != nil {
 			return -1, err
 		}

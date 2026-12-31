@@ -469,7 +469,7 @@ func nativeWarn(s *State, args []Value) ([]Value, error) {
 		if a.IsNumber() {
 			// Match lbaselib.c:53-54 (lua_tostring on each argument): if a prior fragment
 			// callback rewrote slot i to a number, coerce it in place, charge memory, and check GC.
-			res, err := s.coerceArgString(i, a, true, NilValue(), NilValue())
+			res, err := s.coerceArgString(i, a, NilValue(), NilValue())
 			if err != nil {
 				return nil, err
 			}
@@ -1093,19 +1093,33 @@ func (s *State) undumpBytesLimited(data []byte, chunkName string, fixed bool) (*
 	return p, nil
 }
 
-type compileScope struct {
-	th           *Thread
-	savedNCcalls int
-	closeLevel   int
-	savedNFrame  int
-	savedTop     int
+// savedCompileTrack snapshots the enclosing compile-scope tracking state on Thread by value
+// (zero heap allocation, zero closeSlotPool allocation for empty scopes, exact across nesting).
+type savedCompileTrack struct {
+	scope      savedCloseScope
+	savedTop   int32
+	closeLevel int32
+	active     bool
 }
 
-func (s *State) beginCompileScope() compileScope {
+type compileScope struct {
+	th            *Thread
+	prevTrack     savedCompileTrack
+	savedNCcalls  int
+	closeLevel    int
+	savedNFrame   int
+	savedTop      int
+	savedScope    savedCloseScope
+	savedScopeSeq uint64
+	tracking      bool
+}
+
+func (s *State) beginCompileScope(trackScope bool) compileScope {
 	th := s.cur()
 	cs := compileScope{
-		savedNCcalls: s.nCcalls,
-		th:           th,
+		savedNCcalls:  s.nCcalls,
+		th:            th,
+		savedScopeSeq: s.nextCloseScopeID,
 	}
 	if th != nil {
 		if th.nframe == 0 {
@@ -1115,43 +1129,139 @@ func (s *State) beginCompileScope() compileScope {
 		}
 		cs.savedNFrame = th.nframe
 		cs.savedTop = th.top
+		cs.savedScope = th.saveCloseScope()
+		if trackScope && (cs.savedScope.id != 0 || th.compileTracking) {
+			cs.tracking = true
+			cs.prevTrack = savedCompileTrack{
+				scope:      savedCloseScope{id: th.compileScopeID, frame: th.compileScopeFr},
+				savedTop:   th.compileSavedTop,
+				closeLevel: th.compileCloseLvl,
+				active:     th.compileTracking,
+			}
+			th.compileTracking = true
+			th.compileScopeID = cs.savedScope.id
+			th.compileScopeFr = cs.savedScope.frame
+			th.compileSavedTop = int32(cs.savedTop)
+			th.compileCloseLvl = int32(cs.closeLevel)
+		}
 		th.nny++
 	}
 	return cs
 }
 
-func (s *State) finishCompileScopeOK(cs compileScope) bool {
+// popCompileTrack reads back any outer CloseScope/top updates observed on th during compilation,
+// restores the enclosing compileScope's tracking state, and monotonically propagates any closed
+// outer scope or reduced stack top back to the enclosing compileScope.
+func (cs *compileScope) popCompileTrack() (savedCloseScope, int, int) {
+	savedScope := cs.savedScope
+	savedTop := cs.savedTop
+	closeLevel := cs.closeLevel
+	if !cs.tracking || cs.th == nil {
+		return savedScope, savedTop, closeLevel
+	}
+	th := cs.th
+	savedScope = savedCloseScope{id: th.compileScopeID, frame: th.compileScopeFr}
+	savedTop = int(th.compileSavedTop)
+	closeLevel = int(th.compileCloseLvl)
+	cs.tracking = false
+	if cs.prevTrack.active {
+		prev := cs.prevTrack
+		if savedScope.id < prev.scope.id {
+			prev.scope = savedScope
+		}
+		if int32(savedTop) < prev.savedTop {
+			prev.savedTop = int32(savedTop)
+		}
+		if int32(closeLevel) < prev.closeLevel {
+			prev.closeLevel = int32(closeLevel)
+		}
+		th.compileTracking = true
+		th.compileScopeID = prev.scope.id
+		th.compileScopeFr = prev.scope.frame
+		th.compileSavedTop = prev.savedTop
+		th.compileCloseLvl = prev.closeLevel
+	} else {
+		th.compileTracking = false
+		th.compileScopeID = 0
+		th.compileScopeFr = 0
+		th.compileSavedTop = 0
+		th.compileCloseLvl = 0
+	}
+	return savedScope, savedTop, closeLevel
+}
+
+func (s *State) finishCompileScopeOK(cs *compileScope) bool {
 	s.nCcalls = cs.savedNCcalls
 	if s.collector == nil || s.closeDeferred {
+		cs.popCompileTrack()
 		return false
 	}
 	if cs.th != nil {
-		if cs.th.top != cs.savedTop {
+		savedTop := cs.savedTop
+		closeLevel := cs.closeLevel
+		if cs.tracking {
+			savedTop = int(cs.th.compileSavedTop)
+			closeLevel = int(cs.th.compileCloseLvl)
+		}
+		if cs.th.top > savedTop || cs.th.topScopeID > cs.savedScopeSeq || int(cs.th.topScopeFrame) > cs.savedNFrame || cs.th.hasTBCAtOrAbove(closeLevel) {
 			return false
 		}
+		cs.popCompileTrack()
 		cs.th.nny--
 	}
 	return true
 }
 
-func (s *State) endCompileScope(cs compileScope, err error, materialize bool) error {
+func (s *State) endCompileScope(cs *compileScope, keep Value, err error, materialize bool) error {
 	if err == nil && s.finishCompileScopeOK(cs) {
 		return nil
 	}
-	return s.endCompileScopeSlow(cs, err, materialize)
+	return s.endCompileScopeSlow(cs, keep, err, materialize)
 }
 
 //go:noinline
-func (s *State) endCompileScopeSlow(cs compileScope, err error, materialize bool) error {
+func (s *State) endCompileScopeSlow(cs *compileScope, keep Value, err error, materialize bool) error {
+	savedScope, savedTop, closeLevel := cs.popCompileTrack()
 	s.nCcalls = cs.savedNCcalls
 	if s.collector == nil || s.closeDeferred {
 		return ErrStateClosed
 	}
 	th := cs.th
 	if th != nil {
-		if err != nil && !errors.Is(err, errCoroCloseSelf) {
+		// Only restore savedScope (advanced past any pre-existing scope closed during Read)
+		// when the reader left a newly opened CloseScope active.
+		if th.topScopeID > cs.savedScopeSeq || int(th.topScopeFrame) > cs.savedNFrame {
+			for id := th.tbcMetaHead; id != 0; {
+				node := s.closeSlotNodePtr(id)
+				if node == nil || node.scopeID <= cs.savedScopeSeq {
+					break
+				}
+				if int(node.slotIdx) < closeLevel {
+					closeLevel = int(node.slotIdx)
+				}
+				id = node.prev
+			}
+			th.restoreCloseScope(savedScope)
+		}
+		if err == nil {
+			if th.hasTBCAtOrAbove(closeLevel) {
+				pin := s.pinTempValues(keep, NilValue(), NilValue())
+				closeRes := th.closeAllSync(s, closeLevel, closeOK, NilValue())
+				pin.unpin(s)
+				if s.collector == nil || s.closeDeferred {
+					return ErrStateClosed
+				}
+				if th.closeSelfPending {
+					err = errCoroCloseSelf
+				} else if closeRes.hasErr() {
+					err = s.closeErrToLuaError(closeRes)
+				}
+			} else if th.openUpval != arena.NullRef {
+				th.closeUpvals(s, closeLevel)
+			}
+		} else if !errors.Is(err, errCoroCloseSelf) {
 			s.unwindFramesTo(th, cs.savedNFrame)
-			if th.hasTBCAtOrAbove(cs.closeLevel) {
+			if th.hasTBCAtOrAbove(closeLevel) {
 				// Match ldo.c:1094 inside luaD_protectedparser (ldo.c:1183):
 				// close <close> variables and upvalues opened by a failing reader AFTER restoring L->nCcalls.
 				var (
@@ -1178,14 +1288,14 @@ func (s *State) endCompileScopeSlow(cs compileScope, err error, materialize bool
 					errVal = conv.val
 					errStatus = conv.status
 				}
-				if s.closeSelfPending {
+				if th.closeSelfPending {
 					err = errCoroCloseSelf
 				} else {
-					closeRes := th.closeAllSync(s, cs.closeLevel, errStatus, errVal)
+					closeRes := th.closeAllSync(s, closeLevel, errStatus, errVal)
 					if s.collector == nil || s.closeDeferred {
 						return ErrStateClosed
 					}
-					if s.closeSelfPending {
+					if th.closeSelfPending {
 						err = errCoroCloseSelf
 					} else if closeRes.raised || closeRes.errVal != errVal || closeRes.status != errStatus {
 						if isLRE {
@@ -1208,17 +1318,18 @@ func (s *State) endCompileScopeSlow(cs compileScope, err error, materialize bool
 					}
 				}
 			} else if th.openUpval != arena.NullRef {
-				th.closeUpvals(s, cs.closeLevel)
+				th.closeUpvals(s, closeLevel)
 			}
 		}
-		if th.top != cs.savedTop && (err == nil || !errors.Is(err, errCoroCloseSelf)) {
-			if th.top > cs.savedTop {
-				st := th.stackSlice(s.arena)
-				if end := min(th.top, len(st)); cs.savedTop < end {
-					fillNil(st[cs.savedTop:end])
-				}
+		if th.top > savedTop && (err == nil || !errors.Is(err, errCoroCloseSelf)) {
+			st := th.stackSlice(s.arena)
+			if end := min(th.top, len(st)); savedTop < end {
+				fillNil(st[savedTop:end])
 			}
-			th.top = cs.savedTop
+			th.top = savedTop
+		}
+		if th.compileTracking {
+			th.noteCompileScopeTop()
 		}
 		th.nny--
 	}
@@ -1254,7 +1365,7 @@ func (s *State) preLoadGCCheckSlow() error {
 			return ErrStateClosed
 		}
 	}
-	if s.closeSelfPending {
+	if s.curCloseSelf() {
 		return errCoroCloseSelf
 	}
 	return nil
@@ -1318,7 +1429,7 @@ func (s *State) compileStringSlow(chunkName, src string, cloneSource bool) (*byt
 }
 
 func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, cloneSource bool) (Value, error) {
-	if s.gcNeedsCheck() || s.closeSelfPending {
+	if s.gcNeedsCheck() || s.curCloseSelf() {
 		if err := s.preLoadGCCheckSlow(); err != nil {
 			return NilValue(), err
 		}
@@ -1334,7 +1445,24 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 	if s.customCompiler && s.compilerFn == nil {
 		return NilValue(), fmt.Errorf("text compiler not configured")
 	}
-	cs := s.beginCompileScope()
+	if s.customCompiler || s.allocGuarded || s.nCcalls != 0 {
+		return s.loadChunkStringSlow(src, chunkName, env, hasEnv, cloneSource)
+	}
+	p, err := s.compileText(chunkName, src, nil, cloneSource, nil, nil)
+	s.nCcalls = 0
+	if err != nil {
+		return NilValue(), s.materializeLuaError(err)
+	}
+	cl, err := s.loadProto(p, true, env, hasEnv)
+	if err != nil {
+		return NilValue(), s.materializeLuaError(err)
+	}
+	return ClosureValue(cl), nil
+}
+
+//go:noinline
+func (s *State) loadChunkStringSlow(src, chunkName string, env Value, hasEnv, cloneSource bool) (Value, error) {
+	cs := s.beginCompileScope(s.customCompiler)
 	var (
 		p   *bytecode.Proto
 		err error
@@ -1345,21 +1473,25 @@ func (s *State) loadChunkString(src, chunkName, mode string, env Value, hasEnv, 
 		p, err = s.compileStringSlow(chunkName, src, cloneSource)
 	}
 	if err != nil {
-		return NilValue(), s.endCompileScope(cs, err, false)
+		return NilValue(), s.endCompileScope(&cs, NilValue(), err, false)
 	}
 	cl, err := s.loadProto(p, true, env, hasEnv)
-	if err == nil && s.finishCompileScopeOK(cs) {
-		return ClosureValue(cl), nil
+	var val Value
+	if err == nil {
+		val = ClosureValue(cl)
 	}
-	if err = s.endCompileScopeSlow(cs, err, false); err != nil {
+	if err == nil && s.finishCompileScopeOK(&cs) {
+		return val, nil
+	}
+	if err = s.endCompileScopeSlow(&cs, val, err, false); err != nil {
 		return NilValue(), err
 	}
-	return ClosureValue(cl), nil
+	return val, nil
 }
 
 func (s *State) loadChunkBytes(data []byte, chunkName, mode string, env Value, hasEnv bool) (Value, error) {
 	if len(data) > 0 && data[0] == 0x1b {
-		if s.gcNeedsCheck() || s.closeSelfPending {
+		if s.gcNeedsCheck() || s.curCloseSelf() {
 			if err := s.preLoadGCCheckSlow(); err != nil {
 				return NilValue(), err
 			}
@@ -1395,18 +1527,21 @@ func (s *State) loadChunkReader(r io.Reader, chunkName, mode string, env Value, 
 		if s.isClosedOrClosing() {
 			return NilValue(), ErrStateClosed
 		}
-		if s.closeSelfPending {
+		if s.curCloseSelf() {
 			return NilValue(), errCoroCloseSelf
 		}
 		if lr, ok := r.(*luaFuncReader); ok {
 			lr.fn = s.nativeArgSlot(0, lr.fn)
 		}
-	} else if s.closeSelfPending {
+	} else if s.curCloseSelf() {
 		return NilValue(), errCoroCloseSelf
 	}
-	cs := s.beginCompileScope()
+	cs := s.beginCompileScope(true)
 	defer func() {
-		err = s.endCompileScope(cs, err, false)
+		err = s.endCompileScope(&cs, res, err, false)
+		if err != nil {
+			res = NilValue()
+		}
 	}()
 	var (
 		brTemp     tempMemTracker
@@ -1706,7 +1841,7 @@ func nativeLoad(s *State, args []Value) ([]Value, error) {
 			strSrc = s.strVal(srcVal)
 			isStr = true
 		} else if args[0].IsNumber() {
-			srcArg, cerr := s.coerceArgString(0, args[0], true, NilValue(), NilValue())
+			srcArg, cerr := s.coerceArgString(0, args[0], NilValue(), NilValue())
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -1801,17 +1936,23 @@ func (s *State) CompileReader(name string, r io.Reader) (proto *bytecode.Proto, 
 }
 
 func (s *State) compileTextLimited(name, src string, r io.Reader) (proto *bytecode.Proto, err error) {
-	cs := s.beginCompileScope()
+	cs := s.beginCompileScope(r != nil || s.customCompiler)
 	if s.memLimit <= 0 && r == nil {
 		defer func() {
-			err = s.endCompileScope(cs, err, true)
+			err = s.endCompileScope(&cs, NilValue(), err, true)
+			if err != nil {
+				proto = nil
+			}
 		}()
 		return s.compileText(name, src, nil, false, nil, nil)
 	}
 	var temp tempMemTracker
 	defer func() {
 		temp.release(s)
-		err = s.endCompileScope(cs, err, true)
+		err = s.endCompileScope(&cs, NilValue(), err, true)
+		if err != nil {
+			proto = nil
+		}
 	}()
 	var checkGC func() error
 	if r != nil {
@@ -5424,7 +5565,7 @@ func nativeRequire(s *State, args []Value) ([]Value, error) {
 				return nil, box.fail(s, gerr)
 			}
 		} else {
-			s.gcCheckArmed = false
+			s.clearGCCheckArmed()
 		}
 		res, err := s.callUnprotected(searcher, searcherArg)
 		if err != nil {

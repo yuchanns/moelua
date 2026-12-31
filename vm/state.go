@@ -347,6 +347,11 @@ type State struct {
 	// Lazily allocated protected-call Go message handler stack (allocated only when a
 	// caller installs a Go message handler).
 	prot *protCallState
+	// Lazily allocated continuation callback pool (allocated only when a State uses
+	// YieldK / CallK / CallProtectedK, keeping sync-only States at zero extra metadata).
+	conts *contPool
+	// Lazily allocated CloseScope slot metadata pool (allocated only when ToClose is used).
+	closeSlots *closeSlotPool
 
 	// Active ephemeral host RequireLib loader (inline 24B fast path for single-level calls;
 	// recursive calls overflow into s.prot.reqLoaders), mirroring Lua 5.5 light C functions.
@@ -371,7 +376,6 @@ type State struct {
 	memExceeded         bool
 	hasMemResource      bool
 	allocGuarded        bool // true iff memLimit > 0 || hasMemResource (1-byte fast-path check)
-	closeSelfPending    bool // coroutine.close on the running thread can unwind through a callback
 	gcCheckArmed        bool // set by official luaC_checkGC object-creation/push entry points
 	preserveFramesInGC  bool
 	lastResumeErrStatus closeStatus
@@ -380,7 +384,6 @@ type State struct {
 	protErrCallDepth    bool
 	protoShrinkArmed    bool
 	customCompiler      bool
-	applyEnvInSetup     bool
 	hasFullPkg          bool
 	closing             bool
 	closeDeferred       bool
@@ -391,6 +394,7 @@ type State struct {
 	nextCloseScopeID uint64
 	nextCloseSlotSeq uint64
 	typeMetaRefs     [9]arena.ObjRef // per-type metatables (debug.setmetatable on primitives!)
+	applyEnvInSetup  bool            // cold template-setup flag (uses 4B pad before shapes)
 	shapes           shapeRegistry
 	stringMetaRef    arena.ObjRef
 	stdRefs          [3]arena.ObjRef // latest std stream userdata refs (setup-free template fast path)
@@ -400,7 +404,7 @@ type State struct {
 	gcSavedTop       int
 	rng              [4]uint64    // Lua 5.5 xoshiro256** PRNG state
 	childExecDepth   atomic.Int32 // >0 while os.execute child process is running (ignores CLI SIGINT)
-	closeSelfNCcalls int32        // live nCcalls captured when coroutine.close() targets running thread (uses trailing 4B pad)
+	closeSelfCount   uint32       // count of Threads currently marked closeSelfPending (O(1) fast-path guard)
 }
 
 // Fast per-State Arena dereference helpers.
@@ -837,13 +841,10 @@ func (s *State) pushRequireLoader(slot requireLoaderSlot) (int, error) {
 		s.reqLoader = slot
 		return 0, nil
 	}
-	if s.prot == nil {
-		if err := s.commitMetadataWithRoots(protCallStateBytes, NilValue(), NilValue(), nil); err != nil {
-			return -1, err
-		}
-		s.prot = &protCallState{}
+	p, err := s.ensureProtState(NilValue(), NilValue(), nil)
+	if err != nil {
+		return -1, err
 	}
-	p := s.prot
 	if len(p.reqLoaders) == cap(p.reqLoaders) {
 		oldCap := cap(p.reqLoaders)
 		newCap := max(oldCap*2, 4)
@@ -941,6 +942,17 @@ const (
 	protHandlerSlotBytes = int64(unsafe.Sizeof(protHandlerSlot{}))
 )
 
+func (s *State) ensureProtState(r1, r2 Value, extra []Value) (*protCallState, error) {
+	if s.prot != nil {
+		return s.prot, nil
+	}
+	if err := s.commitMetadataWithRoots(protCallStateBytes, r1, r2, extra); err != nil {
+		return nil, err
+	}
+	s.prot = &protCallState{}
+	return s.prot, nil
+}
+
 func (s *State) protMetaBytes() int64 {
 	if s.prot == nil {
 		return 0
@@ -956,13 +968,10 @@ func (s *State) protMetaBytes() int64 {
 }
 
 func (s *State) pushProtHandler(slot protHandlerSlot, fn Value, args []Value) (int, error) {
-	if s.prot == nil {
-		if err := s.commitMetadataWithRoots(protCallStateBytes, fn, NilValue(), args); err != nil {
-			return -1, err
-		}
-		s.prot = &protCallState{}
+	p, err := s.ensureProtState(fn, NilValue(), args)
+	if err != nil {
+		return -1, err
 	}
-	p := s.prot
 	if p.handlers == nil {
 		p.handlers = p.handlersBuf[:0]
 	}
@@ -1016,43 +1025,111 @@ func (s *State) popProtHandler(idx int) {
 	p.handlers = p.handlers[:idx]
 }
 
-func (s *State) findProtHandler(th *Thread, cfIdx int) (protHandlerSlot, bool) {
-	if s.prot == nil || th == nil {
+func (s *State) frameProtHandlerSlot(th *Thread, cfIdx int) (protHandlerSlot, bool) {
+	if (s.prot == nil && s.conts == nil) || th == nil || th.framesRef == arena.NullRef || cfIdx < 0 || cfIdx >= th.nframe {
 		return protHandlerSlot{}, false
 	}
-	slots := s.prot.handlers
-	for j := len(slots) - 1; j >= 0; j-- {
-		if slots[j].thread == th.self && slots[j].pcallIdx < cfIdx {
-			return slots[j], true
+	frames := th.framesSlice(s.arena)
+	if slot := frames[cfIdx].prevErrFuncSlot; slot > 0 {
+		if idx := int(slot - 1); idx < cfIdx {
+			return s.protHandlerForPCall(th, frames, idx)
+		}
+	}
+	if j := s.activeXPCallFrame(th); j >= 0 && j < cfIdx {
+		return s.protHandlerForPCall(th, frames, j)
+	}
+	return protHandlerSlot{}, false
+}
+
+func (s *State) protHandlerForPCall(th *Thread, frames []callFrame, pcallIdx int) (protHandlerSlot, bool) {
+	if pcallIdx > 0 {
+		parent := &frames[pcallIdx-1]
+		if parent.kind == frameNative && parent.finish == finishHostPCall {
+			if hc := s.contSlotPtr(parent.contSlot()); hc != nil && hc.msgh != nil {
+				return protHandlerSlot{
+					thread:   th.self,
+					pcallIdx: pcallIdx,
+					handler:  hc.msgh,
+				}, true
+			}
+		}
+	}
+	if s.prot != nil {
+		slots := s.prot.handlers
+		for k := len(slots) - 1; k >= 0; k-- {
+			if slots[k].thread == th.self && slots[k].pcallIdx == pcallIdx {
+				return slots[k], true
+			}
 		}
 	}
 	return protHandlerSlot{}, false
+}
+
+// bindDebugHostMsgHandlerForPCall lazily materializes a GC-managed NativeFunc bound
+// to the exact protected-call Go handler owning frames[pcallIdx], stores it in its
+// errSlot, and syncs any active hostMsgHandlerVal frame entered for that pcallIdx.
+func (s *State) bindDebugHostMsgHandlerForPCall(th *Thread, pcallIdx int) (Value, error) {
+	frames := th.framesSlice(s.arena)
+	if pcallIdx < 0 || pcallIdx >= th.nframe {
+		return hostMsgHandlerVal, nil
+	}
+	errSlot := frames[pcallIdx].xpcallErrSlot()
+	visible := th.stackSlice(s.arena)[errSlot]
+	if visible != hostMsgHandlerVal {
+		return visible, nil
+	}
+	slot, ok := s.protHandlerForPCall(th, frames, pcallIdx)
+	if !ok {
+		return visible, nil
+	}
+	bound, err := s.NewNative(&NativeFunc{
+		FastFn:      slot.callNative,
+		Collectable: true,
+	})
+	if err != nil {
+		return NilValue(), err
+	}
+	st := th.stackSlice(s.arena)
+	st[errSlot] = bound
+	frames = th.framesSlice(s.arena)
+	want := uint32(pcallIdx + 1)
+	for i := pcallIdx + 1; i < th.nframe; i++ {
+		if f := &frames[i]; f.kind == frameNative && f.nativeFn == hostMsgHandlerVal && f.prevErrFuncSlot == want {
+			f.nativeFn = bound
+			f.prevErrFuncSlot = 0
+			st[f.funcIdx] = bound
+		}
+	}
+	return bound, nil
 }
 
 // bindDebugHostMsgHandler lazily materializes a GC-managed NativeFunc bound to the
 // exact protected-call handler owning cfIdx when debug.getinfo("f") inspects a static
 // hostMsgHandler frame.
 func (s *State) bindDebugHostMsgHandler(th *Thread, cfIdx int) error {
-	slot, ok := s.findProtHandler(th, cfIdx)
+	slot, ok := s.frameProtHandlerSlot(th, cfIdx)
 	if !ok {
 		return nil
 	}
-	frames := th.framesSlice(s.arena)
-	errSlot := frames[slot.pcallIdx].xpcallErrSlot()
-	visible := th.stackSlice(s.arena)[errSlot]
-	if visible == hostMsgHandlerVal {
-		bound, err := s.NewNative(&NativeFunc{
+	errSlot := th.framesSlice(s.arena)[slot.pcallIdx].xpcallErrSlot()
+	var (
+		visible Value
+		err     error
+	)
+	if th.stackSlice(s.arena)[errSlot] == hostMsgHandlerVal {
+		visible, err = s.bindDebugHostMsgHandlerForPCall(th, slot.pcallIdx)
+	} else {
+		visible, err = s.NewNative(&NativeFunc{
 			FastFn:      slot.callNative,
 			Collectable: true,
 		})
-		if err != nil {
-			return err
-		}
-		visible = bound
-		th.stackSlice(s.arena)[errSlot] = visible
+	}
+	if err != nil {
+		return err
 	}
 	cf := &th.framesSlice(s.arena)[cfIdx]
 	cf.nativeFn = visible
+	cf.prevErrFuncSlot = 0
 	th.stackSlice(s.arena)[cf.funcIdx] = visible
 	return nil
 }
@@ -1066,8 +1143,13 @@ type MessageHandler func(s *State, err Value) (Value, error)
 func nativeHostMsgHandler(s *State, args []Value) (Value, error) {
 	th := s.cur()
 	if th != nil && th.nframe > 0 {
-		if slot, ok := s.findProtHandler(th, th.nframe-1); ok {
-			return slot.callNative(s, args)
+		nfIdx := th.nframe - 1
+		if slot, ok := s.frameProtHandlerSlot(th, nfIdx); ok {
+			val, err := slot.callNative(s, args)
+			if s.collector != nil && nfIdx < th.nframe {
+				th.framesSlice(s.arena)[nfIdx].prevErrFuncSlot = 0
+			}
+			return val, err
 		}
 	}
 	if len(args) > 0 {
@@ -1189,7 +1271,7 @@ func (s *State) applyActiveErrHandler(err error) (Value, error) {
 	if s.collector == nil {
 		return NilValue(), ErrStateClosed
 	}
-	if s.closeSelfPending {
+	if th.closeSelfPending {
 		return NilValue(), errCoroCloseSelf
 	}
 	if conv.status == closeErrMem || conv.status == closeErrErr {
@@ -1204,7 +1286,7 @@ func (s *State) applyActiveErrHandler(err error) (Value, error) {
 			return NilValue(), ErrStateClosed
 		}
 		if uerr != nil {
-			s.closeSelfPending = true
+			s.markCloseSelf(th)
 			return NilValue(), uerr
 		}
 		return errVal, nil
@@ -1229,7 +1311,7 @@ func (s *State) handleNativeCallError(th *Thread, err error) error {
 	if s.collector == nil {
 		return ErrStateClosed
 	}
-	if s.closeSelfPending {
+	if th.closeSelfPending {
 		return errCoroCloseSelf
 	}
 	if conv.status == closeErrMem {
@@ -1240,7 +1322,7 @@ func (s *State) handleNativeCallError(th *Thread, err error) error {
 		return ErrStateClosed
 	}
 	if uerr != nil {
-		s.closeSelfPending = true
+		s.markCloseSelf(th)
 		return uerr
 	}
 	return &LuaError{
@@ -1285,7 +1367,7 @@ func (s *State) checkCallDepth() error {
 	if j := s.activeXPCallFrame(th); j >= 0 {
 		errVal, st, uerr := s.callXPCallHandler(th, s.xpcallErrFunc(th, j), msgVal, false)
 		if uerr != nil {
-			s.closeSelfPending = true
+			s.markCloseSelf(th)
 			return uerr
 		}
 		if st == closeErrErr {
@@ -1450,9 +1532,14 @@ func (s *State) unwindFramesTo(th *Thread, target int) {
 	if th.nframe <= target {
 		return
 	}
+	hasConts := s.hasActiveConts()
 	frames := th.framesSlice(s.arena)
+	unwindLevel := frames[target].funcIdx
 	for i := th.nframe - 1; i >= target; i-- {
 		cf := &frames[i]
+		if hasConts && cf.hasHostCont() {
+			s.freeFrameCont(cf)
+		}
 		if cf.kind == framePCall || cf.kind == frameXPCall {
 			th.errFuncSlot = cf.prevErrFuncSlot
 		}
@@ -1461,6 +1548,9 @@ func (s *State) unwindFramesTo(th *Thread, target int) {
 		}
 	}
 	th.nframe = target
+	if th.tbcMetaHead != 0 {
+		s.freeThreadCloseSlotsAtOrAbove(th, unwindLevel)
+	}
 }
 
 // releaseFrameCallDepthFrom releases frame-owned call-depth slots on preserved
@@ -1482,9 +1572,46 @@ func isErrErr(err error) bool {
 	return ok && le.kind == ErrorHandler
 }
 
+func (s *State) curCloseSelf() bool {
+	if s.closeSelfCount == 0 {
+		return false
+	}
+	th := s.cur()
+	return th != nil && th.closeSelfPending
+}
+
+func (s *State) clearGCCheckArmed() {
+	s.gcCheckArmed = s.closeSelfCount != 0
+}
+
+func (s *State) markCloseSelf(th *Thread) {
+	if th == nil || th.closeSelfPending {
+		return
+	}
+	th.closeSelfPending = true
+	th.closeSelfNCcalls = int32(s.nCcalls)
+	s.closeSelfCount++
+	s.gcCheckArmed = true
+}
+
+//go:noinline
+func (s *State) clearCloseSelf(th *Thread) {
+	if th == nil || !th.closeSelfPending {
+		return
+	}
+	th.closeSelfPending = false
+	th.closeSelfNCcalls = 0
+	if s.closeSelfCount > 0 {
+		s.closeSelfCount--
+	}
+	if s.closeSelfCount == 0 {
+		s.gcCheckArmed = false
+	}
+}
+
 // consumeMemErr reports a deferred allocation error or a pending coroutine close.
 func (s *State) consumeMemErr() error {
-	if !s.memExceeded && !s.closeSelfPending {
+	if !s.memExceeded && s.closeSelfCount == 0 {
 		return nil
 	}
 	return s.consumeMemErrSlow()
@@ -1492,12 +1619,14 @@ func (s *State) consumeMemErr() error {
 
 //go:noinline
 func (s *State) consumeMemErrSlow() error {
-	if s.closeSelfPending {
-		if s.nCcalls == 0 {
-			s.closeSelfPending = false
+	if s.closeSelfCount != 0 {
+		if th := s.cur(); th != nil && th.closeSelfPending {
+			if s.nCcalls == 0 {
+				s.clearCloseSelf(th)
+			}
+			s.memExceeded = false
+			return errCoroCloseSelf
 		}
-		s.memExceeded = false
-		return errCoroCloseSelf
 	}
 	if s.memExceeded {
 		s.memExceeded = false
@@ -1618,7 +1747,7 @@ func (s *State) needsHookedRun(th *Thread) bool {
 //
 //go:noinline
 func (s *State) checkAsyncInterrupt(th *Thread, ev *frameEnv, pc, entryDepth int) (reload bool, err error) {
-	if s.closeSelfPending {
+	if th.closeSelfPending {
 		return false, errCoroCloseSelf
 	}
 	if s.intrFlag != nil && s.intrFlag.Load() {
@@ -1784,6 +1913,8 @@ func (s *State) vmMetadataBytes() int64 {
 		s.protoTableMetaBytes() +
 		s.openFilesMetaBytes() +
 		s.protMetaBytes() +
+		s.contPoolMetaBytes() +
+		s.closeSlotPoolMetaBytes() +
 		s.jitMetaBytes()
 }
 
@@ -3631,7 +3762,7 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 	if s.collector == nil {
 		return ErrStateClosed
 	}
-	if s.closeSelfPending {
+	if th.closeSelfPending {
 		s.unwindFramesTo(th, entryDepth)
 		s.nCcalls = savedNCcalls
 		th.closeUpvals(s, closeLevel)
@@ -3649,7 +3780,7 @@ func (s *State) finishHostBoundaryErr(th *Thread, savedNCcalls, closeLevel, entr
 			return ErrStateClosed
 		}
 		p.applyCloseResult(closeRes)
-		if s.closeSelfPending {
+		if th.closeSelfPending {
 			th.closeUpvals(s, closeLevel)
 			s.unwindFramesTo(th, entryDepth)
 			th.clearCallTop(s, closeLevel, entryDepth)
@@ -3795,7 +3926,7 @@ func (s *State) wrapProtectedErr(err error) error {
 	if s.collector == nil {
 		return ErrStateClosed
 	}
-	if s.closeSelfPending {
+	if s.curCloseSelf() {
 		return errCoroCloseSelf
 	}
 	cause := err
@@ -3816,8 +3947,8 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 	}
 	th := s.cur()
 	if s.nCcalls == 0 {
-		s.closeSelfPending = false
-	} else if s.closeSelfPending {
+		s.clearCloseSelf(th)
+	} else if th.closeSelfPending {
 		return nil, NilValue(), errCoroCloseSelf
 	}
 	if goMsgh != nil {
@@ -3852,7 +3983,7 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 		s.protErrCause = prevProtCause
 		s.protErrCallDepth = prevProtCallDepth
 		if s.nCcalls == 0 {
-			s.closeSelfPending = false
+			s.clearCloseSelf(th)
 		}
 	}()
 	savedTop := th.top
@@ -3880,7 +4011,7 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 	th.noteStack(setupEnd)
 	entryDepth := th.nframe
 	if entryDepth == 0 && s.gcCheckArmed {
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 	}
 	clearTop := func() {
 		s.unwindFramesTo(th, entryDepth)
@@ -3942,7 +4073,7 @@ func (s *State) callProtected(fn Value, msgh Value, goMsgh protectedMsgHandler, 
 		if uerr := th.takeUncaughtErr(s); uerr != nil {
 			runErr = uerr
 		}
-		if runErr == nil && s.closeSelfPending {
+		if runErr == nil && th.closeSelfPending {
 			runErr = errCoroCloseSelf
 		}
 		if runErr != nil {
@@ -4020,9 +4151,9 @@ func (s *State) callOnThreadMode(th *Thread, fn Value, args []Value, closeTBC bo
 
 func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, closeTBC bool) ([]Value, error) {
 	if s.nCcalls == 0 {
-		s.closeSelfPending = false
+		s.clearCloseSelf(th)
 	}
-	if s.closeSelfPending {
+	if th.closeSelfPending {
 		return nil, errCoroCloseSelf
 	}
 	// Match lapi.c:1087-1097 / ldo.c:1083-1099 (luaD_pcall with ef=0): protected Go/host
@@ -4046,7 +4177,7 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 		}
 		s.nCcalls = savedNCcalls
 		if s.nCcalls == 0 {
-			s.closeSelfPending = false
+			s.clearCloseSelf(th)
 		}
 	}()
 	if s.nCcalls >= maxCCalls {
@@ -4139,7 +4270,7 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 			}
 		}()
 		if entryDepth == 0 && s.gcCheckArmed {
-			s.gcCheckArmed = false
+			s.clearGCCheckArmed()
 		}
 		nf := s.asNative(fn)
 		if s.hasFlatIntrinsicKind(nf.Intrinsic) {
@@ -4155,7 +4286,7 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 				if uerr := th.takeUncaughtErr(s); uerr != nil {
 					perr = uerr
 				}
-				if perr == nil && s.closeSelfPending {
+				if perr == nil && th.closeSelfPending {
 					perr = errCoroCloseSelf
 				}
 			}
@@ -4223,7 +4354,7 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 
 	entryDepth := th.nframe
 	if entryDepth == 0 && s.gcCheckArmed {
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 	}
 	if err := th.pushLuaFrame(s, cl, funcIdx, nargs, -1); err != nil {
 		th.clearCallTop(s, funcIdx, entryDepth)
@@ -4251,7 +4382,7 @@ func (s *State) callOnThreadAt(th *Thread, base int, fn Value, args []Value, clo
 	if uerr := th.takeUncaughtErr(s); uerr != nil {
 		err = uerr
 	}
-	if err == nil && s.closeSelfPending {
+	if err == nil && th.closeSelfPending {
 		err = errCoroCloseSelf
 	}
 	if err != nil {
@@ -4312,7 +4443,7 @@ func (s *State) finishCallError(th *Thread, funcIdx, entryDepth, savedNCcalls in
 
 func (s *State) call1OnThreadMode(th *Thread, fn Value, args []Value, closeTBC bool) (Value, error) {
 	// Zero-allocation single-return fast path for direct Lua closure calls with no hooks/interrupts.
-	if fn.IsClosure() && !s.closeSelfPending && s.intrFlag == nil &&
+	if fn.IsClosure() && !th.closeSelfPending && s.intrFlag == nil &&
 		s.nCcalls < maxCCalls-1 && th.hookMask == 0 && !th.inHook && !th.suppressHook {
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
@@ -4364,21 +4495,18 @@ func (s *State) call1OnThreadMode(th *Thread, fn Value, args []Value, closeTBC b
 				th.nframe = entryDepth + 1
 				th.noteFrame(entryDepth + 1)
 				if entryDepth == 0 && s.gcCheckArmed {
-					s.gcCheckArmed = false
+					s.clearGCCheckArmed()
 				}
 
 				err := s.runFast(th, entryDepth)
 				if s.collector == nil {
 					s.nCcalls = savedNCcalls
-					if savedNCcalls == 0 {
-						s.closeSelfPending = false
-					}
 					return NilValue(), ErrStateClosed
 				}
 				if uerr := th.takeUncaughtErr(s); uerr != nil {
 					err = uerr
 				}
-				if err == nil && s.closeSelfPending {
+				if err == nil && th.closeSelfPending {
 					err = errCoroCloseSelf
 				}
 
@@ -4400,13 +4528,13 @@ func (s *State) call1OnThreadMode(th *Thread, fn Value, args []Value, closeTBC b
 				if closeTBC && savedErrFunc != 0 {
 					th.errFuncSlot = savedErrFunc
 				}
-				if savedNCcalls == 0 {
-					s.closeSelfPending = false
+				if savedNCcalls == 0 && th.closeSelfPending {
+					s.clearCloseSelf(th)
 				}
 				return ret, retErr
 			}
 		}
-	} else if fn.IsNative() && !s.closeSelfPending && s.intrFlag == nil &&
+	} else if fn.IsNative() && !th.closeSelfPending && s.intrFlag == nil &&
 		s.nCcalls < maxCCalls-1 && th.hookMask == 0 && !th.inHook && !th.suppressHook {
 		nf := s.asNative(fn)
 		if nf.FastFn != nil && !s.hasFlatIntrinsicKind(nf.Intrinsic) {
@@ -4464,20 +4592,14 @@ func (s *State) call1FastNative(th *Thread, fn Value, nf *NativeFunc, args []Val
 	th.nframe = entryDepth + 1
 	th.noteFrame(entryDepth + 1)
 
-	callArgs := stack[base+1 : cleanupEnd]
+	callArgs := stack[base+1 : cleanupEnd : cleanupEnd]
 	savedArgsDepth := th.nativeArgsDepth
 	th.nativeArgsDepth = savedArgsDepth + 1
 
 	rv, _, err := s.runFastNativeFrame(th, nf, callArgs, savedArgsDepth, base, -1)
 	if s.collector == nil {
 		s.nCcalls = savedNCcalls
-		if savedNCcalls == 0 {
-			s.closeSelfPending = false
-		}
 		return NilValue(), ErrStateClosed
-	}
-	if err == nil && s.closeSelfPending {
-		err = errCoroCloseSelf
 	}
 	if err != nil {
 		err = s.handleNativeCallError(th, err)
@@ -4486,9 +4608,6 @@ func (s *State) call1FastNative(th *Thread, fn Value, nf *NativeFunc, args []Val
 		}
 		if s.collector == nil {
 			s.nCcalls = savedNCcalls
-			if savedNCcalls == 0 {
-				s.closeSelfPending = false
-			}
 			return NilValue(), ErrStateClosed
 		}
 	}
@@ -4525,8 +4644,8 @@ func (s *State) call1FastNative(th *Thread, fn Value, nf *NativeFunc, args []Val
 	if closeTBC && savedErrFunc != 0 {
 		th.errFuncSlot = savedErrFunc
 	}
-	if savedNCcalls == 0 {
-		s.closeSelfPending = false
+	if savedNCcalls == 0 && th.closeSelfPending {
+		s.clearCloseSelf(th)
 	}
 	if err != nil {
 		return NilValue(), err
@@ -4537,7 +4656,7 @@ func (s *State) call1FastNative(th *Thread, fn Value, nf *NativeFunc, args []Val
 // call2Unprotected invokes fn(a, b) as an internal unprotected lua_call and returns its first
 // result with zero Go slice allocations on the hot non-vararg Lua closure path (table.sort).
 func (s *State) call2Unprotected(th *Thread, fn, a, b Value) (Value, error) {
-	if fn.IsClosure() && !s.closeSelfPending && s.intrFlag == nil &&
+	if fn.IsClosure() && !th.closeSelfPending && s.intrFlag == nil &&
 		s.nCcalls < maxCCalls-1 && th.hookMask == 0 && !th.inHook && !th.suppressHook {
 		cl := s.asClosure(fn)
 		bp := s.boundProtoOf(cl)
@@ -4590,15 +4709,12 @@ func (s *State) call2Unprotected(th *Thread, fn, a, b Value) (Value, error) {
 				err := s.runFast(th, entryDepth)
 				if s.collector == nil {
 					s.nCcalls = savedNCcalls
-					if savedNCcalls == 0 {
-						s.closeSelfPending = false
-					}
 					return NilValue(), ErrStateClosed
 				}
 				if uerr := th.takeUncaughtErr(s); uerr != nil {
 					err = uerr
 				}
-				if err == nil && s.closeSelfPending {
+				if err == nil && th.closeSelfPending {
 					err = errCoroCloseSelf
 				}
 
@@ -4618,7 +4734,7 @@ func (s *State) call2Unprotected(th *Thread, fn, a, b Value) (Value, error) {
 				th.nny--
 				s.nCcalls = savedNCcalls
 				if s.nCcalls == 0 {
-					s.closeSelfPending = false
+					s.clearCloseSelf(th)
 				}
 				return ret, retErr
 			}

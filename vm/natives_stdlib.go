@@ -417,7 +417,7 @@ func nativeStringGSub(s *State, args []Value) ([]Value, error) {
 				if err := box.ensureSlot(s); err != nil {
 					return "", err
 				}
-				replRes, cerr := s.coerceArgString(2, cur, true, NilValue(), NilValue())
+				replRes, cerr := s.coerceArgString(2, cur, NilValue(), NilValue())
 				if cerr != nil {
 					return "", cerr
 				}
@@ -552,7 +552,7 @@ func (s *State) packStringFromArg(args []Value, idx int, fmtVal Value, box *luaB
 				return "", NilValue(), err
 			}
 		}
-		res, err := s.coerceArgString(idx+1, a, true, fmtVal, NilValue())
+		res, err := s.coerceArgString(idx+1, a, fmtVal, NilValue())
 		if res.gcRan {
 			box.gcRan = true
 		}
@@ -1345,7 +1345,7 @@ func (s *State) resolveDumpProto(fn Value) (*bytecode.Proto, error) {
 	if int(cl.protoIdx) >= len(s.protos) || s.protos[cl.protoIdx] == nil || s.protos[cl.protoIdx].proto == nil {
 		return nil, fmt.Errorf("Lua function expected")
 	}
-	if s.closeSelfPending {
+	if s.curCloseSelf() {
 		return nil, errCoroCloseSelf
 	}
 	return s.protos[cl.protoIdx].proto, nil
@@ -1477,7 +1477,7 @@ func nativeStringDump(s *State, args []Value) ([]Value, error) {
 	}
 	strip := len(args) >= 2 && !args[1].IsFalsy()
 	p := s.boundProtoOf(s.asClosure(args[0])).proto
-	if s.closeSelfPending {
+	if s.curCloseSelf() {
 		return nil, errCoroCloseSelf
 	}
 	var temp tempMemTracker

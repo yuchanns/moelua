@@ -56,7 +56,7 @@ reloadFrame:
 	ev.cl = s.frameClosure(cf)
 	if bp := s.boundProtoOf(ev.cl); bp != ev.bp {
 		if len(bp.icSlots) == 0 {
-			if s.closeSelfPending {
+			if th.closeSelfPending {
 				return errCoroCloseSelf
 			}
 			if s.intrFlag != nil || s.needsHookedRun(th) {
@@ -72,7 +72,7 @@ reloadFrame:
 	pc = cf.pc
 	ev.stack = th.stackSlice(s.arena)
 	regs = windowIn(ev.stack, ev.base)
-	if s.closeSelfPending || s.intrFlag != nil {
+	if th.closeSelfPending || s.intrFlag != nil {
 		reload, err := s.checkAsyncInterrupt(th, &ev, pc, entryDepth)
 		if err != nil {
 			return err
@@ -120,7 +120,7 @@ reloadFrame:
 			return nil
 		}
 		if exitCode == asmExitPoll {
-			if s.closeSelfPending || s.intrFlag != nil {
+			if th.closeSelfPending || s.intrFlag != nil {
 				if ci := int(ctx.ci); ci != ev.ci || int(ctx.base) != ev.base || ctx.curBP != uintptr(unsafe.Pointer(ev.bp)) {
 					ev.ci = ci
 					ev.base = int(ctx.base)
@@ -188,7 +188,7 @@ reloadFrame:
 		if reload {
 			goto reloadFrame
 		}
-		if s.closeSelfPending || s.intrFlag != nil {
+		if th.closeSelfPending || s.intrFlag != nil {
 			ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, entryDepth)
 			if ierr != nil {
 				runtime.KeepAlive(s)

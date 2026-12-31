@@ -1129,8 +1129,12 @@ func (s *State) hostGetTableSlow(obj, key Value) (Value, error) {
 
 //go:noinline
 func (s *State) finishHostPendingErr() error {
+	err := s.consumeMemErrSlow()
+	if err == nil {
+		return nil
+	}
 	b := s.enterHostBoundary()
-	return b.fail(s, s.consumeMemErrSlow())
+	return b.fail(s, err)
 }
 
 //go:noinline
@@ -1225,7 +1229,7 @@ func (s *State) SetTable(obj, key, val Value) error {
 		return ErrStateClosed
 	}
 	if obj.IsTable() && s.asTable(obj).trySetExisting(s, key, val) {
-		if !s.memExceeded && !s.closeSelfPending {
+		if !s.memExceeded && s.closeSelfCount == 0 {
 			return nil
 		}
 		return s.finishHostPendingErr()
@@ -1252,7 +1256,7 @@ func (s *State) SetIndex(obj Value, idx int64, val Value) error {
 		return ErrStateClosed
 	}
 	if obj.IsTable() && s.asTable(obj).trySetExistingInt(s, idx, val) {
-		if !s.memExceeded && !s.closeSelfPending {
+		if !s.memExceeded && s.closeSelfCount == 0 {
 			return nil
 		}
 		return s.finishHostPendingErr()

@@ -219,7 +219,7 @@ func (s *State) initTableLibAtomic(initFn func() (*Table, error)) (*Table, error
 	if s.collector == nil {
 		return nil, ErrStateClosed
 	}
-	if err != nil || s.memExceeded || s.closeSelfPending {
+	if err != nil || s.memExceeded || s.curCloseSelf() {
 		s.rollbackNatives(nativesCP)
 		if merr := s.consumeMemErr(); err == nil {
 			err = merr
@@ -446,7 +446,7 @@ func (s *State) SetPreload(name string, loader *NativeFunc) error {
 		}
 		if !s.gcNeedsCheck() {
 			// Neither GC finalizers nor metamethods can run here, so skip the host boundary.
-			s.gcCheckArmed = false
+			s.clearGCCheckArmed()
 			if !s.allocCanFail() {
 				ls, ierr := s.InternKey(name)
 				if ierr != nil {
@@ -628,7 +628,7 @@ create:
 			return NilValue(), false, err
 		}
 	} else {
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 	}
 	if err := s.PinTemp(tVal); err != nil {
 		return NilValue(), false, err
@@ -1024,7 +1024,7 @@ func (s *State) NewMetatable(name string) (*Table, bool, error) {
 					return nil, false, err
 				}
 				if !s.gcNeedsCheck() {
-					s.gcCheckArmed = false
+					s.clearGCCheckArmed()
 					if err := mt.RawSetStr(s, nameKey, StringValue(key)); err != nil {
 						return nil, false, err
 					}

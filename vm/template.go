@@ -194,10 +194,10 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		}
 	}
 	gcSnap := b.collector.Snapshot()
-	liveLongs, extRefs, hasHook := scanTemplateObjects(b, gcSnap)
-	if hasHook {
+	liveLongs, extRefs, hasDisallowedThread := scanTemplateObjects(b, gcSnap)
+	if hasDisallowedThread {
 		b.Close()
-		return nil, fmt.Errorf("moelua: template setup left active debug hook on a coroutine")
+		return nil, fmt.Errorf("moelua: template setup left active debug hook, close scope, or host continuation on a coroutine")
 	}
 
 	// All validation checks that can reject and Close(b) have passed. Lift the memory limit
@@ -799,7 +799,8 @@ func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef
 				extRefs = append(extRefs, ref)
 			}
 		case gcKindThread:
-			if arena.AsSmall[Thread](a, ref).hasHook() {
+			th := arena.AsSmall[Thread](a, ref)
+			if th.hasHook() || th.hasHostCont(a) || th.tbcMetaHead != 0 || th.topScopeID != 0 {
 				return false
 			}
 		}

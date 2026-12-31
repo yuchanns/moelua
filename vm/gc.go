@@ -1097,7 +1097,10 @@ func (s *State) gcFreeObject(a *arena.Arena, ref arena.ObjRef) {
 		a.Free(ref)
 	case gcKindThread:
 		th := arena.AsSmall[Thread](a, ref)
+		s.clearCloseSelf(th)
 		th.closeUpvals(s, 0)
+		s.freeThreadContsFrom(th, 0)
+		s.freeThreadCloseSlotsAtOrAbove(th, 0)
 		if th.stackRef != arena.NullRef {
 			a.Free(th.stackRef)
 		}
@@ -1166,6 +1169,8 @@ func (s *State) gcCheckSizes(_ *arena.Collector) {
 	s.pins.shrink(s)
 	s.tempRoots.shrink(s)
 	s.shrinkProtoTable()
+	s.shrinkContPool()
+	s.shrinkCloseSlotPool()
 	s.compactOpenFiles()
 	if s.arena != nil && s.arena.NeedsShrinkIndex() {
 		s.arena.ShrinkIndex()
@@ -1306,7 +1311,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 			th.nny--
 			th.errFuncSlot = savedErrFunc
 			th.suppressHook = savedSuppress
-			s.closeSelfPending = true
+			s.markCloseSelf(th)
 			return true
 		}
 		// Materialize and root error BEFORE unwinding frames so VM errors in __gc
@@ -1320,7 +1325,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 			if s.collector == nil {
 				return true
 			}
-			if s.closeDeferred || s.closeSelfPending {
+			if s.closeDeferred || th.closeSelfPending {
 				if th.top > savedTop {
 					st := th.stackSlice(s.arena)
 					if end := min(th.top, len(st)); savedTop < end {
@@ -1381,7 +1386,7 @@ func (s *State) gcRunFinalizer(_ *arena.Collector, ref arena.ObjRef) bool {
 			th.top = savedTop
 			th.shrinkStack(s)
 		}
-		return s.closeDeferred || s.closeSelfPending
+		return s.closeDeferred || th.closeSelfPending
 	}
 	restoreFinFlag()
 	th.nny--
@@ -1404,7 +1409,7 @@ func (s *State) gcNeedsCheck() bool {
 // gcCheckOp clears any armed call-return flag and reports whether an automatic GC step
 // is due at an official Lua allocating opcode safepoint (lvm.c:luaC_condGC).
 func (s *State) gcCheckOp() bool {
-	s.gcCheckArmed = false
+	s.clearGCCheckArmed()
 	return s.gcNeedsCheck()
 }
 
@@ -1418,7 +1423,7 @@ func (s *State) curLiveTop() int {
 // gcStepNow executes one automatic GC step assuming gcNeedsCheck() is already true.
 // liveTop matches PUC-Rio lvm.c checkGC(L, c): only stack[0..liveTop) is live in s.cur.
 func (s *State) gcStepNow(liveTop int) error {
-	s.gcCheckArmed = false
+	s.clearGCCheckArmed()
 	th := s.cur()
 	if th != nil && liveTop > 0 {
 		savedTop := th.top
@@ -1441,7 +1446,7 @@ func (s *State) gcStepNow(liveTop int) error {
 			return ErrStateClosed
 		}
 	}
-	if s.closeSelfPending {
+	if s.curCloseSelf() {
 		return errCoroCloseSelf
 	}
 	return nil
@@ -1479,7 +1484,7 @@ func (s *State) gcCheckWithRoots(r1, r2, r3 Value) error {
 // GCCheckHostVal mirrors PUC-Rio C API luaC_checkGC(L) immediately after a host constructor
 // creates a Lua object, clearing any armed call-return check and keeping rv rooted across GC.
 func (s *State) GCCheckHostVal(rv Value) error {
-	s.gcCheckArmed = false
+	s.clearGCCheckArmed()
 	if !s.gcNeedsCheck() {
 		return nil
 	}
@@ -1528,7 +1533,16 @@ func (s *State) gcStepWithRootNodeSlice(liveTop int, vals []Value) error {
 
 //go:noinline
 func (s *State) gcStepNativeVal(rv Value) (Value, error) {
-	s.gcCheckArmed = false
+	if th := s.cur(); th != nil {
+		if th.closeSelfPending {
+			s.discardFrameStagedCont(th, th.nframe-1)
+			return NilValue(), errCoroCloseSelf
+		}
+		if th.nframe > 0 && th.framesSlice(s.arena)[th.nframe-1].isStagedHostCont() {
+			s.discardFrameStagedCont(th, th.nframe-1)
+		}
+	}
+	s.clearGCCheckArmed()
 	if !s.gcNeedsCheck() {
 		return rv, nil
 	}
@@ -1537,7 +1551,14 @@ func (s *State) gcStepNativeVal(rv Value) (Value, error) {
 
 //go:noinline
 func (s *State) gcStepNativeSlice(th *Thread, res []Value) ([]Value, error) {
-	s.gcCheckArmed = false
+	if th.closeSelfPending {
+		s.discardFrameStagedCont(th, th.nframe-1)
+		return nil, errCoroCloseSelf
+	}
+	if th.nframe > 0 && th.framesSlice(s.arena)[th.nframe-1].isStagedHostCont() {
+		s.discardFrameStagedCont(th, th.nframe-1)
+	}
+	s.clearGCCheckArmed()
 	if !s.gcNeedsCheck() {
 		return res, nil
 	}
@@ -1653,10 +1674,19 @@ func (s *State) internNumberKey(v Value) (*LuaString, error) {
 
 // coerceArgString converts numeric argument argIdx to a Lua string via internNumberKey
 // (charging Arena memory and GC debt), writes the resulting Lua string back into the active
-// native frame's argument slot when inFrame is true (matching lapi.c:415-435 lua_tolstring /
-// lobject.c:464-468), runs luaC_checkGC if due (rooting pin1 and pin2), and re-reads the
-// live slot if GC ran.
-func (s *State) coerceArgString(argIdx int, v Value, inFrame bool, pin1, pin2 Value) (strArg, error) {
+// native frame's argument slot (matching lapi.c:415-435 lua_tolstring / lobject.c:464-468),
+// runs luaC_checkGC if due (rooting pin1 and pin2), and re-reads the live slot if GC ran.
+func (s *State) coerceArgString(argIdx int, v Value, pin1, pin2 Value) (strArg, error) {
+	stackSlot := -1
+	if th := s.cur(); th != nil && th.nframe > 0 {
+		if cf := &th.framesSlice(s.arena)[th.nframe-1]; cf.kind == frameNative {
+			stackSlot = cf.base + argIdx
+		}
+	}
+	return s.coerceArgStringAt(stackSlot, v, pin1, pin2)
+}
+
+func (s *State) coerceArgStringAt(stackSlot int, v Value, pin1, pin2 Value) (strArg, error) {
 	var pin tempPin
 	if s.allocCanFail() {
 		pin = s.pinTempValues(pin1, pin2, NilValue())
@@ -1667,33 +1697,30 @@ func (s *State) coerceArgString(argIdx int, v Value, inFrame bool, pin1, pin2 Va
 		return strArg{}, err
 	}
 	sv := StringValue(ls)
-	if inFrame {
+	if stackSlot >= 0 {
 		if th := s.cur(); th != nil && th.nframe > 0 {
 			frames := th.framesSlice(s.arena)
-			if cf := &frames[th.nframe-1]; cf.kind == frameNative {
-				slot := cf.base + argIdx
-				if slot >= cf.base && slot < th.top {
-					th.stackSlice(s.arena)[slot] = sv
-					if s.gcNeedsCheck() {
-						if !s.allocCanFail() {
-							pin = s.pinTempValues(pin1, pin2, NilValue())
-						}
-						err = s.gcStepAtCurSlow()
-						pin.unpin(s)
-						if err != nil {
-							return strArg{gcRan: true}, err
-						}
-						if nv := th.stackSlice(s.arena)[slot]; nv != sv {
-							if nv.IsString() {
-								return strArg{str: strings.Clone(s.strVal(nv)), val: nv, present: true, gcRan: true}, nil
-							}
-							return strArg{str: s.FormatValue(nv), val: nv, present: true, gcRan: true}, nil
-						}
-						return strArg{str: s.strOf(ls), val: sv, present: true, gcRan: true}, nil
+			if cf := &frames[th.nframe-1]; cf.kind == frameNative && stackSlot >= cf.base && stackSlot < th.top {
+				th.setLocalSlot(s.arena, stackSlot, sv)
+				if s.gcNeedsCheck() {
+					if !s.allocCanFail() {
+						pin = s.pinTempValues(pin1, pin2, NilValue())
 					}
+					err = s.gcStepAtCurSlow()
 					pin.unpin(s)
-					return strArg{str: s.strOf(ls), val: sv, present: true}, nil
+					if err != nil {
+						return strArg{gcRan: true}, err
+					}
+					if nv := th.stackSlice(s.arena)[stackSlot]; nv != sv {
+						if nv.IsString() {
+							return strArg{str: strings.Clone(s.strVal(nv)), val: nv, present: true, gcRan: true}, nil
+						}
+						return strArg{str: s.FormatValue(nv), val: nv, present: true, gcRan: true}, nil
+					}
+					return strArg{str: s.strOf(ls), val: sv, present: true, gcRan: true}, nil
 				}
+				pin.unpin(s)
+				return strArg{str: s.strOf(ls), val: sv, present: true}, nil
 			}
 		}
 	}
@@ -1721,16 +1748,30 @@ type strArg struct {
 	gcRan   bool
 }
 
-// resolveStringArg converts v at argument slot idx to a Lua string, coercing numbers via
-// coerceArgString while keeping pin1 and pin2 rooted across any GC triggered by coercion.
-func (s *State) resolveStringArg(v Value, idx int, inFrame bool, target errTarget, pin1, pin2 Value) (strArg, error) {
+// resolveStringArgAt converts v (1-based diagnostic argNum) to a Lua string, coercing
+// numbers into active stack slot stackSlot (or no slot when < 0) while keeping pin1 and pin2 rooted.
+func (s *State) resolveStringArgAt(v Value, argNum, stackSlot int, target errTarget, pin1, pin2 Value) (strArg, error) {
 	if v.IsString() {
 		return strArg{str: s.strVal(v), val: v, present: true}, nil
 	}
 	if v.IsNumber() {
-		return s.coerceArgString(idx, v, inFrame, pin1, pin2)
+		return s.coerceArgStringAt(stackSlot, v, pin1, pin2)
 	}
-	return strArg{}, s.typeArgErrMode(idx+1, "string", v, true, target)
+	return strArg{}, s.typeArgErrMode(argNum, "string", v, true, target)
+}
+
+// resolveStringArg converts stdlib argument idx to a Lua string, writing coercions back to
+// cf.base+idx while keeping pin1 and pin2 rooted across any GC triggered by coercion.
+func (s *State) resolveStringArg(v Value, idx int, target errTarget, pin1, pin2 Value) (strArg, error) {
+	stackSlot := -1
+	if v.IsNumber() {
+		if th := s.cur(); th != nil && th.nframe > 0 {
+			if cf := &th.framesSlice(s.arena)[th.nframe-1]; cf.kind == frameNative {
+				stackSlot = cf.base + idx
+			}
+		}
+	}
+	return s.resolveStringArgAt(v, idx+1, stackSlot, target, pin1, pin2)
 }
 
 // optStringArg reads optional string argument slot idx (re-reading the live frame stack
@@ -1747,7 +1788,7 @@ func (s *State) optStringArg(args []Value, idx int, def string, reread bool, pin
 	if v.IsNil() {
 		return strArg{str: def}, nil
 	}
-	return s.resolveStringArg(v, idx, true, errPushFrame, pin1, pin2)
+	return s.resolveStringArg(v, idx, errPushFrame, pin1, pin2)
 }
 
 type tempPin struct {
@@ -2109,7 +2150,7 @@ func (b *luaBufBox) freeResBuf(s *State) {
 // the unmodified built-in boxgc native with no active debug hooks and safe C call depth,
 // matching lua_closeslot / moveresults semantics without pushing a native call frame.
 func (b *luaBufBox) tryFastCloseUnmodified(s *State) bool {
-	if !b.tbcArmed || !b.hasSlot || s.IsClosed() || s.closeSelfPending {
+	if !b.tbcArmed || !b.hasSlot || s.IsClosed() || s.curCloseSelf() {
 		return false
 	}
 	th := s.cur()
@@ -2146,12 +2187,12 @@ func (b *luaBufBox) closeTBCSlotSync(s *State, th *Thread, boxSlot int) error {
 	// non-yieldable close passing only (box), preserving th.top (resVal at boxSlot+1)
 	// and propagating any error raised by __close.
 	th.nny++
-	closeRes := th.closeAllSync(s, boxSlot, closeKeepTop, NilValue())
+	closeRes := th.closeAllSyncMode(s, boxSlot, closeOK, NilValue(), closeKeepTop)
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
 	th.nny--
-	if s.closeSelfPending {
+	if th.closeSelfPending {
 		return errCoroCloseSelf
 	}
 	if closeRes.hasErr() {
@@ -2479,7 +2520,7 @@ func (b *luaBufBox) growMin(s *State, newCap, minNeed, curLen int, r1, r2 Value)
 				}
 				var ranMeta bool
 				mt, ranMeta, err = s.getBufBoxMetaSlow(reg)
-				s.gcCheckArmed = false
+				s.clearGCCheckArmed()
 				if ranMeta || th.stackGen != origStackGen {
 					b.gcRan = true
 				}
@@ -2744,15 +2785,15 @@ func (s *State) runNativeSlotGC(r1 Value, forceStep bool) error {
 		if s.finishDeferredClose() {
 			return ErrStateClosed
 		}
-		s.gcCheckArmed = false
-		if s.closeSelfPending {
+		s.clearGCCheckArmed()
+		if s.curCloseSelf() {
 			return errCoroCloseSelf
 		}
 		return nil
 	}
 	if r1.IsNil() {
 		err := s.gcStepAtCurSlow()
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 		return err
 	}
 	return s.gcStepCurValSlow(r1)
@@ -2790,7 +2831,7 @@ func (b *luaBufBox) pushResultSlow(s *State, resVal Value) (Value, error) {
 		}
 		// lua_pushexternalstring does not run luaC_checkGC before lua_closeslot; the
 		// explicit post-close lua_gc(LUA_GCSTEP, len) runs below.
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 	}
 
 	th := s.cur()
@@ -2800,7 +2841,7 @@ func (b *luaBufBox) pushResultSlow(s *State, resVal Value) (Value, error) {
 
 	if b.tbcArmed {
 		if !b.tryFastCloseUnmodified(s) {
-			if hasNativeFrame && !s.IsClosed() && !s.closeSelfPending {
+			if hasNativeFrame && !s.IsClosed() && !th.closeSelfPending {
 				boxSlot := b.slot + int(b.extraSlots)
 				if int(th.tbclist) >= boxSlot {
 					// Match lauxlib.c:640-641: push resVal onto the active frame stack
@@ -2849,7 +2890,7 @@ func (b *luaBufBox) pushResultSlow(s *State, resVal Value) (Value, error) {
 			err = s.runNativeSlotGC(NilValue(), b.onBox)
 		} else {
 			resVal, err = s.gcStepOnNativeSlot(resVal, NilValue(), b.onBox)
-			s.gcCheckArmed = false
+			s.clearGCCheckArmed()
 		}
 	}
 
@@ -2916,8 +2957,8 @@ func (s *State) gcStepOnNativeSlot(val, r1 Value, forceStep bool) (Value, error)
 			return NilValue(), ErrStateClosed
 		}
 		pin.unpin(s)
-		s.gcCheckArmed = false
-		if s.closeSelfPending {
+		s.clearGCCheckArmed()
+		if s.curCloseSelf() {
 			return NilValue(), errCoroCloseSelf
 		}
 		return val, nil
@@ -2999,8 +3040,8 @@ func (s *State) CollectFull() error {
 	if s.finishDeferredClose() {
 		return ErrStateClosed
 	}
-	s.gcCheckArmed = false
-	if s.closeSelfPending {
+	s.clearGCCheckArmed()
+	if s.curCloseSelf() {
 		return errCoroCloseSelf
 	}
 	s.compactOpenFiles()
@@ -3029,7 +3070,7 @@ func (s *State) RestartGC() error {
 	if err := s.collector.Restart(); err != nil {
 		return err
 	}
-	s.gcCheckArmed = false
+	s.clearGCCheckArmed()
 	return nil
 }
 
@@ -3064,8 +3105,8 @@ func (s *State) StepGC(stepBytes int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	s.gcCheckArmed = false
-	if s.closeSelfPending {
+	s.clearGCCheckArmed()
+	if s.curCloseSelf() {
 		return false, errCoroCloseSelf
 	}
 	return finished, nil
@@ -3103,12 +3144,12 @@ func (s *State) SetGCMode(mode GCMode) (GCMode, error) {
 	if err != nil {
 		return 0, err
 	}
-	s.gcCheckArmed = false
+	s.clearGCCheckArmed()
 	prev := GCIncremental
 	if prevArena != arena.ModeIncremental {
 		prev = GCGenerational
 	}
-	if s.closeSelfPending {
+	if s.curCloseSelf() {
 		return prev, errCoroCloseSelf
 	}
 	return prev, nil
@@ -3183,7 +3224,7 @@ func (s *State) runEmergencyGC(markExtra func(*arena.Collector)) {
 	if s.collector == nil {
 		return
 	}
-	s.gcCheckArmed = false
+	s.clearGCCheckArmed()
 	prev := s.preserveFramesInGC
 	s.preserveFramesInGC = true
 	s.collector.FullWithRoots(true, markExtra)
@@ -3325,6 +3366,8 @@ func (s *State) releaseResources() {
 	s.uncaughtErr = nil
 	s.uncaughtErrThread = arena.NullRef
 	s.prot = nil
+	s.conts = nil
+	s.closeSlots = nil
 	s.reqLoader = requireLoaderSlot{}
 	s.hasFullPkg = false
 	s.protErrCause = nil
@@ -3452,7 +3495,7 @@ func nativeCollectGarbage(s *State, args []Value) ([]Value, error) {
 		if optRes.gcRan {
 			arg1 = s.nativeArgSlot(1, arg1)
 		}
-		nameRes, err := s.resolveStringArg(arg1, 1, true, errPushFrame, NilValue(), NilValue())
+		nameRes, err := s.resolveStringArg(arg1, 1, errPushFrame, NilValue(), NilValue())
 		if err != nil {
 			return nil, err
 		}
