@@ -216,7 +216,7 @@ reloadFrame:
 	pc = cf.pc
 	ev.stack = th.stackSlice(s.arena)
 	regs = windowIn(ev.stack, ev.base)
-	if s.closeSelfPending || s.intrFlag != nil {
+	if th.closeSelfPending || s.intrFlag != nil {
 		reload, err := s.checkAsyncInterrupt(th, &ev, pc, entryDepth)
 		if err != nil {
 			return err
@@ -257,7 +257,7 @@ reloadFrame:
 			if reload {
 				goto reloadFrame
 			}
-			if s.closeSelfPending || s.intrFlag != nil {
+			if th.closeSelfPending || s.intrFlag != nil {
 				ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, entryDepth)
 				if ierr != nil {
 					return ierr
@@ -331,7 +331,7 @@ reloadFrame:
 				ev.cl = s.frameClosure(cf)
 			}
 			pc = int(ctx.pc)
-			if s.closeSelfPending || s.intrFlag != nil {
+			if th.closeSelfPending || s.intrFlag != nil {
 				reload, err := s.checkAsyncInterrupt(th, &ev, pc, entryDepth)
 				if err != nil {
 					runtime.KeepAlive(s)
@@ -423,7 +423,7 @@ reloadFrame:
 		if reload {
 			goto reloadFrame
 		}
-		if s.closeSelfPending || s.intrFlag != nil {
+		if th.closeSelfPending || s.intrFlag != nil {
 			ireload, ierr := s.checkAsyncInterrupt(th, &ev, nextPC, entryDepth)
 			if ierr != nil {
 				runtime.KeepAlive(s)

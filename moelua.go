@@ -2396,8 +2396,16 @@ func (th *Thread) Resume(args ...Value) (results []Value, yielded bool, err erro
 	return th.state.vm.Resume(th.raw, args...)
 }
 
-// Close closes a suspended or dead coroutine and executes any pending <close>
-// to-be-closed variable metamethods (analogous to coroutine.close).
+// Close closes a suspended, dead, or currently running non-main coroutine and executes
+// any pending <close> to-be-closed variable metamethods in LIFO order (analogous to
+// PUC-Rio lua_closethread / coroutine.close).
+//
+// When called on the currently running non-main coroutine from a Go callback, Close marks
+// the coroutine for immediate self-closing, bypassing enclosing pcall/xpcall/CallProtectedK
+// frames and returning an internal unwind error that should be returned directly from the
+// callback; the coroutine finishes dead and its resumer observes either a clean zero-value
+// return or any error raised by a __close metamethod. Closing the main thread or a normal
+// (resuming) coroutine returns an error.
 func (th *Thread) Close() error {
 	if !th.ready() {
 		return ErrStateClosed

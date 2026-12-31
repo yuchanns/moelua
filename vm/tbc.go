@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"unsafe"
 
 	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/internal/arena"
@@ -13,28 +14,284 @@ var ErrStateClosed = errors.New("moelua: state is closed")
 
 type savedCloseScope struct {
 	id    uint64
-	base  int32
 	frame int32
 }
 
 func (th *Thread) saveCloseScope() savedCloseScope {
 	return savedCloseScope{
 		id:    th.topScopeID,
-		base:  th.topScopeBase,
 		frame: th.topScopeFrame,
 	}
 }
 
 func (th *Thread) restoreCloseScope(sv savedCloseScope) {
 	th.topScopeID = sv.id
-	th.topScopeBase = sv.base
 	th.topScopeFrame = sv.frame
 }
 
 func (th *Thread) clearCloseScope() {
 	th.topScopeID = 0
-	th.topScopeBase = 0
 	th.topScopeFrame = 0
+}
+
+// takeFrameCloseScope detaches and returns any unclosed CloseScope owned specifically
+// by frames[nfIdx] (1-based depth nfIdx+1), leaving any outer frame's scope intact.
+func (th *Thread) takeFrameCloseScope(nfIdx int) savedCloseScope {
+	if th.topScopeID != 0 && int(th.topScopeFrame) == nfIdx+1 {
+		sc := th.saveCloseScope()
+		th.clearCloseScope()
+		return sc
+	}
+	return savedCloseScope{}
+}
+
+type closeSlotNode struct {
+	scopeID uint64
+	seq     uint64
+	prev    int32 // 1-based previous active node on the same Thread (0 = none), or nextFree when free
+	slotIdx int32 // stack index of this TBC slot on Thread (kept in sync across compactFrameTBCAndPayload)
+}
+
+type closeSlotPool struct {
+	nodesBuf    [8]closeSlotNode
+	nodes       []closeSlotNode
+	freeNode    int32 // 0-based free-list head (-1 = empty)
+	activeNodes uint32
+	tailScopeID uint64 // scopeID of the contiguous tail run (0 = invalidated)
+	tailCount   uint32 // exact count of contiguous tail nodes belonging to tailScopeID
+}
+
+const (
+	closeSlotPoolBytes = int64(unsafe.Sizeof(closeSlotPool{}))
+	closeSlotNodeBytes = int64(unsafe.Sizeof(closeSlotNode{}))
+)
+
+func (s *State) closeSlotPoolMetaBytes() int64 {
+	if s.closeSlots == nil {
+		return 0
+	}
+	n := closeSlotPoolBytes
+	if cap(s.closeSlots.nodes) > len(s.closeSlots.nodesBuf) {
+		n += int64(cap(s.closeSlots.nodes)) * closeSlotNodeBytes
+	}
+	return n
+}
+
+func (s *State) ensureCloseSlotPool(root Value) (*closeSlotPool, error) {
+	if s.closeSlots != nil {
+		return s.closeSlots, nil
+	}
+	if err := s.commitMetadataWithRoots(closeSlotPoolBytes, root, NilValue(), nil); err != nil {
+		return nil, err
+	}
+	p := &closeSlotPool{freeNode: -1}
+	p.nodes = p.nodesBuf[:0]
+	s.closeSlots = p
+	return p, nil
+}
+
+// appendTailNode appends node to p.nodes (caller guarantees len < cap) and updates the
+// contiguous tail-run tracking used for O(1) CloseScope pops.
+func (p *closeSlotPool) appendTailNode(node closeSlotNode) int32 {
+	idx := len(p.nodes)
+	p.nodes = p.nodes[:idx+1]
+	p.nodes[idx] = node
+	p.activeNodes++
+	if p.tailScopeID == node.scopeID {
+		p.tailCount++
+	} else {
+		p.tailScopeID = node.scopeID
+		p.tailCount = 1
+	}
+	return int32(idx + 1)
+}
+
+func (p *closeSlotPool) tryTakeFreeNode(node closeSlotNode) int32 {
+	if p.freeNode >= 0 {
+		idx := p.freeNode
+		p.freeNode = p.nodes[idx].prev
+		p.nodes[idx] = node
+		p.activeNodes++
+		p.tailScopeID = 0
+		p.tailCount = 0
+		return idx + 1
+	}
+	if len(p.nodes) < cap(p.nodes) {
+		return p.appendTailNode(node)
+	}
+	return 0
+}
+
+//go:noinline
+func (s *State) allocCloseSlotNode(node closeSlotNode, root Value) (int32, error) {
+	p, err := s.ensureCloseSlotPool(root)
+	if err != nil {
+		return 0, err
+	}
+	if id := p.tryTakeFreeNode(node); id > 0 {
+		return id, nil
+	}
+	return s.allocCloseSlotNodeSlow(p, node, root)
+}
+
+//go:noinline
+func (s *State) allocCloseSlotNodeSlow(p *closeSlotPool, node closeSlotNode, root Value) (int32, error) {
+	oldCap := cap(p.nodes)
+	leavingInline := oldCap == len(p.nodesBuf)
+	newCap := max(len(p.nodesBuf)*2, oldCap*2)
+	delta := int64(newCap) * closeSlotNodeBytes
+	if !leavingInline {
+		delta = int64(newCap-oldCap) * closeSlotNodeBytes
+	}
+	if err := s.commitMetadataWithRoots(delta, root, NilValue(), nil); err != nil {
+		return 0, err
+	}
+	if p.freeNode >= 0 || len(p.nodes) < cap(p.nodes) || cap(p.nodes) != oldCap {
+		// Emergency GC inside commitMetadataWithRoots freed dead coroutine close-slot
+		// nodes (possibly shrinking p.nodes back to nodesBuf); refund delta and reuse.
+		s.mem.AdjustMetadata(-delta)
+		if id := p.tryTakeFreeNode(node); id > 0 {
+			return id, nil
+		}
+		return s.allocCloseSlotNodeSlow(p, node, root)
+	}
+	grown := make([]closeSlotNode, len(p.nodes), newCap)
+	copy(grown, p.nodes)
+	p.nodes = grown
+	return p.appendTailNode(node), nil
+}
+
+func (s *State) closeSlotNodePtr(id int32) *closeSlotNode {
+	if id <= 0 || s.closeSlots == nil {
+		return nil
+	}
+	idx := int(id - 1)
+	if idx >= len(s.closeSlots.nodes) {
+		return nil
+	}
+	return &s.closeSlots.nodes[idx]
+}
+
+func (s *State) freeCloseSlotNode(id int32) {
+	if id <= 0 || s.closeSlots == nil {
+		return
+	}
+	p := s.closeSlots
+	idx := int(id - 1)
+	if idx >= len(p.nodes) {
+		return
+	}
+	if p.activeNodes > 0 {
+		p.activeNodes--
+	}
+	if p.activeNodes == 0 {
+		p.nodes = p.nodes[:0]
+		p.freeNode = -1
+		p.tailScopeID = 0
+		p.tailCount = 0
+		return
+	}
+	if p.freeNode < 0 && idx == len(p.nodes)-1 {
+		p.nodes = p.nodes[:idx]
+		if p.tailCount > 0 {
+			p.tailCount--
+			if p.tailCount == 0 {
+				p.tailScopeID = 0
+			}
+		}
+		return
+	}
+	p.nodes[idx] = closeSlotNode{prev: p.freeNode}
+	p.freeNode = int32(idx)
+	p.tailScopeID = 0
+	p.tailCount = 0
+}
+
+// shrinkCloseSlotPool reclaims overflow CloseScope metadata capacity back to the inline
+// buffer during GC once no scope slots are active.
+func (s *State) shrinkCloseSlotPool() {
+	p := s.closeSlots
+	if p == nil || p.activeNodes != 0 {
+		return
+	}
+	p.tailScopeID = 0
+	p.tailCount = 0
+	if cap(p.nodes) > len(p.nodesBuf) {
+		oldCap := cap(p.nodes)
+		p.nodes = p.nodesBuf[:0]
+		p.freeNode = -1
+		if !s.IsClosed() {
+			s.mem.AdjustMetadata(-int64(oldCap) * closeSlotNodeBytes)
+		}
+	}
+}
+
+//go:noinline
+func (s *State) freeThreadCloseSlotsAtOrAbove(th *Thread, level int) {
+	if th == nil || th.tbcMetaHead == 0 || s.closeSlots == nil {
+		return
+	}
+	for th.tbcMetaHead != 0 {
+		node := s.closeSlotNodePtr(th.tbcMetaHead)
+		if node == nil {
+			th.tbcMetaHead = 0
+			return
+		}
+		if int(node.slotIdx) < level {
+			break
+		}
+		next := node.prev
+		s.freeCloseSlotNode(th.tbcMetaHead)
+		th.tbcMetaHead = next
+	}
+}
+
+//go:noinline
+func (s *State) popScopeCloseSlotsSlow(th *Thread, p *closeSlotPool, scopeID uint64) (int, int) {
+	n := 0
+	minSlot := -1
+	for th.tbcMetaHead != 0 {
+		idx := int(th.tbcMetaHead - 1)
+		if idx < 0 || idx >= len(p.nodes) {
+			th.tbcMetaHead = 0
+			break
+		}
+		node := p.nodes[idx]
+		if node.scopeID != scopeID {
+			break
+		}
+		minSlot = int(node.slotIdx)
+		s.freeCloseSlotNode(th.tbcMetaHead)
+		th.tbcMetaHead = node.prev
+		n++
+	}
+	return n, minSlot
+}
+
+func (s *State) popScopeCloseSlots(th *Thread, scopeID uint64) (int, int) {
+	p := s.closeSlots
+	if p == nil || th.tbcMetaHead == 0 {
+		return 0, -1
+	}
+	if p.freeNode < 0 && p.tailScopeID == scopeID && p.tailCount > 0 &&
+		th.tbcMetaHead == int32(len(p.nodes)) && int(p.tailCount) <= len(p.nodes) {
+		// Fast O(1) bulk pop backed directly by pool-owned tail run state (immune to Go value
+		// copies of CloseScope): p.nodes[base:] belongs exclusively to scopeID, and prev != scopeID
+		// proves no earlier interleaved nodes of scopeID remain below base.
+		base := len(p.nodes) - int(p.tailCount)
+		prev := p.nodes[base].prev
+		if prev == 0 || (int(prev-1) < base && p.nodes[prev-1].scopeID != scopeID) {
+			n := int(p.tailCount)
+			minSlot := int(p.nodes[base].slotIdx)
+			p.nodes = p.nodes[:base]
+			p.activeNodes -= uint32(n)
+			p.tailScopeID = 0
+			p.tailCount = 0
+			th.tbcMetaHead = prev
+			return n, minSlot
+		}
+	}
+	return s.popScopeCloseSlotsSlow(th, p, scopeID)
 }
 
 // CloseSlot identifies an active to-be-closed resource slot registered in a CloseScope.
@@ -43,7 +300,6 @@ type CloseSlot struct {
 	thRef   arena.ObjRef
 	scopeID uint64
 	seq     uint64
-	idx     int
 }
 
 // CloseScope manages Go-scoped to-be-closed Lua resources backed directly by the active
@@ -54,12 +310,36 @@ type CloseSlot struct {
 type CloseScope struct {
 	s        *State
 	thRef    arena.ObjRef
+	contGen  uint32
 	id       uint64
 	prev     savedCloseScope
 	base     int
 	savedTop int
-	nframe   int
+	nframe   int32
 	closed   bool
+}
+
+func (sc *CloseScope) frameBase(s *State, th *Thread) int {
+	if nf := int(sc.nframe); nf > 0 && nf <= th.nframe {
+		return th.framesSlice(s.arena)[nf-1].base
+	}
+	return 0
+}
+
+//go:noinline
+func (s *State) scopeToCloseSlot(th *Thread, sc *CloseScope) int {
+	frames := th.framesSlice(s.arena)
+	slotIdx := s.luaFrameTopIn(th, frames)
+	if frames[int(sc.nframe)-1].contGen() == sc.contGen && sc.base > slotIdx {
+		slotIdx = sc.base
+	}
+	return slotIdx
+}
+
+//go:noinline
+func (s *State) openCloseScopeFrame(th *Thread) (int, uint32) {
+	frames := th.framesSlice(s.arena)
+	return s.luaFrameTopIn(th, frames), frames[th.nframe-1].contGen()
 }
 
 // OpenCloseScope opens a lexical Go host scope for to-be-closed Lua resources on the
@@ -72,20 +352,24 @@ func (s *State) OpenCloseScope() CloseScope {
 	if th == nil {
 		return CloseScope{s: s}
 	}
-	base := s.luaFrameTop(th)
+	base := th.top
+	var contGen uint32
+	if th.nframe > 0 {
+		base, contGen = s.openCloseScopeFrame(th)
+	}
 	s.nextCloseScopeID++
 	id := s.nextCloseScopeID
 	sc := CloseScope{
 		s:        s,
 		thRef:    th.self,
+		contGen:  contGen,
 		id:       id,
 		prev:     th.saveCloseScope(),
 		base:     base,
 		savedTop: th.top,
-		nframe:   th.nframe,
+		nframe:   int32(th.nframe),
 	}
 	th.topScopeID = id
-	th.topScopeBase = int32(base)
 	th.topScopeFrame = int32(th.nframe)
 	return sc
 }
@@ -190,21 +474,25 @@ func (sc *CloseScope) ToClose(v Value) (CloseSlot, error) {
 	}
 	s := sc.s
 	th := s.cur()
-	if th == nil || th.self != sc.thRef || th.nframe != sc.nframe || th.topScopeID != sc.id {
+	if th == nil || th.self != sc.thRef || th.nframe != int(sc.nframe) || th.topScopeID != sc.id {
 		return CloseSlot{}, fmt.Errorf("close scope is not active on the current frame")
 	}
 	closable, err := s.checkClosable(v)
-	if err == errNonClosableValue {
-		return CloseSlot{}, fmt.Errorf("variable '(C temporary)' got a non-closable value")
+	if err != nil {
+		if err == errNonClosableValue {
+			return CloseSlot{}, fmt.Errorf("variable '(C temporary)' got a non-closable value")
+		}
+		return CloseSlot{}, err
 	}
 	if !closable {
 		return CloseSlot{}, nil
 	}
-	// Store a unique monotonic token right below the TBC value slot inside the budgeted
-	// Thread stack so reusing a vacated stack index after CloseSlot cannot alias an older
-	// CloseSlot handle (zero auxiliary Go slices or unaccounted memory).
-	seqIdx := max(s.luaFrameTop(th), sc.base)
-	slotIdx := seqIdx + 1
+	var slotIdx int
+	if sc.nframe == 0 {
+		slotIdx = max(th.top, sc.base)
+	} else {
+		slotIdx = s.scopeToCloseSlot(th, sc)
+	}
 	if slotIdx <= int(th.tbclist) {
 		return CloseSlot{}, fmt.Errorf("to-be-closed variable index out of order")
 	}
@@ -213,8 +501,22 @@ func (sc *CloseScope) ToClose(v Value) (CloseSlot, error) {
 	}
 	s.nextCloseSlotSeq++
 	seq := s.nextCloseSlotSeq
+	node := closeSlotNode{
+		scopeID: sc.id,
+		seq:     seq,
+		prev:    th.tbcMetaHead,
+		slotIdx: int32(slotIdx),
+	}
+	if p := s.closeSlots; p != nil && p.freeNode < 0 && len(p.nodes) < cap(p.nodes) {
+		th.tbcMetaHead = p.appendTailNode(node)
+	} else {
+		nodeID, aerr := s.allocCloseSlotNode(node, v)
+		if aerr != nil {
+			return CloseSlot{}, aerr
+		}
+		th.tbcMetaHead = nodeID
+	}
 	st := th.stackSlice(s.arena)
-	st[seqIdx] = IntValue(int64(seq))
 	st[slotIdx] = v
 	th.top = slotIdx + 1
 	th.noteStack(th.top)
@@ -224,7 +526,6 @@ func (sc *CloseScope) ToClose(v Value) (CloseSlot, error) {
 		thRef:   th.self,
 		scopeID: sc.id,
 		seq:     seq,
-		idx:     slotIdx,
 	}, nil
 }
 
@@ -241,50 +542,58 @@ func (sc *CloseScope) CloseSlot(slot CloseSlot) error {
 	}
 	s := sc.s
 	th := s.cur()
-	if th == nil || th.self != sc.thRef || th.nframe != sc.nframe || th.topScopeID != sc.id {
+	if th == nil || th.self != sc.thRef || th.nframe != int(sc.nframe) || th.topScopeID != sc.id {
 		return fmt.Errorf("close scope is not active on the current frame")
 	}
-	if slot.s != s || slot.scopeID != sc.id || slot.thRef != sc.thRef || slot.seq == 0 ||
-		slot.idx <= sc.base || int(th.tbclist) != slot.idx {
+	if slot.s != s || slot.scopeID != sc.id || slot.thRef != sc.thRef || slot.seq == 0 || th.tbcMetaHead == 0 {
 		return fmt.Errorf("no variable to close at given slot")
 	}
-	st := th.stackSlice(s.arena)
-	if slot.idx >= len(st) || st[slot.idx-1] != IntValue(int64(slot.seq)) {
+	topNode := s.closeSlotNodePtr(th.tbcMetaHead)
+	fBase := sc.frameBase(s, th)
+	if topNode == nil || topNode.scopeID != sc.id || topNode.seq != slot.seq ||
+		int(topNode.slotIdx) != int(th.tbclist) || int(th.tbclist) < fBase {
 		return fmt.Errorf("no variable to close at given slot")
 	}
+	slotIdx := int(th.tbclist)
 	if s.nCcalls == 0 {
-		s.closeSelfPending = false
-	} else if s.closeSelfPending {
+		if th.closeSelfPending {
+			s.clearCloseSelf(th)
+		}
+	} else if th.closeSelfPending {
 		return errCoroCloseSelf
 	}
-	st[slot.idx-1] = NilValue()
+	nextNode := topNode.prev
+	s.freeCloseSlotNode(th.tbcMetaHead)
+	th.tbcMetaHead = nextNode
 	savedNCcalls := s.nCcalls
 	savedErrFunc := th.errFuncSlot
 	savedTop := th.top
 	th.errFuncSlot = 0
 	th.nny++
-	closeRes := th.closeAllSync(s, slot.idx, closeKeepTop, NilValue())
+	closeRes := th.closeAllSyncMode(s, slotIdx, closeOK, NilValue(), closePreserve)
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
 	th.nny--
 	th.errFuncSlot = savedErrFunc
 	s.nCcalls = savedNCcalls
-	if savedNCcalls == 0 {
-		s.closeSelfPending = false
+	if savedNCcalls == 0 && th.closeSelfPending {
+		s.clearCloseSelf(th)
 	}
-	st = th.stackSlice(s.arena)
-	if slot.idx < len(st) {
-		st[slot.idx] = NilValue()
-		st[slot.idx-1] = NilValue()
+	st := th.stackSlice(s.arena)
+	if slotIdx < len(st) {
+		th.setLocalSlot(s.arena, slotIdx, NilValue())
 	}
-	if savedTop == slot.idx+1 && th.top >= slot.idx-1 {
-		if end := min(th.top, len(st)); slot.idx-1 < end {
-			fillNil(st[slot.idx-1 : end])
+	if savedTop == slotIdx+1 && th.top >= slotIdx {
+		if end := min(th.top, len(st)); slotIdx < end {
+			fillNil(st[slotIdx:end])
 		}
-		th.top = slot.idx - 1
+		th.top = slotIdx
+		if th.compileTracking {
+			th.noteCompileScopeTop()
+		}
 	}
-	if s.closeSelfPending {
+	if th.closeSelfPending {
 		return errCoroCloseSelf
 	}
 	if closeRes.hasErr() {
@@ -304,6 +613,12 @@ func (sc *CloseScope) clearScopeTop(s *State, th *Thread) {
 	if sc.nframe == 0 && th.openUpval == arena.NullRef && th.highStack > sc.base {
 		th.highStack = sc.base
 	}
+}
+
+//go:noinline
+func (sc *CloseScope) closeFrameMeta(s *State, th *Thread) (crossedCont bool, fBase int) {
+	cf := &th.framesSlice(s.arena)[int(sc.nframe)-1]
+	return cf.contGen() != sc.contGen, cf.base
 }
 
 // Close closes all remaining to-be-closed values registered in sc in strict LIFO order.
@@ -328,11 +643,11 @@ func (sc *CloseScope) Close(err error) error {
 	}
 	s := sc.s
 	th := s.cur()
-	if th == nil || th.self != sc.thRef || th.nframe != sc.nframe {
+	if th == nil || th.self != sc.thRef || th.nframe != int(sc.nframe) {
 		if sc.thRef != arena.NullRef && s.arena.IsLive(sc.thRef) && s.arena.Header(sc.thRef).Kind == gcKindThread {
 			owner := arena.AsSmall[Thread](s.arena, sc.thRef)
-			if owner.nframe < sc.nframe || owner.topScopeID == 0 ||
-				(int(owner.topScopeFrame) == sc.nframe && owner.topScopeID < sc.id) {
+			if owner.nframe < int(sc.nframe) || owner.topScopeID == 0 ||
+				(owner.topScopeFrame == sc.nframe && owner.topScopeID < sc.id) {
 				sc.closed = true
 				return err
 			}
@@ -343,7 +658,7 @@ func (sc *CloseScope) Close(err error) error {
 		return fmt.Errorf("close scope closed on wrong thread or frame")
 	}
 	if th.topScopeID != sc.id {
-		if th.topScopeID == 0 || int(th.topScopeFrame) != sc.nframe || th.topScopeID < sc.id {
+		if th.topScopeID == 0 || th.topScopeFrame != sc.nframe || th.topScopeID < sc.id {
 			// Already closed via frame unwind or an earlier Close on a value copy.
 			sc.closed = true
 			return err
@@ -355,48 +670,77 @@ func (sc *CloseScope) Close(err error) error {
 		}
 		return fmt.Errorf("close scope is not the innermost active scope")
 	}
+	var crossedCont bool
+	var fBase int
+	if sc.nframe > 0 {
+		crossedCont, fBase = sc.closeFrameMeta(s, th)
+	}
 	th.restoreCloseScope(sc.prev)
 	sc.closed = true
-	if errors.Is(err, errYieldSentinel) {
-		return err
+	if th.compileTracking && th.compileScopeID == sc.id {
+		th.compileScopeID = sc.prev.id
+		th.compileScopeFr = sc.prev.frame
 	}
-	if errors.Is(err, errCoroCloseSelf) || s.closeSelfPending {
+	nToClose, minSlot := s.popScopeCloseSlots(th, sc.id)
+	if err != nil {
+		if err == errYieldSentinel || err == errContSentinel || errors.Is(err, errYieldSentinel) || errors.Is(err, errContSentinel) {
+			return err
+		}
+		if errors.Is(err, errCoroCloseSelf) {
+			return err
+		}
+	}
+	if th.closeSelfPending {
 		if err != nil {
 			return err
 		}
 		return errCoroCloseSelf
 	}
-	if !th.hasTBCAtOrAbove(sc.base) {
-		if th.openUpval != arena.NullRef {
+	topTBC := int(th.tbclist)
+	if nToClose <= 0 || minSlot < fBase || topTBC < minSlot {
+		if !crossedCont && th.openUpval != arena.NullRef {
 			th.closeUpvals(s, sc.base)
 		}
-		sc.clearScopeTop(s, th)
+		if !crossedCont && sc.nframe == 0 && th.top <= sc.savedTop {
+			sc.clearScopeTop(s, th)
+		}
 		return err
+	}
+	closeLevel := minSlot
+	fullTail := !crossedCont && closeLevel == sc.base && th.top == sc.base+nToClose && topTBC == sc.base+nToClose-1
+	closeMode := closePreserve
+	if fullTail {
+		closeMode = closeTruncate
 	}
 
 	savedNCcalls := s.nCcalls
 	savedErrFunc := th.errFuncSlot
 	th.errFuncSlot = 0
 	th.nny++
-	defer func() {
-		if s.IsClosed() {
-			return
-		}
+	restore := func() bool {
+		closedSelf := th.closeSelfPending
 		th.nny--
 		th.errFuncSlot = savedErrFunc
 		s.nCcalls = savedNCcalls
-		if savedNCcalls == 0 {
-			s.closeSelfPending = false
+		if savedNCcalls == 0 && closedSelf {
+			s.clearCloseSelf(th)
 		}
-	}()
+		return closedSelf
+	}
 
 	if err == nil {
-		closeRes := th.closeAllSync(s, sc.base, closeOK, NilValue())
+		closeRes := th.closeAllSyncMode(s, closeLevel, closeOK, NilValue(), closeMode)
 		if s.IsClosed() {
 			return ErrStateClosed
 		}
-		sc.clearScopeTop(s, th)
-		if s.closeSelfPending {
+		closedSelf := restore()
+		if fullTail {
+			sc.clearScopeTop(s, th)
+		}
+		if th.compileTracking {
+			th.noteCompileScopeTop()
+		}
+		if closedSelf {
 			return errCoroCloseSelf
 		}
 		if sc.nframe == 0 && !th.inErrHandler {
@@ -412,17 +756,31 @@ func (sc *CloseScope) Close(err error) error {
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
-	if s.closeSelfPending {
-		sc.clearScopeTop(s, th)
+	if th.closeSelfPending {
+		restore()
+		if fullTail {
+			sc.clearScopeTop(s, th)
+		} else {
+			th.discardTBCAtOrAbove(s, closeLevel)
+		}
+		if th.compileTracking {
+			th.noteCompileScopeTop()
+		}
 		return errCoroCloseSelf
 	}
-	closeRes := th.closeAllSync(s, sc.base, p.status, p.ev)
+	closeRes := th.closeAllSyncMode(s, closeLevel, p.status, p.ev, closeMode)
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
+	closedSelf := restore()
 	p.applyCloseResult(closeRes)
-	sc.clearScopeTop(s, th)
-	if s.closeSelfPending {
+	if fullTail {
+		sc.clearScopeTop(s, th)
+	}
+	if th.compileTracking {
+		th.noteCompileScopeTop()
+	}
+	if closedSelf {
 		return errCoroCloseSelf
 	}
 	if sc.nframe == 0 && !th.inErrHandler {
@@ -443,6 +801,10 @@ func (sc *CloseScope) Close(err error) error {
 //
 //go:noinline
 func (s *State) startNativeReturnTBC(th *Thread, funcIdx int, res []Value, rv Value, single bool, entryDepth int) (bool, error) {
+	nfIdx := th.nframe - 1
+	if th.framesSlice(s.arena)[nfIdx].isStagedHostCont() {
+		s.discardFrameStagedCont(th, nfIdx)
+	}
 	nRet := len(res)
 	if single {
 		nRet = 1
@@ -465,11 +827,10 @@ func (s *State) startNativeReturnTBC(th *Thread, funcIdx int, res []Value, rv Va
 	th.top = retSrc + nRet
 	th.noteStack(th.top)
 
-	nfIdx := th.nframe - 1
 	cf := &th.framesSlice(s.arena)[nfIdx]
 	cf.dirty = true
 	cf.closeLevel = funcIdx + 1
-	cf.closeHasErr = false
+	cf.closeStatus = closeOK
 	cf.closeResume = 1
 	cf.closeRetSrc = retSrc
 	cf.closeRetN = nRet
@@ -479,6 +840,36 @@ func (s *State) startNativeReturnTBC(th *Thread, funcIdx int, res []Value, rv Va
 		return false, cerr
 	}
 	return th.nframe > nfIdx, nil
+}
+
+// finishDirectNativeFrames completes pushed native return-TBC or continuation frames at a
+// direct Go Call boundary (entryDepth < 0) and reads the resulting slice from st[funcIdx:th.top].
+func (s *State) finishDirectNativeFrames(th *Thread, funcIdx, nfIdx int, pushed bool) ([]Value, bool, error) {
+	if pushed {
+		if rerr := s.runNativeReturnTBC(th, nfIdx); rerr != nil {
+			return nil, false, rerr
+		}
+	}
+	n := th.top - funcIdx
+	var out []Value
+	if n > 0 {
+		out = make([]Value, n)
+		copy(out, th.stackSlice(s.arena)[funcIdx:th.top])
+	}
+	return out, false, nil
+}
+
+// finishDirectNativeFramesFast is the zero-alloc single-return counterpart of finishDirectNativeFrames.
+func (s *State) finishDirectNativeFramesFast(th *Thread, funcIdx, nfIdx int, pushed bool) (Value, bool, error) {
+	if pushed {
+		if rerr := s.runNativeReturnTBC(th, nfIdx); rerr != nil {
+			return NilValue(), false, rerr
+		}
+	}
+	if th.top > funcIdx {
+		return th.stackSlice(s.arena)[funcIdx], false, nil
+	}
+	return NilValue(), false, nil
 }
 
 // finishNativeReturnTBC runs startNativeReturnTBC for multi-return native frames.
@@ -497,21 +888,10 @@ func (s *State) finishNativeReturnTBC(th *Thread, funcIdx int, res []Value, entr
 	if cerr != nil {
 		return nil, false, cerr
 	}
-	if pushed {
-		if entryDepth >= 0 {
-			return nil, true, nil
-		}
-		if rerr := s.runNativeReturnTBC(th, nfIdx); rerr != nil {
-			return nil, false, rerr
-		}
+	if entryDepth >= 0 && pushed {
+		return nil, true, nil
 	}
-	n := th.top - funcIdx
-	var out []Value
-	if n > 0 {
-		out = make([]Value, n)
-		copy(out, th.stackSlice(s.arena)[funcIdx:th.top])
-	}
-	return out, false, nil
+	return s.finishDirectNativeFrames(th, funcIdx, nfIdx, pushed)
 }
 
 // finishNativeReturnTBCFast runs startNativeReturnTBC for single-return FastFn native frames.
@@ -527,18 +907,10 @@ func (s *State) finishNativeReturnTBCFast(th *Thread, funcIdx int, rv Value, ent
 	if cerr != nil {
 		return NilValue(), false, cerr
 	}
-	if pushed {
-		if entryDepth >= 0 {
-			return NilValue(), true, nil
-		}
-		if rerr := s.runNativeReturnTBC(th, nfIdx); rerr != nil {
-			return NilValue(), false, rerr
-		}
+	if entryDepth >= 0 && pushed {
+		return NilValue(), true, nil
 	}
-	if th.top > funcIdx {
-		return th.stackSlice(s.arena)[funcIdx], false, nil
-	}
-	return NilValue(), false, nil
+	return s.finishDirectNativeFramesFast(th, funcIdx, nfIdx, pushed)
 }
 
 func (s *State) runNativeReturnTBC(th *Thread, nfIdx int) error {
@@ -549,7 +921,7 @@ func (s *State) runNativeReturnTBC(th *Thread, nfIdx int) error {
 	if uerr := th.takeUncaughtErr(s); uerr != nil {
 		rerr = uerr
 	}
-	if rerr == nil && s.closeSelfPending {
+	if rerr == nil && th.closeSelfPending {
 		rerr = errCoroCloseSelf
 	}
 	return rerr

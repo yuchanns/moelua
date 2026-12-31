@@ -174,7 +174,7 @@ func (s *State) getOrCreateHookTable() (Value, error) {
 			popNativeSlot(s, mTh, mSlot, modeVal)
 		}
 	} else {
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 		if err := s.tableSetStrMode(htVal, s.intern.tms[TMMode], modeVal, tableStrSetExposeValAndKey); err != nil {
 			return NilValue(), err
 		}
@@ -1347,7 +1347,7 @@ func (w *debugInfoWriter) setOptStrSlow(k, str string, hasVal bool) error {
 			v = vTh.stackSlice(s.arena)[vSlot]
 		}
 	} else {
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 	}
 	return w.setSlotVal(k, v, vTh, vSlot)
 }
@@ -1587,7 +1587,7 @@ func (s *State) debugGetInfoNative(args []Value) (Value, error) {
 			}
 		}
 	} else {
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 	}
 	if flags&infoFlagS != 0 {
 		if err := w.setStr("source", di.Source); err != nil {
@@ -1924,23 +1924,24 @@ func (s *State) funcNameFromCall(th *Thread, cfIdx int) (string, string) {
 	return s.funcNameFromCallerFrame(&frames[callerIdx])
 }
 
-// frameLocalLimit returns the active stack slot count for frames[cfIdx]
-// (matching PUC-Rio ldebug.c:208: (ci == L->ci) ? L->top - base : ci->next->func - base).
-func frameLocalLimit(s *State, th *Thread, cfIdx int) int {
-	frames := th.framesSlice(s.arena)
-	cf := &frames[cfIdx]
-	var limit int
-	if cfIdx+1 < th.nframe {
-		limit = max(0, (frames[cfIdx+1].base-1)-cf.base)
-	} else {
-		limit = max(0, th.top-cf.base)
-	}
-	if cf.kind == frameLua && cf.isHooked && th.ntransfer > 0 {
-		if tLim := th.ftransfer + th.ntransfer - 1; tLim > limit {
-			limit = tLim
+// frameVisibleBounds returns the exclusive raw stack upper bound for frames[cfIdx]
+// (skipping any internal topProtected frame above cfIdx) and the hidden internal
+// pcall bool sentinel slot index (or -1 if none).
+func frameVisibleBounds(th *Thread, frames []callFrame, cfIdx int) (rawEnd int, sentinel int) {
+	sentinel = -1
+	nextIdx := cfIdx + 1
+	if nextIdx < th.nframe && frames[nextIdx].topProtected {
+		if frames[nextIdx].kind == framePCall {
+			sentinel = frames[nextIdx].funcIdx
 		}
+		nextIdx++
 	}
-	return limit
+	if nextIdx < th.nframe {
+		rawEnd = frames[nextIdx].base - 1
+	} else {
+		rawEnd = th.top
+	}
+	return rawEnd, sentinel
 }
 
 // visibleFrameAt walks active frames from top to bottom, skipping internal
@@ -1979,42 +1980,61 @@ func (s *State) resolveLocalSlot(th *Thread, cfIdx, idx int) (name string, slotI
 	if idx == 0 {
 		return "", 0, false
 	}
-	cf := &th.framesSlice(s.arena)[cfIdx]
+	frames := th.framesSlice(s.arena)
+	cf := &frames[cfIdx]
 	stackLen := len(th.stackSlice(s.arena))
+	var p *bytecode.Proto
+	if cf.kind == frameLua {
+		cl := s.frameClosure(cf)
+		if cl == nil {
+			return "", 0, false
+		}
+		p = s.boundProtoOf(cl).proto
+		if idx < 0 {
+			if p.Flag&bytecode.PFVarargHidden == 0 || idx == math.MinInt {
+				return "", 0, false
+			}
+			vi := -int64(idx)
+			if vi >= 1 && vi <= int64(cf.nextraargs) && cf.base-1 >= cf.nextraargs {
+				return "(vararg)", cf.base - 1 - cf.nextraargs + int(vi) - 1, true
+			}
+			return "", 0, false
+		}
+	} else if idx < 1 {
+		return "", 0, false
+	}
+	rawEnd, sentinel := frameVisibleBounds(th, frames, cfIdx)
+	limit := max(0, rawEnd-cf.base)
+	hasSentinel := sentinel >= cf.base && sentinel < rawEnd
+	if hasSentinel {
+		limit--
+	}
+	if cf.kind == frameLua && cf.isHooked && th.ntransfer > 0 {
+		if tLim := th.ftransfer + th.ntransfer - 1; tLim > limit {
+			limit = tLim
+		}
+	}
+	if idx > limit {
+		return "", 0, false
+	}
+	slotIdx = cf.base + idx - 1
+	if hasSentinel && slotIdx >= sentinel {
+		slotIdx++
+	}
+	if slotIdx >= stackLen {
+		return "", 0, false
+	}
 	if cf.kind != frameLua {
-		limit := frameLocalLimit(s, th, cfIdx)
-		if idx < 1 || idx > limit || cf.base+idx-1 >= stackLen {
-			return "", 0, false
-		}
-		return "(C temporary)", cf.base + idx - 1, true
-	}
-	cl := s.frameClosure(cf)
-	if cl == nil {
-		return "", 0, false
-	}
-	p := s.boundProtoOf(cl).proto
-	if idx < 0 {
-		if p.Flag&bytecode.PFVarargHidden == 0 || idx == math.MinInt {
-			return "", 0, false
-		}
-		vi := -int64(idx)
-		if vi >= 1 && vi <= int64(cf.nextraargs) && cf.base-1 >= cf.nextraargs {
-			return "(vararg)", cf.base - 1 - cf.nextraargs + int(vi) - 1, true
-		}
-		return "", 0, false
-	}
-	limit := frameLocalLimit(s, th, cfIdx)
-	if idx > limit || cf.base+idx-1 >= stackLen {
-		return "", 0, false
+		return "(C temporary)", slotIdx, true
 	}
 	pc := cf.pc
 	if !cf.atCurrentPC && pc > 0 {
 		pc--
 	}
 	if ln, found := findLocalName(p, idx, pc); found {
-		return ln, cf.base + idx - 1, true
+		return ln, slotIdx, true
 	}
-	return "(temporary)", cf.base + idx - 1, true
+	return "(temporary)", slotIdx, true
 }
 
 // finishDebugName mirrors lapi.c:570-583 (lua_pushstring -> luaC_checkGC even on NULL):
@@ -2035,7 +2055,7 @@ func (s *State) finishDebugName(name string, ok bool) ([]Value, error) {
 			return nil, err
 		}
 	} else {
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 	}
 	return []Value{resVal}, nil
 }
@@ -2071,9 +2091,23 @@ func (s *State) finishDebugNamedVal(name string, val Value) ([]Value, error) {
 			return nil, gerr
 		}
 	} else {
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 	}
 	return []Value{nameVal, val}, nil
+}
+
+func (s *State) readDebugLocal(th *Thread, cfIdx, slotIdx int) (Value, error) {
+	val := th.stackSlice(s.arena)[slotIdx]
+	if val != hostMsgHandlerVal {
+		return val, nil
+	}
+	frames := th.framesSlice(s.arena)
+	if pcallIdx := cfIdx + 1; pcallIdx < th.nframe {
+		if pf := &frames[pcallIdx]; pf.kind == frameXPCall && pf.topProtected && pf.xpcallErrSlot() == slotIdx {
+			return s.bindDebugHostMsgHandlerForPCall(th, pcallIdx)
+		}
+	}
+	return val, nil
 }
 
 func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
@@ -2106,8 +2140,24 @@ func nativeDebugGetLocal(s *State, args []Value) ([]Value, error) {
 	if !ok {
 		return []Value{NilValue()}, nil
 	}
-	val := th.stackSlice(s.arena)[slotIdx]
+	val, err := s.readDebugLocal(th, cfIdx, slotIdx)
+	if err != nil {
+		return nil, err
+	}
 	return s.finishDebugNamedVal(name, val)
+}
+
+func (s *State) maybeClearTopProtectedErrCause(th *Thread, cfIdx, slotIdx int, oldVal, newVal Value) {
+	if newVal == oldVal || cfIdx+1 >= th.nframe {
+		return
+	}
+	pcf := &th.framesSlice(s.arena)[cfIdx+1]
+	if !pcf.topProtected || pcf.closeResume != 2 || (pcf.closeStatus != closeErrRun && pcf.closeStatus != closeErrErr) {
+		return
+	}
+	if slotIdx == pcf.oldTop-1 {
+		s.clearTopProtectedErrCause(th, cfIdx+1)
+	}
 }
 
 func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
@@ -2149,13 +2199,17 @@ func nativeDebugSetLocal(s *State, args []Value) ([]Value, error) {
 		}
 		name, slotIdx, ok = s.resolveLocalSlot(th, cfIdx, idx)
 		if ok {
-			th.stackSlice(s.arena)[slotIdx] = val
+			oldVal := th.stackSlice(s.arena)[slotIdx]
+			th.setLocalSlot(s.arena, slotIdx, val)
+			s.maybeClearTopProtectedErrCause(th, cfIdx, slotIdx, oldVal, val)
 		}
 		popNativeSlot(s, th, movedSlot, val)
 	} else {
 		name, slotIdx, ok = s.resolveLocalSlot(th, cfIdx, idx)
 		if ok {
-			th.stackSlice(s.arena)[slotIdx] = val
+			oldVal := th.stackSlice(s.arena)[slotIdx]
+			th.setLocalSlot(s.arena, slotIdx, val)
+			s.maybeClearTopProtectedErrCause(th, cfIdx, slotIdx, oldVal, val)
 		}
 		if err := s.setNativeFrameTop(argOff + 2); err != nil {
 			return nil, err
@@ -2656,7 +2710,11 @@ func (s *State) GetLocal(th *Thread, level, index int) (string, Value, bool, err
 	if !ok {
 		return "", NilValue(), false, nil
 	}
-	return name, th.stackSlice(s.arena)[slotIdx], true, nil
+	val, err := s.readDebugLocal(th, cfIdx, slotIdx)
+	if err != nil {
+		return "", NilValue(), false, err
+	}
+	return name, val, true, nil
 }
 
 // SetLocal writes local (index > 0) or hidden vararg (index < 0) slot index at 0-based
@@ -2674,7 +2732,9 @@ func (s *State) SetLocal(th *Thread, level, index int, val Value) (string, bool,
 	if !ok {
 		return "", false, nil
 	}
-	th.stackSlice(s.arena)[slotIdx] = val
+	oldVal := th.stackSlice(s.arena)[slotIdx]
+	th.setLocalSlot(s.arena, slotIdx, val)
+	s.maybeClearTopProtectedErrCause(th, cfIdx, slotIdx, oldVal, val)
 	return name, true, nil
 }
 
@@ -2902,7 +2962,7 @@ func nativeDebugGetHook(s *State, args []Value) ([]Value, error) {
 				return nil, err
 			}
 		} else {
-			s.gcCheckArmed = false
+			s.clearGCCheckArmed()
 		}
 	} else {
 		var err error
@@ -2952,7 +3012,7 @@ func nativeDebugGetHook(s *State, args []Value) ([]Value, error) {
 			return nil, gerr
 		}
 	} else {
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 	}
 	return []Value{hookVal, maskVal, IntValue(int64(th.baseHookCount))}, nil
 }

@@ -69,14 +69,14 @@ func (s *State) Resume(co *Thread, args ...Value) ([]Value, bool, error) {
 		return nil, false, fmt.Errorf("cannot resume thread belonging to another State")
 	}
 	if s.nCcalls == 0 {
-		s.closeSelfPending = false
+		s.clearCloseSelf(co)
 	}
 	ok, res, uerr := s.resumeThreadMode(co, args, resumeHost)
-	if uerr == nil && s.closeSelfPending {
+	if uerr == nil && co.closeSelfPending {
 		uerr = errCoroCloseSelf
 	}
 	if s.nCcalls == 0 {
-		s.closeSelfPending = false
+		s.clearCloseSelf(co)
 	}
 	if uerr != nil {
 		return nil, false, uerr
@@ -93,8 +93,8 @@ func (s *State) Resume(co *Thread, args ...Value) ([]Value, bool, error) {
 	return res, co.status == ThreadSuspended, nil
 }
 
-// CloseThread closes a suspended or dead coroutine, running all pending <close>
-// metamethods (matching coroutine.close).
+// CloseThread closes a suspended, dead, or currently running non-main coroutine,
+// running all pending <close> metamethods (matching coroutine.close / lua_closethread).
 func (s *State) CloseThread(co *Thread) error {
 	if co == nil {
 		return fmt.Errorf("cannot close nil thread")
@@ -109,25 +109,28 @@ func (s *State) CloseThread(co *Thread) error {
 		if s.isMainThread(co) {
 			return fmt.Errorf("cannot close main thread")
 		}
-		return fmt.Errorf("cannot close a running coroutine from Go")
+		s.markCloseSelf(co)
+		return errCoroCloseSelf
 	case "dead", "suspended":
+		cur := s.cur()
 		if s.nCcalls == 0 {
-			s.closeSelfPending = false
+			s.clearCloseSelf(cur)
 		}
+		wasCurClosing := cur != nil && cur.closeSelfPending
 		savedNCcalls := s.nCcalls
 		defer func() {
 			s.nCcalls = savedNCcalls
 			if s.nCcalls == 0 {
-				s.closeSelfPending = false
+				s.clearCloseSelf(s.cur())
 			}
 		}()
 		closeRes := s.closeThreadSync(co)
 		if s.collector == nil {
 			return ErrStateClosed
 		}
-		if s.closeSelfPending {
+		if cur = s.cur(); !wasCurClosing && cur != nil && cur.closeSelfPending {
 			if s.nCcalls == 0 {
-				s.closeSelfPending = false
+				s.clearCloseSelf(cur)
 			}
 			return errCoroCloseSelf
 		}
@@ -380,7 +383,7 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 					goto yielded
 				}
 				if err != nil {
-					if errors.Is(err, errCoroCloseSelf) || s.closeSelfPending {
+					if errors.Is(err, errCoroCloseSelf) || co.closeSelfPending {
 						goto closeSelf
 					}
 					return s.failResume(co, err, mode)
@@ -400,10 +403,10 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 			if errors.Is(err, errYieldSentinel) {
 				goto yielded
 			}
+			if co.closeSelfPending || errors.Is(err, errCoroCloseSelf) {
+				goto closeSelf
+			}
 			if err != nil {
-				if errors.Is(err, errCoroCloseSelf) || s.closeSelfPending {
-					goto closeSelf
-				}
 				return s.failResume(co, err, mode)
 			}
 			co.status = ThreadDead
@@ -441,7 +444,7 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 				goto closeSelf
 			}
 			if !s.handleError(co, 0, herr) {
-				if s.closeSelfPending {
+				if co.closeSelfPending {
 					goto closeSelf
 				}
 				return s.failResume(co, herr, mode)
@@ -465,12 +468,80 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 			co.ntransfer = 0
 			goto runCoro
 		}
-		// Resuming from a real suspended frameNative (coroutine.yield): fire HookReturn
-		// directly on the live frameNative, pop it, place resume arguments at cf.funcIdx,
-		// and let runCoro / prepareLuaFrame complete any frame below it.
+		// Resuming from a real suspended frameNative (coroutine.yield, State.Yield, or State.YieldK).
 		cf := &co.framesSlice(s.arena)[co.nframe-1]
+		if cf.finish == finishHostYield {
+			done, herr := s.resumeHostYieldCont(co, parent, args, mode)
+			if s.collector == nil {
+				return false, nil, ErrStateClosed
+			}
+			if herr != nil {
+				if herr == errYieldSentinel || errors.Is(herr, errYieldSentinel) {
+					goto yielded
+				}
+				if herr == errCoroCloseSelf || errors.Is(herr, errCoroCloseSelf) || co.closeSelfPending {
+					goto closeSelf
+				}
+				if !s.handleError(co, 0, herr) {
+					if co.closeSelfPending {
+						goto closeSelf
+					}
+					return s.failResume(co, herr, mode)
+				}
+				goto runCoro
+			}
+			if done {
+				co.closeAllSyncMode(s, 0, closeOK, NilValue(), closeKeepTop)
+				if s.collector == nil {
+					return false, nil, ErrStateClosed
+				}
+				goto returned
+			}
+			goto runCoro
+		}
 		dst := cf.funcIdx
 		nres := cf.nresults
+		if co.hasTBCAtOrAbove(dst + 1) {
+			if mode != resumeHost && len(args) > 0 {
+				cp := make([]Value, len(args))
+				copy(cp, args)
+				args = cp
+			}
+			s.popResumeCallerArgs(parent, mode)
+			pushed, cerr := s.startNativeReturnTBC(co, dst, args, NilValue(), false, 0)
+			if s.collector == nil {
+				return false, nil, ErrStateClosed
+			}
+			if cerr != nil {
+				if cerr == errYieldSentinel || errors.Is(cerr, errYieldSentinel) {
+					goto yielded
+				}
+				if cerr == errCoroCloseSelf || errors.Is(cerr, errCoroCloseSelf) || co.closeSelfPending {
+					goto closeSelf
+				}
+				if !s.handleError(co, 0, cerr) {
+					if co.closeSelfPending {
+						goto closeSelf
+					}
+					return s.failResume(co, cerr, mode)
+				}
+				goto runCoro
+			}
+			if pushed {
+				goto runCoro
+			}
+			if nres >= 0 {
+				s.restoreCallerLuaTop(co)
+			}
+			if co.nframe == 0 {
+				co.closeAllSyncMode(s, 0, closeOK, NilValue(), closeKeepTop)
+				if s.collector == nil {
+					return false, nil, ErrStateClosed
+				}
+				goto returned
+			}
+			goto runCoro
+		}
 		if co.hookMask == 0 {
 			co.popNativeFrameClean(s)
 		} else {
@@ -503,7 +574,7 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 						goto closeSelf
 					}
 					if !s.handleError(co, 0, herr) {
-						if s.closeSelfPending {
+						if co.closeSelfPending {
 							goto closeSelf
 						}
 						return s.failResume(co, herr, mode)
@@ -519,7 +590,7 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 		} else if err := co.placeResults(s, dst, args, nres); err != nil {
 			s.popResumeCallerArgs(parent, mode)
 			if !s.handleError(co, 0, err) {
-				if s.closeSelfPending {
+				if co.closeSelfPending {
 					goto closeSelf
 				}
 				return s.failResume(co, err, mode)
@@ -529,16 +600,11 @@ func (s *State) resumeThreadMode(co *Thread, args []Value, mode resumeMode) (boo
 		if mode != resumeHost {
 			s.popResumeCallerArgs(parent, mode)
 		}
-		if nres >= 0 && co.nframe > 0 {
-			if topCF := &co.framesSlice(s.arena)[co.nframe-1]; topCF.kind == frameLua && topCF.clRef != arena.NullRef {
-				if end := topCF.base + int(s.boundProtoOf(s.frameClosure(topCF)).maxStack); co.top < end {
-					co.top = end
-					co.noteStack(co.top)
-				}
-			}
+		if nres >= 0 {
+			s.restoreCallerLuaTop(co)
 		}
 		if co.nframe == 0 {
-			co.closeAllSync(s, 0, closeKeepTop, NilValue())
+			co.closeAllSyncMode(s, 0, closeOK, NilValue(), closeKeepTop)
 			if s.collector == nil {
 				return false, nil, ErrStateClosed
 			}
@@ -558,13 +624,13 @@ runCoro:
 		if err == errYieldSentinel || errors.Is(err, errYieldSentinel) {
 			goto yielded
 		}
-		if err == errCoroCloseSelf || errors.Is(err, errCoroCloseSelf) || s.closeSelfPending {
+		if err == errCoroCloseSelf || errors.Is(err, errCoroCloseSelf) || co.closeSelfPending {
 			goto closeSelf
 		}
 		if err != nil {
 			return s.failResume(co, err, mode)
 		}
-		co.closeAllSync(s, 0, closeKeepTop, NilValue())
+		co.closeAllSyncMode(s, 0, closeOK, NilValue(), closeKeepTop)
 		if s.collector == nil {
 			return false, nil, ErrStateClosed
 		}
@@ -597,7 +663,10 @@ func (s *State) closeThreadSync(co *Thread) closeSyncResult {
 	initStatus, errVal := co.deadError(s)
 	co.closing = true
 	co.hookYielded = false
+	s.clearCloseSelf(co)
 	s.discardAllThreadCallDepth(co)
+	s.freeThreadContsFrom(co, 0)
+	s.freeThreadCloseSlotsAtOrAbove(co, 0)
 	co.nframe = 0
 	co.clearCloseScope()
 	co.errFuncSlot = 0
@@ -624,7 +693,7 @@ func (s *State) failResume(co *Thread, err error, mode resumeMode) (bool, []Valu
 	if s.collector == nil {
 		return false, nil, ErrStateClosed
 	}
-	if s.closeSelfPending {
+	if co.closeSelfPending {
 		ok, vals, ferr := s.finishCoroCloseSelf(co, mode)
 		if !ok || ferr != nil {
 			return ok, vals, ferr
@@ -635,6 +704,8 @@ func (s *State) failResume(co *Thread, err error, mode resumeMode) (bool, []Valu
 	ev := s.normalizeErrVal(rawVal)
 	errStatus := conv.status
 	s.discardAllThreadCallDepth(co)
+	s.freeThreadContsFrom(co, 0)
+	s.freeThreadCloseSlotsAtOrAbove(co, 0)
 	co.clearCloseScope()
 	s.lastResumeErrStatus = errStatus
 	co.status = ThreadDead
@@ -682,14 +753,15 @@ func (s *State) failResume(co *Thread, err error, mode resumeMode) (bool, []Valu
 }
 
 func (s *State) finishCoroCloseSelf(co *Thread, mode resumeMode) (bool, []Value, error) {
-	liveNCcalls := int(s.closeSelfNCcalls)
-	s.closeSelfPending = false
-	s.closeSelfNCcalls = 0
+	liveNCcalls := int(co.closeSelfNCcalls)
+	s.clearCloseSelf(co)
 	co.closing = true
 	co.hookYielded = false
 	// Match lstate.c:315-337 (lua_closethread): reset frames/errfunc while carrying
 	// the live nCcalls from the coroutine.close() call site into __close.
 	s.discardAllThreadCallDepth(co)
+	s.freeThreadContsFrom(co, 0)
+	s.freeThreadCloseSlotsAtOrAbove(co, 0)
 	co.nframe = 0
 	co.clearCloseScope()
 	co.errFuncSlot = 0
@@ -759,19 +831,7 @@ func nativeCoroResume(s *State, args []Value) ([]Value, error) {
 func nativeCoroYield(s *State, args []Value) ([]Value, error) {
 	th := s.cur()
 	if !th.IsYieldable() {
-		msg := "attempt to yield across a C-call boundary"
-		if s.isMainThread(th) {
-			msg = "attempt to yield from outside a coroutine"
-		}
-		str, err := s.InternKey(msg)
-		if err != nil {
-			return nil, err
-		}
-		sv := StringValue(str)
-		if gerr := s.gcCheckWithVal(sv); gerr != nil {
-			return nil, gerr
-		}
-		return nil, &LuaError{Val: sv}
+		return nil, s.notYieldableErr(th)
 	}
 	cf := &th.framesSlice(s.arena)[th.nframe-1]
 	th.yieldStart = int32(cf.base)
@@ -872,7 +932,7 @@ func nativeCoroWrapIter(s *State, callArgs []Value) ([]Value, error) {
 			}
 			errVal = closeRes.errVal
 			errStatus = closeRes.status
-			if s.closeSelfPending {
+			if caller != nil && caller.closeSelfPending {
 				return nil, errCoroCloseSelf
 			}
 			if hasWrapFrame {
@@ -980,19 +1040,18 @@ func nativeCoroClose(s *State, args []Value) ([]Value, error) {
 		if s.isMainThread(co) {
 			return nil, fmt.Errorf("cannot close main thread")
 		}
-		if !s.closeSelfPending {
-			s.closeSelfPending = true
-			s.closeSelfNCcalls = int32(s.nCcalls)
-		}
+		s.markCloseSelf(co)
 		return nil, errCoroCloseSelf
 	case "dead", "suspended":
+		cur := s.cur()
+		wasCurClosing := cur != nil && cur.closeSelfPending
 		savedNCcalls := s.nCcalls
 		defer func() { s.nCcalls = savedNCcalls }()
 		closeRes := s.closeThreadSync(co)
 		if s.collector == nil {
 			return nil, ErrStateClosed
 		}
-		if s.closeSelfPending {
+		if cur = s.cur(); !wasCurClosing && cur != nil && cur.closeSelfPending {
 			return nil, errCoroCloseSelf
 		}
 		if closeRes.hasErr() {

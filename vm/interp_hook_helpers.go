@@ -29,7 +29,7 @@ func (s *State) checkInstructionHook(th *Thread, ev *frameEnv, pc int, entryDept
 }
 
 func (s *State) checkInstructionHookImpl(th *Thread, ev *frameEnv, pc int) error {
-	if s.closeSelfPending {
+	if th.closeSelfPending {
 		return errCoroCloseSelf
 	}
 	if s.intrFlag != nil && s.intrFlag.Load() {
@@ -305,7 +305,7 @@ func (s *State) fireHookTransfer(th *Thread, event HookEvent, line, top int, ftr
 				}
 			}
 		}
-		if err == nil && !s.closeSelfPending {
+		if err == nil && !th.closeSelfPending {
 			th.top = savedTop
 			th.inHook = false
 		} else {
@@ -446,7 +446,7 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) error 
 			cl = s.asClosure(hookFn)
 		}
 	} else {
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 	}
 	stack[funcIdx+2] = lineVal
 	th.top = funcIdx + 3
@@ -470,7 +470,7 @@ func (s *State) fireLuaHookAt(th *Thread, event HookEvent, line, top int) error 
 	if uerr := th.takeUncaughtErr(s); uerr != nil {
 		err = uerr
 	}
-	if err == nil && s.closeSelfPending {
+	if err == nil && th.closeSelfPending {
 		err = errCoroCloseSelf
 	}
 	if err != nil {
@@ -544,7 +544,7 @@ func (s *State) fireNativeLuaHookAt(th *Thread, hookTable, hookFn Value, eventNa
 		}
 		st = th.stackSlice(s.arena)
 	} else {
-		s.gcCheckArmed = false
+		s.clearGCCheckArmed()
 	}
 	liveFn := st[funcIdx]
 	liveEv := st[funcIdx+1]
@@ -575,7 +575,7 @@ func (s *State) callNativeLuaHookAt(th *Thread, hookFn, evVal, lineVal Value, ta
 //
 //go:noinline
 func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
-	if s.closeSelfPending || errors.Is(err, errCoroCloseSelf) {
+	if th.closeSelfPending || errors.Is(err, errCoroCloseSelf) {
 		return err
 	}
 	savedNCcalls := s.nCcalls
@@ -590,7 +590,7 @@ func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
 		th.errFuncSlot = savedErrFunc
 		s.nCcalls = savedNCcalls
 		if savedNCcalls == 0 {
-			s.closeSelfPending = false
+			s.clearCloseSelf(th)
 		}
 	}()
 
@@ -599,7 +599,7 @@ func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
 		if s.IsClosed() {
 			return ErrStateClosed
 		}
-		if s.closeSelfPending {
+		if th.closeSelfPending {
 			return errCoroCloseSelf
 		}
 		if closeRes.hasErr() {
@@ -612,7 +612,7 @@ func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
 	if s.IsClosed() {
 		return ErrStateClosed
 	}
-	if s.closeSelfPending {
+	if th.closeSelfPending {
 		return errCoroCloseSelf
 	}
 	closeRes := th.closeAllSync(s, hookBase, p.status, p.ev)
@@ -620,7 +620,7 @@ func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
 		return ErrStateClosed
 	}
 	p.applyCloseResult(closeRes)
-	if s.closeSelfPending {
+	if th.closeSelfPending {
 		return errCoroCloseSelf
 	}
 	return s.finalizeCloseError(&p, err, true)
@@ -628,7 +628,7 @@ func (s *State) closeHostHookTBC(th *Thread, hookBase int, err error) error {
 
 //go:noinline
 func (s *State) finishHostHookErr(th *Thread, event HookEvent, savedTop, savedNFrame int, err error) error {
-	if s.closeSelfPending || errors.Is(err, errCoroCloseSelf) {
+	if th.closeSelfPending || errors.Is(err, errCoroCloseSelf) {
 		th.top = savedTop
 		th.inHook = true
 		return errCoroCloseSelf
