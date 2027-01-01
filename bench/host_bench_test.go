@@ -3,26 +3,25 @@ package bench_test
 import (
 	"testing"
 
-	"github.com/yuchanns/moelua/bytecode"
-	"github.com/yuchanns/moelua/compiler"
-	"github.com/yuchanns/moelua/vm"
+	"github.com/yuchanns/moelua"
 )
 
-func compileChunk(b *testing.B, src string) *bytecode.Proto {
+func compileChunk(b *testing.B, src string) *moelua.Chunk {
 	b.Helper()
-	p, err := compiler.Compile("=bench", src)
+	c, err := moelua.Compile("=bench", src)
 	if err != nil {
 		b.Fatalf("compile failed: %v", err)
 	}
-	return p
+	return c
 }
 
-func newBenchState(b *testing.B) *vm.State {
+func newBenchState(b *testing.B) *moelua.State {
 	b.Helper()
-	s, err := vm.NewStateWithLibs(vm.LibAll, false, 0, nil)
+	s, err := moelua.New()
 	if err != nil {
 		b.Fatal(err)
 	}
+	b.Cleanup(s.Close)
 	return s
 }
 
@@ -30,7 +29,7 @@ func newBenchState(b *testing.B) *vm.State {
 func BenchmarkNewState(b *testing.B) {
 	b.ReportAllocs()
 	for range b.N {
-		s, err := vm.NewStateWithLibs(vm.LibAll, false, 0, nil)
+		s, err := moelua.New()
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -39,13 +38,13 @@ func BenchmarkNewState(b *testing.B) {
 }
 
 func BenchmarkGoCallLua(b *testing.B) {
-	proto := compileChunk(b, `return function(a, b) return a * 3 + b end`)
+	chunk := compileChunk(b, `return function(a, b) return a * 3 + b end`)
 	s := newBenchState(b)
-	cl, err := s.Load(proto)
+	cl, err := s.Load(chunk)
 	if err != nil {
 		b.Fatal(err)
 	}
-	res, err := s.Call(vm.ClosureValue(cl))
+	res, err := s.Call(cl)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -53,7 +52,7 @@ func BenchmarkGoCallLua(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
-		out, err := s.Call(fn, vm.IntValue(int64(i)), vm.IntValue(7))
+		out, err := s.Call(fn, moelua.Int(int64(i)), moelua.Int(7))
 		if err != nil || out[0].Int() != int64(i)*3+7 {
 			b.Fatalf("unexpected: %v %v", out, err)
 		}
@@ -61,20 +60,20 @@ func BenchmarkGoCallLua(b *testing.B) {
 }
 
 func BenchmarkGoCallLua1(b *testing.B) {
-	proto := compileChunk(b, `return function(a, b) return a * 3 + b end`)
+	chunk := compileChunk(b, `return function(a, b) return a * 3 + b end`)
 	s := newBenchState(b)
-	cl, err := s.Load(proto)
+	cl, err := s.Load(chunk)
 	if err != nil {
 		b.Fatal(err)
 	}
-	fn, err := s.Call1(vm.ClosureValue(cl))
+	fn, err := s.Call1(cl)
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
-		out, err := s.Call1(fn, vm.IntValue(int64(i)), vm.IntValue(7))
+		out, err := s.Call1(fn, moelua.Int(int64(i)), moelua.Int(7))
 		if err != nil || out.Int() != int64(i)*3+7 {
 			b.Fatalf("unexpected: %v %v", out, err)
 		}
@@ -82,7 +81,7 @@ func BenchmarkGoCallLua1(b *testing.B) {
 }
 
 func BenchmarkLuaCallGoHost1M(b *testing.B) {
-	proto := compileChunk(b, `
+	chunk := compileChunk(b, `
 local host_add = host_add
 return function(n)
   local acc = 0
@@ -93,23 +92,16 @@ return function(n)
 end
 `)
 	s := newBenchState(b)
-	native1, err := s.NewNative(&vm.NativeFunc{
-		Name: "host_add",
-		Fn: func(_ *vm.State, args []vm.Value) ([]vm.Value, error) {
-			return []vm.Value{vm.IntValue(args[0].Int() + args[1].Int())}, nil
-		},
-	})
+	if err := s.RegisterFunc("host_add", func(_ *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
+		return []moelua.Value{moelua.Int(args[0].Int() + args[1].Int())}, nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+	cl, err := s.Load(chunk)
 	if err != nil {
 		b.Fatal(err)
 	}
-	if err := s.SetGlobalMM("host_add", native1); err != nil {
-		b.Fatal(err)
-	}
-	cl, err := s.Load(proto)
-	if err != nil {
-		b.Fatal(err)
-	}
-	res, err := s.Call(vm.ClosureValue(cl))
+	res, err := s.Call(cl)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -117,7 +109,7 @@ end
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		out, err := s.Call(fn, vm.IntValue(1000000))
+		out, err := s.Call(fn, moelua.Int(1000000))
 		if err != nil || out[0].Int() != 500000500000 {
 			b.Fatalf("unexpected: %v %v", out, err)
 		}
@@ -125,7 +117,7 @@ end
 }
 
 func BenchmarkLuaCallGoHostFast1M(b *testing.B) {
-	proto := compileChunk(b, `
+	chunk := compileChunk(b, `
 local host_add = host_add
 return function(n)
   local acc = 0
@@ -136,23 +128,16 @@ return function(n)
 end
 `)
 	s := newBenchState(b)
-	native2, err := s.NewNative(&vm.NativeFunc{
-		Name: "host_add",
-		FastFn: func(_ *vm.State, args []vm.Value) (vm.Value, error) {
-			return vm.IntValue(args[0].Int() + args[1].Int()), nil
-		},
-	})
+	if err := s.RegisterFunc1("host_add", func(_ *moelua.State, args []moelua.Value) (moelua.Value, error) {
+		return moelua.Int(args[0].Int() + args[1].Int()), nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+	cl, err := s.Load(chunk)
 	if err != nil {
 		b.Fatal(err)
 	}
-	if err := s.SetGlobalMM("host_add", native2); err != nil {
-		b.Fatal(err)
-	}
-	cl, err := s.Load(proto)
-	if err != nil {
-		b.Fatal(err)
-	}
-	res, err := s.Call(vm.ClosureValue(cl))
+	res, err := s.Call(cl)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -160,7 +145,7 @@ end
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		out, err := s.Call(fn, vm.IntValue(1000000))
+		out, err := s.Call(fn, moelua.Int(1000000))
 		if err != nil || out[0].Int() != 500000500000 {
 			b.Fatalf("unexpected: %v %v", out, err)
 		}

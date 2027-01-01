@@ -6,7 +6,7 @@ package ir
 import (
 	"fmt"
 
-	"github.com/yuchanns/moelua/bytecode"
+	"github.com/yuchanns/moelua/internal/bytecode"
 )
 
 // Type identifies the unboxed / guarded machine type of an SSA value.

@@ -14,7 +14,6 @@ import (
 	"testing/fstest"
 
 	"github.com/yuchanns/moelua"
-	"github.com/yuchanns/moelua/compiler"
 )
 
 func mustNewState(t testing.TB, opts ...moelua.Option) *moelua.State {
@@ -1716,8 +1715,7 @@ func TestStateCompileChecksStateAndMemoryLimit(t *testing.T) {
 			t.Fatalf("%s(197) failed: %v", tc.name, err)
 		}
 		err := tc.fn(codeN(198))
-		var se *compiler.SyntaxError
-		if kind, ok := moelua.ErrorKindOf(err); !ok || kind != moelua.ErrorRuntime || err.Error() != "C stack overflow" || !errors.Is(err, compiler.ErrCStackOverflow) || errors.As(err, &se) {
+		if kind, ok := moelua.ErrorKindOf(err); !ok || kind != moelua.ErrorRuntime || err.Error() != "C stack overflow" || !moelua.IsCStackOverflowForTest(err) || moelua.IsSyntaxErrorForTest(err) {
 			t.Fatalf("%s(198) = (%T, kind=%v/%v) %v, want bare ErrCStackOverflow (ErrorRuntime)", tc.name, err, kind, ok, err)
 		}
 	}

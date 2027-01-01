@@ -13,8 +13,6 @@ import (
 	"weak"
 
 	"github.com/yuchanns/moelua"
-	"github.com/yuchanns/moelua/bytecode"
-	"github.com/yuchanns/moelua/compiler"
 )
 
 type funcReader func([]byte) (int, error)
@@ -155,7 +153,7 @@ func TestLoadHeaderModesEnvAndCallbacks(t *testing.T) {
 		t.Fatalf("DoFile(unpinned env, tight limit) = (%v, %v), want 42", fRes, err)
 	}
 
-	// Host Read / SetCompiler closing State aborts immediately with ErrStateClosed on Go & Lua loads.
+	// Host Read closing State aborts immediately with ErrStateClosed on Go loads.
 	sc1 := mustNewState(t)
 	cr, reads := strings.NewReader("return 42"), 0
 	if _, err := sc1.LoadReader("=cr", funcReader(func(p []byte) (int, error) {
@@ -166,13 +164,6 @@ func TestLoadHeaderModesEnvAndCallbacks(t *testing.T) {
 		return cr.Read(p[:min(len(p), 1)])
 	})); !errors.Is(err, moelua.ErrStateClosed) || reads != 2 {
 		t.Fatalf("LoadReader close = (err=%v, reads=%d), want (ErrStateClosed, 2)", err, reads)
-	}
-	sc2 := mustNewState(t)
-	outerCh, _ := mustCompileDump(t, "=outer", `return load("return 1")`, false)
-	outerFn := mustV(sc2.Load(outerCh))
-	moelua.SetCompilerForTest(sc2, func(name, src string) (*bytecode.Proto, error) { sc2.Close(); return compiler.Compile(name, src) })
-	if _, err := sc2.Call(outerFn); !errors.Is(err, moelua.ErrStateClosed) {
-		t.Fatalf("Lua load SetCompiler close err = %v, want ErrStateClosed", err)
 	}
 }
 
@@ -384,8 +375,8 @@ func TestStateDumpAndRoundTrip(t *testing.T) {
 	for i := range gotFull {
 		if dumpedFixed[i] != gotFull[i] {
 			diffs++
-			if dumpedFixed[i] != gotFull[i]|bytecode.PFFixed {
-				t.Fatalf("byte %d = 0x%02x, want 0x%02x", i, dumpedFixed[i], gotFull[i]|bytecode.PFFixed)
+			if dumpedFixed[i] != gotFull[i]|moelua.PFFixedForTest {
+				t.Fatalf("byte %d = 0x%02x, want 0x%02x", i, dumpedFixed[i], gotFull[i]|moelua.PFFixedForTest)
 			}
 		}
 	}

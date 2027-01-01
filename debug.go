@@ -1,6 +1,6 @@
 package moelua
 
-import "github.com/yuchanns/moelua/vm"
+import "github.com/yuchanns/moelua/internal/vm"
 
 // DebugInfo holds activation-record or function metadata returned by GetStackInfo / GetFuncInfo
 // (matching Lua 5.5.1 lua_Debug).

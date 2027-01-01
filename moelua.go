@@ -7,10 +7,10 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/yuchanns/moelua/bytecode"
-	"github.com/yuchanns/moelua/compiler"
 	"github.com/yuchanns/moelua/internal/arena"
-	"github.com/yuchanns/moelua/vm"
+	"github.com/yuchanns/moelua/internal/bytecode"
+	"github.com/yuchanns/moelua/internal/compiler"
+	"github.com/yuchanns/moelua/internal/vm"
 )
 
 // LuaVersionNum is the Lua 5.5 numeric version constant (matching lua.h LUA_VERSION_NUM = 505).

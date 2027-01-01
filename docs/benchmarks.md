@@ -27,7 +27,7 @@
 
 ### 1C. Noscan Arena, Per-State GC & Multi-Configuration Matrix
 - **Zero-Pointer Arena Guarantee**: verified by reflection across all 17 Arena VM types (`Value`, `LuaString`, `Table`, `tableHash`, `hashNode`, `Shape`, `shapeTrans`, `shapeIndexEntry`, `ICEntry`, `polyEntry`, `Thread`, `callFrame`, `Closure`, `Upvalue`, `ArenaNative`, `Userdata`, `ArenaProto`) — zero Go pointers inside any Lua VM heap slab.
-- **True Per-State Lua 5.5.1 Collector (`internal/arena/gc.go`, `vm/gc.go`)**: unified PUC-Rio `lgc.c` incremental tri-color + generational minor/major GC with exact 6-step `atomic()`, ephemeron convergence, LIFO `__gc` finalizers, resurrection, weak-table pruning, and automatic `GoRefs` release on sweep.
+- **True Per-State Lua 5.5.1 Collector (`internal/arena/gc.go`, `internal/vm/gc.go`)**: unified PUC-Rio `lgc.c` incremental tri-color + generational minor/major GC with exact 6-step `atomic()`, ephemeron convergence, LIFO `__gc` finalizers, resurrection, weak-table pruning, and automatic `GoRefs` release on sweep.
 - **All packages pass under**:
   - `default` (`opt + intnil`, Plan 9 threaded interpreter + optional native JIT)
   - `-tags moeluanojit` (Plan 9 threaded interpreter, native JIT excluded at compile time)
@@ -39,15 +39,15 @@
   - `GOGC=1 GODEBUG=gccheckmark=1,clobberfree=1` and `-gcflags=all=-d=checkptr=2`
   - Native `CGO_ENABLED=0` builds and test matrices on Linux, macOS, and Windows (automated via `.github/workflows/ci.yml`, plus Linux `GOGC=1` + `checkptr=2` stress)
   - `TestRunIsNotBig` (`-gcflags=-m=2` verifies zero `'big'` warnings and confirms hot helpers inline cleanly in both `interp_run.go` and `interp_run_hooked.go`) + `TestGeneratedInterpFresh`
-- **Fuzzing (zero Go panics; zero `recover()` inside `vm/`)**:
+- **Fuzzing (zero Go panics; zero `recover()` inside `internal/vm/`)**:
   - `FuzzBytecode`, `FuzzRun`, `FuzzStructuredProto` (under `-tags moeluaregcheck`), and `FuzzCompileIdentity` totaling **10.5M+** executions.
 
 ### 1D. Threaded Interpreter & Native JIT Verification
 - **3-Way Execution Parity (`Pure-Go` vs `Plan 9 Threaded (noJIT)` vs `Native JIT`)**:
   - Official portable `_U=true` `testes/` suite passes with `SetJITEnabled(true)` on both native ARM64 (`darwin/arm64`) and AMD64 (`linux/amd64`, `windows/amd64` excluding POSIX-only `files.lua`/`main.lua`, Rosetta 2 `darwin/amd64`).
   - `bench/compare` `TestOutputs` verifies **32 / 32** byte-exact stdout parity against C Lua 5.5.1 `-O2` for both `MoeLua` (`noJIT`) and `MoeLua-JIT` on ARM64 and AMD64.
-  - Dedicated typed-SSA / BCE / Tier-2 feedback / NEON & SSE2 SIMD deopt-safety tests (`vm/jit_opt_test.go`, `internal/jit/ir/ir_test.go`) verify cross-object field aliasing, int64/float64 comparison precision, negative-zero / `NaN` semantics, non-unit stride, dynamic array growth, metamethod installation, `SIGINT` handling, and `WithMemoryLimit`.
-  - Shared Tier-1 executable code cache (`vm/jit_cache.go`, `vm/jit_cache_test.go`) verified under `-race` across 16 concurrent goroutines × 4 States, structural-fingerprint LRU deduplication across repeated `DoString` parses, SIMD-toggle key separation, and reference-counted RX region lifetime after cache eviction and partial `State.Close()`.
+  - Dedicated typed-SSA / BCE / Tier-2 feedback / NEON & SSE2 SIMD deopt-safety tests (`internal/vm/jit_opt_test.go`, `internal/jit/ir/ir_test.go`) verify cross-object field aliasing, int64/float64 comparison precision, negative-zero / `NaN` semantics, non-unit stride, dynamic array growth, metamethod installation, `SIGINT` handling, and `WithMemoryLimit`.
+  - Shared Tier-1 executable code cache (`internal/vm/jit_cache.go`, `internal/vm/jit_cache_test.go`) verified under `-race` across 16 concurrent goroutines × 4 States, structural-fingerprint LRU deduplication across repeated `DoString` parses, SIMD-toggle key separation, and reference-counted RX region lifetime after cache eviction and partial `State.Close()`.
 
 ---
 
@@ -55,7 +55,7 @@
 
 - **Cross-engine suite (`bench/compare`)**: isolated nested Go module comparing 13 engine configurations across 32 programs (`14 AWFY + 6 Benchmarks Game + 5 SciMark 2.0a + 4 Go engines' own + 3 micro`), `-benchtime 300ms -count 3`, `GOMAXPROCS=1`, median of 3 rounds, reported as `engine_ns / C_O2_ns` (`< 1.000` means faster than C Lua 5.5.1 `-O2`).
 - **Core VM suite (`cmd/benchcmp`)**: strict single-core **`GOMAXPROCS=1` CPU time (`user + sys`)**, **10 interleaved ABAB rounds** after warmup, reporting **median ± IQR (`p75 - p25`)** as `C_cpu / Moe_cpu` (`> 1.00×` means MoeLua is faster), plus child-process `rusage.Maxrss` Peak RSS.
-- **High-density multi-VM (`bench/compare/memcmp.go` & `bench/multivm_bench_test.go`)**: isolated OS subprocess per engine (`GOMAXPROCS=1`), measuring 256 idle full-stdlib VMs (`NewState` cold creation, Go heap, OS RSS, `runtime.GC()`) and scaling active VMs across `64 → 256 → 512 → 1,000` with a 2,047-table binary tree per VM (up to **2.05M live Lua tables** at 1,000 VMs).
+- **High-density multi-VM (`bench/compare/memcmp.go` & `multivm_bench_test.go`)**: isolated OS subprocess per engine (`GOMAXPROCS=1`), measuring 256 idle full-stdlib VMs (`NewState` cold creation, Go heap, OS RSS, `runtime.GC()`) and scaling active VMs across `64 → 256 → 512 → 1,000` with a 2,047-table binary tree per VM (up to **2.05M live Lua tables** at 1,000 VMs).
 
 ---
 
@@ -93,9 +93,9 @@ Because all Lua VM objects live inside per-`State` noscan `[]byte` Arenas (`ptrd
 
 | Benchmark | Live VMs | Live Lua Objects | Median `runtime.GC()` | Arena Backing / VM | Go `HeapAlloc` / VM | Notes |
 |---|--:|--:|--:|--:|--:|---|
-| `BenchmarkIdleVMFootprint1000` (`./bench`) | 1,000 | Full stdlib | **0.75 ms** | **42.94 KiB** | **52.84 KiB** | 51.6 MiB total Go heap for 1,000 idle States (`collectgarbage("count")` = 45.39 KiB vs C Lua 5.5.1's 19.32 KiB) |
-| `BenchmarkMultiVMGoGCScan/256VMs` (`./bench`) | 256 | 418,816 (1,636/VM) | **1.07 ms** | 245.6 KiB | 262.5 KiB | Tables, nested records, dynamic strings, closures, and suspended coroutine per VM |
-| `BenchmarkMultiVMGoGCScan/1000VMs` (`./bench`) | 1,000 | 1,636,000 (1,636/VM) | **3.36 ms** | 245.6 KiB | 262.5 KiB | 1.64M live Lua objects across 1,000 independent States |
+| `BenchmarkIdleVMFootprint1000` (`.`) | 1,000 | Full stdlib | **0.75 ms** | **42.94 KiB** | **52.84 KiB** | 51.6 MiB total Go heap for 1,000 idle States (`collectgarbage("count")` = 45.39 KiB vs C Lua 5.5.1's 19.32 KiB) |
+| `BenchmarkMultiVMGoGCScan/256VMs` (`.`) | 256 | 418,816 (1,636/VM) | **1.07 ms** | 245.6 KiB | 262.5 KiB | Tables, nested records, dynamic strings, closures, and suspended coroutine per VM |
+| `BenchmarkMultiVMGoGCScan/1000VMs` (`.`) | 1,000 | 1,636,000 (1,636/VM) | **3.36 ms** | 245.6 KiB | 262.5 KiB | 1.64M live Lua objects across 1,000 independent States |
 | `BenchmarkMultiVMGoGCScan/NoscanArena` (`./internal/arena`) | 256 | 512,000 (2,000/VM) | **0.289 ms** | — | — | **7.9× faster Go GC** vs identical Go-heap pointer graph (`2.273 ms`) |
 
 - **Arena pointer dereference microbenchmark (`./internal/arena`, `BenchmarkArenaPtrDeref`)**: `Ptr` **2.52 ns**, `PtrFast` **2.20 ns**, `PtrSmall` **2.21 ns**, `PtrInPages` **2.21 ns** (0 allocs).
@@ -196,4 +196,4 @@ Each engine runs in its own isolated OS subprocess (`GOMAXPROCS=1`): 256 idle fu
 
 - **Binary chunks are trusted input**: `bytecode.Undump` and `bytecode.Verify` provide panic-freedom defense in depth (nesting depth caps, CFG successor validation, register/constant/upvalue bounds), matching PUC-Rio Lua's trust model rather than acting as an untrusted-bytecode sandbox.
 - **Per-State memory limit (`WithMemoryLimit`)**: accounts Lua tables, shapes, inline caches, strings, closures, threads, and stack/frame growth (including Arena size-class rounding) with emergency GC recount (skipping `__gc` finalizers mid-allocation) and raises recoverable `"not enough memory"` errors; it is a VM-level resource guard rather than an OS RSS cgroup.
-- **Zero `recover()` in `vm/`**: Lua errors propagate strictly via Go error return values; runtime panics are never masked as Lua errors.
+- **Zero `recover()` in `internal/vm/`**: Lua errors propagate strictly via Go error return values; runtime panics are never masked as Lua errors.

@@ -1,5 +1,5 @@
-// Command layoutgen regenerates vm/asm_offsets.h and vm/asm_layout_assert_gen.go
-// from vm/asm_layout_spec.go by invoking go test with -tags layoutgen and
+// Command layoutgen regenerates internal/vm/asm_offsets.h and internal/vm/asm_layout_assert_gen.go
+// from internal/vm/asm_layout_spec.go by invoking go test with -tags layoutgen and
 // MOELUA_UPDATE_LAYOUT=1 so stale compile-time assertions cannot block regeneration.
 package main
 

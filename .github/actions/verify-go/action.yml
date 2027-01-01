@@ -54,11 +54,11 @@ runs:
 
     - name: Test (-tags moeluanojit)
       shell: bash
-      run: go test -tags moeluanojit -count=1 . ./vm ./internal/jit/... ./cmd/moelua
+      run: go test -tags moeluanojit -count=1 . ./internal/vm ./internal/jit/... ./cmd/moelua
 
     - name: Test (-tags purego)
       shell: bash
-      run: go test -tags purego -count=1 . ./vm ./internal/jit/... ./cmd/moelua
+      run: go test -tags purego -count=1 . ./internal/vm ./internal/jit/... ./cmd/moelua
 
     - name: Test (-race)
       if: inputs.run-race == 'true' && runner.os != 'Windows'
@@ -103,8 +103,8 @@ runs:
         GODEBUG: "gccheckmark=1,clobberfree=1"
       run: |
         set -euo pipefail
-        if [ -d vm ]; then
-          go test -timeout 5m -gcflags=all=-d=checkptr=2 -count=1 ./vm .
+        if [ -d internal/vm ]; then
+          go test -timeout 5m -gcflags=all=-d=checkptr=2 -count=1 ./internal/vm .
         else
           go test -timeout 5m -gcflags=all=-d=checkptr=2 -count=1 ./...
         fi

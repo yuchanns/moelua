@@ -10,7 +10,6 @@ import (
 	"testing/iotest"
 
 	"github.com/yuchanns/moelua"
-	"github.com/yuchanns/moelua/compiler"
 )
 
 func prefixHandler(prefix string) moelua.MessageHandler {
@@ -110,7 +109,7 @@ func TestErrorKindClassification(t *testing.T) {
 	}
 	_, err = s.CallProtected(gsubRec[0], moelua.Nil())
 	assertErrorKind(t, "runtime C-stack overflow", err, moelua.ErrorRuntime)
-	if !errors.Is(err, compiler.ErrCStackOverflow) {
+	if !moelua.IsCStackOverflowForTest(err) {
 		t.Fatalf("direct C-stack overflow err = %v, want ErrCStackOverflow", err)
 	}
 

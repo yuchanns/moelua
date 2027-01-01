@@ -13,7 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/chzyer/readline"
-	"github.com/yuchanns/moelua/vm"
+	"github.com/yuchanns/moelua"
 )
 
 const luaReleaseBanner = "MoeLua (Lua 5.5.1)  Copyright (C) 2026 MoeLua Contributors"
@@ -122,28 +122,28 @@ func printUsage(progName, badOpt, needArg string) {
 		"  -         stop handling options and execute stdin\n", progName)
 }
 
-func createArgTable(s *vm.State, argv []string, script int) error {
+func createArgTable(s *moelua.State, argv []string, script int) error {
 	narg := max(0, len(argv)-(script+1))
 	argTbl, err := s.NewTable(narg, script+1)
 	if err != nil {
 		return err
 	}
 	mark := s.PinTempMark()
-	if err := s.PinTemp(vm.TableValue(argTbl)); err != nil {
+	if err := s.PinTemp(argTbl.Value()); err != nil {
 		s.UnpinTemp(mark)
 		return err
 	}
 	for i := 0; i < len(argv); i++ {
-		str1, err := s.Intern(argv[i])
+		strVal, err := s.NewString(argv[i])
 		if err != nil {
 			return err
 		}
-		if err := argTbl.RawSetInt(s, int64(i-script), vm.StringValue(str1)); err != nil {
+		if err := argTbl.SetInt(int64(i-script), strVal); err != nil {
 			return err
 		}
 	}
 	// Match lua.c:199 (createargtable): lua_setglobal(L, "arg") runs unprotected inside pmain.
-	if err := s.Unprotected().SetGlobalMM("arg", vm.TableValue(argTbl)); err != nil {
+	if err := s.Unprotected().SetGlobal("arg", argTbl.Value()); err != nil {
 		return err
 	}
 	s.UnpinTemp(mark)
@@ -152,22 +152,29 @@ func createArgTable(s *vm.State, argv []string, script int) error {
 
 var intrFlag atomic.Bool
 
-func armInterruptHandler(s *vm.State) func() {
+func armInterruptHandler(s *moelua.State) func() {
 	intrFlag.Store(false)
 	sigCh := make(chan os.Signal, 2)
 	done := make(chan struct{})
+	exited := make(chan struct{})
 	signal.Notify(sigCh, os.Interrupt)
 	s.SetInterruptFlag(&intrFlag)
-	go func() {
+	go func(sigState moelua.State) {
+		defer close(exited)
 		gotFirst := false
 		for {
 			select {
 			case <-done:
 				return
 			case <-sigCh:
+				select {
+				case <-done:
+					return
+				default:
+				}
 				// While os.execute runs a child process, ignore SIGINT in the parent
 				// (matching POSIX system(3) / lua.c) so Ctrl-C only interrupts the child.
-				if s.InChildExec() {
+				if sigState.InChildExec() {
 					continue
 				}
 				// Match lua.c:laction: first SIGINT interrupts Lua; second SIGINT terminates
@@ -180,11 +187,12 @@ func armInterruptHandler(s *vm.State) func() {
 				intrFlag.Store(true)
 			}
 		}
-	}()
+	}(*s)
 	return func() {
-		s.SetInterruptFlag(nil)
 		signal.Stop(sigCh)
 		close(done)
+		<-exited
+		s.SetInterruptFlag(nil)
 		intrFlag.Store(false)
 	}
 }
@@ -197,61 +205,66 @@ func lMessage(progName, msg string) {
 	}
 }
 
-func formatLuaError(s *vm.State, err error, nonString string) string {
-	var le *vm.LuaError
+func formatLuaError(s *moelua.State, err error, nonString string) string {
+	var le *moelua.LuaError
 	if errors.As(err, &le) {
-		if le.Val.IsString() || le.Val.IsNumber() {
-			return s.FormatValue(le.Val)
+		val := le.Value()
+		if val.IsString() || val.IsNumber() {
+			return s.FormatValue(val)
 		}
 		return nonString
 	}
 	return err.Error()
 }
 
-func reportError(s *vm.State, err error) string {
+func reportError(s *moelua.State, err error) string {
 	return formatLuaError(s, err, "(error message not a string)")
 }
 
 // msghandler matches lua.c:142-154 (msghandler).
-func msghandler(s *vm.State, errVal vm.Value) (vm.Value, error) {
+func msghandler(s *moelua.State, errVal moelua.Value) (moelua.Value, error) {
 	var msg string
 	if errVal.IsString() || errVal.IsNumber() {
 		msg = s.FormatValue(errVal)
 	} else {
 		if res, ok, err := s.Unprotected().CallToStringMeta(errVal); err != nil {
-			return vm.NilValue(), err
+			return moelua.Nil(), err
 		} else if ok && res.IsString() {
 			return res, nil
 		}
 		msg = fmt.Sprintf("(error object is a %s value)", errVal.TypeName())
 	}
-	return s.Unprotected().Traceback(nil, msg, true, 1)
+	return s.Unprotected().Traceback(nil, 1, msg)
 }
 
 type cliState struct {
-	s        *vm.State
+	s        *moelua.State
 	progName string
 }
 
 func newCLIState(noEnv, jit bool) (*cliState, error) {
-	s, err := vm.NewStateWithLibs(vm.LibAll, noEnv, 0, nil)
+	var opts []moelua.Option
+	if noEnv {
+		opts = append(opts, moelua.WithNoEnv())
+	}
+	if jit {
+		opts = append(opts, moelua.WithJIT())
+	}
+	s, err := moelua.New(opts...)
 	if err != nil {
 		return nil, err
 	}
-	if jit {
-		s.SetJITEnabled(true)
-	}
-	// Warnings start ON in vm.NewStateWithLibs (matching luaL_newstate, lauxlib.c:1201) so LUA_INIT
+	// Warnings start ON in moelua.New (matching luaL_newstate, lauxlib.c:1201) so LUA_INIT
 	// warnings are emitted; runArgs turns them off after handleLuaInit unless -W is passed.
 	// Match lua.c:754: stand-alone interpreter switches GC to generational mode at startup.
-	if _, err := s.SetGCMode(vm.GCGenerational); err != nil {
+	if _, err := s.SetGCMode(moelua.GCGenerational); err != nil {
 		s.Close()
 		return nil, err
 	}
 	return &cliState{s: s}, nil
 }
 
-func (c *cliState) doCall(progName string, fn vm.Value, args ...vm.Value) ([]vm.Value, bool) {
+func (c *cliState) doCall(progName string, fn moelua.Value, args ...moelua.Value) ([]moelua.Value, bool) {
 	disarm := armInterruptHandler(c.s)
 	defer disarm()
 	res, err := c.s.CallProtectedWithHandler(fn, msghandler, args...)
@@ -264,7 +277,7 @@ func (c *cliState) doCall(progName string, fn vm.Value, args ...vm.Value) ([]vm.
 
 func (c *cliState) doChunkString(progName, chunkName, src string) bool {
 	// Match lua.c:215 (dostring): luaL_loadbufferx(..., "t") with no BOM/# stripping and text-only mode.
-	fn, err := c.s.LoadChunk([]byte(src), chunkName, vm.LoadOptions{HasMode: true, Mode: "t"})
+	fn, err := c.s.LoadString(chunkName, src, moelua.WithLoadMode("t"))
 	if err != nil {
 		lMessage(progName, c.s.FormatError(err))
 		return false
@@ -274,10 +287,10 @@ func (c *cliState) doChunkString(progName, chunkName, src string) bool {
 }
 
 func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool) (bool, error) {
-	var fn vm.Value
+	var fn moelua.Value
 	var err error
 	if path == "-" && !literalFile {
-		fn, err = c.s.LoadFileReader(c.s.StdinReader(), "=stdin")
+		fn, err = c.s.LoadReader("=stdin", c.s.StdinReader(), moelua.WithLoadFileHeader())
 	} else {
 		f, oerr := os.Open(path)
 		if oerr != nil {
@@ -294,7 +307,7 @@ func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool
 			lMessage(progName, fmt.Sprintf("cannot read %s", path))
 			return false, nil
 		}
-		fn, err = c.s.LoadFileReader(f, "@"+path)
+		fn, err = c.s.LoadReader("@"+path, f, moelua.WithLoadFileHeader())
 		_ = f.Close()
 		if err != nil {
 			var pe *os.PathError
@@ -308,7 +321,7 @@ func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool
 		lMessage(progName, c.s.FormatError(err))
 		return false, nil
 	}
-	var args []vm.Value
+	var args []moelua.Value
 	if passArgs {
 		mark := c.s.PinTempMark()
 		var perr error
@@ -324,13 +337,13 @@ func (c *cliState) doChunkFile(progName, path string, literalFile, passArgs bool
 	return ok, nil
 }
 
-func (c *cliState) pushArgs(fn vm.Value) ([]vm.Value, error) {
+func (c *cliState) pushArgs(fn moelua.Value) ([]moelua.Value, error) {
 	// Match lua.c:251-261 (pushargs): unprotected inside pmain (caught by lua_pcall in main).
 	if err := c.s.PinTemp(fn); err != nil {
 		return nil, err
 	}
 	u := c.s.Unprotected()
-	argVal, gerr := u.GetGlobalMM("arg")
+	argVal, gerr := u.GetGlobal("arg")
 	if gerr != nil {
 		return nil, gerr
 	}
@@ -340,23 +353,23 @@ func (c *cliState) pushArgs(fn vm.Value) ([]vm.Value, error) {
 	if err := c.s.PinTemp(argVal); err != nil {
 		return nil, err
 	}
-	rawLen, lerr := u.TableLen(argVal)
+	rawLen, lerr := u.LenInt(argVal)
 	if lerr != nil {
 		return nil, lerr
 	}
 	// Match lua.c:255-256: C int truncation of luaL_len and luaL_checkstack(L, n + 3, ...),
 	// accounting for fn and arg held in Go variables instead of on the Lua stack (+2 slots).
 	n := int32(rawLen)
-	if err := c.s.CheckStack(int64(n)+5, "too many arguments to script"); err != nil {
+	if err := c.s.CheckStack(int(n)+5, "too many arguments to script"); err != nil {
 		return nil, err
 	}
 	if n <= 0 {
 		return nil, nil
 	}
-	argTbl := c.s.AsTable(argVal)
-	args := make([]vm.Value, n)
+	argTbl := c.s.TableOf(argVal)
+	args := make([]moelua.Value, n)
 	for i := int32(1); i <= n; i++ {
-		args[i-1] = argTbl.RawGetInt(c.s, int64(i))
+		args[i-1] = argTbl.GetInt(int64(i))
 	}
 	return args, nil
 }
@@ -373,19 +386,24 @@ func (c *cliState) doLibrary(progName, spec string) (bool, error) {
 	}
 	// Match lua.c:236-243 (dolibrary): lua_getglobal / lua_setglobal run unprotected inside pmain.
 	u := c.s.Unprotected()
-	reqFn, gerr := u.GetGlobalMM("require")
+	reqFn, gerr := u.GetGlobal("require")
 	if gerr != nil {
 		return false, gerr
 	}
-	module, err := c.s.Intern(modName)
+	reqMark := c.s.PinTempMark()
+	if err := c.s.PinTemp(reqFn); err != nil {
+		return false, err
+	}
+	module, err := c.s.NewString(modName)
 	if err != nil {
 		return false, err
 	}
-	res, ok := c.doCall(progName, reqFn, vm.StringValue(module))
+	c.s.UnpinTemp(reqMark)
+	res, ok := c.doCall(progName, reqFn, module)
 	if !ok {
 		return false, nil
 	}
-	val := vm.NilValue()
+	val := moelua.Nil()
 	if len(res) > 0 {
 		val = res[0]
 	}
@@ -393,7 +411,7 @@ func (c *cliState) doLibrary(progName, spec string) (bool, error) {
 	if err := c.s.PinTemp(val); err != nil {
 		return false, err
 	}
-	if serr := u.SetGlobalMM(globName, val); serr != nil {
+	if serr := u.SetGlobal(globName, val); serr != nil {
 		// Keep val rooted until CallProtected(pmainFn) finishes __close.
 		return false, serr
 	}
@@ -461,7 +479,7 @@ func (c *cliState) runArgs(progName string, argv []string, n int) (bool, error) 
 	return true, nil
 }
 
-func getPrompt(s *vm.State, firstLine bool) (string, error) {
+func getPrompt(s *moelua.State, firstLine bool) (string, error) {
 	name := "_PROMPT2"
 	dflt := ">> "
 	if firstLine {
@@ -470,7 +488,7 @@ func getPrompt(s *vm.State, firstLine bool) (string, error) {
 	}
 	// Match lua.c:554-562 (get_prompt): unprotected lua_getglobal + luaL_tolstring inside pmain.
 	u := s.Unprotected()
-	v, err := u.GetGlobalMM(name)
+	v, err := u.GetGlobal(name)
 	if err != nil {
 		return "", err
 	}
@@ -553,7 +571,7 @@ repl:
 		line = strings.TrimRight(line, "\r\n")
 
 		// Match lua.c:611-612 (addreturn): try "return <line>;" in text-only mode first.
-		fn, lerr := s.LoadChunk([]byte("return "+line+";"), "=stdin", vm.LoadOptions{HasMode: true, Mode: "t"})
+		fn, lerr := s.LoadString("=stdin", "return "+line+";", moelua.WithLoadMode("t"))
 		if lerr != nil {
 			// Fall back to statement mode with multi-line continuation on <eof>.
 			buf := line
@@ -561,7 +579,7 @@ repl:
 				fmt.Fprintln(os.Stderr, "warning: locals do not survive across lines in interactive mode")
 			}
 			for {
-				fn, lerr = s.LoadChunk([]byte(buf), "=stdin", vm.LoadOptions{HasMode: true, Mode: "t"})
+				fn, lerr = s.LoadString("=stdin", buf, moelua.WithLoadMode("t"))
 				if lerr == nil || !isIncompleteError(lerr) {
 					break
 				}
@@ -595,7 +613,7 @@ repl:
 			}
 			// Match lua.c:685: lua_getglobal(L, "print") runs unprotected outside lua_pcall.
 			// On lookup error, keep res rooted until CallProtected(pmainFn) finishes __close.
-			printFn, gerr := s.Unprotected().GetGlobalMM("print")
+			printFn, gerr := s.Unprotected().GetGlobal("print")
 			if gerr != nil {
 				return gerr
 			}
@@ -696,17 +714,15 @@ func main() {
 	if len(argv) > 0 {
 		argvToken = uint64(uintptr(unsafe.Pointer(&argv[0])))
 	}
-	pmainFn, nerr := s.NewNative(&vm.NativeFunc{
-		Fn: func(_ *vm.State, _ []vm.Value) ([]vm.Value, error) {
-			ok, perr := c.pmain(argv, flags)
-			if perr != nil {
-				return nil, perr
-			}
-			if !ok {
-				return nil, nil
-			}
-			return []vm.Value{vm.BoolValue(true)}, nil
-		},
+	pmainFn, nerr := s.NewFunc("", func(_ *moelua.State, _ []moelua.Value) ([]moelua.Value, error) {
+		ok, perr := c.pmain(argv, flags)
+		if perr != nil {
+			return nil, perr
+		}
+		if !ok {
+			return nil, nil
+		}
+		return []moelua.Value{moelua.Bool(true)}, nil
 	})
 	if nerr != nil {
 		lMessage(c.progName, reportError(s, nerr))
@@ -714,7 +730,7 @@ func main() {
 		os.Exit(1)
 	}
 	pmainMark := s.PinTempMark()
-	res, callErr := s.CallProtected1(pmainFn, vm.NilValue(), vm.IntValue(int64(len(argv))), vm.LightUD(argvToken))
+	res, callErr := s.CallProtected1(pmainFn, moelua.Nil(), moelua.Int(int64(len(argv))), moelua.LightUserdata(argvToken))
 	s.UnpinTemp(pmainMark)
 	if callErr != nil {
 		lMessage(c.progName, reportError(s, callErr))

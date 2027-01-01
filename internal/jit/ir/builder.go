@@ -3,7 +3,7 @@ package ir
 import (
 	"math"
 
-	"github.com/yuchanns/moelua/bytecode"
+	"github.com/yuchanns/moelua/internal/bytecode"
 )
 
 // BuildLoopRegion constructs a typed SSA LoopRegion from a discovered LoopCandidate.
