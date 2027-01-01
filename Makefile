@@ -26,7 +26,7 @@ $(BUILD_DIR)/moelua: | $(BUILD_DIR)
 	go build -o $@ ./cmd/moelua
 
 generate:
-	go generate ./vm/...
+	go generate ./internal/vm/...
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -36,7 +36,7 @@ define check_lua_src
 endef
 
 define check_lua_testes
-	@test -n "$(LUA55_TESTES)" || (echo "Lua 5.5.1 testes not found; run 'git submodule update --init' or set LUA55_TESTES=/path/to/lua-5.5.1/testes" && exit 1)
+	@test -n "$(LUA55_TESTES)" && test -f "$(abspath $(LUA55_TESTES))/all.lua" || (echo "Lua 5.5.1 testes not found (missing all.lua); run 'git submodule update --init' or set LUA55_TESTES=/path/to/lua-5.5.1/testes" && exit 1)
 endef
 
 $(BUILD_DIR)/lua55_o2: | $(BUILD_DIR)
@@ -66,7 +66,7 @@ $(BUILD_DIR)/luac55: $(BUILD_DIR)/lua55_o2 | $(BUILD_DIR)
 
 pgo: | $(BUILD_DIR)
 	$(check_lua_testes)
-	LUA55_TESTES=$(LUA55_TESTES) go test -count=3 -cpuprofile=$(BUILD_DIR)/disjoint.pgo -run '^TestOfficialLua55Testes$$' ./vm
+	LUA55_TESTES="$(abspath $(LUA55_TESTES))" go test -count=3 -cpuprofile=$(BUILD_DIR)/disjoint.pgo -run '^TestOfficialLua55Testes$$' ./internal/vm
 
 test:
 	go vet ./... ./cmd/moelua/...
@@ -74,8 +74,8 @@ test:
 	go test -tags moeluaregcheck -count=1 ./... ./cmd/moelua/...
 	go test -tags moeluafloatnil -count=1 ./... ./cmd/moelua/...
 	go test -tags moeluafaithful -count=1 ./... ./cmd/moelua/...
-	go test -tags moeluanojit -count=1 . ./vm ./internal/jit/... ./cmd/moelua
-	go test -tags purego -count=1 . ./vm ./internal/jit/... ./cmd/moelua
+	go test -tags moeluanojit -count=1 . ./internal/vm ./internal/jit/... ./cmd/moelua
+	go test -tags purego -count=1 . ./internal/vm ./internal/jit/... ./cmd/moelua
 	go test -race -count=1 ./... ./cmd/moelua/...
 
 bench: tools

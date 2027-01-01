@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yuchanns/moelua/bytecode"
-	"github.com/yuchanns/moelua/compiler"
+	"github.com/yuchanns/moelua/internal/bytecode"
+	"github.com/yuchanns/moelua/internal/compiler"
 	"github.com/yuchanns/moelua/internal/jit/ir"
 )
 

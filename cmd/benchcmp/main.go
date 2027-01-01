@@ -14,9 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yuchanns/moelua/bytecode"
-	"github.com/yuchanns/moelua/compiler"
-	"github.com/yuchanns/moelua/vm"
+	"github.com/yuchanns/moelua"
 )
 
 type timing struct {
@@ -70,7 +68,7 @@ func runMoeSubprocOnce(selfBin, chunkPath string, gomax int, tier1 bool) (string
 	return strings.TrimSpace(stdout.String()), timing{wall: wall, cpu: cpu, maxRSS: rss}, nil
 }
 
-func runMoeOnce(proto *bytecode.Proto, tier1Proto *bytecode.Proto) (string, timing, error) {
+func runMoeOnce(chunk *moelua.Chunk, tier1Chunk *moelua.Chunk) (string, timing, error) {
 	runtime.GC()
 	var buf bytes.Buffer
 	cpu0, ok := getSelfCPU()
@@ -78,26 +76,25 @@ func runMoeOnce(proto *bytecode.Proto, tier1Proto *bytecode.Proto) (string, timi
 		return "", timing{}, fmt.Errorf("in-process CPU accounting is unavailable on %s; re-run with -subproc", runtime.GOOS)
 	}
 	t0 := time.Now()
-	s, err := vm.NewStateWithLibs(vm.LibAll, false, 0, nil)
+	s, err := moelua.New(moelua.WithOutput(&buf))
 	if err != nil {
 		return "", timing{}, err
 	}
 	defer s.Close()
-	s.SetOutput(&buf)
-	if tier1Proto != nil {
-		t1cl, err := s.Load(tier1Proto)
+	if tier1Chunk != nil {
+		t1fn, err := s.Load(tier1Chunk)
 		if err != nil {
 			return "", timing{}, err
 		}
-		if _, err := s.Call(vm.ClosureValue(t1cl)); err != nil {
+		if _, err := s.Call(t1fn); err != nil {
 			return "", timing{}, err
 		}
 	}
-	cl, err := s.Load(proto)
+	fn, err := s.Load(chunk)
 	if err != nil {
 		return "", timing{}, err
 	}
-	if _, err := s.Call(vm.ClosureValue(cl)); err != nil {
+	if _, err := s.Call(fn); err != nil {
 		return "", timing{}, err
 	}
 	wall := time.Since(t0)
@@ -153,36 +150,28 @@ func runWorker(chunkPath string, tier1 bool) {
 		fmt.Fprintf(os.Stderr, "read chunk: %v\n", err)
 		os.Exit(1)
 	}
-	proto, err := bytecode.Undump(chunkBytes, nil)
+	chunk, err := moelua.LoadChunk(chunkBytes)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "undump: %v\n", err)
 		os.Exit(1)
 	}
-	s, err := vm.NewStateWithLibs(vm.LibAll, false, 0, nil)
+	s, err := moelua.New()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "newstate: %v\n", err)
 		os.Exit(1)
 	}
 	defer s.Close()
 	if tier1 {
-		t1p, err := compiler.Compile("=tier1", `setmetatable({}, {__mode = "k"})`)
-		if err != nil {
-			panic(err)
-		}
-		t1cl, err := s.Load(t1p)
-		if err != nil {
-			panic(err)
-		}
-		if _, err := s.Call(vm.ClosureValue(t1cl)); err != nil {
+		if _, err := s.DoString(`setmetatable({}, {__mode = "k"})`, "=tier1"); err != nil {
 			panic(err)
 		}
 	}
-	cl, err := s.Load(proto)
+	fn, err := s.Load(chunk)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load: %v\n", err)
 		os.Exit(1)
 	}
-	if _, err := s.Call(vm.ClosureValue(cl)); err != nil {
+	if _, err := s.Call(fn); err != nil {
 		fmt.Fprintf(os.Stderr, "exec: %v\n", err)
 		os.Exit(1)
 	}
@@ -221,10 +210,10 @@ func main() {
 		}()
 	}
 
-	var tier1Proto *bytecode.Proto
+	var tier1Chunk *moelua.Chunk
 	if *tier1 {
 		var err error
-		tier1Proto, err = compiler.Compile("=tier1", `setmetatable({}, {__mode = "k"})`)
+		tier1Chunk, err = moelua.Compile("=tier1", `setmetatable({}, {__mode = "k"})`)
 		if err != nil {
 			panic(err)
 		}
@@ -266,7 +255,7 @@ func main() {
 		execMode = "subproc"
 	}
 	fmt.Printf("MoeLua Benchmark Harness | mode=%s polarity=%s gc=%s exec=%s rounds=%d | GOMAXPROCS=%d | %s/%s | %s\n",
-		vm.ModeName, vm.PolarityName, tierLabel, execMode, *rounds, runtime.GOMAXPROCS(0), runtime.GOOS, runtime.GOARCH, runtime.Version())
+		modeName, polarityName, tierLabel, execMode, *rounds, runtime.GOMAXPROCS(0), runtime.GOOS, runtime.GOARCH, runtime.Version())
 	fmt.Printf("%-13s | %15s | %15s | %15s | %7s %7s | %7s | %14s\n",
 		"Benchmark", "C-O2 cpu(±IQR)", "C-O3 cpu(±IQR)", "Moe cpu(±IQR)", "vs O2 C", "vs O2 W", "vs O3 C", "RSS C/Moe MiB")
 	fmt.Println(strings.Repeat("-", 116))
@@ -291,7 +280,7 @@ func main() {
 		if err != nil {
 			panic(err)
 		}
-		proto, err := bytecode.Undump(chunkBytes, nil)
+		chunk, err := moelua.LoadChunk(chunkBytes)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "undump %s failed: %v\n", name, err)
 			os.Exit(1)
@@ -313,7 +302,7 @@ func main() {
 			os.Exit(1)
 		}
 		if !*subproc {
-			gotIn, _, err := runMoeOnce(proto, tier1Proto)
+			gotIn, _, err := runMoeOnce(chunk, tier1Chunk)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "MoeLua inproc %s failed: %v\n", name, err)
 				os.Exit(1)
@@ -331,7 +320,7 @@ func main() {
 					_, tm, err := runMoeSubprocOnce(selfBin, chunkPath, *gomax, *tier1)
 					return tm, err
 				}
-				_, tm, err := runMoeOnce(proto, tier1Proto)
+				_, tm, err := runMoeOnce(chunk, tier1Chunk)
 				return tm, err
 			}
 			// Interleaved ABAB ordering (alternating C-O2/Moe/C-O3 and C-O3/Moe/C-O2)

@@ -10,9 +10,6 @@ import (
 	"unsafe"
 
 	"github.com/yuchanns/moelua"
-	"github.com/yuchanns/moelua/bytecode"
-	"github.com/yuchanns/moelua/compiler"
-	"github.com/yuchanns/moelua/vm"
 )
 
 type testMemResource struct {
@@ -316,10 +313,10 @@ func TestMemoryResource(t *testing.T) {
 		ncInner.assertClean(t)
 		resFin.assertClean(t)
 
-		// 5. Full-budget SetMemoryResource refuses metadata overflow; SetCompiler keeps Temporary accounted.
-		vs, err := vm.NewStateWithLibs(vm.LibAll, false, 0, nil)
+		// 5. Full-budget SetMemoryResource refuses metadata overflow; streaming LoadReader keeps resource clean.
+		vs, err := moelua.New()
 		mustOK(t, err)
-		_ = vs.CollectFull()
+		_ = vs.CollectGarbage()
 		vs.SetMemoryLimit(vs.MemoryStats().Budget())
 		if _, err := vs.SetMemoryResource(newTestMemResource("deny", 0)); err == nil || vs.MemoryResource() != nil || vs.MemoryStats().Budget() > vs.MemoryLimit() {
 			t.Fatalf("full-budget SetMemoryResource: err=%v active=%v budget=%d limit=%d", err, vs.MemoryResource() != nil, vs.MemoryStats().Budget(), vs.MemoryLimit())
@@ -328,21 +325,10 @@ func TestMemoryResource(t *testing.T) {
 		streamRes := newTestMemResource("stream", 0)
 		_, err = vs.SetMemoryResource(streamRes)
 		mustOK(t, err)
-		vs.SetMemoryLimit(vs.MemoryStats().Budget() + 80*1024)
-		var compTemp int64
-		var innerErr error
-		vs.SetCompiler(func(name, src string) (*bytecode.Proto, error) {
-			compTemp = vs.MemoryStats().Temporary
-			_, innerErr = vs.Intern(strings.Repeat("Z", 40*1024))
-			if len(src) != 65536 {
-				return nil, fmt.Errorf("bad src len %d", len(src))
-			}
-			return compiler.Compile(name, "return 1")
-		})
-		_, err = vs.LoadChunkReader(strings.NewReader("return 1 --"+strings.Repeat("x", 65525)), "=f")
+		_, err = vs.LoadReader("=f", strings.NewReader("return 1 --"+strings.Repeat("x", 65525)))
 		mustOK(t, err)
-		if compTemp < 65536 || innerErr == nil || vs.MemoryStats().Temporary != 0 {
-			t.Fatalf("SetCompiler Temporary/limit broken: compTemp=%d innerErr=%v exitTemp=%d", compTemp, innerErr, vs.MemoryStats().Temporary)
+		if vs.MemoryStats().Temporary != 0 {
+			t.Fatalf("LoadReader Temporary leaked: exitTemp=%d", vs.MemoryStats().Temporary)
 		}
 		vs.Close()
 		streamRes.assertClean(t)

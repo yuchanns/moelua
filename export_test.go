@@ -1,12 +1,26 @@
 package moelua
 
 import (
-	"github.com/yuchanns/moelua/bytecode"
-	"github.com/yuchanns/moelua/vm"
+	"errors"
+
+	"github.com/yuchanns/moelua/internal/bytecode"
+	"github.com/yuchanns/moelua/internal/compiler"
+	"github.com/yuchanns/moelua/internal/vm"
 )
 
 // Test-only white-box helpers for external package moelua_test assertions that inspect
-// internal Arena/GC/compiler invariants without exposing Raw() in the public API.
+// internal Arena/GC/compiler/bytecode invariants without exposing Raw() in the public API.
+
+const PFFixedForTest = bytecode.PFFixed
+
+func IsCStackOverflowForTest(err error) bool {
+	return errors.Is(err, compiler.ErrCStackOverflow)
+}
+
+func IsSyntaxErrorForTest(err error) bool {
+	var se *compiler.SyntaxError
+	return errors.As(err, &se)
+}
 
 func ArenaStatsForTest(s *State) vm.ArenaStats {
 	if !s.ready() {
@@ -20,12 +34,6 @@ func IsLiveForTest(s *State, v Value) bool {
 		return false
 	}
 	return s.vm.IsLive(v)
-}
-
-func SetCompilerForTest(s *State, fn func(name, src string) (*bytecode.Proto, error)) {
-	if s.ready() {
-		s.vm.SetCompiler(fn)
-	}
 }
 
 func GetLocalCrossStateForTest(s *State, th *Thread, level, n int) (string, Value, bool, error) {

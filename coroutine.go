@@ -1,6 +1,6 @@
 package moelua
 
-import "github.com/yuchanns/moelua/vm"
+import "github.com/yuchanns/moelua/internal/vm"
 
 // ProtectedContFunc is a Go continuation invoked after a yieldable protected call
 // scheduled by State.CallProtectedK or State.CallProtectedKWithHandler completes on the

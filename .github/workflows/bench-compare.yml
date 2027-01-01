@@ -117,7 +117,7 @@ jobs:
                   return False
               if path.endswith(".go") or path in ("go.mod", "go.sum", "Makefile"):
                   return True
-              if path.startswith(("vm/", "compiler/", "bytecode/", "internal/", "cmd/", "bench/", "third_party/lua", ".github/actions/")):
+              if path.startswith(("internal/", "cmd/", "bench/", "third_party/lua", ".github/actions/")):
                   return True
               if path == ".github/workflows/bench-compare.yml":
                   return True

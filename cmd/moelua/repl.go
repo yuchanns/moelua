@@ -6,11 +6,11 @@ import (
 	"os"
 
 	"github.com/chzyer/readline"
-	"github.com/yuchanns/moelua/vm"
+	"github.com/yuchanns/moelua"
 )
 
 type replInput struct {
-	state  *vm.State
+	state  *moelua.State
 	editor *readline.Instance
 }
 
@@ -31,7 +31,7 @@ func isStdinTerminal() bool {
 	return readline.IsTerminal(int(os.Stdin.Fd()))
 }
 
-func newREPLInput(s *vm.State) (*replInput, error) {
+func newREPLInput(s *moelua.State) (*replInput, error) {
 	r := &replInput{state: s}
 	if isStdinTerminal() && readline.IsTerminal(int(os.Stdout.Fd())) {
 		editor, err := readline.NewEx(&readline.Config{

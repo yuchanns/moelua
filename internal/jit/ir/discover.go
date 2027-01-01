@@ -1,6 +1,6 @@
 package ir
 
-import "github.com/yuchanns/moelua/bytecode"
+import "github.com/yuchanns/moelua/internal/bytecode"
 
 // LoopCandidate describes an innermost natural loop found in bytecode.Proto.Code.
 type LoopCandidate struct {
