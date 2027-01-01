@@ -1,5 +1,7 @@
 package moelua
 
+import "github.com/yuchanns/moelua/vm"
+
 // ProtectedContFunc is a Go continuation invoked after a yieldable protected call
 // scheduled by State.CallProtectedK or State.CallProtectedKWithHandler completes on the
 // same active native call frame (analogous to PUC-Rio lua_KFunction for lua_pcallk).
@@ -10,6 +12,74 @@ package moelua
 // Value remains GC-rooted for the entire duration of k even if Lua mutates the live
 // stack slot via debug.setlocal (unlike C lua_pcallk, which reads the current stack top).
 type ProtectedContFunc func(s *State, results []Value, err error) ([]Value, error)
+
+// Call invokes fn(args...) on th (analogous to PUC-Rio lua_call on an arbitrary thread).
+// Calling on a suspended thread or a dead thread with a pending error returns an error.
+func (th *Thread) Call(fn Value, args ...Value) ([]Value, error) {
+	if !th.ready() {
+		return nil, ErrStateClosed
+	}
+	return th.state.vm.CallOnThread(th.raw, fn, args...)
+}
+
+// Call1 invokes fn(args...) on th and returns its first result (or Nil if none).
+func (th *Thread) Call1(fn Value, args ...Value) (Value, error) {
+	if !th.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return th.state.vm.Call1OnThread(th.raw, fn, args...)
+}
+
+// CallProtected invokes fn(args...) in protected mode on th with optional Lua function
+// message handler msgh (pass Nil() for none), analogous to PUC-Rio lua_pcall(co, ...).
+func (th *Thread) CallProtected(fn Value, msgh Value, args ...Value) ([]Value, error) {
+	if !th.ready() {
+		return nil, ErrStateClosed
+	}
+	return th.state.vm.CallProtectedOnThread(th.raw, fn, msgh, args...)
+}
+
+// CallProtected1 invokes fn(args...) in protected mode on th with optional Lua function
+// message handler msgh and returns its first result (or Nil if none).
+func (th *Thread) CallProtected1(fn Value, msgh Value, args ...Value) (Value, error) {
+	if !th.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return th.state.vm.CallProtected1OnThread(th.raw, fn, msgh, args...)
+}
+
+// CallProtectedWithHandler invokes fn(args...) in protected mode on th with an optional Go
+// MessageHandler (pass nil for none).
+func (th *Thread) CallProtectedWithHandler(fn Value, msgh MessageHandler, args ...Value) ([]Value, error) {
+	if !th.ready() {
+		return nil, ErrStateClosed
+	}
+	return th.state.vm.CallProtectedOnThreadWithOwnerHandler(th.raw, fn, msgh, args...)
+}
+
+// CallProtected1WithHandler invokes fn(args...) in protected mode on th with an optional Go
+// MessageHandler and returns its first result (or Nil if none).
+func (th *Thread) CallProtected1WithHandler(fn Value, msgh MessageHandler, args ...Value) (Value, error) {
+	if !th.ready() {
+		return vm.NilValue(), ErrStateClosed
+	}
+	return th.state.vm.CallProtected1OnThreadWithOwnerHandler(th.raw, fn, msgh, args...)
+}
+
+// StackValues returns a snapshot of the live Lua values on th's active stack frame
+// (analogous to PUC-Rio lua_gettop(co) + lua_xmove inspection):
+//   - Empty thread (NewThread()): empty
+//   - Fresh unstarted coroutine (NewThread(fn)): [fn]
+//   - Suspended / running / normal / unclosed errored dead thread with active frames:
+//     all visible live slots on the top frame (plus any off-stack dead error such as OOM)
+//   - Dead thread with pending error and no frames: [errVal]
+//   - Dead thread (normal return or closed): empty
+func (th *Thread) StackValues() ([]Value, error) {
+	if !th.ready() {
+		return nil, ErrStateClosed
+	}
+	return th.state.vm.ThreadStackValues(th.raw)
+}
 
 // CurrentThread returns the currently executing Thread and whether it is the State's main
 // thread (matching PUC-Rio lua_pushthread / coroutine.running). Returns (nil, false) if

@@ -604,7 +604,7 @@ func TestTemplateInitAccountingAndOpenLibsRetry(t *testing.T) {
 	}
 
 	// 2. BuildTemplate(setup == nil) enforces memLimit across bootstrap stages, nil Clone & closed VM methods error.
-	unlim, err := newBootstrapStateWithLibs(LibBase, 0, nil)
+	unlim, err := newBootstrapStateWithLibsSeed(LibBase, 0, nil, 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}

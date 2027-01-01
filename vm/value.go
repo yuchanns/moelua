@@ -97,7 +97,7 @@ type Userdata struct {
 	gcRefsRef arena.ObjRef     // 4B: raw Arena []Value for internal GC-traced refs (NullRef if nGCRefs==0)
 	nUValues  uint32           // 4B
 	nGCRefs   uint32           // 4B
-	_         uint32
+	boxGen    uint32           // 4B: per-State monotonic generation for _UBOX* userdata (0 for regular userdata)
 }
 
 const (
@@ -109,10 +109,14 @@ const (
 	// temporary byte count is stored inline in Userdata.dataRef (zero Go heap
 	// allocation or GoRefs handle). Always combined with udFlagInternal.
 	udFlagBufBox uint8 = 1 << 1
+	// udFlagBufBoxClosed marks that freeBufBoxTemp has closed this UBox userdata
+	// (distinct from dataRef == 0 after a transient resizebox OOM on an open box).
+	udFlagBufBoxClosed uint8 = 1 << 2
 )
 
-func (u *Userdata) isInternal() bool { return u.hdr.Flags&udFlagInternal != 0 }
-func (u *Userdata) isBufBox() bool   { return u.hdr.Flags&udFlagBufBox != 0 }
+func (u *Userdata) isInternal() bool     { return u.hdr.Flags&udFlagInternal != 0 }
+func (u *Userdata) isBufBox() bool       { return u.hdr.Flags&udFlagBufBox != 0 }
+func (u *Userdata) isBufBoxClosed() bool { return u.hdr.Flags&udFlagBufBoxClosed != 0 }
 
 const (
 	_ = uint(48 - unsafe.Sizeof(Userdata{}))
@@ -215,9 +219,11 @@ func (k ErrorKind) String() string {
 // with (*State).Ref / (*moelua.State).Pin.
 type LuaError struct {
 	Val         Value
-	cause       error     // underlying Go host error when unreplaced by message handler or __close
-	msg         string    // pre-formatted Go string cached when escaping to Go host (safe across GC / State.Close)
-	kind        ErrorKind // 0 defaults to ErrorRuntime
+	owner       *State           // State that materialized Val (prevents cross-State FormatError dereference)
+	errToken    *arena.LiveToken // non-rooting liveness token for non-string GC Val (prevents stale/reused ObjRef dereference)
+	cause       error            // underlying Go host error when unreplaced by message handler or __close
+	msg         string           // pre-formatted Go string cached when escaping to Go host (safe across GC / State.Close)
+	kind        ErrorKind        // 0 defaults to ErrorRuntime
 	hasMsg      bool
 	xpHandled   bool // true while an error is unwinding after its enclosing xpcall handler already ran
 	isCallDepth bool // true for call-depth overflow errors (matches compiler.ErrCStackOverflow via Unwrap)

@@ -78,9 +78,13 @@ const (
 	MarkWhiteBits uint8 = MarkWhite0 | MarkWhite1
 	MarkColorMask uint8 = MarkWhiteBits | MarkBlack
 
-	// Generational age bits stored in the upper 3 bits of GCHeader.Mark (bits 4..6).
+	// Generational age bits stored in bits 4..6 of GCHeader.Mark.
 	AgeShift uint8 = 4
 	AgeMask  uint8 = 0x7 << AgeShift
+
+	// MarkTracked marks an Arena GC object that has an active Collector.TrackLive token
+	// (bit 7 of GCHeader.Mark, preserved across mark/age updates and cleared on fresh alloc).
+	MarkTracked uint8 = 1 << 7
 
 	AgeNew      uint8 = 0 // created in current cycle (G_NEW)
 	AgeSurvival uint8 = 1 // created in previous cycle (G_SURVIVAL)

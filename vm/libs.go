@@ -568,7 +568,17 @@ func (s *State) getSubTableStatus(obj Value, name string, nrec int, dict bool) (
 			}
 			ls = found
 			if !v.IsNil() || !t.hasMeta() {
-				goto create
+				mark := s.PinTempMark()
+				defer s.UnpinTemp(mark)
+				if err := s.PinTemp(obj, StringValue(ls)); err != nil {
+					return NilValue(), false, err
+				}
+				return s.createSubTable(obj, ls, nrec, dict)
+			}
+			mark := s.PinTempMark()
+			defer s.UnpinTemp(mark)
+			if err := s.PinTemp(obj, StringValue(ls)); err != nil {
+				return NilValue(), false, err
 			}
 			v, err := s.finishGetExposed(obj, StringValue(ls))
 			if err != nil {
@@ -577,35 +587,33 @@ func (s *State) getSubTableStatus(obj Value, name string, nrec int, dict bool) (
 			if v.IsTable() {
 				return v, true, nil
 			}
-			goto create
+			return s.createSubTable(obj, ls, nrec, dict)
 		}
 	}
-	{
-		mark := s.PinTempMark()
-		if err := s.PinTemp(obj); err != nil {
-			s.UnpinTemp(mark)
-			return NilValue(), false, err
-		}
-		var err error
-		ls, err = s.InternKey(name)
-		s.UnpinTemp(mark)
-		if err != nil {
-			return NilValue(), false, err
-		}
-		v, err := s.tableGetStrExposed(obj, ls)
-		if err != nil {
-			return NilValue(), false, err
-		}
-		if v.IsTable() {
-			return v, true, nil
-		}
-	}
-create:
 	mark := s.PinTempMark()
 	defer s.UnpinTemp(mark)
-	if err := s.PinTemp(obj, StringValue(ls)); err != nil {
+	if err := s.PinTemp(obj); err != nil {
 		return NilValue(), false, err
 	}
+	var err error
+	ls, err = s.InternKey(name)
+	if err != nil {
+		return NilValue(), false, err
+	}
+	if err := s.PinTemp(StringValue(ls)); err != nil {
+		return NilValue(), false, err
+	}
+	v, err := s.tableGetStrExposed(obj, ls)
+	if err != nil {
+		return NilValue(), false, err
+	}
+	if v.IsTable() {
+		return v, true, nil
+	}
+	return s.createSubTable(obj, ls, nrec, dict)
+}
+
+func (s *State) createSubTable(obj Value, ls *LuaString, nrec int, dict bool) (Value, bool, error) {
 	var (
 		t   *Table
 		err error

@@ -235,6 +235,48 @@ type Collector struct {
 	// Diagnostic counters for tests and observability.
 	minorCycles uint64
 	majorCycles uint64
+
+	// Non-rooting per-object liveness tokens keyed by live ObjRef (allocated lazily only
+	// when TrackLive is called, e.g. for non-string GC error objects in FormatError).
+	liveTokens map[ObjRef]*LiveToken
+}
+
+// LiveToken tracks whether one specific Arena GC allocation is still live without
+// rooting it. Alive flips to false when the Collector frees that allocation (even if
+// its ObjRef slot is subsequently reused by a new object) or during FreeAll.
+type LiveToken struct {
+	alive bool
+}
+
+// Alive reports whether the tracked allocation has not been freed.
+func (t *LiveToken) Alive() bool {
+	return t != nil && t.alive
+}
+
+// TrackLive returns a non-rooting LiveToken for live GC object ref (or nil if ref is
+// not currently live in this Collector's Arena).
+func (c *Collector) TrackLive(ref ObjRef) *LiveToken {
+	if c == nil || c.arena == nil || !c.arena.IsLive(ref) {
+		return nil
+	}
+	if c.liveTokens == nil {
+		c.liveTokens = make(map[ObjRef]*LiveToken, 4)
+	}
+	if tok := c.liveTokens[ref]; tok != nil {
+		return tok
+	}
+	tok := &LiveToken{alive: true}
+	c.liveTokens[ref] = tok
+	c.arena.Header(ref).Mark |= MarkTracked
+	return tok
+}
+
+//go:noinline
+func (c *Collector) invalidateLiveToken(ref ObjRef) {
+	if tok, ok := c.liveTokens[ref]; ok {
+		tok.alive = false
+		delete(c.liveTokens, ref)
+	}
 }
 
 // NewCollector creates a Lua 5.5.1 Collector managing GC objects inside a.
@@ -748,6 +790,9 @@ func (c *Collector) correctAllGCPointers(removed, next ObjRef) {
 }
 
 func (c *Collector) freeObj(ref ObjRef) {
+	if c.liveTokens != nil && c.arena.Header(ref).Mark&MarkTracked != 0 {
+		c.invalidateLiveToken(ref)
+	}
 	if c.cb.FreeObject != nil {
 		c.cb.FreeObject(c.arena, ref)
 		return
@@ -1657,6 +1702,11 @@ func (c *Collector) FreeAll() {
 	freeList(&c.finobj)
 	freeList(&c.tobefnz)
 	freeList(&c.fixedgc)
+	for ref, tok := range c.liveTokens {
+		tok.alive = false
+		delete(c.liveTokens, ref)
+	}
+	c.liveTokens = nil
 	if savedLedger != nil {
 		a.ledger = savedLedger
 		savedLedger.applyDelta(a.allocBytes-beforeLive, a.MetadataBytes()-beforeMeta, false)

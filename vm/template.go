@@ -73,6 +73,8 @@ type Template struct {
 	shapes     shapeRegistry
 	twups      arena.ObjRef
 	warnMode   warnState
+	strSeed    uint32
+	hasSeed    bool
 	hasFullPkg bool
 
 	natives          nativeRegistry
@@ -131,7 +133,13 @@ func getStdTemplate(mask LibMask) *Template {
 // strings, and compacts the Arena snapshot into a concurrency-safe reusable *Template
 // holding zero references to any caller MemoryResource.
 func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup func(*State) error) (*Template, error) {
-	b, err := newBootstrapStateWithLibs(mask, memLimit, memRes)
+	return BuildTemplateWithSeed(mask, memLimit, memRes, 0, false, setup)
+}
+
+// BuildTemplateWithSeed behaves like BuildTemplate and, when hasSeed is true, initializes
+// the bootstrap string hash seed to seed (matching PUC-Rio lua_newstate(f, ud, seed)).
+func BuildTemplateWithSeed(mask LibMask, memLimit int64, memRes MemoryResource, seed uint32, hasSeed bool, setup func(*State) error) (*Template, error) {
+	b, err := newBootstrapStateWithLibsSeed(mask, memLimit, memRes, seed, hasSeed)
 	if err != nil {
 		return nil, err
 	}
@@ -224,8 +232,12 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		b.goRefs.Shrink()
 	}
 
-	// Flush and drop any transient std stream buffers accumulated during setup before
+	// Release any retained ReserveTempRoots buffer and transient std stream wrappers before
 	// snapshotting GoRefs; cloned States get fresh per-State stdFiles wrappers.
+	b.tempRootsReservePow = 0
+	if b.tempRoots.ref != arena.NullRef && b.tempRoots.len == 0 {
+		b.unpinTempShrinkToInline(0)
+	}
 	for i, lf := range b.stdFiles {
 		if lf == nil {
 			continue
@@ -238,6 +250,7 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		}
 		lf.r = nil
 		lf.w = nil
+		lf.customIn = nil
 	}
 
 	liveStdRef := func(idx int, ref arena.ObjRef) arena.ObjRef {
@@ -389,6 +402,8 @@ func BuildTemplate(mask LibMask, memLimit int64, memRes MemoryResource, setup fu
 		shapes:           b.shapes,
 		twups:            b.twups,
 		warnMode:         warnMode,
+		strSeed:          b.intern.seed,
+		hasSeed:          hasSeed,
 		hasFullPkg:       b.hasFullPkg,
 	}
 	// Mark bootstrap State closed and detach transferred snapshot buffers so any
@@ -423,8 +438,18 @@ func (tmpl *Template) Clone(noEnv bool, memLimit int64, memRes MemoryResource) (
 // CloneDetached clones tmpl without running the package environment step, so a host can
 // bind its owner before InitCloneEnv may call registry metamethods back into Go.
 func (tmpl *Template) CloneDetached(memLimit int64, memRes MemoryResource) (*State, error) {
+	return tmpl.CloneDetachedWithSeed(memLimit, memRes, 0, false)
+}
+
+// CloneDetachedWithSeed clones tmpl like CloneDetached. If tmpl was built with WithSeed,
+// clones inherit tmpl's seed by default; passing a conflicting seed via WithSeed is rejected
+// so a single State never mixes two string hash seeds across frozen and dynamic strings.
+func (tmpl *Template) CloneDetachedWithSeed(memLimit int64, memRes MemoryResource, seed uint32, hasSeed bool) (*State, error) {
 	if tmpl == nil {
 		return nil, fmt.Errorf("moelua: nil template")
+	}
+	if hasSeed && (!tmpl.hasSeed || seed != tmpl.strSeed) {
+		return nil, fmt.Errorf("moelua: WithSeed cannot override a Template's string hash seed")
 	}
 	initMeta := tmpl.cloneInitMeta
 	if memRes != nil {
@@ -480,6 +505,12 @@ func (tmpl *Template) CloneDetached(memLimit int64, memRes MemoryResource) (*Sta
 		}
 	}
 
+	var strSeed uint32
+	if tmpl.hasSeed {
+		strSeed = tmpl.strSeed
+	} else {
+		strSeed = newStrSeed()
+	}
 	s := &State{
 		natives:          tmpl.natives,
 		lastUpvalTokenID: tmpl.lastUpvalTokenID,
@@ -503,7 +534,7 @@ func (tmpl *Template) CloneDetached(memLimit int64, memRes MemoryResource) (*Sta
 			frozen:      tmpl.frozenStrings,
 			tms:         &tmpl.tms,
 			nextID:      tmpl.nextStrID,
-			seed:        newStrSeed(),
+			seed:        strSeed,
 		},
 		shapes:     tmpl.shapes,
 		twups:      tmpl.twups,
@@ -830,6 +861,22 @@ func scanTemplateObjects(b *State, snap arena.CollectorSnapshot) ([]arena.ObjRef
 
 func cloneFromStdTemplate(mask LibMask, noEnv bool, memLimit int64, memRes MemoryResource) (*State, error) {
 	return getStdTemplate(mask).Clone(noEnv, memLimit, memRes)
+}
+
+// NewStateDetachedWithLibs instantiates a State with the selected stdlibs without running
+// InitCloneEnv so callers can bind owner/options before applying LUA_PATH/LUA_CPATH.
+// When hasSeed is false (the default fast path), it clones the cached stdlib template; when
+// hasSeed is true, it bootstraps a fresh seeded template so all frozen and dynamic strings
+// share the exact requested hash seed (matching PUC-Rio lua_newstate(f, ud, seed)).
+func NewStateDetachedWithLibs(mask LibMask, memLimit int64, memRes MemoryResource, seed uint32, hasSeed bool) (*State, error) {
+	if !hasSeed {
+		return getStdTemplate(mask).CloneDetached(memLimit, memRes)
+	}
+	tmpl, err := BuildTemplateWithSeed(mask, 0, nil, seed, true, nil)
+	if err != nil {
+		return nil, err
+	}
+	return tmpl.CloneDetachedWithSeed(memLimit, memRes, seed, true)
 }
 
 const (

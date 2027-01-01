@@ -268,7 +268,7 @@ func TestPublicAPIFSModuleLoaderAndCustomSearcher(t *testing.T) {
 	defer s.Close()
 
 	s.CollectGarbage()
-	beforeSearcher := s.Raw().ArenaStats()
+	beforeSearcher := moelua.ArenaStatsForTest(s)
 	if err := s.AddSearcher("virtual", func(st *moelua.State, args []moelua.Value) ([]moelua.Value, error) {
 		name := st.FormatValue(args[0])
 		if name == "virtual.cfg" {
@@ -301,7 +301,7 @@ func TestPublicAPIFSModuleLoaderAndCustomSearcher(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if delta := s.Raw().ArenaStats().GoRefsLive - beforeSearcher.GoRefsLive; delta != 1 {
+	if delta := moelua.ArenaStatsForTest(s).GoRefsLive - beforeSearcher.GoRefsLive; delta != 1 {
 		t.Fatalf("AddSearcher allocated %d GoRefs (callables), want 1", delta)
 	}
 
@@ -367,7 +367,7 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	nilState.RegisterFunc("x", nil)
 	nilState.RegisterFunc1("x", nil)
 	nilState.SetGlobal("x", moelua.Int(1))
-	if nilState.Raw() != nil || nilState.MemoryUsage() != 0 {
+	if !nilState.IsClosed() || nilState.MemoryUsage() != 0 {
 		t.Fatalf("unexpected non-zero nil State getters")
 	}
 	if v, err := nilState.GetGlobal("x"); !v.IsNil() || !errors.Is(err, moelua.ErrStateClosed) {
@@ -397,7 +397,7 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	}
 
 	var nilTbl *moelua.Table
-	if !nilTbl.Value().IsNil() || nilTbl.Raw() != nil || nilTbl.Len() != 0 || !nilTbl.GetInt(1).IsNil() || !nilTbl.GetString("k").IsNil() {
+	if !nilTbl.Value().IsNil() || nilTbl.Len() != 0 || !nilTbl.GetInt(1).IsNil() || !nilTbl.GetString("k").IsNil() {
 		t.Fatalf("unexpected non-zero nil Table getters")
 	}
 	if err := nilTbl.SetInt(1, moelua.Int(1)); !errors.Is(err, moelua.ErrStateClosed) {
@@ -405,9 +405,6 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 	}
 
 	var nilChunk *moelua.Chunk
-	if nilChunk.Proto() != nil {
-		t.Fatalf("expected nil Proto")
-	}
 	if _, err := nilChunk.Dump(false); err == nil {
 		t.Fatalf("expected error on nil Chunk.Dump")
 	}
@@ -438,8 +435,8 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 		t.Fatalf("Pin on closed State = (%v, %v), want (nil, ErrStateClosed)", h2, err)
 	}
 
-	if s.Raw() != nil {
-		t.Fatalf("expected nil Raw() after Close")
+	if !s.IsClosed() {
+		t.Fatalf("expected IsClosed() after Close")
 	}
 	if _, err := s.DoString("return 1"); !errors.Is(err, moelua.ErrStateClosed) {
 		t.Fatalf("expected ErrStateClosed after Close, got %v", err)
@@ -457,7 +454,7 @@ func TestPublicAPINilAndPostCloseSafety(t *testing.T) {
 
 	// Nil/closed guards on Thread and new metatable/preload/iteration methods.
 	var nilTh *moelua.Thread
-	if !nilTh.Value().IsNil() || nilTh.Raw() != nil || nilTh.Status() != moelua.ThreadDead || nilTh.StatusString() != "dead" {
+	if !nilTh.Value().IsNil() || nilTh.Status() != moelua.ThreadDead || nilTh.StatusString() != "dead" {
 		t.Fatalf("unexpected nil Thread getters")
 	}
 	if _, _, err := nilTh.Resume(); !errors.Is(err, moelua.ErrStateClosed) {
@@ -522,10 +519,10 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created2 || mt2.Raw() != mt.Raw() {
+	if created2 || !s.RawEqual(mt2.Value(), mt.Value()) {
 		t.Fatalf("expected second NewMetatable to return existing table")
 	}
-	if got, err := s.GetMetatableByName("moelua.Counter"); err != nil || got == nil || got.Raw() != mt.Raw() {
+	if got, err := s.GetMetatableByName("moelua.Counter"); err != nil || got == nil || !s.RawEqual(got.Value(), mt.Value()) {
 		t.Fatalf("GetMetatableByName mismatch: got=%v err=%v", got, err)
 	}
 	if name := mt.GetString("__name"); !name.IsString() || s.FormatValue(name) != "moelua.Counter" {
@@ -562,7 +559,7 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	if err != nil || !created || smt == nil {
 		t.Fatalf("NewMetatable(mm.shadow) = (%v, %v, %v)", smt, created, err)
 	}
-	if got, err := s.GetMetatableByName("mm.shadow"); err != nil || got == nil || got.Raw() != smt.Raw() {
+	if got, err := s.GetMetatableByName("mm.shadow"); err != nil || got == nil || !s.RawEqual(got.Value(), smt.Value()) {
 		t.Fatalf("GetMetatableByName(mm.shadow) = (%v, %v)", got, err)
 	}
 	sud, err := s.NewUserdataWithMeta(42, smt)
@@ -629,7 +626,7 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewUserdataWithMeta: %v", err)
 	}
-	if gotMT := s.GetMetatable(ud); gotMT == nil || gotMT.Raw() != mt.Raw() {
+	if gotMT := s.GetMetatable(ud); gotMT == nil || !s.RawEqual(gotMT.Value(), mt.Value()) {
 		t.Fatalf("GetMetatable(ud) mismatch")
 	}
 	if _, ok, err := s.TestUserdata[*counter](ud, "other.Type"); err != nil || ok {
@@ -747,7 +744,7 @@ func TestMetatablesAndTypedUserdata(t *testing.T) {
 	if err := tbl.SetMetatable(mt); err != nil {
 		t.Fatalf("Table.SetMetatable: %v", err)
 	}
-	if tbl.Metatable() == nil || tbl.Metatable().Raw() != mt.Raw() {
+	if tbl.Metatable() == nil || !s.RawEqual(tbl.Metatable().Value(), mt.Value()) {
 		t.Fatalf("Table.Metatable mismatch")
 	}
 	if err := tbl.SetMetatable(nil); err != nil || tbl.Metatable() != nil {
@@ -1103,11 +1100,11 @@ func TestTableNextAndForEach(t *testing.T) {
 		gcSeen[tag] = true
 		return nil
 	})
-	if err != nil || len(gcSeen) != 2 || !gcSeen[201] || !gcSeen[202] || s.Raw().PinTempMark() != 0 {
-		t.Fatalf("ForEach GC protection failed: err=%v seen=%v depth=%d", err, gcSeen, s.Raw().PinTempMark())
+	if err != nil || len(gcSeen) != 2 || !gcSeen[201] || !gcSeen[202] || s.PinTempMark() != 0 {
+		t.Fatalf("ForEach GC protection failed: err=%v seen=%v depth=%d", err, gcSeen, s.PinTempMark())
 	}
 	s.CollectGarbage()
-	if s.Raw().IsLive(unpinned.Value()) {
+	if moelua.IsLiveForTest(s, unpinned.Value()) {
 		t.Fatalf("unpinned table leaked after ForEach exited")
 	}
 	closeTbl, _ := s.NewTable(1, 0)
@@ -1178,7 +1175,7 @@ func TestGoDrivenCoroutines(t *testing.T) {
 	if th.StatusString() != "suspended" || th.Status() != moelua.ThreadOK {
 		t.Fatalf("fresh thread status=%v (%q)", th.Status(), th.StatusString())
 	}
-	if wrapped := s.ThreadOf(th.Value()); wrapped == nil || wrapped.Raw() != th.Raw() {
+	if wrapped := s.ThreadOf(th.Value()); wrapped == nil || !s.RawEqual(wrapped.Value(), th.Value()) {
 		t.Fatalf("ThreadOf roundtrip failed")
 	}
 
@@ -2427,12 +2424,12 @@ func TestConvCheckFormatAndPrintBilling(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		res, err := s.DoStringNamed("@check.lua", `
+		res, err := s.DoString(`
 			return probe("op", 123, function()
 				local k = debug.getlocal(2, 4)
 				return k == nil
 			end)
-		`)
+		`, "@check.lua")
 		if err != nil || len(res) != 1 || !res[0].IsTrue() {
 			t.Fatalf("leftover frame slot = (%v, %v), want true (no slot #4)", res, err)
 		}
@@ -2446,7 +2443,7 @@ func TestConvCheckFormatAndPrintBilling(t *testing.T) {
 		}, moelua.HookMaskLine, 0); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.DoStringNamed("@where0.lua", "local x = 1\nreturn x"); err != nil {
+		if _, err := s.DoString("local x = 1\nreturn x", "@where0.lua"); err != nil {
 			t.Fatal(err)
 		}
 		if hookWhere != "where0.lua:1: " {

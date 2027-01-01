@@ -2529,6 +2529,16 @@ func (a *Arena) releaseAllResourceBlocks() {
 			r.largeOwned[idx] = ownedBuf{}
 		}
 	}
+	for ext := r.extHead; ext != nil; {
+		next := ext.nextExt
+		res, buf := ext.res, ext.buf
+		*ext = ExternalBuf{}
+		if res != nil && buf != nil {
+			a.callResFree(res, buf)
+		}
+		ext = next
+	}
+	r.extHead = nil
 	clear(r.slots)
 }
 
